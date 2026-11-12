@@ -282,6 +282,15 @@ impl MemoryManager {
       IrType::Vec2(inner) => Self::compute_type_size(inner) * 2,
       IrType::Vec3(inner) => Self::compute_type_size(inner) * 3,
       IrType::Vec4(inner) => Self::compute_type_size(inner) * 4,
+      IrType::DynamicArray { rank, .. } => {
+        // The value is the fixed-size descriptor; the element payload is heap
+        // allocated and owned by it (LDP-0003 §4.2.4). A rank of 0 or an
+        // overflowing descriptor size cannot arise from a constructed type.
+        match crate::ir::dynamic_array_descriptor_size(*rank) {
+          Some(bytes) => bytes as i64,
+          None => ice!("invalid dynamic-array rank {rank} in compute_type_size"),
+        }
+      }
     }
   }
 
@@ -897,6 +906,7 @@ fn v3_store(addr: usize, ty: &IrType, value: &Value) -> Result<(), Box<dyn Error
     IrType::Struct { .. }
     | IrType::Optional(_)
     | IrType::Array { .. }
+    | IrType::DynamicArray { .. }
     | IrType::Vec2(_)
     | IrType::Vec3(_)
     | IrType::Vec4(_) => {

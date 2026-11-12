@@ -379,6 +379,13 @@ fn parse_type(cursor: &mut Cursor) -> Result<IrType, String> {
         Ok(IrType::raw_ptr())
       }
     }
+    "array" => {
+      // Dynamic-array descriptor (LDP-0003 §4.2.6): `array<T>` is rank 1.
+      cursor.expect_punct('<')?;
+      let inner = parse_type(cursor)?;
+      cursor.expect_punct('>')?;
+      Ok(IrType::dynamic_array(inner, 1))
+    }
     "vec2" | "vec3" | "vec4" => {
       cursor.expect_punct('<')?;
       let inner = parse_type(cursor)?;
@@ -389,6 +396,21 @@ fn parse_type(cursor: &mut Cursor) -> Result<IrType, String> {
         "vec4" => Ok(IrType::vec4(inner)),
         _ => unreachable!(),
       }
+    }
+    _ if parse_rank_prefix(&ident).is_some() => {
+      // Rank-prefixed dynamic array (LDP-0003 §4.2.6): `2D array<T>`.
+      let rank = parse_rank_prefix(&ident).ok_or("invalid rank prefix")?;
+      let keyword = cursor.expect_ident()?;
+      if keyword != "array" {
+        return Err(format!(
+          "expected 'array' after rank prefix '{}', found '{}'",
+          ident, keyword
+        ));
+      }
+      cursor.expect_punct('<')?;
+      let inner = parse_type(cursor)?;
+      cursor.expect_punct('>')?;
+      Ok(IrType::dynamic_array(inner, rank))
     }
     other => {
       if let Some(base) = other.strip_suffix('?') {
@@ -412,6 +434,20 @@ fn parse_u64_ident(ident: &str) -> Result<u64, String> {
   ident
     .parse()
     .map_err(|_| format!("expected unsigned integer, found '{}'", ident))
+}
+
+/// Parse a rank prefix such as `2D` / `3D` / `256D` into its rank.
+fn parse_rank_prefix(ident: &str) -> Option<u64> {
+  let digits = ident.strip_suffix('D')?;
+  if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+    return None;
+  }
+  let mut rank: u64 = 0;
+  for byte in digits.bytes() {
+    let digit = u64::from(byte - b'0');
+    rank = rank.checked_mul(10)?.checked_add(digit)?;
+  }
+  Some(rank)
 }
 
 // ---------------------------------------------------------------------------
@@ -1424,6 +1460,24 @@ mod tests {
   use super::*;
   use crate::ir::builder::IrBuilder;
   use crate::ir::printer::print_module;
+
+  #[test]
+  fn round_trip_dynamic_array_type() {
+    // LDP-0003 §4.2.6: `array<T>` (rank 1) and `ND array<T>` (rank N).
+    for ty in [
+      IrType::dynamic_array(IrType::I32, 1),
+      IrType::dynamic_array(IrType::I32, 2),
+      IrType::dynamic_array(IrType::F64, 3),
+      IrType::dynamic_array(IrType::struct_ref("Point"), 1),
+    ] {
+      let text = format!("{}", ty);
+      let tokens = tokenize(&text).expect("tokenize");
+      let mut cursor = Cursor::new(&tokens);
+      let parsed = parse_type(&mut cursor).expect("parse type");
+      assert!(cursor.at_end(), "unconsumed tokens for `{text}`");
+      assert_eq!(parsed, ty, "round-trip mismatch for `{text}`");
+    }
+  }
 
   #[test]
   fn round_trip_simple_module() {

@@ -112,6 +112,109 @@ struct TypeLayout {
   field_units: Vec<Option<String>>,
 }
 
+/// Pure mapping from a source `BaseType` to an `IrType`. Carries no generator
+/// state, so it is reusable and directly testable.
+pub fn base_type_to_ir_type_free(base_type: &BaseType) -> IrType {
+  match base_type {
+    BaseType::U8 => IrType::U8,
+    BaseType::I8 => IrType::I8,
+    BaseType::U16 => IrType::U16,
+    BaseType::I16 => IrType::I16,
+    BaseType::U32 => IrType::U32,
+    BaseType::I32 => IrType::I32,
+    BaseType::U64 => IrType::U64,
+    BaseType::I64 => IrType::I64,
+    BaseType::F16 => IrType::F16,
+    BaseType::F32 => IrType::F32,
+    BaseType::F64 => IrType::F64,
+    BaseType::Bool => IrType::Bool,
+    BaseType::Text => IrType::struct_ref("text"),
+    BaseType::Byte => IrType::Byte,
+    BaseType::Char => IrType::U32,
+    BaseType::Pointer => IrType::raw_ptr(),
+    // Vec2/3/4 need the TypeName's `inner_type`; use `type_name_to_ir_type_free`.
+    BaseType::Vec2 => {
+      ice!("bare vec2 reached base_type_to_ir_type — use type_name_to_ir_type instead")
+    }
+    BaseType::Vec3 => {
+      ice!("bare vec3 reached base_type_to_ir_type — use type_name_to_ir_type instead")
+    }
+    BaseType::Vec4 => {
+      ice!("bare vec4 reached base_type_to_ir_type — use type_name_to_ir_type instead")
+    }
+    BaseType::Custom(name) => IrType::struct_ref(name),
+  }
+}
+
+/// Element type of a `vecN of T`, taken from the `TypeName.inner_type`.
+fn vec_inner(kind: &str, type_name: &TypeName) -> IrType {
+  match type_name.inner_type.as_ref() {
+    Some(t) => base_type_to_ir_type_free(t),
+    None => ice!("{kind} type missing inner_type — incomplete type definition"),
+  }
+}
+
+/// Pure mapping from a source `TypeName` to an `IrType` (LDP-0003 Phase 2).
+///
+/// The dynamic-array form maps to `IrType::DynamicArray` with the element and
+/// **rank only**. Extents are values, not part of the type, so they are never
+/// folded in — `array of i32 of 5 elements` and `array of i32` are the same type
+/// (§2.1.1, §2.1.10, §2.1.12). The legacy bracket form still folds its
+/// compile-time `[N]` dimensions into `IrType::Array`.
+pub fn type_name_to_ir_type_free(type_name: &TypeName) -> IrType {
+  let mut ty = if let Some(element) = &type_name.array_element {
+    // Rank is part of the type; the count is not.
+    let element_ir = type_name_to_ir_type_free(element);
+    IrType::dynamic_array(element_ir, type_name.rank.max(1))
+  } else {
+    let mut base = match &type_name.base_type {
+      BaseType::Vec2 => IrType::vec2(vec_inner("vec2", type_name)),
+      BaseType::Vec3 => IrType::vec3(vec_inner("vec3", type_name)),
+      BaseType::Vec4 => IrType::vec4(vec_inner("vec4", type_name)),
+      other => base_type_to_ir_type_free(other),
+    };
+
+    // Legacy fixed form: fold compile-time `[N]` dimensions.
+    for dim_expr in type_name.array_dimensions.iter().rev() {
+      let size = match dim_expr {
+        Expr::UintLiteral(lit) => lit.value,
+        Expr::IntLiteral(lit) => lit.value as u64,
+        _ => {
+          ice!(
+            "Array dimension is not a compile-time constant — semantic analysis should have validated array dimensions"
+          );
+        }
+      };
+      base = IrType::array(base, size);
+    }
+    base
+  };
+
+  if type_name.is_optional {
+    ty = IrType::optional(ty);
+  }
+  ty
+}
+
+/// Fixed `[N x T]` IR type of an `inline` field (LDP-0003 §3.2.1). Inline fields
+/// carry compile-time extents and have no descriptor; the extent is part of the
+/// field's byte layout, not of the dynamic-array type.
+pub fn inline_field_ir_type(type_name: &TypeName) -> IrType {
+  let mut base = match &type_name.array_element {
+    Some(element) => type_name_to_ir_type_free(element),
+    None => type_name_to_ir_type_free(type_name),
+  };
+  for dim_expr in type_name.array_dimensions.iter().rev() {
+    let size = match dim_expr {
+      Expr::UintLiteral(lit) => lit.value,
+      Expr::IntLiteral(lit) => lit.value as u64,
+      _ => ice!("inline array extent must be a compile-time constant (LDP-0003 §3.2.1)"),
+    };
+    base = IrType::array(base, size);
+  }
+  base
+}
+
 /// Returns true if a test case should run under the active `--filter` patterns.
 /// An empty pattern list (no filter) matches everything. A pattern containing
 /// `/` (matching the `Pass: suite / case` output format) matches a substring of
@@ -6570,6 +6673,7 @@ impl<'a> IrGenerator<'a> {
       IrType::Char => "char".to_string(),
       IrType::Ptr(_) => "pointer".to_string(),
       IrType::Array { .. } => "array".to_string(),
+      IrType::DynamicArray { .. } => "array".to_string(),
       IrType::Void => "void".to_string(),
       IrType::Struct { name } => name.clone(),
       IrType::Optional(inner) => format!("{}?", self.ir_type_to_type_name_string(inner)),
@@ -6619,110 +6723,9 @@ impl<'a> IrGenerator<'a> {
     self.builder.call_named(name, vec![], return_type)
   }
 
-  /// Convert a type name to an IR type.
+  /// Convert a type name to an IR type (delegates to the pure mapping).
   fn type_name_to_ir_type(&self, type_name: &TypeName) -> IrType {
-    let mut base = match &type_name.base_type {
-      BaseType::U8 => IrType::U8,
-      BaseType::I8 => IrType::I8,
-      BaseType::U16 => IrType::U16,
-      BaseType::I16 => IrType::I16,
-      BaseType::U32 => IrType::U32,
-      BaseType::I32 => IrType::I32,
-      BaseType::U64 => IrType::U64,
-      BaseType::I64 => IrType::I64,
-      BaseType::F16 => IrType::F16,
-      BaseType::F32 => IrType::F32,
-      BaseType::F64 => IrType::F64,
-      BaseType::Bool => IrType::Bool,
-      BaseType::Text => IrType::struct_ref("text"), // "text" is a type defined in builtins.lale
-      BaseType::Byte => IrType::Byte,
-      BaseType::Char => IrType::U32,
-      BaseType::Pointer => IrType::raw_ptr(),
-      BaseType::Vec2 => {
-        let inner = type_name
-          .inner_type
-          .as_ref()
-          .map(|t| self.base_type_to_ir_type(t))
-          .unwrap_or_else(|| ice!("vec2 type missing inner_type — incomplete type definition"));
-        IrType::vec2(inner)
-      }
-      BaseType::Vec3 => {
-        let inner = type_name
-          .inner_type
-          .as_ref()
-          .map(|t| self.base_type_to_ir_type(t))
-          .unwrap_or_else(|| ice!("vec3 type missing inner_type — incomplete type definition"));
-        IrType::vec3(inner)
-      }
-      BaseType::Vec4 => {
-        let inner = type_name
-          .inner_type
-          .as_ref()
-          .map(|t| self.base_type_to_ir_type(t))
-          .unwrap_or_else(|| ice!("vec4 type missing inner_type — incomplete type definition"));
-        IrType::vec4(inner)
-      }
-      BaseType::Custom(name) => {
-        // Custom types (records) are represented as struct values directly
-        IrType::struct_ref(name)
-      }
-    };
-
-    // Handle array dimensions if present
-    for dim_expr in type_name.array_dimensions.iter().rev() {
-      // Extract the dimension size from the expression (should be a literal)
-      let size = match dim_expr {
-        Expr::UintLiteral(lit) => lit.value,
-        Expr::IntLiteral(lit) => lit.value as u64,
-        _ => {
-          ice!(
-            "Array dimension is not a compile-time constant — semantic analysis should have validated array dimensions"
-          );
-        }
-      };
-      base = IrType::array(base, size);
-    }
-
-    // Wrap in Optional if the type is marked optional
-    if type_name.is_optional {
-      base = IrType::optional(base);
-    }
-
-    base
-  }
-
-  /// Convert a bare BaseType to an IR type (without TypeName wrapper).
-  fn base_type_to_ir_type(&self, base_type: &BaseType) -> IrType {
-    match base_type {
-      BaseType::U8 => IrType::U8,
-      BaseType::I8 => IrType::I8,
-      BaseType::U16 => IrType::U16,
-      BaseType::I16 => IrType::I16,
-      BaseType::U32 => IrType::U32,
-      BaseType::I32 => IrType::I32,
-      BaseType::U64 => IrType::U64,
-      BaseType::I64 => IrType::I64,
-      BaseType::F16 => IrType::F16,
-      BaseType::F32 => IrType::F32,
-      BaseType::F64 => IrType::F64,
-      BaseType::Bool => IrType::Bool,
-      BaseType::Text => IrType::struct_ref("text"),
-      BaseType::Byte => IrType::Byte,
-      BaseType::Char => IrType::U32,
-      BaseType::Pointer => IrType::raw_ptr(),
-      // Vec2/3/4 should use type_name_to_ir_type (needs inner_type from TypeName).
-      // If reached here, the caller passed a bare Vec2 BaseType without context.
-      BaseType::Vec2 => {
-        ice!("bare vec2 reached base_type_to_ir_type — use type_name_to_ir_type instead")
-      }
-      BaseType::Vec3 => {
-        ice!("bare vec3 reached base_type_to_ir_type — use type_name_to_ir_type instead")
-      }
-      BaseType::Vec4 => {
-        ice!("bare vec4 reached base_type_to_ir_type — use type_name_to_ir_type instead")
-      }
-      BaseType::Custom(name) => IrType::struct_ref(name),
-    }
+    type_name_to_ir_type_free(type_name)
   }
 
   /// Compute the byte size of an IR type (for struct layout).
@@ -6749,6 +6752,10 @@ impl<'a> IrGenerator<'a> {
       IrType::Vec2(inner) => self.ir_type_size(inner) * 2,
       IrType::Vec3(inner) => self.ir_type_size(inner) * 3,
       IrType::Vec4(inner) => self.ir_type_size(inner) * 4,
+      IrType::DynamicArray { rank, .. } => match crate::ir::dynamic_array_descriptor_size(*rank) {
+        Some(bytes) => bytes as i64,
+        None => ice!("ir_type_size: invalid dynamic-array rank {rank}"),
+      },
     }
   }
 
@@ -7096,7 +7103,11 @@ impl<'a> IrGenerator<'a> {
 
     for field in &type_def.fields {
       field_names.push(field.name.node.clone());
-      let ir_type = self.type_name_to_ir_type(&field.field_type);
+      let ir_type = if field.is_inline {
+        inline_field_ir_type(&field.field_type)
+      } else {
+        self.type_name_to_ir_type(&field.field_type)
+      };
 
       // Store all field types directly (including str by value)
       field_types.push(ir_type.clone());
@@ -7140,7 +7151,11 @@ impl<'a> IrGenerator<'a> {
     let mut field_values = Vec::new();
     for (field_idx, field) in type_def.fields.iter().enumerate() {
       let field_name = field.name.node.clone();
-      let field_ir_type = self.type_name_to_ir_type(&field.field_type);
+      let field_ir_type = if field.is_inline {
+        inline_field_ir_type(&field.field_type)
+      } else {
+        self.type_name_to_ir_type(&field.field_type)
+      };
       let is_text_field = matches!(&field_ir_type, IrType::Struct { name } if name == "text");
 
       // For text fields, the parameter is Ptr(str) because strings are

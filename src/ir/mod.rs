@@ -106,5 +106,5 @@ pub use instructions::{FuncRef, Instruction, RenderPart};
 pub use module::{Constant, Global, Module, StructDef};
 pub use parser::parse_module;
 pub use printer::print_module;
-pub use types::IrType;
+pub use types::{IrType, dynamic_array_descriptor_size};
 pub use values::{BlockId, FuncId, GlobalId, Operand, ValueId, ValueInfo};

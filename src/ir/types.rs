@@ -45,6 +45,11 @@ pub enum IrType {
   Ptr(Box<IrType>),
   /// Fixed-size array
   Array { element: Box<IrType>, size: u64 },
+  /// Dynamic (runtime-sized) array descriptor (LDP-0003 §4.2.4 / §4.2.6). Rank 1
+  /// is the 32-byte `{ ptr, rank, count, capacity }` descriptor; rank `r > 1` is
+  /// `{ ptr, rank, count_1 … count_r }` with no capacity. The element payload
+  /// lives in a separate buffer owned by the descriptor.
+  DynamicArray { element: Box<IrType>, rank: u64 },
   /// User-defined struct (type)
   Struct { name: String },
   /// 2-component vector with inner element type
@@ -55,6 +60,22 @@ pub enum IrType {
   Vec4(Box<IrType>),
   /// Optional type (T?)
   Optional(Box<IrType>),
+}
+
+/// Size in bytes of a dynamic-array descriptor for the given rank (LDP-0003
+/// §4.2.4). Rank 1 is `{ ptr, rank, count, capacity }` (4 words, 32 bytes); rank
+/// `r > 1` is `{ ptr, rank, count_1 … count_r }` (`2 + r` words, no capacity).
+/// Returns `None` for rank 0 or a descriptor whose byte size does not fit `u32`.
+pub fn dynamic_array_descriptor_size(rank: u64) -> Option<u32> {
+  if rank == 0 {
+    return None;
+  }
+  let words = if rank == 1 { 4 } else { 2 + rank };
+  let bytes = 8u64.checked_mul(words)?;
+  if bytes > u32::MAX as u64 {
+    return None;
+  }
+  Some(bytes as u32)
 }
 
 impl IrType {
@@ -111,6 +132,7 @@ impl IrType {
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => Some(64),
       IrType::Void => Some(0),
       IrType::Array { .. }
+      | IrType::DynamicArray { .. }
       | IrType::Struct { .. }
       | IrType::Optional(_)
       | IrType::Vec2(_)
@@ -130,6 +152,7 @@ impl IrType {
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => Some(4),
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => Some(8),
       IrType::Array { element, size } => element.size_bytes().map(|s| s * (*size as u32)),
+      IrType::DynamicArray { rank, .. } => dynamic_array_descriptor_size(*rank),
       IrType::Struct { .. } => None, // requires struct layout from Module
       IrType::Optional(inner) => {
         // 1 byte discriminant + inner type size
@@ -157,6 +180,14 @@ impl IrType {
     IrType::Array {
       element: Box::new(element),
       size,
+    }
+  }
+
+  /// Create a dynamic (runtime-sized) array descriptor type (LDP-0003).
+  pub fn dynamic_array(element: IrType, rank: u64) -> Self {
+    IrType::DynamicArray {
+      element: Box::new(element),
+      rank,
     }
   }
 
@@ -212,6 +243,13 @@ impl fmt::Display for IrType {
         }
       }
       IrType::Array { element, size } => write!(f, "[{} x {}]", size, element),
+      IrType::DynamicArray { element, rank } => {
+        if *rank <= 1 {
+          write!(f, "array<{}>", element)
+        } else {
+          write!(f, "{rank}D array<{}>", element)
+        }
+      }
       IrType::Struct { name } => write!(f, "%{}", name),
       IrType::Optional(inner) => write!(f, "{}?", inner),
       IrType::Vec2(inner) => write!(f, "vec2<{}>", inner),
@@ -256,6 +294,39 @@ mod tests {
     assert_eq!(format!("{}", IrType::struct_ref("Point")), "%Point");
     assert_eq!(format!("{}", IrType::optional(IrType::I32)), "i32?");
     assert_eq!(format!("{}", IrType::optional(IrType::F64)), "f64?");
+  }
+
+  #[test]
+  fn test_dynamic_array_display() {
+    assert_eq!(
+      format!("{}", IrType::dynamic_array(IrType::I32, 1)),
+      "array<i32>"
+    );
+    assert_eq!(
+      format!("{}", IrType::dynamic_array(IrType::I32, 2)),
+      "2D array<i32>"
+    );
+    assert_eq!(
+      format!("{}", IrType::dynamic_array(IrType::F64, 3)),
+      "3D array<f64>"
+    );
+  }
+
+  #[test]
+  fn test_dynamic_array_descriptor_size() {
+    // Rank 1: { ptr, rank, count, capacity } = 4 words = 32 bytes.
+    assert_eq!(dynamic_array_descriptor_size(1), Some(32));
+    // Rank 2: { ptr, rank, count_1, count_2 } = 4 words = 32 bytes.
+    assert_eq!(dynamic_array_descriptor_size(2), Some(32));
+    // Rank 3: { ptr, rank, count_1..count_3 } = 5 words = 40 bytes.
+    assert_eq!(dynamic_array_descriptor_size(3), Some(40));
+    assert_eq!(IrType::dynamic_array(IrType::I32, 1).size_bytes(), Some(32));
+    assert_eq!(IrType::dynamic_array(IrType::F64, 3).size_bytes(), Some(40));
+    // The descriptor size is independent of the element type.
+    assert_eq!(
+      IrType::dynamic_array(IrType::Byte, 1).size_bytes(),
+      Some(32)
+    );
   }
 
   #[test]

@@ -31,16 +31,19 @@ It is repeated here because the rest of the plan follows it:
    **first** (Phase 1) — recognition only. Every dynamic-array form stops here
    with "not implemented yet", and the bracketed spellings remain the only
    working array syntax until the switch below.
-2. Then the type system and the descriptor / ABI changes (Phase 2). That phase
-   closes with the **source-language switch** (§4.2.15): the bracketed type
-   spellings are removed in the same change that makes `array of T` reachable in
-   IR. Recognition-only Phase 1 deliberately does _not_ remove them.
-3. Then the semantic safety checks — root freeze before element-level freeze,
+2. Then the type system and the descriptor / ABI changes (Phase 2), including
+   carrying static extents through to IR. That phase closes with the
+   **source-language switch** (§4.2.15): the bracketed type spellings are removed
+   in the same change that makes `array of T` reachable in IR, together with the
+   operator/diagnostic rename (§4.2.14). Recognition-only Phase 1 deliberately
+   does _not_ remove them.
+3. Then value semantics, static storage, and the jagged lifecycle (Phase 3).
+4. Then the semantic safety checks — root freeze before element-level freeze,
    `grow` / `shrink`, `ref to` / `copy of`, and `readonly` variance after
    `ref of T` is in the predicates (Phase 4).
-4. Then the FFI boundary (Phase 5).
-5. Then the vector/matrix operator migration (Phase 6).
-6. The `C` modifier comes **last** (Phase 7).
+5. Then the FFI boundary (Phase 5).
+6. Then the vector/matrix operator migration (Phase 6).
+7. The `C` modifier comes **last** (Phase 7).
 
 Two further constraints bind the sequence: `grow` / `shrink` must **not** land
 before the freeze-tracking pass that makes them reference-safe, and the
@@ -162,10 +165,12 @@ arrays.
   destructor) or **non-heap** (static or otherwise never freed). This is the
   mechanism that lets static payloads survive while recursive destruction frees
   only heap-owned buffers.
-- Add explicit ownership-aware value operations — **clone** (deep copy), **move**,
-  and **destroy** — for values containing descriptors. A bytewise descriptor
-  copy is _not_ an array deep copy; nested owning buffers must be copied or
-  moved recursively.
+- Add the ownership-aware value **primitives** — **clone** (deep copy), **move**,
+  and **destroy** — as IR operations for values containing descriptors. A bytewise
+  descriptor copy is _not_ an array deep copy; nested owning buffers must be
+  copied or moved recursively. These are the runtime operations; the _binding
+  rules_ that decide when a value is copied vs moved (and moved-from linearity)
+  are Phase 3.
 - Enforce read-only descriptor fields (§4.2.16): reject assignment to `ptr`,
   `rank`, `count`/`.elements`, `dimensions`, `capacity` (rank 1), and the
   `text`/`binary` `ptr`/`bytes`/`chars` fields. `private` is not enough, because
@@ -175,6 +180,18 @@ arrays.
   rank-1 reference to a descriptorless origin has synthetic `capacity = count`
   and preserves a zero-count origin pointer verbatim; descriptor fields are
   read-only; rank in the descriptor must agree with the static type.
+- **Carry static extents through to IR without putting them in the type.** The
+  array type is `array of T` / `ND array of T`: **rank is part of the type, the
+  count is not** — `array of i32 of 5 elements` and `array of i32` are the _same
+  type_ (§2.1.1, §2.1.10, §2.1.12). Extents are declaration/initialiser
+  expressions and may be runtime (§2.1.11), so thread the structural `TypeName`
+  (its `array_dimensions`) to descriptor construction and to `inline` field
+  layout. Do **not** encode extents in the type string that IR sees, and do not
+  let type compatibility distinguish extents. `inline` fields map to the retained
+  fixed `[N x T]` (field-only). Add tests that `array of i32 of 5 elements` and
+  `array of i32` are type-compatible, that the dynamic form maps to
+  `IrType::DynamicArray` (element + rank only), and that an `inline` field maps to
+  `[N x T]`.
 
 **Exit criteria.**
 
@@ -185,31 +202,36 @@ arrays.
   passes without the 64-byte struct assumption.
 - IR serialisation round-trips rank-1, rectangular, jagged, and `inline` types
   without loss.
-- Deep copy vs descriptor copy are distinguishable, and nested owning values
-  clone/move/destroy correctly.
+- The clone/move/destroy primitives are distinguishable (a deep copy is not a
+  descriptor copy), and nested owning values clone/move/destroy correctly. The
+  binding and moved-from rules are verified in Phase 3.
 
-### Switch milestone — the atomic source-language change (§4.2.15)
+### Phase 2b — the atomic source-language switch (§4.2.15 + §4.2.14)
 
-Phase 2 closes with the switch that makes the new spelling authoritative. It is
-one coordinated change, not a later follow-up:
+Phase 2 is **not complete** until this switch lands; it is the phase's final gate.
+It is one coordinated change, not a later follow-up:
 
 - Remove the bracketed type spellings (`i32[5]`, `[i32]`) from `type_name`.
   `array of T` / `ND array of T` become the only array type spellings, and they
   must reach IR as arrays (through this phase's descriptor), not as scalars.
-- Migrate every in-repository use of the old **type** spelling in the same change
-  (`examples/`, `tests/`, `std/`, documentation): `i32[10]` becomes
-  `array of i32`, or `array of i32 of 10 elements` where the count is fixed. The
-  fill literal `[fill with …]` is left untouched here; its grammar changes in
-  Phase 3 (§4.2.13).
+- Land the **operator/diagnostic rename of §4.2.14 here, not in Phase 6**:
+  diagnostics report `elements=5`; `#count of` is removed in favour of
+  `.elements`/`.dimensions`; `#size of` becomes the runtime `size of` returning
+  `u64 in <bytes>` with shallow content size. It must move with the type spelling
+  because an array operand of `#size of`/`#count of` is unusable once its type
+  string is `array of T`; both currently fail loudly on that spelling.
+- Migrate every in-repository use of the old **type** spelling _and_ the old
+  operators in the same change (`examples/`, `tests/`, `std/`, documentation):
+  `i32[10]` becomes `array of i32`, or `array of i32 of 10 elements` where the
+  count is fixed; `#count of xs` becomes `xs.elements`. The fill literal
+  `[fill with …]` is left untouched here; its grammar changes in Phase 3
+  (§4.2.13), so examples that use it are touched again there — expected.
 - `arr_index` keeps its indexing and array-literal roles; `[]` stays the empty
   literal and `[0]` a one-element zero array.
 
-The operator and diagnostic renames are **not** part of this switch: `size of` /
-`#count of` land in Phase 6 (§4.2.14). Those are independent of the type-spelling
-change.
-
 **Exit criterion.** The workspace builds and its tests pass with no bracketed type
-spellings remaining, and `array of T` reaches IR as a dynamic array.
+spellings and no `#size of`/`#count of` uses remaining, and `array of T` reaches
+IR as a dynamic array.
 
 ## Phase 3 — Value semantics, static storage, and the jagged lifecycle
 
@@ -222,9 +244,11 @@ are specified (§3.1.2) but not yet uniform.
 
 **Work items.**
 
-- Implement deep-copy value semantics, the `return` move, rvalue-binding move,
-  and the moved-from linear check. Binding is asymmetric: `var a = f()` moves
-  the rvalue, while `var a = b` and `var a = m[1]` deep-copy (§3.1.2, §4.2.7).
+- Implement the **binding and linearity rules** on top of Phase 2's
+  clone/move/destroy primitives: deep copy on `var a = b` / `var a = m[1]`, the
+  `return` move, rvalue-binding move, and the moved-from linear check. Binding is
+  asymmetric: `var a = f()` moves the rvalue, while `var a = b` and `var a = m[1]`
+  deep-copy (§3.1.2, §4.2.7).
 - Complete the ownership-provenance lifecycle started in Phase 2: classify
   static, stack, and heap storage; preserve provenance when an outer array is
   moved or grown; and transition a static- or stack-backed buffer to heap
@@ -267,6 +291,11 @@ tracking (§4.1).
 
 **Work items.**
 
+- Add the **grammar and AST** this phase turns on (Phase 1 deliberately left them
+  unparsed): the `ref to x` and `copy of x` expression forms (distinguished from
+  the `ref`/`copy` parameter modifiers and the `X of T` type family), and the
+  `grow` / `shrink` statements — `grow xs by n = init`, `shrink xs by n`, and the
+  rectangular `grow dimension d of m by k` / `shrink dimension d of m by k`.
 - Implement root-freeze and element-level freeze tracking (a `taken` mark per
   owning element or field), rejecting `grow`, `shrink`, and reassignment while a
   reference is live (§4.1, §8.1.2). Cover the distinct cases with tests:
@@ -318,6 +347,10 @@ handling — without depending on the `export C fn` work scheduled for Phase 7.
 
 **Work items.**
 
+- Add the import **return-type ownership grammar** (§4.2.11): an optional `ref` /
+  `copy` / `readonly ref` before the type in an `import fn signature` return,
+  followed by the extent clause. A `copy` return is valid only on an imported
+  declaration; reject it on a defined function.
 - Implement the two-layer boundary of §4.2.5: Lale's descriptor is one layer, the
   declared foreign signature is the other, and there is **no marshalling layer**.
   The programmer passes each foreign parameter explicitly (`c_sum(xs.ptr,
@@ -367,11 +400,9 @@ xs.elements)`), and passing the array in place of both parameters is an arity
   is rejected (no implicit row-vector operation) (§4.2.8). The canonical
   elimination algorithm in §3.7 (iterating `k = 1 … n`, including the final
   diagonal pivot) is the normative reference.
-- Land the operator/diagnostic changes (§4.2.14): diagnostics report
-  `elements=5` (not `size`/`length`); `#count of` is removed in favour of
-  `.elements`/`.dimensions`; `#size of` becomes the runtime `size of` returning
-  `u64 in <bytes>` and reports shallow content size (`.elements × sizeof(T)`),
-  not the descriptor.
+- The operator/diagnostic rename (§4.2.14) already landed with the Phase 2b
+  switch; Phase 6 consumes `.elements` / `.dimensions` / `size of` in the migrated
+  vector/matrix operations.
 - Re-adapt `roadmap.md` and `TODO.md` (§4.2.8): retire `[T-009]`
   (`matN`/`matNxM`), reword `roadmap.md §3.2 item 11`, and bring
   `roadmap.md §3.2 row 16` and `TODO.md [T-038]` into line with the rank-1 +
@@ -438,33 +469,40 @@ The following table traces each normative requirement to its phase, responsible
 subsystem, verification method, and release gate. "Phase" is the immediate
 check; "1.0.0" means it is also a final acceptance gate.
 
-| Requirement                                  | Phase      | Subsystem                 | Verification                             | Gate  |
-| -------------------------------------------- | ---------- | ------------------------- | ---------------------------------------- | ----- |
-| `array of T` / rank prefix recognised        | 1          | parser, semantic          | parse + recognition test; grep checklist | Phase |
-| Rectangular vs jagged distinction            | 1          | semantic                  | initialiser-shape tests                  | Phase |
-| `ref of` / `view of` / `readonly` gated      | 1          | grammar, semantic         | gated-rejection tests                    | Phase |
-| Bracket spellings removed atomically         | 2 (switch) | grammar, AST, IR          | build + migrated tests                   | Phase |
-| `inline` field-only modifier                 | 1          | grammar, semantic         | context-rejection tests                  | Phase |
-| Descriptor layout (rank-1 32 B, no capacity) | 2          | IR, ABI, interpreter      | offset/size tests                        | Phase |
-| Aggregate layout (alignment, padding)        | 2          | IR, interpreter, FFI      | ABI layout tests                         | Phase |
-| Ownership provenance (heap vs non-heap)      | 2          | interpreter, runtime      | mutation + destruction tests             | Phase |
-| Clone/move/destroy of nested values          | 2          | IR, interpreter           | deep-copy vs descriptor-copy tests       | Phase |
-| IR serialisation (`array<i32>`)              | 2          | IR                        | round-trip tests                         | Phase |
-| Read-only descriptor fields                  | 2          | semantic                  | assignment-rejection tests               | Phase |
-| Deep copy / move / moved-from                | 3          | semantic, IR              | copy/move tests                          | Phase |
-| Static folding + static→heap transition      | 3          | IR, interpreter           | global mutation + leak test              | Phase |
-| Jagged lifecycle (recursive ownership)       | 3          | interpreter               | nested-array move/destroy tests          | Phase |
-| Freeze tracking (six cases)                  | 4          | semantic                  | freeze-rejection tests                   | Phase |
-| Reference-origin validation                  | 4          | semantic                  | rvalue-rejection tests                   | Phase |
-| Escape checks (return/store local/param)     | 4          | semantic                  | escape-rejection tests                   | Phase |
-| Global-reference eligibility                 | 4          | semantic                  | whole-module scan tests                  | Phase |
-| `ref of text` / `ref of binary` + freeze     | 4          | semantic                  | text/binary freeze tests                 | Phase |
-| FFI boundary (pointer/count, no marshalling) | 5          | FFI                       | arity/type tests                         | Phase |
-| FFI unit warning/error                       | 5          | unit analysis             | unit tests                               | Phase |
-| FFI return forms + two zero rules            | 5          | FFI                       | return-form + pointer tests              | Phase |
-| Vector/matrix migration (no silent drops)    | 6          | semantic, IR, interpreter | full inventory tests                     | Phase |
-| determinant/inverse bit-determinism          | 6          | interpreter               | P1 Tier C                                | Phase |
-| `export C fn`                                | 7          | grammar, IR               | C-ABI test                               | Phase |
+| Requirement                                  | Phase       | Subsystem                 | Verification                             | Gate  |
+| -------------------------------------------- | ----------- | ------------------------- | ---------------------------------------- | ----- |
+| `array of T` / rank prefix recognised        | 1           | parser, semantic          | parse + recognition test; grep checklist | Phase |
+| Rectangular vs jagged distinction            | 1           | semantic                  | initialiser-shape tests                  | Phase |
+| `ref of` / `view of` / `readonly` gated      | 1           | grammar, semantic         | gated-rejection tests                    | Phase |
+| Bracket spellings removed atomically         | 2b (switch) | grammar, AST, IR          | build + migrated tests                   | Phase |
+| Operator/diagnostic rename (§4.2.14)         | 2b (switch) | semantic, interpreter     | rename + `.elements` tests               | Phase |
+| `array of T` reaches IR as a dynamic array   | 2b (switch) | IR, interpreter           | descriptor tests                         | Phase |
+| `inline` field-only modifier                 | 1           | grammar, semantic         | context-rejection tests                  | Phase |
+| Static extents preserved to IR               | 2           | IR, symbol, serialisation | extent round-trip test                   | Phase |
+| Descriptor layout (rank-1 32 B, no capacity) | 2           | IR, ABI, interpreter      | offset/size tests                        | Phase |
+| Aggregate layout (alignment, padding)        | 2           | IR, interpreter, FFI      | ABI layout tests                         | Phase |
+| Ownership provenance (heap vs non-heap)      | 2           | interpreter, runtime      | mutation + destruction tests             | Phase |
+| Clone/move/destroy of nested values          | 2           | IR, interpreter           | deep-copy vs descriptor-copy tests       | Phase |
+| IR serialisation (`array<i32>`)              | 2           | IR                        | round-trip tests                         | Phase |
+| Read-only descriptor fields                  | 2           | semantic                  | assignment-rejection tests               | Phase |
+| Deep copy / move / moved-from                | 3           | semantic, IR              | copy/move tests                          | Phase |
+| Static folding + static→heap transition      | 3           | IR, interpreter           | global mutation + leak test              | Phase |
+| Jagged lifecycle (recursive ownership)       | 3           | interpreter               | nested-array move/destroy tests          | Phase |
+| Fill grammar (§4.2.13)                       | 3           | grammar                   | fill-literal tests                       | Phase |
+| Freeze tracking (six cases)                  | 4           | semantic                  | freeze-rejection tests                   | Phase |
+| Reference-origin validation                  | 4           | semantic                  | rvalue-rejection tests                   | Phase |
+| Escape checks (return/store local/param)     | 4           | semantic                  | escape-rejection tests                   | Phase |
+| Global-reference eligibility                 | 4           | semantic                  | whole-module scan tests                  | Phase |
+| `ref of text` / `ref of binary` + freeze     | 4           | semantic                  | text/binary freeze tests                 | Phase |
+| `grow`/`shrink` behaviour (§2.1.8)           | 4           | semantic, interpreter     | survivor-move/zero-extent tests          | Phase |
+| `ref to` / `copy of` creation                | 4           | grammar, semantic         | origin/rvalue tests                      | Phase |
+| FFI boundary (pointer/count, no marshalling) | 5           | FFI                       | arity/type tests                         | Phase |
+| FFI unit warning/error                       | 5           | unit analysis             | unit tests                               | Phase |
+| FFI return forms + two zero rules            | 5           | FFI                       | return-form + pointer tests              | Phase |
+| Return-type ownership (`copy` import-only)   | 5           | grammar, semantic         | return-grammar tests                     | Phase |
+| Vector/matrix migration (no silent drops)    | 6           | semantic, IR, interpreter | full inventory tests                     | Phase |
+| determinant/inverse bit-determinism          | 6           | interpreter               | P1 Tier C                                | Phase |
+| `export C fn`                                | 7           | grammar, IR               | C-ABI test                               | Phase |
 
 Also add tests for resizing **failure**: on a fatal allocation failure the old
 value must not be corrupted before the abort, and surviving/removed elements
@@ -478,6 +516,9 @@ must be moved and destructed correctly even when the transfer is partial
 - **Source-language switch** (end of Phase 2) — removing the bracketed type
   spellings is a breaking, workspace-wide change; it must land with the descriptor
   and migrate every example, test, and standard-library use in one commit.
+- **Vector-type removal** (Phase 6) — removing `vec2`/`vec3`/`vec4` and
+  `vector_type` is a second breaking source change; it must run the §4.2.8 audit
+  and migrate every use atomically, like the bracket switch.
 - **Struct layout** (Phase 2) — the largest single gap; `inline` C compatibility
   depends on correct offsets, alignment, and padding, replacing the 64-byte
   hardcode.

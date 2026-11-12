@@ -649,3 +649,94 @@ fn test_reference_in_enum_variant_field_is_gated() {
     analyzer.get_errors()
   );
 }
+
+// ==================== 13. SOURCE TYPE → IR TYPE (LDP-0003 Phase 2) ====================
+
+#[test]
+fn test_dynamic_array_maps_to_descriptor_type_not_scalar() {
+  use lale::ir::IrType;
+  use lale::ir_gen::type_name_to_ir_type_free;
+
+  assert_eq!(
+    type_name_to_ir_type_free(&build_type("array of i32")),
+    IrType::dynamic_array(IrType::I32, 1)
+  );
+}
+
+#[test]
+fn test_rank_is_part_of_the_ir_type() {
+  use lale::ir::IrType;
+  use lale::ir_gen::type_name_to_ir_type_free;
+
+  assert_eq!(
+    type_name_to_ir_type_free(&build_type("2D array of f64")),
+    IrType::dynamic_array(IrType::F64, 2)
+  );
+}
+
+#[test]
+fn test_extents_are_not_part_of_the_ir_type() {
+  use lale::ir_gen::type_name_to_ir_type_free;
+
+  // `array of i32 of 5 elements` and `array of i32` are the same type
+  // (§2.1.1, §2.1.10): the extent is a value, not part of the type.
+  assert_eq!(
+    type_name_to_ir_type_free(&build_type("array of i32 of 5 elements")),
+    type_name_to_ir_type_free(&build_type("array of i32"))
+  );
+  assert_eq!(
+    type_name_to_ir_type_free(&build_type("2D array of i32 of 5 by 3 elements")),
+    type_name_to_ir_type_free(&build_type("2D array of i32"))
+  );
+}
+
+#[test]
+fn test_extents_do_not_affect_type_string() {
+  use lale::semantic_analysis::type_compatibility::TypeInference;
+
+  let with_extents = TypeInference::type_name_to_string(&build_type("array of i32 of 5 elements"));
+  let without = TypeInference::type_name_to_string(&build_type("array of i32"));
+  assert_eq!(
+    with_extents, without,
+    "extents must not be part of the type"
+  );
+  assert!(TypeInference::types_compatible(&with_extents, &without));
+}
+
+#[test]
+fn test_jagged_maps_to_nested_descriptor() {
+  use lale::ir::IrType;
+  use lale::ir_gen::type_name_to_ir_type_free;
+
+  assert_eq!(
+    type_name_to_ir_type_free(&build_type("array of array of i32")),
+    IrType::dynamic_array(IrType::dynamic_array(IrType::I32, 1), 1)
+  );
+}
+
+#[test]
+fn test_legacy_bracket_form_still_maps_to_fixed_array() {
+  use lale::ir::IrType;
+  use lale::ir_gen::type_name_to_ir_type_free;
+
+  assert_eq!(
+    type_name_to_ir_type_free(&build_type("i32[5]")),
+    IrType::array(IrType::I32, 5)
+  );
+}
+
+#[test]
+fn test_inline_field_maps_to_fixed_array() {
+  use lale::ir::IrType;
+  use lale::ir_gen::inline_field_ir_type;
+
+  assert_eq!(
+    inline_field_ir_type(&build_type("array of i32 of 3 elements")),
+    IrType::array(IrType::I32, 3)
+  );
+  // `inline 2D array of i32 of 5 by 3 elements` is a C `int[5][3]` member.
+  assert_eq!(
+    inline_field_ir_type(&build_type("2D array of i32 of 5 by 3 elements")),
+    IrType::array(IrType::array(IrType::I32, 3), 5)
+  );
+}
