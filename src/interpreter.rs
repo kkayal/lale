@@ -219,7 +219,7 @@ impl MemoryManager {
     const ALIGN: i64 = 8;
 
     for global in &module.globals {
-      let size = Self::compute_type_size(&global.ty);
+      let size = Self::compute_type_size(&global.ty, module);
       let base = self.next_static_addr;
       // Advance the bump pointer: size rounded up to 8-byte alignment.
       self.next_static_addr += (size + ALIGN - 1) & !(ALIGN - 1);
@@ -262,14 +262,20 @@ impl MemoryManager {
     Ok(())
   }
 
-  /// Recursively compute the byte size of an IR type.
-  fn compute_type_size(ty: &IrType) -> i64 {
+  /// Recursively compute the byte size of an IR type (module-aware for structs).
+  fn compute_type_size(ty: &IrType, module: &Module) -> i64 {
     match ty {
       IrType::Array { element, size } => {
-        let elem_size = Self::compute_type_size(element);
+        let elem_size = Self::compute_type_size(element, module);
         (*size as i64) * elem_size
       }
-      IrType::Struct { .. } => 64, // Conservatively allocate 64 bytes for structs
+      IrType::Struct { .. } => match module.type_size(ty) {
+        Some(size) => size as i64,
+        None => ice!(
+          "compute_type_size: struct layout unavailable for '{:?}'",
+          ty
+        ),
+      },
       IrType::Ptr(_) => 8,
       IrType::I8 | IrType::U8 | IrType::Byte => 1,
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
@@ -279,9 +285,9 @@ impl MemoryManager {
       IrType::Char => 4,
       IrType::Void => 0,
       IrType::Optional(_) => 16, // 8 bytes tag (is_some) + 8 bytes value
-      IrType::Vec2(inner) => Self::compute_type_size(inner) * 2,
-      IrType::Vec3(inner) => Self::compute_type_size(inner) * 3,
-      IrType::Vec4(inner) => Self::compute_type_size(inner) * 4,
+      IrType::Vec2(inner) => Self::compute_type_size(inner, module) * 2,
+      IrType::Vec3(inner) => Self::compute_type_size(inner, module) * 3,
+      IrType::Vec4(inner) => Self::compute_type_size(inner, module) * 4,
       IrType::DynamicArray { rank, .. } => {
         // The value is the fixed-size descriptor; the element payload is heap
         // allocated and owned by it (LDP-0003 §4.2.4). A rank of 0 or an
@@ -2768,7 +2774,7 @@ fn execute_instruction_with_memory(
 
     // Memory operations
     Instruction::Alloca { dst, ty } => {
-      let size = MemoryManager::compute_type_size(ty);
+      let size = MemoryManager::compute_type_size(ty, ir_module);
       let ptr = ALLOC_LOG.with(|log| {
         #[allow(clippy::unwrap_used, clippy::expect_used)]
         log
@@ -3040,32 +3046,19 @@ fn execute_instruction_with_memory(
           Ok(())
         }
         Some(Value::Struct(..)) => {
-          // In-register struct: look up layout, find field at byte_offset,
-          // and allocate it to a dedicated memory slot.
-          let struct_def = ir_module.struct_def(struct_name);
-          let field_value_and_size: Option<(Value, i64)> = struct_def.and_then(|def| {
-            // Walk fields accumulating byte offsets to find the right one
-            let mut cum = 0u64;
-            for (idx, (_, field_type)) in def.fields.iter().enumerate() {
-              if cum == *byte_offset {
-                // Extract this field by index from the struct value
-                if let Some(Value::Struct(_, fields)) = values.get(base) {
-                  let fv = fields.get(idx).cloned().unwrap_or_else(|| {
-                    ice!(
-                      "GetFieldPtr: field index {} out of bounds for struct with {} fields",
-                      idx,
-                      fields.len()
-                    );
-                  });
-                  let size = field_type.size_bytes()? as i64;
-                  return Some((fv, size));
-                }
+          // In-register struct: find the field whose ABI layout offset equals
+          // the pre-computed `byte_offset`, then materialise it in its own slot.
+          let field_value_and_size: Option<(Value, i64)> =
+            ir_module.struct_layout(struct_name).and_then(|layout| {
+              let idx = layout.offsets.iter().position(|&o| o == *byte_offset)?;
+              let field_type = &ir_module.struct_def(struct_name)?.fields.get(idx)?.1;
+              let size = ir_module.type_size(field_type)? as i64;
+              let Value::Struct(_, fields) = values.get(base)? else {
                 return None;
-              }
-              cum += field_type.size_bytes()? as u64;
-            }
-            None
-          });
+              };
+              let fv = fields.get(idx)?.clone();
+              Some((fv, size))
+            });
           match field_value_and_size {
             Some((fv, size)) => {
               let field_addr = ALLOC_LOG.with(|log| {
@@ -4609,10 +4602,21 @@ fn execute_instruction_with_memory(
           struct_name
         )
       })?;
-
-      let field_offset = struct_def.field_offset_by_name(field_name).ok_or_else(|| {
+      let field_idx = struct_def.field_index(field_name).ok_or_else(|| {
         format!(
           "StructFieldPtr: field '{}' not found in struct '{}'",
+          field_name, struct_name
+        )
+      })?;
+      let layout = ir_module.struct_layout(struct_name).ok_or_else(|| {
+        format!(
+          "StructFieldPtr: layout for struct '{}' unavailable",
+          struct_name
+        )
+      })?;
+      let field_offset = *layout.offsets.get(field_idx).ok_or_else(|| {
+        format!(
+          "StructFieldPtr: offset for field '{}' of struct '{}' unavailable",
           field_name, struct_name
         )
       })?;

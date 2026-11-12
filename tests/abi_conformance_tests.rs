@@ -44,9 +44,9 @@ fn text_fat_pointer_layout() {
   assert_eq!(text_def.fields[1].0, "bytes");
   assert_eq!(text_def.fields[1].1, IrType::U64);
 
-  assert_eq!(text_def.field_offset_by_name("ptr"), Some(0));
-  assert_eq!(text_def.field_offset_by_name("bytes"), Some(8));
-  assert_eq!(text_def.field_offset_by_name("chars"), Some(16));
+  let layout = module.struct_layout("text").expect("text layout");
+  assert_eq!(layout.offsets, vec![0, 8, 16]);
+  assert_eq!(layout.size, 24);
 }
 
 #[test]

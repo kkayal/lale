@@ -1004,8 +1004,8 @@ impl IrBuilder {
     let name = struct_name.into();
     let byte_offset = self
       .module
-      .struct_def(&name)
-      .and_then(|layout| layout.field_offset_by_index(field_index as usize))
+      .struct_layout(&name)
+      .and_then(|layout| layout.offsets.get(field_index as usize).copied())
       .unwrap_or_else(|| {
         ice!(
           "struct '{}' field {} offset unknown — struct must be registered before field access",

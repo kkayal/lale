@@ -112,33 +112,6 @@ impl StructDef {
   pub fn field_type(&self, name: &str) -> Option<&IrType> {
     self.fields.iter().find(|(n, _)| n == name).map(|(_, t)| t)
   }
-  /// Get the byte offset of a field by name.
-  /// Returns `None` if the field is not found, or if any preceding field
-  /// has an unknown size (e.g., nested structs requiring layout context).
-  pub fn field_offset_by_name(&self, field_name: &str) -> Option<u64> {
-    let mut offset = 0u64;
-    for (name, field_type) in &self.fields {
-      if name == field_name {
-        return Some(offset);
-      }
-      offset += field_type.size_bytes()? as u64;
-    }
-    None
-  }
-
-  /// Get the byte offset of a field by index (0-based).
-  /// Returns `None` if the index is out of bounds, or if any preceding field
-  /// has an unknown size (e.g., nested structs requiring layout context).
-  pub fn field_offset_by_index(&self, index: usize) -> Option<u64> {
-    let mut offset = 0u64;
-    for (i, (_, field_type)) in self.fields.iter().enumerate() {
-      if i == index {
-        return Some(offset);
-      }
-      offset += field_type.size_bytes()? as u64;
-    }
-    None
-  }
 }
 
 /// The top-level IR module.
@@ -465,9 +438,127 @@ impl Module {
   }
 }
 
+/// Computed ABI layout of a struct: per-field byte offsets, total size, and
+/// natural alignment (LDP-0003 §4.2.3 / §4.2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructLayout {
+  /// Byte offset of each field, parallel to `StructDef::fields`.
+  pub offsets: Vec<u64>,
+  /// Total size in bytes, including trailing padding to the alignment.
+  pub size: u64,
+  /// Natural alignment in bytes.
+  pub align: u64,
+}
+
+/// Round `value` up to the next multiple of `align` (a power of two).
+fn align_up(value: u64, align: u64) -> u64 {
+  if align <= 1 {
+    value
+  } else {
+    (value + align - 1) & !(align - 1)
+  }
+}
+
+impl Module {
+  /// Compute the ABI layout of the named struct: field offsets (with padding),
+  /// total size, and alignment, recursively through nested structs.
+  pub fn struct_layout(&self, name: &str) -> Option<StructLayout> {
+    self.struct_layout_inner(name, &mut Vec::new())
+  }
+
+  fn struct_layout_inner(&self, name: &str, stack: &mut Vec<String>) -> Option<StructLayout> {
+    // Guard against a by-value recursive struct definition.
+    if stack.iter().any(|n| n == name) {
+      return None;
+    }
+    let def = self.struct_def(name)?;
+    stack.push(name.to_string());
+    let mut offsets = Vec::with_capacity(def.fields.len());
+    let mut offset = 0u64;
+    let mut align = 1u64;
+    for (_, field_type) in &def.fields {
+      let field_align = self.type_align_inner(field_type, stack)?;
+      align = align.max(field_align);
+      offset = align_up(offset, field_align);
+      offsets.push(offset);
+      offset = offset.checked_add(self.type_size_inner(field_type, stack)?)?;
+    }
+    stack.pop();
+    Some(StructLayout {
+      offsets,
+      size: align_up(offset, align),
+      align,
+    })
+  }
+
+  /// Size in bytes of an IR type using the ABI layout (module-aware for structs).
+  pub fn type_size(&self, ty: &IrType) -> Option<u64> {
+    self.type_size_inner(ty, &mut Vec::new())
+  }
+
+  fn type_size_inner(&self, ty: &IrType, stack: &mut Vec<String>) -> Option<u64> {
+    Some(match ty {
+      IrType::Void => 0,
+      IrType::Bool | IrType::I8 | IrType::U8 | IrType::Byte => 1,
+      IrType::I16 | IrType::U16 | IrType::F16 => 2,
+      IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
+      IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
+      // The interpreter lays an optional out as `{ is_some @0, value @8 }`.
+      IrType::Optional(_) => 16,
+      IrType::DynamicArray { rank, .. } => crate::ir::dynamic_array_descriptor_size(*rank)? as u64,
+      IrType::Array { element, size } => self.type_size_inner(element, stack)? * *size,
+      IrType::Vec2(inner) => self.type_size_inner(inner, stack)? * 2,
+      IrType::Vec3(inner) => self.type_size_inner(inner, stack)? * 3,
+      IrType::Vec4(inner) => self.type_size_inner(inner, stack)? * 4,
+      IrType::Struct { name } => self.struct_layout_inner(name, stack)?.size,
+    })
+  }
+
+  fn type_align_inner(&self, ty: &IrType, stack: &mut Vec<String>) -> Option<u64> {
+    Some(match ty {
+      IrType::Void | IrType::Bool | IrType::I8 | IrType::U8 | IrType::Byte => 1,
+      IrType::I16 | IrType::U16 | IrType::F16 => 2,
+      IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
+      IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
+      IrType::Optional(_) | IrType::DynamicArray { .. } => 8,
+      IrType::Array { element, .. } => self.type_align_inner(element, stack)?,
+      IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
+        self.type_align_inner(inner, stack)?
+      }
+      IrType::Struct { name } => self.struct_layout_inner(name, stack)?.align,
+    })
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn test_struct_layout_alignment_and_padding() {
+    let mut module = Module::new("t");
+    let mut s = StructDef::new("Inner");
+    s.add_field("a", IrType::I8);
+    s.add_field("b", IrType::I64);
+    module.add_struct(s);
+    let layout = module.struct_layout("Inner").expect("layout");
+    assert_eq!(layout.offsets, vec![0, 8]);
+    assert_eq!(layout.size, 16);
+    assert_eq!(layout.align, 8);
+  }
+
+  #[test]
+  fn test_struct_layout_inline_array_field() {
+    let mut module = Module::new("t");
+    let mut s = StructDef::new("S");
+    s.add_field("tag", IrType::I8);
+    s.add_field("vals", IrType::array(IrType::I32, 3));
+    module.add_struct(s);
+    let layout = module.struct_layout("S").expect("layout");
+    assert_eq!(layout.offsets, vec![0, 4]);
+    assert_eq!(layout.size, 16);
+    assert_eq!(layout.align, 4);
+  }
 
   #[test]
   fn test_new_module() {

@@ -2666,9 +2666,7 @@ impl<'a> IrGenerator<'a> {
         for (type_name, layout) in self.type_layouts.iter() {
           if let Some(field_idx) = layout.field_names.iter().position(|f| f == field_name) {
             let field_type = layout.field_types[field_idx].clone();
-            let field_offset = (0..field_idx)
-              .map(|i| self.ir_type_size(&layout.field_types[i]))
-              .sum::<i64>();
+            let field_offset = self.struct_field_offset(type_name, field_idx);
 
             let field_ptr = if field_offset == 0 {
               self
@@ -2841,9 +2839,7 @@ impl<'a> IrGenerator<'a> {
         for (type_name, layout) in self.type_layouts.iter() {
           if let Some(field_idx) = layout.field_names.iter().position(|f| f == field_name) {
             let field_type = layout.field_types[field_idx].clone();
-            let field_offset = (0..field_idx)
-              .map(|i| self.ir_type_size(&layout.field_types[i]))
-              .sum::<i64>();
+            let field_offset = self.struct_field_offset(type_name, field_idx);
 
             let field_ptr = if field_offset == 0 {
               self
@@ -5761,9 +5757,7 @@ impl<'a> IrGenerator<'a> {
 
         for (type_name, layout) in self.type_layouts.iter() {
           if let Some(field_idx) = layout.field_names.iter().position(|f| f == member_name) {
-            let field_offset = (0..field_idx)
-              .map(|i| self.ir_type_size(&layout.field_types[i]))
-              .sum::<i64>();
+            let field_offset = self.struct_field_offset(type_name, field_idx);
             if field_offset == 0 {
               return self
                 .builder
@@ -6728,21 +6722,33 @@ impl<'a> IrGenerator<'a> {
     type_name_to_ir_type_free(type_name)
   }
 
+  /// ABI byte offset of a struct field, shared with the interpreter's layout so
+  /// `ir_gen` and the runtime agree (LDP-0003 Phase 2).
+  fn struct_field_offset(&self, type_name: &str, field_idx: usize) -> i64 {
+    match self.builder.module().struct_layout(type_name) {
+      Some(layout) => match layout.offsets.get(field_idx) {
+        Some(offset) => *offset as i64,
+        None => ice!(
+          "struct_field_offset: field index {} out of range for struct '{}'",
+          field_idx,
+          type_name
+        ),
+      },
+      None => ice!(
+        "struct_field_offset: layout for struct '{}' unavailable",
+        type_name
+      ),
+    }
+  }
+
   /// Compute the byte size of an IR type (for struct layout).
   fn ir_type_size(&self, ty: &IrType) -> i64 {
     match ty {
       IrType::Array { element, size } => self.ir_type_size(element) * (*size as i64),
-      IrType::Struct { name } => {
-        if let Some(layout) = self.type_layouts.get(name) {
-          layout
-            .field_types
-            .iter()
-            .map(|ft| self.ir_type_size(ft))
-            .sum()
-        } else {
-          ice!("ir_type_size: struct '{}' not found in type_layouts", name);
-        }
-      }
+      IrType::Struct { name } => match self.builder.module().type_size(ty) {
+        Some(size) => size as i64,
+        None => ice!("ir_type_size: struct '{}' layout unavailable", name),
+      },
       IrType::I8 | IrType::U8 | IrType::Byte | IrType::Bool => 1,
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
