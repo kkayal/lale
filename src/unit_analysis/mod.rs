@@ -554,8 +554,10 @@ impl UnitAnalyzer {
       }
 
       // Array + array (same element type)
-      let left_is_array = left_normalized.starts_with('[');
-      let right_is_array = right_normalized.starts_with('[');
+      let left_is_array =
+        crate::semantic_analysis::type_compatibility::is_array_type_str(&left_normalized);
+      let right_is_array =
+        crate::semantic_analysis::type_compatibility::is_array_type_str(&right_normalized);
       if left_is_array && right_is_array {
         return left_normalized == right_normalized;
       }

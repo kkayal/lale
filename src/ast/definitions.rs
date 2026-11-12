@@ -373,6 +373,9 @@ pub struct EnumVariant {
 pub struct TypeField {
   /// Whether this field is private (only accessible within its defining module).
   pub is_private: bool,
+  /// Whether this is an `inline` field (`values as inline array of T ...`), which has no
+  /// descriptor and stores its elements directly in the struct (LDP-0003 §4.2.11).
+  pub is_inline: bool,
   /// The field name with its source location.
   pub name: Spanned<String>,
   /// The type of this field.
@@ -1179,6 +1182,29 @@ pub enum AttachedComment {
   Comment(CommentStmt),
 }
 
+/// Ownership wrapper on a type (LDP-0003 §4.2.11).
+///
+/// `Owned` is the ordinary owning type. `Ref` is `ref of T` (a non-owning reference),
+/// `View` is `view of T` (a deferred ranged view), and either may be `readonly`.
+/// Only `Owned` is implemented; the other forms parse so semantic analysis can report
+/// "not implemented yet" rather than a syntax error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TypeOwnership {
+  /// An ordinary owning type.
+  #[default]
+  Owned,
+  /// `ref of T` — a non-owning reference.
+  Ref {
+    /// `readonly ref of T`.
+    readonly: bool,
+  },
+  /// `view of T` — a ranged view (deferred to 2.0.0).
+  View {
+    /// `readonly view of T`.
+    readonly: bool,
+  },
+}
+
 /// Type name with optional array dimensions.
 #[derive(Debug, Clone)]
 /// A fully-qualified type in the Lale type system.
@@ -1205,13 +1231,20 @@ pub struct TypeName {
   /// For Vec2/Vec3/Vec4 — the inner element type. None for other types.
   pub inner_type: Option<Box<BaseType>>,
   /// For a dynamic array written `array of T` / `ND array of T` — the element type. `None` for
-  /// every other spelling. The grammar also accepts a nested element type (`array of array of T`);
-  /// semantic analysis rejects it (doc/array_type.md §6).
+  /// every other spelling. The grammar also accepts a nested element type (`array of array of T`),
+  /// which is the explicit **jagged** form (LDP-0003 §4.2.12).
   pub array_element: Option<Box<TypeName>>,
+  /// For a rectangular array `ND array of T` — the rank N (1 for `array of T`, 2 for
+  /// `2D array of T`, and so on). `0` for a non-array type. The jagged form
+  /// `array of array of T` is rank 1 with a nested `array_element`.
+  pub rank: u64,
   /// Array dimensions (each element is a dimension size expression).
   pub array_dimensions: Vec<Expr>,
   /// Whether this is an optional type (`T?`).
   pub is_optional: bool,
+  /// Ownership wrapper: `Owned` for an ordinary type, `ref of T` / `view of T` otherwise
+  /// (LDP-0003 §4.2.11).
+  pub ownership: TypeOwnership,
   /// Location of the type name.
   pub location: SourceLocation,
 }
@@ -1220,6 +1253,34 @@ impl TypeName {
   /// Returns true if this is a pointer type.
   pub fn is_pointer(&self) -> bool {
     matches!(self.base_type, BaseType::Pointer)
+  }
+
+  /// True when this type is a dynamic array — `array of T`, `ND array of T`, or the
+  /// nested jagged form `array of array of T` (LDP-0003 §4.2.12).
+  pub fn is_array(&self) -> bool {
+    self.array_element.is_some()
+  }
+
+  /// True for a non-owning reference type (`ref of T` / `view of T`).
+  pub fn is_reference(&self) -> bool {
+    !matches!(self.ownership, TypeOwnership::Owned)
+  }
+
+  /// True for the **jagged** form, where the element type is itself an array
+  /// (`array of array of T`, and any rank-prefixed array whose element is an array).
+  /// Ragged rows are permitted for this form.
+  pub fn is_jagged(&self) -> bool {
+    self
+      .array_element
+      .as_ref()
+      .is_some_and(|element| element.array_element.is_some())
+  }
+
+  /// True for a **rectangular** array: an array whose element is a scalar, so the whole
+  /// value is one contiguous block (`array of T` and `ND array of T`). Rectangular arrays
+  /// require equal row lengths; the jagged form does not (LDP-0003 §4.2.12).
+  pub fn is_rectangular(&self) -> bool {
+    self.array_element.is_some() && !self.is_jagged()
   }
 }
 

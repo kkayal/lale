@@ -357,8 +357,10 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
           base_type: BaseType::Text,
           inner_type: None,
           array_element: None,
+          rank: 0,
           array_dimensions: vec![],
           is_optional: false,
+          ownership: TypeOwnership::Owned,
           location: stdin.location.clone(),
         }),
         unit: None,
@@ -727,6 +729,7 @@ fn build_type_field(pair: Pair<Rule>) -> Result<TypeField, String> {
 
   let mut unit = None;
   let mut is_private = false;
+  let mut is_inline = false;
 
   for inner in remaining {
     match inner.as_rule() {
@@ -740,6 +743,7 @@ fn build_type_field(pair: Pair<Rule>) -> Result<TypeField, String> {
         field_type = Some(expr_parser::build_type_name(inner)?);
       }
       Rule::kw_private => is_private = true,
+      Rule::inline_word => is_inline = true,
       Rule::unit => unit = Some(build_unit(inner)),
       _ => unexpected!(inner, "build_type_field", &location),
     }
@@ -747,6 +751,7 @@ fn build_type_field(pair: Pair<Rule>) -> Result<TypeField, String> {
 
   Ok(TypeField {
     is_private,
+    is_inline,
     name: name.ok_or("Type field requires a name")?,
     field_type: field_type.ok_or("Type field requires a type")?,
     unit,

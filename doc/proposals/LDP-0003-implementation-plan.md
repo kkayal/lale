@@ -27,25 +27,34 @@ The concrete work touches these locations. They are referenced throughout.
 The proposal's implementation-gaps section (§4.1) fixes a hard dependency order.
 It is repeated here because the rest of the plan follows it:
 
-1. The `is_array_type` predicate rewrite comes **first** — it gates nearly every
-   type check.
-2. Then the type system and the descriptor / ABI changes.
+1. The `is_array_type` predicate rewrite and the gated type grammar come
+   **first** (Phase 1) — recognition only. Every dynamic-array form stops here
+   with "not implemented yet", and the bracketed spellings remain the only
+   working array syntax until the switch below.
+2. Then the type system and the descriptor / ABI changes (Phase 2). That phase
+   closes with the **source-language switch** (§4.2.15): the bracketed type
+   spellings are removed in the same change that makes `array of T` reachable in
+   IR. Recognition-only Phase 1 deliberately does _not_ remove them.
 3. Then the semantic safety checks — root freeze before element-level freeze,
-   and `readonly` variance after `ref of T` is in the predicates.
-4. Then the FFI boundary.
-5. Then the vector/matrix operator migration.
-6. The `C` modifier comes **last**.
+   `grow` / `shrink`, `ref to` / `copy of`, and `readonly` variance after
+   `ref of T` is in the predicates (Phase 4).
+4. Then the FFI boundary (Phase 5).
+5. Then the vector/matrix operator migration (Phase 6).
+6. The `C` modifier comes **last** (Phase 7).
 
 Two further constraints bind the sequence: `grow` / `shrink` must **not** land
 before the freeze-tracking pass that makes them reference-safe, and the
 array-type predicate rewrite has a **merged-pull-request grep checklist** (a
 silent miss there produces wrong compilation, not a loud failure).
 
-## Phase 1 — Array-type recognition and the source-language switch
+## Phase 1 — Array-type recognition and gated type grammar
 
 **Goal.** Make the compiler recognise `array of T` (and the `2D`/`3D` rank
-prefix) as an array everywhere, and switch the source language to the new
-spelling in one coordinated change.
+prefix) as an array everywhere, and land the type-level grammar — `ref of T`,
+`view of T`, `readonly`, and `inline` — as parse-and-gate forms. This phase is
+**recognition only**: no dynamic-array value is lowered to IR, and the bracketed
+spellings remain the working array syntax until the source-language switch at the
+end of Phase 2 (§4.2.15).
 
 **Current state.** Arrays are recognised by _string shape_: a type string like
 `f64[5]` or `i32[3][4]` is tested with `contains('[')` / `starts_with('[')`. The
@@ -68,13 +77,11 @@ builder and every check below still look for brackets.
   - `src/semantic_analysis/type_conversion.rs` `get_type_category`.
   - `src/semantic_analysis/unit_computer.rs` `count_of_unit`.
   - `src/unit_analysis/mod.rs` `check_binary_operand_types_ok`.
-- Land the grammar additions of §4.2.11 that the branch does not yet carry:
-  - `ref of T` / `view of T` as `type_name` alternatives, `readonly` as an
-    optional prefix, `ref to x` and `copy of x` as expression forms, the
-    `grow` / `shrink` statements (including `grow dimension d of m by k`), and
-    the runtime `size of` operator replacing `#size of`. `view of T` parses even
-    though the view layer is deferred, so semantic analysis can say "not
-    implemented yet" rather than a syntax error.
+- Land the **type-level** grammar that the branch does not yet carry:
+  - `ref of T` / `view of T` as `type_name` alternatives, with `readonly` as an
+    optional prefix on either. These are parse-and-gate: semantic analysis
+    reports "not implemented yet" rather than a syntax error, so a later phase
+    turns them on without a syntax migration.
   - `inline` as a **field-only** type modifier in `type_field`
     (`values as inline array of i32 of 3 elements`). It must be rejected in a
     `var`, a parameter, and a return type; the grammar may parse those positions
@@ -83,11 +90,15 @@ builder and every check below still look for brackets.
   - Keep the rank token (`2D`, `3D`, …) recognised **only inside** `array_type`;
     there is no separate lexer pass, so outside a type position `2D` still reads
     as `2` then `D`.
-- Resolve the bracket-syntax migration **atomically** (§4.2.15): this phase
-  removes the bracketed type spellings (`i32[5]`, `[i32]`) in the **same change**
-  that lands `array of T`. The new spelling becomes authoritative and the old
-  spelling disappears together — not a later, second syntax migration. (`arr_index`
-  keeps its indexing and array-literal roles, with `[]` the empty literal.)
+
+  The _value-side_ forms (`ref to x`, `copy of x`, `grow` / `shrink`) and the
+  runtime `size of` operator are **not** in this phase: they land with the
+  reference/resizing work in Phase 4 and the operator migration in Phase 6.
+
+- Do **not** remove the bracketed type spellings here. They are removed at the
+  source-language switch that closes Phase 2 (§4.2.15), in the same change that
+  makes `array of T` reachable in IR. (`arr_index` keeps its indexing and
+  array-literal roles, with `[]` the empty literal.)
 - Distinguish rectangular (`2D array of T`) from jagged (`array of array of T`)
   in semantic analysis, and reject mismatched initialiser shapes for the
   rank-prefixed rectangular form (§4.2.12).
@@ -95,23 +106,27 @@ builder and every check below still look for brackets.
   the type-constructor family (`array of T`, `ref of T`, `view of T`), where the
   argument is a **type** and chained forms nest right; and the extent clause
   (`of N elements`, `of n bytes`, `of n chars`) and `size of`, where the
-  argument is a value or count. The grammar keeps these contexts distinct.
+  argument is a value or count. The grammar keeps these contexts distinct. (The
+  `size of` operator itself lands in Phase 6.)
 - Clean the grammar comment that still points at
   `doc/dynamic_arrays_and_views.md` and `§13.15`; update it to
   `doc/proposals/LDP-0003-dynamic-arrays-and-views.md` and `§4.2.15`.
 
 **Exit criteria.**
 
-- `array of i32` parses, type-checks, and reaches IR as an array (not a scalar),
-  and the bracketed spellings no longer parse as types.
+- `array of i32` parses and is recognised as an array throughout semantic
+  analysis — never collapsed to its element's scalar type. It does **not** reach
+  IR in this phase; the dynamic-array descriptor and IR reachability are Phase 2.
 - A grep for `contains('[')` / `starts_with('[')` returns only intentional
-  matches.
-- A rectangular initialiser with inconsistent row lengths is rejected; a jagged
-  initialiser with differing row lengths is accepted; a jagged array is rejected
-  where a rectangular operand is required.
-- A zero-product shape does not bypass an operation's shape constraints, and a
-  zero-count fill does not evaluate its element expression.
-- The rank in a descriptor agrees with the static type.
+  matches (the shared predicate plus the retained bracket form).
+- The bracketed spellings still parse. They are removed at the switch that closes
+  Phase 2, not here.
+- A rectangular initialiser with inconsistent row lengths is rejected, and a
+  jagged initialiser with differing row lengths is accepted. (A jagged array
+  rejected where a rectangular operand is required is a Phase 6 operator check.)
+- The type-level forms `ref of T` / `view of T` / `readonly` and `inline` are
+  recognised, gated with "not implemented yet", and rejected in invalid positions
+  (`inline` outside a `type_field`, `0D`).
 
 ## Phase 2 — Type system, descriptor, ABI, and ownership provenance
 
@@ -173,6 +188,29 @@ arrays.
 - Deep copy vs descriptor copy are distinguishable, and nested owning values
   clone/move/destroy correctly.
 
+### Switch milestone — the atomic source-language change (§4.2.15)
+
+Phase 2 closes with the switch that makes the new spelling authoritative. It is
+one coordinated change, not a later follow-up:
+
+- Remove the bracketed type spellings (`i32[5]`, `[i32]`) from `type_name`.
+  `array of T` / `ND array of T` become the only array type spellings, and they
+  must reach IR as arrays (through this phase's descriptor), not as scalars.
+- Migrate every in-repository use of the old **type** spelling in the same change
+  (`examples/`, `tests/`, `std/`, documentation): `i32[10]` becomes
+  `array of i32`, or `array of i32 of 10 elements` where the count is fixed. The
+  fill literal `[fill with …]` is left untouched here; its grammar changes in
+  Phase 3 (§4.2.13).
+- `arr_index` keeps its indexing and array-literal roles; `[]` stays the empty
+  literal and `[0]` a one-element zero array.
+
+The operator and diagnostic renames are **not** part of this switch: `size of` /
+`#count of` land in Phase 6 (§4.2.14). Those are independent of the type-spelling
+change.
+
+**Exit criterion.** The workspace builds and its tests pass with no bracketed type
+spellings remaining, and `array of T` reaches IR as a dynamic array.
+
 ## Phase 3 — Value semantics, static storage, and the jagged lifecycle
 
 **Goal.** Make ownership observable, cheap at module load, and correct for
@@ -202,8 +240,9 @@ are specified (§3.1.2) but not yet uniform.
 - Implement array rendering (`write` and JSON `debug`) per §3.4.
 - Land the §4.2.7 `lale.md` updates: the type notation, `.elements` /
   `.dimensions`, units, `grow` / `shrink`, value semantics, parameter passing
-  (`copy`/`ref`/`readonly ref`), and the example rewrites (`i32[10]` →
-  `array of i32`, `[fill with 42]` → `[fill 10 elements with 42]`).
+  (`copy`/`ref`/`readonly ref`), and the fill rewrite (`[fill with 42]` →
+  `[fill 10 elements with 42]`). The `i32[10]` → `array of i32` example rewrites
+  land with the type-spelling switch at the end of Phase 2.
 - Land the fill value grammar (§4.2.13): `[fill 10 elements with 0]` states its
   own count; `[]` is the empty literal, `[0]` a one-element zero array.
 
@@ -377,7 +416,9 @@ Per the version plan (§6.2):
 
 - **2.0.0:** ranged views (`view of T`, `xs[a to b]`), `readonly view`, view
   rendering, the view freeze rule, compiler-inferred read-only references,
-  zero-copy + own at the FFI boundary, and `usize` / `isize`.
+  zero-copy + own at the FFI boundary, and `usize` / `isize`. (The grammar parses
+  `view of T` from Phase 1 and reports "not implemented yet"; the functional view
+  layer is 2.0.0.)
 - **Later:** recoverable allocation failure (`may fail`), flexible
   `inline array of T of len elements` fields, `view of view of T`, and escaping
   references via provenance/lifetime analysis.
@@ -397,32 +438,33 @@ The following table traces each normative requirement to its phase, responsible
 subsystem, verification method, and release gate. "Phase" is the immediate
 check; "1.0.0" means it is also a final acceptance gate.
 
-| Requirement                                  | Phase | Subsystem                 | Verification                         | Gate  |
-| -------------------------------------------- | ----- | ------------------------- | ------------------------------------ | ----- |
-| `array of T` / rank prefix recognised        | 1     | parser, semantic          | parse + IR-type test; grep checklist | Phase |
-| Rectangular vs jagged distinction            | 1     | semantic                  | initialiser-shape tests              | Phase |
-| Bracket spellings removed atomically         | 1     | grammar, AST, IR          | build + migrated tests               | Phase |
-| `inline` field-only modifier                 | 1     | grammar, semantic         | context-rejection tests              | Phase |
-| Descriptor layout (rank-1 32 B, no capacity) | 2     | IR, ABI, interpreter      | offset/size tests                    | Phase |
-| Aggregate layout (alignment, padding)        | 2     | IR, interpreter, FFI      | ABI layout tests                     | Phase |
-| Ownership provenance (heap vs non-heap)      | 2     | interpreter, runtime      | mutation + destruction tests         | Phase |
-| Clone/move/destroy of nested values          | 2     | IR, interpreter           | deep-copy vs descriptor-copy tests   | Phase |
-| IR serialisation (`array<i32>`)              | 2     | IR                        | round-trip tests                     | Phase |
-| Read-only descriptor fields                  | 2     | semantic                  | assignment-rejection tests           | Phase |
-| Deep copy / move / moved-from                | 3     | semantic, IR              | copy/move tests                      | Phase |
-| Static folding + static→heap transition      | 3     | IR, interpreter           | global mutation + leak test          | Phase |
-| Jagged lifecycle (recursive ownership)       | 3     | interpreter               | nested-array move/destroy tests      | Phase |
-| Freeze tracking (six cases)                  | 4     | semantic                  | freeze-rejection tests               | Phase |
-| Reference-origin validation                  | 4     | semantic                  | rvalue-rejection tests               | Phase |
-| Escape checks (return/store local/param)     | 4     | semantic                  | escape-rejection tests               | Phase |
-| Global-reference eligibility                 | 4     | semantic                  | whole-module scan tests              | Phase |
-| `ref of text` / `ref of binary` + freeze     | 4     | semantic                  | text/binary freeze tests             | Phase |
-| FFI boundary (pointer/count, no marshalling) | 5     | FFI                       | arity/type tests                     | Phase |
-| FFI unit warning/error                       | 5     | unit analysis             | unit tests                           | Phase |
-| FFI return forms + two zero rules            | 5     | FFI                       | return-form + pointer tests          | Phase |
-| Vector/matrix migration (no silent drops)    | 6     | semantic, IR, interpreter | full inventory tests                 | Phase |
-| determinant/inverse bit-determinism          | 6     | interpreter               | P1 Tier C                            | Phase |
-| `export C fn`                                | 7     | grammar, IR               | C-ABI test                           | Phase |
+| Requirement                                  | Phase      | Subsystem                 | Verification                             | Gate  |
+| -------------------------------------------- | ---------- | ------------------------- | ---------------------------------------- | ----- |
+| `array of T` / rank prefix recognised        | 1          | parser, semantic          | parse + recognition test; grep checklist | Phase |
+| Rectangular vs jagged distinction            | 1          | semantic                  | initialiser-shape tests                  | Phase |
+| `ref of` / `view of` / `readonly` gated      | 1          | grammar, semantic         | gated-rejection tests                    | Phase |
+| Bracket spellings removed atomically         | 2 (switch) | grammar, AST, IR          | build + migrated tests                   | Phase |
+| `inline` field-only modifier                 | 1          | grammar, semantic         | context-rejection tests                  | Phase |
+| Descriptor layout (rank-1 32 B, no capacity) | 2          | IR, ABI, interpreter      | offset/size tests                        | Phase |
+| Aggregate layout (alignment, padding)        | 2          | IR, interpreter, FFI      | ABI layout tests                         | Phase |
+| Ownership provenance (heap vs non-heap)      | 2          | interpreter, runtime      | mutation + destruction tests             | Phase |
+| Clone/move/destroy of nested values          | 2          | IR, interpreter           | deep-copy vs descriptor-copy tests       | Phase |
+| IR serialisation (`array<i32>`)              | 2          | IR                        | round-trip tests                         | Phase |
+| Read-only descriptor fields                  | 2          | semantic                  | assignment-rejection tests               | Phase |
+| Deep copy / move / moved-from                | 3          | semantic, IR              | copy/move tests                          | Phase |
+| Static folding + static→heap transition      | 3          | IR, interpreter           | global mutation + leak test              | Phase |
+| Jagged lifecycle (recursive ownership)       | 3          | interpreter               | nested-array move/destroy tests          | Phase |
+| Freeze tracking (six cases)                  | 4          | semantic                  | freeze-rejection tests                   | Phase |
+| Reference-origin validation                  | 4          | semantic                  | rvalue-rejection tests                   | Phase |
+| Escape checks (return/store local/param)     | 4          | semantic                  | escape-rejection tests                   | Phase |
+| Global-reference eligibility                 | 4          | semantic                  | whole-module scan tests                  | Phase |
+| `ref of text` / `ref of binary` + freeze     | 4          | semantic                  | text/binary freeze tests                 | Phase |
+| FFI boundary (pointer/count, no marshalling) | 5          | FFI                       | arity/type tests                         | Phase |
+| FFI unit warning/error                       | 5          | unit analysis             | unit tests                               | Phase |
+| FFI return forms + two zero rules            | 5          | FFI                       | return-form + pointer tests              | Phase |
+| Vector/matrix migration (no silent drops)    | 6          | semantic, IR, interpreter | full inventory tests                     | Phase |
+| determinant/inverse bit-determinism          | 6          | interpreter               | P1 Tier C                                | Phase |
+| `export C fn`                                | 7          | grammar, IR               | C-ABI test                               | Phase |
 
 Also add tests for resizing **failure**: on a fatal allocation failure the old
 value must not be corrupted before the abort, and surviving/removed elements
@@ -433,6 +475,9 @@ must be moved and destructed correctly even when the transfer is partial
 
 - **Silent array mis-recognition** (Phase 1) — the only gap that yields wrong
   compilation rather than a loud failure; hence the merged-PR grep checklist.
+- **Source-language switch** (end of Phase 2) — removing the bracketed type
+  spellings is a breaking, workspace-wide change; it must land with the descriptor
+  and migrate every example, test, and standard-library use in one commit.
 - **Struct layout** (Phase 2) — the largest single gap; `inline` C compatibility
   depends on correct offsets, alignment, and padding, replacing the 64-byte
   hardcode.

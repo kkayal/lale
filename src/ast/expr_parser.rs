@@ -622,10 +622,16 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
   let mut inner_type: Option<Box<BaseType>> = None;
   let mut array_dimensions = Vec::new();
   let mut array_element: Option<Box<TypeName>> = None;
+  let mut rank: u64 = 0;
   let mut is_optional = false;
 
   for inner in pair.into_inner() {
     match inner.as_rule() {
+      Rule::ownership_type => {
+        // `ref of T` / `view of T` / `readonly ...` (LDP-0003 §4.2.11). The wrapper is
+        // recorded on the inner type's `ownership` field; only `Owned` is implemented today.
+        return build_ownership_type(inner, location.clone());
+      }
       Rule::u8 => base_type = BaseType::U8,
       Rule::i8 => base_type = BaseType::I8,
       Rule::u16 => base_type = BaseType::U16,
@@ -677,14 +683,36 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
         }
       }
       Rule::array_type => {
-        // `array of T` / `ND array of T` (doc/array_type.md). The element type is kept in
-        // `array_element`, which is what lets semantic analysis reject the nested spelling with
-        // a message that names the fix (§6). The remaining fields are flattened from the element
+        // `array of T` / `ND array of T` (LDP-0003 §4.2). The element type is kept in
+        // `array_element`; a nested element (`array of array of T`) is the explicit jagged
+        // form (§4.2.12), not an error. The remaining fields are flattened from the element
         // type so the rest of the pipeline sees a usable type.
         let mut element: Option<TypeName> = None;
+        let mut extents: Vec<Expr> = Vec::new();
+        // A plain `array of T` is rank 1; an explicit `ND` prefix overrides this below.
+        rank = 1;
         for part in inner.into_inner() {
-          if part.as_rule() == Rule::type_name {
-            element = Some(build_type_name(part)?);
+          match part.as_rule() {
+            Rule::type_name => element = Some(build_type_name(part)?),
+            Rule::rank => {
+              // `rank` is `ASCII_DIGIT+ ~ "D"` (e.g. "2D"); parse the leading digits. The
+              // grammar guarantees valid digits, so the `1` fallback is unreachable in
+              // practice and only guards against a malformed parse.
+              rank = part
+                .as_str()
+                .trim_end_matches('D')
+                .parse::<u64>()
+                .unwrap_or(1);
+            }
+            Rule::extent_clause => {
+              // `of N elements` / `of N by M elements` — the per-dimension initial extents.
+              for ext in part.into_inner() {
+                if ext.as_rule() == Rule::expression {
+                  extents.push(build_expression(ext)?);
+                }
+              }
+            }
+            _ => {}
           }
         }
         let element = match element {
@@ -698,7 +726,7 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
         };
         base_type = element.base_type.clone();
         inner_type = element.inner_type.clone();
-        array_dimensions = element.array_dimensions.clone();
+        array_dimensions = extents;
         array_element = Some(Box::new(element));
       }
       _ => {
@@ -717,9 +745,35 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
     inner_type,
     array_dimensions,
     array_element,
+    rank,
     is_optional,
+    ownership: TypeOwnership::Owned,
     location,
   })
+}
+
+/// Build a `ref of T` / `view of T` type, recording the ownership wrapper on the inner type.
+fn build_ownership_type(pair: Pair<Rule>, location: SourceLocation) -> Result<TypeName, String> {
+  let mut readonly = false;
+  let mut is_view = false;
+  let mut inner: Option<TypeName> = None;
+  for part in pair.into_inner() {
+    match part.as_rule() {
+      Rule::readonly_word => readonly = true,
+      Rule::view_word => is_view = true,
+      Rule::ref_word => is_view = false,
+      Rule::type_name => inner = Some(build_type_name(part)?),
+      _ => {}
+    }
+  }
+  let mut type_name = inner.ok_or("ownership type requires an inner type (expected `ref of T`)")?;
+  type_name.ownership = if is_view {
+    TypeOwnership::View { readonly }
+  } else {
+    TypeOwnership::Ref { readonly }
+  };
+  type_name.location = location;
+  Ok(type_name)
 }
 
 /// Build a unit.

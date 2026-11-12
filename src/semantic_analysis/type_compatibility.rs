@@ -5,6 +5,19 @@
 
 use crate::ast::*;
 
+/// True when a rendered type string denotes an array.
+///
+/// Two spellings reach this predicate: the legacy bracketed form (`f64[5]`,
+/// `i32[3][4]`, and the empty literal `[]`) and the `array of T` form
+/// (`array of i32`, `2D array of i32`, and the jagged `array of array of i32`).
+///
+/// Every array-recognition site routes through this one predicate so the two
+/// spellings cannot diverge. A bracket-only test silently treats `array of T` as a
+/// non-array, which is the failure mode LDP-0003 Phase 1 exists to remove.
+pub fn is_array_type_str(type_str: &str) -> bool {
+  type_str.contains('[') || type_str.contains("array of")
+}
+
 /// Type inference for expressions
 pub struct TypeInference;
 
@@ -76,50 +89,79 @@ impl TypeInference {
   /// For example: `i32[5]` or `f64[3][3]` instead of `[i32]`.
   /// This is used for storing array dimension metadata for compile-time bounds checking.
   pub fn type_name_to_string_with_dimensions(type_name: &TypeName) -> String {
-    let base = match &type_name.base_type {
-      BaseType::U8 => "u8".to_string(),
-      BaseType::I8 => "i8".to_string(),
-      BaseType::U16 => "u16".to_string(),
-      BaseType::I16 => "i16".to_string(),
-      BaseType::U32 => "u32".to_string(),
-      BaseType::I32 => "i32".to_string(),
-      BaseType::U64 => "u64".to_string(),
-      BaseType::I64 => "i64".to_string(),
-      BaseType::F16 => "f16".to_string(),
-      BaseType::F32 => "f32".to_string(),
-      BaseType::F64 => "f64".to_string(),
-      BaseType::Text => "text".to_string(),
-      BaseType::Bool => "bool".to_string(),
-      BaseType::Byte => "byte".to_string(),
-      BaseType::Char => "char".to_string(),
-      BaseType::Pointer => "pointer".to_string(),
-      BaseType::Vec2 => Self::format_vec("vec2", type_name),
-      BaseType::Vec3 => Self::format_vec("vec3", type_name),
-      BaseType::Vec4 => Self::format_vec("vec4", type_name),
-      BaseType::Custom(name) => name.clone(),
+    let body = if let Some(element) = &type_name.array_element {
+      let elem = Self::type_name_to_string(element);
+      let prefix = if type_name.rank > 1 {
+        format!("{}D ", type_name.rank)
+      } else {
+        String::new()
+      };
+      let mut s = format!("{}array of {}", prefix, elem);
+      if type_name.is_optional {
+        s.push('?');
+      }
+      s
+    } else {
+      let base = match &type_name.base_type {
+        BaseType::U8 => "u8".to_string(),
+        BaseType::I8 => "i8".to_string(),
+        BaseType::U16 => "u16".to_string(),
+        BaseType::I16 => "i16".to_string(),
+        BaseType::U32 => "u32".to_string(),
+        BaseType::I32 => "i32".to_string(),
+        BaseType::U64 => "u64".to_string(),
+        BaseType::I64 => "i64".to_string(),
+        BaseType::F16 => "f16".to_string(),
+        BaseType::F32 => "f32".to_string(),
+        BaseType::F64 => "f64".to_string(),
+        BaseType::Text => "text".to_string(),
+        BaseType::Bool => "bool".to_string(),
+        BaseType::Byte => "byte".to_string(),
+        BaseType::Char => "char".to_string(),
+        BaseType::Pointer => "pointer".to_string(),
+        BaseType::Vec2 => Self::format_vec("vec2", type_name),
+        BaseType::Vec3 => Self::format_vec("vec3", type_name),
+        BaseType::Vec4 => Self::format_vec("vec4", type_name),
+        BaseType::Custom(name) => name.clone(),
+      };
+
+      // Extract dimension sizes if present and append as [N][M]... format
+      let mut result = base;
+      for dim_expr in &type_name.array_dimensions {
+        // Try to extract literal integer from dimension expression
+        if let Expr::IntLiteral(int_lit) = dim_expr {
+          result.push('[');
+          result.push_str(&int_lit.value.to_string());
+          result.push(']');
+        } else if let Expr::UintLiteral(uint_lit) = dim_expr {
+          result.push('[');
+          result.push_str(&uint_lit.value.to_string());
+          result.push(']');
+        } else {
+          // Non-literal dimension: just append empty brackets as placeholder
+          result.push_str("[]");
+        }
+      }
+      if type_name.is_optional {
+        result.push('?');
+      }
+      result
     };
 
-    // Extract dimension sizes if present and append as [N][M]... format
-    let mut result = base;
-    for dim_expr in &type_name.array_dimensions {
-      // Try to extract literal integer from dimension expression
-      if let Expr::IntLiteral(int_lit) = dim_expr {
-        result.push('[');
-        result.push_str(&int_lit.value.to_string());
-        result.push(']');
-      } else if let Expr::UintLiteral(uint_lit) = dim_expr {
-        result.push('[');
-        result.push_str(&uint_lit.value.to_string());
-        result.push(']');
-      } else {
-        // Non-literal dimension: just append empty brackets as placeholder
-        result.push_str("[]");
+    // Render the ownership wrapper, if any (LDP-0003 §4.2.11).
+    match type_name.ownership {
+      TypeOwnership::Owned => body,
+      TypeOwnership::Ref { readonly } => {
+        format!("{}ref of {}", if readonly { "readonly " } else { "" }, body)
+      }
+      TypeOwnership::View { readonly } => {
+        format!(
+          "{}view of {}",
+          if readonly { "readonly " } else { "" },
+          body
+        )
       }
     }
-    if type_name.is_optional {
-      result.push('?');
-    }
-    result
   }
 
   /// Check if a type string represents an optional type (ends with `?`).
@@ -176,14 +218,14 @@ impl TypeInference {
       }
     }
     // Empty array type compatible with any array type (for array literal inference)
-    if (lhs_type.starts_with('[') && rhs_type == "[]")
-      || (lhs_type == "[]" && rhs_type.starts_with('['))
+    if ((is_array_type_str(lhs_type)) && rhs_type == "[]")
+      || (lhs_type == "[]" && (is_array_type_str(rhs_type)))
     {
       return true;
     }
 
     // Handle array type format: type[dim1][dim2]... vs type[dim1][dim2]...
-    if lhs_type.contains('[') && rhs_type.contains('[') {
+    if is_array_type_str(lhs_type) && is_array_type_str(rhs_type) {
       // Extract base types and dimensions
       if let (Some(lhs_base), Some(rhs_base)) = (
         Self::extract_array_base(lhs_type),

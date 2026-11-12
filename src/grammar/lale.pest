@@ -206,8 +206,9 @@ pointer = { "pointer" ~ !(ms_ln ~ "to") }
 // `build_type_name` (Lale arrays require an explicit size).
 // Vector types: vec2 of T, vec3 of T, vec4 of T
 // Array type (new notation): array of T, 2D array of T, array of i32 of 5 elements
-//   See doc/dynamic_arrays_and_views.md §2.9–§2.13. The bracketed forms above are retained
-//   on this branch; they are removed with the array implementation (§13.15).
+//   See doc/proposals/LDP-0003-dynamic-arrays-and-views.md §2.1.9–§2.1.13. The bracketed
+//   forms above are retained on this branch; they are removed with the array
+//   implementation (LDP-0003 §4.2.15).
 //   `of` = what it's made of (storage), `in` = what it represents (physics)
 optional_marker = _{ "?" }
 vector_kind = { "vec2" | "vec3" | "vec4" }
@@ -227,21 +228,35 @@ rank = { ASCII_DIGIT+ ~ "D" ~ !identifier_continue }
 //   2D array of i32 of 5 by 3 elements
 //
 // The element type is a full type name, so the nested spelling `array of array of T` parses here
-// too. That spelling is forbidden by the language (doc/array_type.md §6), but it is rejected in
-// *semantic analysis* rather than in the grammar, so that the diagnostic can name the fix
-// (`2D array of T`) instead of reporting an unexpected token.
+// too. That spelling is the explicit *jagged* form (LDP-0003 §4.2.12); it is recognised in
+// *semantic analysis* rather than fixed by the grammar, so the two forms stay distinct:
+// `ND array of T` is rectangular (equal row lengths) and `array of array of T` is ragged.
+//
+// `of` has two grammatically distinct uses: here it separates a type constructor from its
+// element *type* (`array of T`), while `extent_clause` below uses it to introduce a *value*
+// count (`of N elements`). Keeping them separate stops a count from being read as a type.
 array_type = {
   (rank ~ ms_ln)? ~ array_word ~ ms_ln ~ "of" ~ ms_ln ~ type_name ~ extent_clause? ~ optional_marker?
 }
 
 array_word = _{ "array" ~ !identifier_continue }
 
-// Size clause: `of 5 elements`, `of n elements`, `of 5 by 3 elements` (doc/array_type.md §5.2).
-// `elements` is a suffix word, so it needs a word-boundary guard (§7 of that document).
+// Ownership wrappers (LDP-0003 §4.2.11): `ref of T`, `view of T`, and a `readonly` prefix on
+// either. Only the owning forms are implemented; these parse so semantic analysis can report
+// "not implemented yet" rather than a syntax error. The `!identifier_continue` guards keep a
+// user type named `ref`/`view`/`readonlyfoo` usable as a plain identifier.
+readonly_word = { "readonly" ~ !identifier_continue }
+ref_word = { "ref" ~ !identifier_continue }
+view_word = { "view" ~ !identifier_continue }
+ownership_type = { (readonly_word ~ ms_ln)? ~ (ref_word | view_word) ~ ms_ln ~ "of" ~ ms_ln ~ type_name }
+
+// Size clause: `of 5 elements`, `of n elements`, `of 5 by 3 elements` (LDP-0003 §2.1.11).
+// `elements` is a suffix word, so it needs a word-boundary guard (§2.1.11 of that document).
 extent_clause = { ms_ln ~ "of" ~ ms_ln ~ expression ~ (ms_ln ~ "by" ~ ms_ln ~ expression)* ~ ms_ln ~ element_word }
 element_word = _{ "elements" ~ !identifier_continue }
 
 type_name = {
+  ownership_type |
   array_type |
   vector_type |
   ("[" ~ os ~ (u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
@@ -564,8 +579,11 @@ unsafe_decl = {
 // Composite types that group multiple fields together.
 // Like C struct, simpler than C++ class.
 
-// Type field definition
-type_field = { (kw_private ~ ms_ln)? ~ single_identifier ~ ms_ln ~ kw_as ~ ms_ln ~ type_name ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? ~ (info)?}
+// Type field definition. `inline` is a field-only type modifier (LDP-0003 §4.2.11):
+// `values as inline array of i32 of 3 elements`. It is not accepted in a `var`, a parameter,
+// or a return type, because the production lives only here.
+type_field = { (kw_private ~ ms_ln)? ~ single_identifier ~ ms_ln ~ kw_as ~ ms_ln ~ (inline_word ~ ms_ln)? ~ type_name ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? ~ (info)?}
+inline_word = { "inline" ~ !identifier_continue }
 
 // Type definition: groups multiple typed fields
 // Syntax: [export] type identifier

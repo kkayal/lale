@@ -253,7 +253,7 @@ impl TypeValidator {
       "text" => TypeCategory::String,
       "char" => TypeCategory::Char,
       "pointer" => TypeCategory::Pointer,
-      s if s.starts_with('[') || s.contains('[') => TypeCategory::Array,
+      s if super::type_compatibility::is_array_type_str(s) => TypeCategory::Array,
       _ => TypeCategory::Other,
     }
   }

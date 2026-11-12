@@ -64,6 +64,7 @@ use crate::semantic_analysis::const_eval::{
   EvalResult, NumericFoldOp, fold_binary, fold_cmp, fold_neg, numeric_fold_op,
 };
 use crate::semantic_analysis::expression_analysis::ExpressionAnalyzer;
+use crate::semantic_analysis::type_compatibility::is_array_type_str;
 use crate::semantic_analysis::{TypeCategory, TypeValidator};
 use pest::Parser;
 
@@ -5259,7 +5260,17 @@ impl<'a> IrGenerator<'a> {
       UnaryOp::CountOf => {
         // `#count of` is the number of array elements (compile-time).
         let type_str = self.lookup_expr_type(&unary.operand);
-        if type_str.contains('[') {
+        if type_str.contains("array of") && !type_str.contains('[') {
+          // The `array of T` spelling carries no bracketed extents, so a
+          // compile-time count cannot be computed here. Dynamic arrays stop in
+          // semantic analysis until LDP-0003 Phase 2; reaching this point is an
+          // internal error, never a silent count of one.
+          ice!(
+            "`#count of` on dynamic array type '{}' is not implemented until LDP-0003 Phase 2",
+            type_str
+          );
+        }
+        if is_array_type_str(&type_str) {
           let count: u64 = self
             .extract_array_dimensions(&type_str)
             .iter()
@@ -5475,7 +5486,13 @@ impl<'a> IrGenerator<'a> {
     };
 
     // Arrays report their full storage size in bytes (element size × count).
-    if type_str.contains('[') {
+    if type_str.contains("array of") && !type_str.contains('[') {
+      ice!(
+        "`compute_type_size` on dynamic array type '{}' is not implemented until LDP-0003 Phase 2",
+        type_str
+      );
+    }
+    if is_array_type_str(type_str) {
       let count: u64 = self
         .extract_array_dimensions(type_str)
         .iter()
@@ -6852,9 +6869,18 @@ impl<'a> IrGenerator<'a> {
             "Bare 'vec4' type string without inner type — semantic analysis should have resolved this"
           );
         }
-        // Handle array types: "f64[5]", "i32[3][4]"
-        if other.contains('[') && other.ends_with(']') {
-          return self.array_type_string_to_ir_type(other);
+        // Handle array types: bracketed "f64[5]" / "i32[3][4]", and the new
+        // `array of T` spelling, which has no bracketed extents.
+        if is_array_type_str(other) {
+          if other.contains("array of") && !other.contains('[') {
+            ice!(
+              "dynamic array type '{}' reached IR generation — dynamic arrays are not implemented until LDP-0003 Phase 2",
+              other
+            );
+          }
+          if other.contains('[') && other.ends_with(']') {
+            return self.array_type_string_to_ir_type(other);
+          }
         }
         // "unknown" is a sentinel from lookup_expr_type — callers should guard before here
         if other == "unknown" {

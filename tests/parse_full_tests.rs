@@ -12,9 +12,9 @@ use lale::Rule;
 
 #[test]
 fn type_name_rejects_a_partial_match() {
-  // `type_name` matches the leading identifier `array` and stops, so a
+  // `type_name` matches the leading scalar `i32` and stops, so a
   // whole-input parse must fail rather than silently pass.
-  let result = parse_fully(Rule::type_name, "array of array of i32");
+  let result = parse_fully(Rule::type_name, "i32 junk");
   assert!(result.is_err(), "expected a prefix match to be rejected");
   let err = result.unwrap_err();
   assert!(

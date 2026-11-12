@@ -384,7 +384,9 @@ impl<'a> UnitComputer<'a> {
     };
 
     match type_str.as_deref() {
-      Some(t) if t.contains('[') => ExprUnit::from_string("elements"),
+      Some(t) if super::type_compatibility::is_array_type_str(t) => {
+        ExprUnit::from_string("elements")
+      }
       _ => ExprUnit::Unknown,
     }
   }

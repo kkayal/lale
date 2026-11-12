@@ -116,7 +116,7 @@ use super::module_resolver::{ModuleId, ModuleResolver};
 use super::sqlite_symbol_management::{
   FnInfo, FnScopeKey, SqliteSymbolManager, TypeFieldInfo, VarScope,
 };
-use super::type_compatibility::{TypeChecker, TypeInference};
+use super::type_compatibility::{TypeChecker, TypeInference, is_array_type_str};
 use super::type_conversion::{TypeCategory, TypeValidator};
 use super::unit_computer::UnitComputer;
 use crate::unit_analysis::UnitAnalyzer;
@@ -2301,7 +2301,7 @@ impl<'a> SemanticAnalyzer<'a> {
           // For nested arrays, dimensions should be outermost first
           // E.g., [[a,b,c,d], [...], [...]] with 3 elements of type f64[4]
           // should be f64[3][4], not f64[4][3]
-          if element_type.contains('[') {
+          if is_array_type_str(&element_type) {
             // Element type already has dimensions (nested array)
             // Insert the count as the outermost dimension
             let base = element_type.split('[').next().unwrap_or("");
@@ -2741,8 +2741,10 @@ impl<'a> SemanticAnalyzer<'a> {
       base_type,
       inner_type: None,
       array_element: None,
+      rank: 0,
       array_dimensions: vec![], // Inferred types don't track array dimensions yet
       is_optional: false,
+      ownership: TypeOwnership::Owned,
       location: SourceLocation {
         line: 0,
         col: 0,
@@ -2972,6 +2974,80 @@ impl<'a> SemanticAnalyzer<'a> {
         }
       }
     }
+  }
+
+  /// Reject a rectangular array initialiser whose rows have differing lengths.
+  ///
+  /// A rectangular type (`ND array of T`) promises one contiguous block, so every row at a
+  /// given depth must have the same length. The jagged spelling (`array of array of T`)
+  /// explicitly permits ragged rows and is not checked here. A rank-1 array has no nested
+  /// rows, so it needs no check either (LDP-0003 §4.2.12).
+  fn validate_rectangular_initializer_shape(
+    &mut self,
+    declared_type: &TypeName,
+    value: &Expr,
+    location: &SourceLocation,
+  ) {
+    if !declared_type.is_rectangular() || declared_type.rank < 2 {
+      return;
+    }
+    let Expr::ArrayLiteral(arr) = value else {
+      return;
+    };
+    if arr.fill.is_some() {
+      return;
+    }
+    if Self::has_ragged_rows(&arr.elements, declared_type.rank as usize) {
+      let jagged = Self::jagged_spelling(declared_type);
+      self.add_error(
+        format!(
+          "rectangular array initialiser has rows of differing lengths; \
+           use a jagged type (`{jagged}`) for ragged data"
+        ),
+        location,
+      );
+    }
+  }
+
+  /// True when any row at a depth below `rank` differs in length from its siblings.
+  /// `values` are the top-level elements of a rectangular array literal.
+  fn has_ragged_rows(values: &[Expr], rank: usize) -> bool {
+    if rank <= 1 {
+      return false;
+    }
+    let mut expected: Option<usize> = None;
+    for value in values {
+      let Expr::ArrayLiteral(arr) = value else {
+        continue;
+      };
+      if arr.fill.is_some() {
+        continue;
+      }
+      match expected {
+        Some(len) if len != arr.elements.len() => return true,
+        None => expected = Some(arr.elements.len()),
+        _ => {}
+      }
+    }
+    values.iter().any(|value| match value {
+      Expr::ArrayLiteral(arr) if arr.fill.is_none() => {
+        Self::has_ragged_rows(&arr.elements, rank - 1)
+      }
+      _ => false,
+    })
+  }
+
+  /// Build the jagged spelling of a rectangular type, for a diagnostic suggestion.
+  /// `2D array of i32` becomes `array of array of i32`; rank 1 is unchanged.
+  fn jagged_spelling(declared_type: &TypeName) -> String {
+    let mut result = match declared_type.array_element.as_ref() {
+      Some(element) => TypeInference::type_name_to_string(element),
+      None => TypeInference::base_type_to_string(&declared_type.base_type),
+    };
+    for _ in 0..declared_type.rank.max(1) {
+      result = format!("array of {result}");
+    }
+    result
   }
 
   /// Helper: Analyze output expression (stdout/stderr/log).
@@ -3891,6 +3967,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Check each field's type for backend restrictions and array-notation rules.
     for field in &type_def.fields {
       self.visit_type_name(&field.field_type);
+      // `inline` is a field-only modifier and only meaningful on an array field
+      // (LDP-0003 §4.2.11): it stores the elements directly in the struct, with no descriptor.
+      if field.is_inline && !field.field_type.is_array() {
+        self.add_error(
+          "`inline` is only valid on an array field (e.g. `values as inline array of i32 of 3 elements`)",
+          &field.location,
+        );
+      }
     }
 
     // Register the type in the type definition registry (not symbol table)
@@ -3949,8 +4033,12 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     for variant in &enum_def.variants {
       let variant_type_name = format!("{}__{}", enum_name, variant.name.node);
 
-      // Validate that all field types are known types
+      // Validate that all field types are known types, and run the same
+      // array/reference gating applied at every other type position. Enum variant
+      // fields are a type position too, so an `array of T` / `ref of T` field must
+      // be reported here rather than slipping through to IR generation.
       for field in &variant.fields {
+        self.visit_type_name(&field.type_annotation);
         if let BaseType::Custom(type_name) = &field.type_annotation.base_type
           && !self.symbols.lookup_type(type_name).is_some()
         {
@@ -4170,6 +4258,8 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
       // Validate array initialization
       self.validate_array_initialization(declared_type, &def.value, &def.location);
+      // Reject ragged rows for the rectangular form (the jagged form allows them).
+      self.validate_rectangular_initializer_shape(declared_type, &def.value, &def.location);
     } else {
       // No type annotation: check that the RHS is not a bare numeric literal.
       // Bare literals have no type to infer from — the programmer must provide
@@ -5775,7 +5865,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     } else if un.operator == UnaryOp::CountOf {
       // `#count of` is only valid on arrays.
       let operand_type = self.expr_type_with_context(&un.operand, None);
-      if !operand_type.contains('[') {
+      if !is_array_type_str(&operand_type) {
         self.add_error(
           format!(
             "`#count of` requires an array, got: {}. Use `text.chars` or `text.bytes` for text length.",
@@ -6294,42 +6384,35 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   }
 
   /// Type name validation: checks for backend-specific restrictions, and the language's
-  /// array-notation rules (doc/array_type.md §6).
+  /// array-notation rules (LDP-0003 §4.2.12).
   ///
-  /// Two array notations must never reach code generation: the nested spelling
-  /// `array of array of T` (forbidden — the multi-dimensional spelling is `ND array of T`), and
-  /// the dynamic array type itself, which is not implemented yet. The grammar accepts the nested
-  /// spelling on purpose, so that this diagnostic can name the fix instead of the parser reporting
-  /// an unexpected token.
+  /// The dynamic array type (`array of T`, `ND array of T`, and the nested jagged
+  /// `array of array of T`) is recognised by the front end, but its IR generation is Phase 2 of
+  /// LDP-0003. Until then the type stops here rather than reaching code generation. The nested
+  /// spelling is no longer rejected: `array of array of T` is the explicit jagged form, while
+  /// `ND array of T` is the rectangular form (LDP-0003 §4.2.12).
   fn visit_type_name(&mut self, type_name: &TypeName) {
-    let Some(element) = type_name.array_element.as_deref() else {
-      return;
-    };
-
-    // Depth 1 is `array of T`, depth 2 is `array of array of T`, and so on.
-    let mut depth = 1usize;
-    let mut leaf: &TypeName = element;
-    while let Some(next) = leaf.array_element.as_deref() {
-      depth += 1;
-      leaf = next;
+    if type_name.is_reference() {
+      self.add_error(
+        "reference types (`ref of T` / `view of T`) are not implemented yet (design: LDP-0003)",
+        &type_name.location,
+      );
     }
 
-    if depth >= 2 {
-      let leaf_str = TypeInference::type_name_to_string(leaf);
-      let written = format!("{}{}", "array of ".repeat(depth), leaf_str);
+    if type_name.array_element.is_none() {
+      return;
+    }
+
+    if type_name.rank == 0 {
       self.add_error(
-        format!(
-          "an array's element type may not itself be an array (`{}`): write `{}D array of {}` \
-           for a {}-dimensional array",
-          written, depth, leaf_str, depth
-        ),
+        "an array's rank must be at least 1 (`0D array of T` is not a valid type)",
         &type_name.location,
       );
       return;
     }
 
     self.add_error(
-      "dynamic array types (`array of T`) are not implemented yet (design: doc/array_type.md)",
+      "dynamic array types (`array of T`) are not implemented yet (design: LDP-0003)",
       &type_name.location,
     );
   }
@@ -8030,8 +8113,10 @@ mod tests {
         base_type,
         inner_type: None,
         array_element: None,
+        rank: 0,
         array_dimensions: Vec::new(),
         is_optional: false,
+        ownership: TypeOwnership::Owned,
         location: SourceLocation::dummy(),
       },
       location: SourceLocation::dummy(),
