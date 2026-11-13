@@ -103,6 +103,15 @@ impl StructDef {
     self.field_units.push(None);
   }
 
+  /// Add a field with an optional physical unit.
+  ///
+  /// `field_units` is parallel to `fields`, so every field must append exactly
+  /// one entry to each. Callers that have no unit use [`Self::add_field`].
+  pub fn add_field_with_unit(&mut self, name: impl Into<String>, ty: IrType, unit: Option<String>) {
+    self.fields.push((name.into(), ty));
+    self.field_units.push(unit);
+  }
+
   /// Get the index of a field by name.
   pub fn field_index(&self, name: &str) -> Option<usize> {
     self.fields.iter().position(|(n, _)| n == name)

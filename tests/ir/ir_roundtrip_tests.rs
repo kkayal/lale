@@ -2,6 +2,7 @@ use lale::ir::{
   BasicBlock, BlockId, Constant, ExternFunc, FuncRef, Instruction, IrType, Linkage, Module,
   RenderPart, StructDef, ValueId, parse_module, print_module,
 };
+use lale::types::NormalizedUnit;
 
 fn build_broad_module() -> Module {
   let mut m = Module::new_empty("roundtrip");
@@ -496,4 +497,61 @@ fn parses_globals_and_structs() {
   let text = print_module(&m);
   let parsed = parse_module(&text).expect("parse");
   assert_eq!(print_module(&parsed), text);
+}
+
+/// Physical units must survive a print/parse round trip on both carriers:
+/// struct fields and globals. The printer previously dropped the former and
+/// wrote the latter as a trailing comment the parser never read back.
+#[test]
+fn units_round_trip_for_struct_fields_and_globals() {
+  let mut m = Module::new_empty("units");
+
+  let mut measurement = StructDef::new("Measurement");
+  measurement.add_field_with_unit("elapsed", IrType::U64, Some("s".to_string()));
+  measurement.add_field_with_unit("distance", IrType::F64, Some("m/s".to_string()));
+  measurement.add_field("count", IrType::I64);
+  m.add_struct(measurement);
+
+  let gid = m.add_global("timeout", IrType::U64, Linkage::Internal);
+  let global = m.global_mut(gid).expect("global");
+  global.unit = Some(NormalizedUnit::parse("ms"));
+  global.initializer = Some(Constant::Uint(5));
+
+  let text = print_module(&m);
+  assert!(
+    text.contains("elapsed: u64 <s>, distance: f64 <m/s>, count: i64"),
+    "struct field units must be printed:\n{}",
+    text
+  );
+  assert!(
+    text.contains("@timeout: u64 <ms> = 5u"),
+    "global unit must be printed before the initialiser:\n{}",
+    text
+  );
+  assert!(
+    !text.contains("; unit:"),
+    "units must not be emitted as an unparseable comment:\n{}",
+    text
+  );
+
+  let parsed = parse_module(&text).expect("parse printed module with units");
+  let parsed_struct = parsed.struct_def("Measurement").expect("struct present");
+  assert_eq!(
+    parsed_struct.field_units,
+    vec![Some("s".to_string()), Some("m/s".to_string()), None],
+    "struct field units must survive the round trip"
+  );
+  assert_eq!(
+    parsed
+      .global_by_name("timeout")
+      .and_then(|g| g.unit.clone())
+      .map(|u| u.to_string()),
+    Some("ms".to_string()),
+    "global unit must survive the round trip"
+  );
+  assert_eq!(
+    print_module(&parsed),
+    text,
+    "a module carrying units must still print idempotently"
+  );
 }

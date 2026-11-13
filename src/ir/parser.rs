@@ -510,7 +510,8 @@ fn parse_struct(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
     let field_name = cursor.expect_ident()?;
     cursor.expect_punct(':')?;
     let ty = parse_type(&mut cursor)?;
-    def.add_field(field_name, ty);
+    let unit = parse_optional_unit(&mut cursor)?.map(|u| u.to_string());
+    def.add_field_with_unit(field_name, ty, unit);
     if matches!(cursor.peek(), Some(Tok::Punct(','))) {
       cursor.next();
     }
@@ -586,6 +587,7 @@ fn parse_global(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
     .to_string();
   cursor.expect_punct(':')?;
   let ty = parse_type(&mut cursor)?;
+  let unit = parse_optional_unit(&mut cursor)?;
 
   let mut init = None;
   if matches!(cursor.peek(), Some(Tok::Punct('='))) {
@@ -594,10 +596,11 @@ fn parse_global(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
   }
 
   let id = module.add_global(name, ty, linkage);
-  if let Some(init) = init
-    && let Some(global) = module.global_mut(id)
-  {
-    global.initializer = Some(init);
+  if let Some(global) = module.global_mut(id) {
+    global.unit = unit;
+    if let Some(init) = init {
+      global.initializer = Some(init);
+    }
   }
   Ok(())
 }

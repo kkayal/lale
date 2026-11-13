@@ -7,6 +7,7 @@ use super::function::{ExternFunc, Function, Linkage};
 use super::instructions::{Instruction, RenderPart};
 use super::module::{Constant, Global, Module, StructDef};
 use super::values::BlockId;
+use crate::types::NormalizedUnit;
 
 /// Pretty-print an IR module to a string.
 pub fn print_module(module: &Module) -> String {
@@ -143,7 +144,16 @@ impl IrPrinter {
     let fields: Vec<String> = s
       .fields
       .iter()
-      .map(|(name, ty)| format!("{}: {}", name, ty))
+      .enumerate()
+      .map(
+        |(index, (name, ty))| match s.field_units.get(index).and_then(Option::as_ref) {
+          // `field_units` stores the unit text as written, which may use the
+          // bracketed form (`<bytes>`). Print the canonical form so the result
+          // is a single token the parser can read back.
+          Some(unit) => format!("{}: {} <{}>", name, ty, NormalizedUnit::parse(unit)),
+          None => format!("{}: {}", name, ty),
+        },
+      )
       .collect();
     self.line(&format!("%{} = type {{ {} }}", s.name, fields.join(", ")));
   }
@@ -172,14 +182,16 @@ impl IrPrinter {
       None => String::new(),
     };
 
+    // The unit precedes the initialiser so that it lands in a token the parser
+    // reads. Emitting it as a trailing `; unit:` comment loses it on reload.
     let unit = match &global.unit {
-      Some(u) => format!(" ; unit: <{}>", u),
+      Some(u) => format!(" <{}>", u),
       None => String::new(),
     };
 
     self.line(&format!(
       "{}@{}: {}{}{}",
-      linkage, global.name, global.ty, init, unit
+      linkage, global.name, global.ty, unit, init
     ));
   }
 
