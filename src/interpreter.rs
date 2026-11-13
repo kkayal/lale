@@ -89,6 +89,27 @@ struct MemoryRegion {
   base_address: i64,
   size: i64,
   fields: HashMap<i64, Value>, // offset -> value
+  /// Where this buffer lives, and therefore whether a destructor may release it.
+  storage: Storage,
+}
+
+/// Where an owning buffer lives.
+///
+/// Destruction releases only buffers the program owns. A static payload — a
+/// global's compile-time initialiser, living in `.data`/`.rodata` — is never
+/// freed, even when a shallow copy of the owning value reaches a destructor
+/// (LDP-0003 §3.1.2, §8.1.2). Without this marker, freeing a local copy of a
+/// global `text` destroys the global's payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Storage {
+  /// A runtime allocation on the real heap.
+  Heap,
+  /// A stack-frame slot. Frames also live on the real heap in the interpreter,
+  /// so they are released through the same path as `Heap`; the variant records
+  /// the intent the ABI describes.
+  Stack,
+  /// `.data`/`.rodata`: allocated for the lifetime of the program, never freed.
+  Static,
 }
 
 /// Sentinel base address for static (global) memory regions.
@@ -231,6 +252,7 @@ impl MemoryManager {
           base_address: base,
           size,
           fields: HashMap::new(),
+          storage: Storage::Static,
         },
       );
 
@@ -349,6 +371,21 @@ impl MemoryManager {
     Ok(())
   }
 
+  /// Release the bookkeeping for an owning buffer, honouring provenance.
+  ///
+  /// Returns `true` when the caller should deallocate `base` on the real heap.
+  /// A static buffer is never released: a shallow copy of a global's payload
+  /// must not free the global's storage (LDP-0003 §3.1.2).
+  fn release_owned(&mut self, base: i64) -> bool {
+    match self.regions.get(&base).map(|region| region.storage) {
+      Some(Storage::Static) => false,
+      Some(Storage::Heap | Storage::Stack) | None => {
+        self.regions.remove(&base);
+        true
+      }
+    }
+  }
+
   /// Get the address of a global variable
   fn global_addr(&self, id: GlobalId) -> Result<i64, Box<dyn Error>> {
     self
@@ -384,6 +421,7 @@ impl MemoryManager {
         base_address: base,
         size: size as i64,
         fields: HashMap::new(),
+        storage: Storage::Heap,
       },
     );
     for (i, &b) in bytes.iter().enumerate() {
@@ -414,6 +452,7 @@ impl MemoryManager {
         base_address: base,
         size: size as i64,
         fields: HashMap::new(),
+        storage: Storage::Heap,
       },
     );
     for (i, &b) in bytes.iter().enumerate() {
@@ -439,6 +478,7 @@ impl MemoryManager {
         base_address: base,
         size,
         fields: HashMap::new(),
+        storage: Storage::Static,
       },
     );
     for (i, &b) in bytes.iter().enumerate() {
@@ -473,6 +513,8 @@ impl MemoryManager {
             base_address: address,
             size: 8,
             fields: HashMap::from([(0, value)]),
+            // Conservative: an untracked address is not ours to free.
+            storage: Storage::Static,
           },
         );
       }
@@ -1163,20 +1205,23 @@ fn call_extern(
           base_address: ptr as i64,
           size: size as i64,
           fields: HashMap::new(),
+          storage: Storage::Heap,
         },
       );
       Ok(Some(Value::Pointer(ptr as u64)))
     }
     "__lale_free_pointer" | "free" => {
       if let Some(Value::Pointer(addr)) = args.first().and_then(|id| values.get(id)) {
-        mem.regions.remove(&(*addr as i64));
-        ALLOC_LOG.with(|log| {
-          #[allow(clippy::unwrap_used, clippy::expect_used)]
-          log
-            .lock()
-            .expect("mutex poisoned")
-            .dealloc_log(*addr as *mut u8)
-        });
+        let base = *addr as i64;
+        if mem.release_owned(base) {
+          ALLOC_LOG.with(|log| {
+            #[allow(clippy::unwrap_used, clippy::expect_used)]
+            log
+              .lock()
+              .expect("mutex poisoned")
+              .dealloc_log(base as *mut u8)
+          });
+        }
       }
       Ok(None)
     }
@@ -1246,8 +1291,9 @@ fn call_extern(
 
       let result = write_to_fd(fd, &buf);
 
-      if let Some(addr) = owned {
-        mem.regions.remove(&addr);
+      if let Some(addr) = owned
+        && mem.release_owned(addr)
+      {
         ALLOC_LOG.with(|log| {
           #[allow(clippy::unwrap_used, clippy::expect_used)]
           log
@@ -1319,8 +1365,9 @@ fn call_extern(
           .open(&path_str)
       };
 
-      if let Some(addr) = owned {
-        mem.regions.remove(&addr);
+      if let Some(addr) = owned
+        && mem.release_owned(addr)
+      {
         ALLOC_LOG.with(|log| {
           #[allow(clippy::unwrap_used, clippy::expect_used)]
           log
@@ -1528,6 +1575,7 @@ fn call_extern(
           base_address: base_i64,
           size: size as i64,
           fields: HashMap::new(),
+          storage: Storage::Heap,
         },
       );
       for (i, &b) in input.as_bytes().iter().enumerate() {
@@ -1577,15 +1625,10 @@ fn call_extern(
       // SAFETY: `info` is a valid, writable out-parameter of the correct size.
       let kr = unsafe { mach2::mach_time::mach_timebase_info(&mut info) };
       // struct mach_timebase_info_data_t { uint32_t numer; uint32_t denom; }
-      //
-      // The C ABI packs the two 32-bit fields at offsets 0 and 4. The
-      // interpreter, however, reconstructs a struct loaded from memory on
-      // 8-byte Value slots, so it reads the second field at offset 8. Write
-      // both layouts: AOT sees the C ABI layout, the interpreter sees its own.
-      // TODO: teach the interpreter to honour declared field sizes.
+      // The C ABI packs the two 32-bit fields at offsets 0 and 4, which is how
+      // struct store/load now addresses fields.
       mem.store(base + off, Value::Uint(info.numer as u64))?;
       mem.store(base + off + 4, Value::Uint(info.denom as u64))?;
-      mem.store(base + off + 8, Value::Uint(info.denom as u64))?;
       Ok(Some(Value::Int(kr as i64)))
     }
     #[cfg(not(target_os = "macos"))]
@@ -1627,6 +1670,7 @@ fn call_extern(
           base_address: base_i64,
           size: size as i64,
           fields: HashMap::new(),
+          storage: Storage::Heap,
         },
       );
       for (i, &b) in ts.as_bytes().iter().enumerate() {
@@ -1820,15 +1864,17 @@ fn free_text_data(val: &Value, mm: &mut MemoryManager) {
     _ => None,
   };
   if let Some(base) = ptr {
-    // Remove the stale MemoryRegion so the address can be reused safely.
-    mm.regions.remove(&(base as i64));
-    ALLOC_LOG.with(|log| {
-      #[allow(clippy::unwrap_used, clippy::expect_used)]
-      log
-        .lock()
-        .expect("mutex poisoned")
-        .dealloc_log(base as *mut u8);
-    });
+    // Static payloads (a global's initialiser) belong to the program, not to
+    // this value, so a destructor must not release them.
+    if mm.release_owned(base as i64) {
+      ALLOC_LOG.with(|log| {
+        #[allow(clippy::unwrap_used, clippy::expect_used)]
+        log
+          .lock()
+          .expect("mutex poisoned")
+          .dealloc_log(base as *mut u8);
+      });
+    }
   }
 }
 
@@ -2355,14 +2401,15 @@ fn execute_function_with_args_inner(
   // Free freshly-allocated text parameter data before returning.
   // These are string literals converted to heap str during parameter binding.
   for base in &fresh_text_param_bases {
-    parent_mem_manager.regions.remove(base);
-    ALLOC_LOG.with(|log| {
-      #[allow(clippy::unwrap_used, clippy::expect_used)]
-      log
-        .lock()
-        .expect("mutex poisoned")
-        .dealloc_log(*base as usize as *mut u8);
-    });
+    if parent_mem_manager.release_owned(*base) {
+      ALLOC_LOG.with(|log| {
+        #[allow(clippy::unwrap_used, clippy::expect_used)]
+        log
+          .lock()
+          .expect("mutex poisoned")
+          .dealloc_log(*base as usize as *mut u8);
+      });
+    }
   }
 
   Ok(return_value)
@@ -2370,6 +2417,25 @@ fn execute_function_with_args_inner(
 
 /// Load complex types (structs, optionals, vectors, arrays) from MemoryManager.
 /// Fallback for types not yet migrated to V3 real-heap.
+/// Byte offset of an optional's payload field.
+///
+/// Optionals have two producers: `build_optional_wrap`, which builds the named
+/// struct `optional_<T>` (`{ is_present, value }` laid out by the ABI), and
+/// `Some`, which builds the intrinsic `{ bool, value }` pair whose payload sits
+/// at +8. Store and Load must agree on where the payload is, so both consult
+/// this function: the named struct's ABI offset when the module defines it,
+/// otherwise the intrinsic +8 slot.
+fn optional_payload_offset(ir_module: &Module, inner: &IrType) -> i64 {
+  let name = format!("optional_{}", inner.to_string().replace('%', ""));
+  match ir_module
+    .struct_layout(&name)
+    .and_then(|layout| layout.offsets.get(1).copied())
+  {
+    Some(offset) => offset as i64,
+    None => 8,
+  }
+}
+
 fn load_complex_mem(
   dst: &ValueId,
   address: i64,
@@ -2377,6 +2443,7 @@ fn load_complex_mem(
   values: &mut HashMap<ValueId, Value>,
   mem_manager: &MemoryManager,
   struct_field_counts: &HashMap<String, usize>,
+  ir_module: &Module,
 ) -> Result<(), Box<dyn Error>> {
   // Optionals are first-class values with a fixed two-slot layout
   // `{ is_some: bool, value: T }`. Load them directly instead of going through
@@ -2384,7 +2451,7 @@ fn load_complex_mem(
   // without requiring a synthetic `optional_*` struct in the module.
   if let IrType::Optional(inner) = ty {
     let is_some = matches!(mem_manager.load(address), Value::Bool(true));
-    let value = mem_manager.load(address + 8);
+    let value = mem_manager.load(address + optional_payload_offset(ir_module, inner));
     let value = coerce_load_value(value, inner);
     values.insert(
       *dst,
@@ -2405,11 +2472,28 @@ fn load_complex_mem(
     let field_count = struct_field_counts.get(&name).copied().unwrap_or_else(|| {
       ice!("Load: struct '{}' not found in field_counts", name);
     });
-    let mut fields = Vec::new();
-    for i in 0..field_count as i64 {
-      let field_val = mem_manager.load(address + i * 8);
-      fields.push(field_val);
+    // Read each field at its ABI offset. The 8-byte slot convention this
+    // replaced read past the end of structs whose fields are narrower than
+    // eight bytes (e.g. `{ u32, u32 }`).
+    let offsets = match ir_module.struct_layout(&name) {
+      Some(layout) => layout.offsets,
+      None => ice!(
+        "Load: no ABI layout for struct '{}'; cannot locate its fields",
+        name
+      ),
+    };
+    if offsets.len() != field_count {
+      ice!(
+        "Load: struct '{}' reports {} fields but {} layout offsets",
+        name,
+        field_count,
+        offsets.len()
+      );
     }
+    let mut fields: Vec<Value> = offsets
+      .iter()
+      .map(|offset| mem_manager.load(address + *offset as i64))
+      .collect();
     if fields.is_empty() {
       fields.push(Value::Int(0));
     }
@@ -2720,12 +2804,13 @@ fn execute_instruction_with_memory(
           base_address: ptr as i64,
           size,
           fields: HashMap::new(),
+          storage: Storage::Stack,
         },
       );
       values.insert(*dst, Value::Pointer(ptr as u64));
       Ok(())
     }
-    Instruction::Store { val, ptr, ty: _ } => {
+    Instruction::Store { val, ptr, ty } => {
       // Store value to memory location
       if let Some(value) = values.get(val).cloned() {
         let address = match values.get(ptr) {
@@ -2744,8 +2829,25 @@ fn execute_instruction_with_memory(
 
         if let Value::Struct(name, fields) = &value {
           let is_static = address >= STATIC_ADDR_BASE;
-          for (i, field) in fields.iter().enumerate() {
-            let field_val = if name == "text" && i == 0 {
+          // Field offsets come from the shared ABI layout, not an 8-byte slot
+          // convention: a struct such as `{ u32, u32 }` is 8 bytes in total and
+          // writing slot 1 at +8 would leave its own region.
+          let offsets = match ir_module.struct_layout(name) {
+            Some(layout) => layout.offsets,
+            None => ice!("Store: no ABI layout for struct '{name}'; cannot place its fields"),
+          };
+          if offsets.len() != fields.len() {
+            return Err(
+              format!(
+                "Store: struct '{name}' has {} fields but {} layout offsets",
+                fields.len(),
+                offsets.len()
+              )
+              .into(),
+            );
+          }
+          for (field, field_offset) in fields.iter().zip(offsets) {
+            let field_val = if name == "text" && field_offset == 0 {
               match field {
                 Value::String(s) => {
                   let ptr = if is_static {
@@ -2760,15 +2862,24 @@ fn execute_instruction_with_memory(
             } else {
               field.clone()
             };
-            mem_manager.store(address + (i as i64) * 8, field_val)?;
+            mem_manager.store(address + field_offset as i64, field_val)?;
           }
         } else if let Value::Optional {
           is_some,
           value: inner,
         } = &value
         {
+          // The payload sits wherever this module's optional representation
+          // puts it; see `optional_payload_offset`.
+          let payload = match ty {
+            IrType::Optional(inner_ty) => optional_payload_offset(ir_module, inner_ty),
+            other => ice!(
+              "Store: optional value stored through non-optional type '{}'",
+              other
+            ),
+          };
           mem_manager.store(address, Value::Bool(*is_some))?;
-          mem_manager.store(address + 8, inner.as_ref().clone())?;
+          mem_manager.store(address + payload, inner.as_ref().clone())?;
         } else {
           mem_manager.store(address, value)?;
         }
@@ -2897,7 +3008,15 @@ fn execute_instruction_with_memory(
         }
       };
 
-      load_complex_mem(dst, address, ty, values, mem_manager, struct_field_counts)?;
+      load_complex_mem(
+        dst,
+        address,
+        ty,
+        values,
+        mem_manager,
+        struct_field_counts,
+        ir_module,
+      )?;
       Ok(())
     }
     Instruction::GetElementPtr { dst, base, indices } => {
@@ -4781,6 +4900,41 @@ mod tests {
   /// Helper: construct a Float value.
   fn f(v: f64) -> Value {
     Value::Float(v)
+  }
+
+  /// A static payload belongs to the program, not to any value that copied it.
+  /// Releasing it would destroy a global's initialiser (LDP-0003 §3.1.2).
+  #[test]
+  fn release_owned_refuses_static_buffers() {
+    let mut mem = MemoryManager::new();
+    let heap = 0x1000_i64;
+    let stat = 0x2000_i64;
+    for (base, storage) in [(heap, Storage::Heap), (stat, Storage::Static)] {
+      mem.regions.insert(
+        base,
+        MemoryRegion {
+          base_address: base,
+          size: 8,
+          fields: HashMap::new(),
+          storage,
+        },
+      );
+    }
+
+    assert!(
+      !mem.release_owned(stat),
+      "a static buffer must never be released"
+    );
+    assert!(
+      mem.regions.contains_key(&stat),
+      "the static region must survive release"
+    );
+    assert!(mem.release_owned(heap), "a heap buffer is released");
+    assert!(!mem.regions.contains_key(&heap));
+    assert!(
+      mem.release_owned(0x3000),
+      "an untracked pointer carries no bookkeeping to keep"
+    );
   }
 
   /// Build a one-function module that returns `round_half_away_from_zero(n, 1000)`

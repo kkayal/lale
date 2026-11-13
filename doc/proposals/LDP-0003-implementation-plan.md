@@ -139,9 +139,10 @@ heap from non-heap storage.
 
 **Current state.** `IrType::Array { element, size }` is a compile-time fixed
 size. `IrType::size_bytes()` returns `None` for structs, and
-`MemoryManager::compute_type_size` hardcodes every struct to 64 bytes. The
-interpreter's `v3_store` / `v3_load` do not yet handle structs, optionals, or
-arrays.
+`MemoryManager::compute_type_size` hardcodes every struct to 64 bytes.
+`IrType::DynamicArray` and the shared `Module::struct_layout` exist; struct
+store/load in the interpreter still uses 8-byte slots rather than the layout
+(below).
 
 **Work items.**
 
@@ -158,8 +159,10 @@ arrays.
 - Make **aggregate** layout real, not just field sizes: implement field offsets,
   alignment, padding, and struct/array layout for the supported target ABI, and
   share it consistently across the IR, the interpreter, and the FFI
-  implementation. Remove the 64-byte hardcode, and wire `v3_store` / `v3_load`
-  to handle structs and arrays through the real layout.
+  implementation. Remove the 64-byte hardcode, and make the interpreter's
+  struct store/load use `Module::struct_layout` offsets rather than 8-byte
+  slots. (The unused `v3_store` / `v3_load` scaffolding was deleted; the live
+  path is `MemoryManager`.)
 - Add **ownership provenance** for every owning buffer (§3.1.2, §8.1.2): an
   out-of-band marker recording whether a buffer is **heap** (freed by its
   destructor) or **non-heap** (static or otherwise never freed). This is the

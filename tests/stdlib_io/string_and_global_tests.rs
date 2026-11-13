@@ -160,3 +160,36 @@ write "{greeting}, {name}!"
     output
   );
 }
+
+// ==================== OWNERSHIP PROVENANCE (LDP-0003) ====================
+
+/// A global `text` initialiser lives in static storage. A function that copies
+/// it into a local owns nothing there, so returning must not free the global's
+/// payload. Before ownership provenance existed, the local's auto-free removed
+/// the static region and the global printed as empty afterwards.
+#[test]
+fn test_global_text_survives_function_that_copies_it() {
+  let code = r#"
+var greeting as text = "hello"
+
+fn shout() returns nothing
+    var g as text = greeting
+    write g
+end fn
+
+shout()
+write greeting
+"#;
+  let output = run_interpreter(code).unwrap();
+  let lines: Vec<&str> = output
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty())
+    .collect();
+  assert_eq!(
+    lines,
+    vec!["hello", "hello"],
+    "the global must still read 'hello' after the function returns, got: {:?}",
+    lines
+  );
+}

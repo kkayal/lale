@@ -12,5 +12,6 @@ mod move_on_tests;
 mod nan_trapping_tests;
 mod overflow_tests;
 mod runtime_error_format_tests;
+mod struct_layout_tests;
 mod unsigned_underflow_tests;
 mod uptime_tests;
