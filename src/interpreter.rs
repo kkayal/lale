@@ -1866,15 +1866,64 @@ fn free_text_data(val: &Value, mm: &mut MemoryManager) {
   if let Some(base) = ptr {
     // Static payloads (a global's initialiser) belong to the program, not to
     // this value, so a destructor must not release them.
-    if mm.release_owned(base as i64) {
-      ALLOC_LOG.with(|log| {
-        #[allow(clippy::unwrap_used, clippy::expect_used)]
-        log
-          .lock()
-          .expect("mutex poisoned")
-          .dealloc_log(base as *mut u8);
-      });
+    release_buffer(mm, base as i64);
+  }
+}
+
+/// Release `base` when the program owns it, and deallocate a heap buffer.
+/// Static payloads are never released (LDP-0003 §3.1.2).
+fn release_buffer(mm: &mut MemoryManager, base: i64) {
+  if mm.release_owned(base) {
+    ALLOC_LOG.with(|log| {
+      #[allow(clippy::unwrap_used, clippy::expect_used)]
+      log
+        .lock()
+        .expect("mutex poisoned")
+        .dealloc_log(base as *mut u8);
+    });
+  }
+}
+
+/// Release every heap-owned buffer reachable from `val`, recursively.
+///
+/// This is the ownership-aware destructor: `text`/`binary` payloads are freed
+/// only when provenance says the program owns them, and struct fields,
+/// optional payloads, and vector elements are visited in turn. Raw pointers
+/// are opaque, so they are not followed; a moved-from value (`null`) owns
+/// nothing.
+fn destroy_value(val: &Value, mm: &mut MemoryManager) {
+  match val {
+    Value::Struct(name, fields) if is_managed_type(name) => {
+      if let Some(Value::Pointer(base)) = fields.first() {
+        release_buffer(mm, *base as i64);
+      }
     }
+    Value::Struct(_, fields) => {
+      for field in fields {
+        destroy_value(field, mm);
+      }
+    }
+    Value::Optional { is_some, value } => {
+      if *is_some {
+        destroy_value(value, mm);
+      }
+    }
+    Value::Vec2(a, b) => {
+      destroy_value(a, mm);
+      destroy_value(b, mm);
+    }
+    Value::Vec3(a, b, c) => {
+      destroy_value(a, mm);
+      destroy_value(b, mm);
+      destroy_value(c, mm);
+    }
+    Value::Vec4(a, b, c, d) => {
+      destroy_value(a, mm);
+      destroy_value(b, mm);
+      destroy_value(c, mm);
+      destroy_value(d, mm);
+    }
+    _ => {}
   }
 }
 
@@ -2783,6 +2832,27 @@ fn execute_instruction_with_memory(
       let src_val = values.get(src).cloned().ok_or("Value not found")?;
       let copied = deep_copy_value(&src_val, mem_manager)?;
       values.insert(*dst, copied);
+      Ok(())
+    }
+
+    // Ownership primitives (LDP-0003 §3.1.2).
+    Instruction::Move { dst, src } => {
+      let src_val = values
+        .get(src)
+        .cloned()
+        .ok_or("Move: source value not found")?;
+      values.insert(*dst, src_val);
+      // A moved-from value owns nothing, so a later destroy is a no-op.
+      values.insert(*src, Value::Null);
+      Ok(())
+    }
+    Instruction::Destroy { value } => {
+      let val = values
+        .get(value)
+        .cloned()
+        .ok_or("Destroy: value not found")?;
+      destroy_value(&val, mem_manager);
+      values.insert(*value, Value::Null);
       Ok(())
     }
 
@@ -4935,6 +5005,111 @@ mod tests {
       mem.release_owned(0x3000),
       "an untracked pointer carries no bookkeeping to keep"
     );
+  }
+
+  /// A clone owns its own buffer: a deep copy is not a descriptor copy.
+  #[test]
+  fn deep_copy_allocates_an_independent_text_buffer() {
+    let mut mem = MemoryManager::new();
+    let base = mem
+      .alloc_null_terminated_string("hello")
+      .expect("allocate text payload");
+    let original = Value::Struct(
+      "text".to_string(),
+      vec![Value::Pointer(base as u64), Value::Int(5), Value::Int(5)],
+    );
+
+    let copy = deep_copy_value(&original, &mut mem).expect("deep copy");
+    let copy_base = match &copy {
+      Value::Struct(_, fields) => match fields.first() {
+        Some(Value::Pointer(addr)) => *addr,
+        other => panic!("copied text must start with a pointer, got {other:?}"),
+      },
+      other => panic!("copied text must be a struct, got {other:?}"),
+    };
+
+    assert_ne!(
+      copy_base, base as u64,
+      "a clone must own a freshly allocated buffer"
+    );
+    assert_eq!(extract_value_string(&copy, &mem), "hello");
+    assert_eq!(extract_value_string(&original, &mem), "hello");
+  }
+
+  /// Destroy walks nested aggregates and releases only what the program owns.
+  #[test]
+  fn destroy_releases_heap_buffers_recursively_but_never_static() {
+    let mut mem = MemoryManager::new();
+    let heap = mem
+      .alloc_null_terminated_string("heap")
+      .expect("allocate text payload");
+    let static_base = 0x7fff_0000_0000_0000_i64;
+    mem.regions.insert(
+      static_base,
+      MemoryRegion {
+        base_address: static_base,
+        size: 16,
+        fields: HashMap::new(),
+        storage: Storage::Static,
+      },
+    );
+
+    let heap_text = Value::Struct("text".to_string(), vec![Value::Pointer(heap as u64)]);
+    let static_text = Value::Struct("text".to_string(), vec![Value::Pointer(static_base as u64)]);
+    let nested = Value::Struct(
+      "Pair".to_string(),
+      vec![
+        heap_text,
+        Value::Optional {
+          is_some: true,
+          value: Box::new(static_text),
+        },
+      ],
+    );
+
+    destroy_value(&nested, &mut mem);
+
+    assert!(
+      !mem.regions.contains_key(&(heap as i64)),
+      "a heap-owned payload must be released"
+    );
+    assert!(
+      mem.regions.contains_key(&static_base),
+      "a static payload must survive destruction"
+    );
+  }
+
+  /// The Move and Destroy instructions run through the interpreter.
+  #[test]
+  fn move_and_destroy_execute() {
+    let mut builder = IrBuilder::new("ownership");
+    builder.start_function("main", IrType::I64, Linkage::Internal);
+    let src = builder.const_int(IrType::I64, 7);
+    let moved = builder.move_value(src, IrType::I64);
+    builder.destroy(src);
+    builder.destroy(moved);
+    let result = builder.const_int(IrType::I64, 1);
+    builder.ret(result);
+    let module = builder.build();
+
+    let func = &module.functions[0];
+    let mut mem = MemoryManager::new();
+    let mut error_stack = Vec::new();
+    let parent_values = HashMap::new();
+    let struct_field_counts = HashMap::new();
+    let value = execute_function_with_args(
+      &module,
+      func,
+      &[],
+      &parent_values,
+      &mut mem,
+      &struct_field_counts,
+      &mut error_stack,
+      None,
+      None,
+    )
+    .expect("move/destroy execution failed");
+    assert!(matches!(value, Value::Int(1)));
   }
 
   /// Build a one-function module that returns `round_half_away_from_zero(n, 1000)`

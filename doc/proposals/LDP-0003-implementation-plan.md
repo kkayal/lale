@@ -209,6 +209,18 @@ store/load in the interpreter still uses 8-byte slots rather than the layout
   descriptor copy), and nested owning values clone/move/destroy correctly. The
   binding and moved-from rules are verified in Phase 3.
 
+**Status (2026-11-13).** The type/layout/provenance/primitive work has landed:
+`IrType::DynamicArray`, the descriptor sizes, the shared `Module::struct_layout`
+used by the interpreter's struct store/load and by FFI, `Storage` provenance on
+memory regions (static payloads are never released), and the `Move` and
+`Destroy` IR instructions with interpreter handlers. `DeepCopy` remains the
+clone primitive. Read-only descriptor fields are enforced for `text` and
+`binary`; the array descriptor's own fields (`ptr`, `rank`, `count`,
+`capacity`, `.elements`, `.dimensions`) become assignable targets only once
+arrays reach the language in Phase 2b, so their enforcement follows that
+switch. No `ir_gen` binding rules exist yet: the primitives are reachable from
+hand-built IR only until Phase 3.
+
 ### Phase 2b — the atomic source-language switch (§4.2.15 + §4.2.14)
 
 Phase 2 is **not complete** until this switch lands; it is the phase's final gate.

@@ -164,6 +164,13 @@ fn build_broad_module() -> Module {
       dst: ValueId::new(23),
       src: ValueId::new(17),
     },
+    Instruction::Move {
+      dst: ValueId::new(70),
+      src: ValueId::new(17),
+    },
+    Instruction::Destroy {
+      value: ValueId::new(70),
+    },
     Instruction::BuildStruct {
       dst: ValueId::new(24),
       struct_name: "Point".to_string(),

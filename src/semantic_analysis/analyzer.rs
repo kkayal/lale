@@ -304,6 +304,21 @@ fn is_float_scalar_type(ty: &str) -> bool {
   matches!(ty, "f16" | "f32" | "f64")
 }
 
+/// Whether `field_name` is a read-only descriptor field of `type_name`.
+///
+/// `text` and `binary` own the buffer their descriptor points at. Lale code may
+/// read `ptr`, `bytes`, and `chars` — FFI needs the address and the length — but
+/// assigning to them would let a program fabricate ownership of memory it does
+/// not own. `private` is the wrong tool here, because it would also block reads
+/// from other modules (LDP-0003 §4.2.16).
+fn is_readonly_descriptor_field(type_name: &str, field_name: &str) -> bool {
+  match type_name.trim_start_matches('%') {
+    "text" => matches!(field_name, "ptr" | "bytes" | "chars"),
+    "binary" => matches!(field_name, "ptr" | "bytes"),
+    _ => false,
+  }
+}
+
 /// Produce a canonical key for a `switch` literal pattern, used for duplicate
 /// detection. Numeric spellings are normalized by the scrutinee type so that
 /// `0x1A` and `26` (or `3` and `3.0`) compare equal.
@@ -4493,6 +4508,24 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.on_exit_released_vars.remove(target_name);
     }
 
+    // Descriptor fields describe the buffer the value owns. Lale code may read
+    // them (FFI needs the address) but must not fabricate them by assignment
+    // (LDP-0003 §4.2.16).
+    if assign.target.node.len() >= 2
+      && let Some(field_name) = assign.target.node.last()
+      // An undefined target was already reported; there is no type to inspect.
+      && let Some(declared_type) = self.symbols.lookup_var_type(target_name)
+      && is_readonly_descriptor_field(&declared_type, field_name.as_str())
+    {
+      self.add_error(
+        format!(
+          "Cannot assign to read-only field '{}' of type '{}'",
+          field_name, declared_type
+        ),
+        &assign.location,
+      );
+    }
+
     // Check private field access: obj.private_field = value from outside the defining module
     if assign.target.node.len() >= 2 {
       let field_name = assign.target.node.last().map(|s| s.as_str()).unwrap_or("");
@@ -4673,6 +4706,22 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         &compound.location,
       );
       return;
+    }
+
+    // Descriptor fields are read-only; compound assignment writes them too.
+    if compound.target.node.len() >= 2
+      && let Some(field_name) = compound.target.node.last()
+      // An undefined target was already reported; there is no type to inspect.
+      && let Some(declared_type) = self.symbols.lookup_var_type(target_name)
+      && is_readonly_descriptor_field(&declared_type, field_name.as_str())
+    {
+      self.add_error(
+        format!(
+          "Cannot assign to read-only field '{}' of type '{}'",
+          field_name, declared_type
+        ),
+        &compound.location,
+      );
     }
 
     // Compound assignment changes the variable's value. `is_reassigned` is
@@ -8827,6 +8876,20 @@ mod tests {
       analyzer.expr_const_value_typed(&expr, None),
       EvalResult::Unknown
     );
+  }
+
+  #[test]
+  fn test_readonly_descriptor_fields_cover_text_and_binary() {
+    assert!(is_readonly_descriptor_field("text", "ptr"));
+    assert!(is_readonly_descriptor_field("text", "bytes"));
+    assert!(is_readonly_descriptor_field("text", "chars"));
+    assert!(is_readonly_descriptor_field("binary", "ptr"));
+    assert!(is_readonly_descriptor_field("binary", "bytes"));
+    // IR spellings carry a '%' prefix.
+    assert!(is_readonly_descriptor_field("%text", "ptr"));
+    // Not a descriptor field, or not a descriptor-bearing type.
+    assert!(!is_readonly_descriptor_field("text", "length"));
+    assert!(!is_readonly_descriptor_field("Point", "ptr"));
   }
 
   #[test]

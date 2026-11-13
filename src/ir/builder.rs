@@ -1263,6 +1263,20 @@ impl IrBuilder {
     dst
   }
 
+  /// Move a value: the destination takes ownership and the source is left
+  /// moved-from, so a later destroy of the source releases nothing.
+  pub fn move_value(&mut self, src: ValueId, ty: IrType) -> ValueId {
+    let dst = self.alloc_value(ty);
+    self.emit(Instruction::Move { dst, src });
+    dst
+  }
+
+  /// Destroy a value, recursively releasing the heap-owned buffers it reaches.
+  /// Static payloads are never released.
+  pub fn destroy(&mut self, value: ValueId) {
+    self.emit(Instruction::Destroy { value });
+  }
+
   // ========== text Struct Operations ==========
 
   /// Allocate a text struct on the stack and initialize with ptr, bytes, chars.

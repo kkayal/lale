@@ -952,6 +952,10 @@ fn parse_value_instruction(
       let src = parse_value_id(&cursor.expect_ident()?)?;
       Ok(Instruction::DeepCopy { dst, src })
     }
+    "move" => {
+      let src = parse_value_id(&cursor.expect_ident()?)?;
+      Ok(Instruction::Move { dst, src })
+    }
     "buildstruct" => {
       let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
       cursor.expect_punct('{')?;
@@ -1191,6 +1195,10 @@ fn parse_effect_instruction(
     "pusherror" => {
       let message = parse_value_id(&cursor.expect_ident()?)?;
       Ok(Instruction::PushError { message })
+    }
+    "destroy" => {
+      let value = parse_value_id(&cursor.expect_ident()?)?;
+      Ok(Instruction::Destroy { value })
     }
     "drainerrors" => {
       let target = cursor.expect_ident()?;

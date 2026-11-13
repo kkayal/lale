@@ -656,6 +656,12 @@ impl IrPrinter {
       Instruction::DeepCopy { dst, src } => {
         format!("{} = deepcopy {}", dst, src)
       }
+      Instruction::Move { dst, src } => {
+        format!("{} = move {}", dst, src)
+      }
+      Instruction::Destroy { value } => {
+        format!("destroy {}", value)
+      }
 
       // Struct ops
       Instruction::BuildStruct {

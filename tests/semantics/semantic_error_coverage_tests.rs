@@ -622,3 +622,59 @@ fn test_private_field_read_cross_module_rejected() {
   );
   // The module_path is correctly tracked — enforcement happens in the analyzer
 }
+
+// ==================== READ-ONLY DESCRIPTOR FIELDS (LDP-0003 §4.2.16) ====================
+
+/// `text` owns the buffer its `ptr` field addresses. Assigning to the field
+/// would let a program claim ownership of memory it does not own.
+#[test]
+fn test_text_ptr_assignment_rejected() {
+  assert_error(
+    r#"
+var t as text = "hello"
+var u as text = "world"
+t.ptr = u.ptr
+"#,
+    "read-only field 'ptr'",
+  );
+}
+
+#[test]
+fn test_text_bytes_assignment_rejected() {
+  assert_error(
+    r#"
+var t as text = "hello"
+t.bytes = 1 as u64
+"#,
+    "read-only field 'bytes'",
+  );
+}
+
+#[test]
+fn test_text_chars_compound_assignment_rejected() {
+  assert_error(
+    r#"
+var t as text = "hello"
+t.chars += 1 as u64
+"#,
+    "read-only field 'chars'",
+  );
+}
+
+/// Reads must keep working: FFI code needs the address and the length.
+#[test]
+fn test_descriptor_fields_remain_readable() {
+  let code = r#"
+var t as text = "hello"
+var p as pointer = t.ptr
+var n as u64 = t.bytes
+var c as u64 = t.chars
+"#;
+  let analyzer = analyze_code(code);
+  let errors = analyzer.get_errors();
+  assert!(
+    !errors.iter().any(|e| e.contains("read-only field")),
+    "reading descriptor fields must stay allowed, got: {:?}",
+    errors
+  );
+}
