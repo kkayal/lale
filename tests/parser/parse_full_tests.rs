@@ -5,6 +5,7 @@
 //! match, so a bare `assert!(parse(...).is_err())` can pass for the wrong
 //! reason. `common::parse_fully` requires the rule to consume the entire input.
 
+#[path = "../common/mod.rs"]
 mod common;
 
 use common::parse_fully;
