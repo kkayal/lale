@@ -78,6 +78,69 @@ pub fn dynamic_array_descriptor_size(rank: u64) -> Option<u32> {
   Some(bytes as u32)
 }
 
+/// One field of a dynamic-array descriptor (LDP-0003 §4.2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescriptorField {
+  /// Field name as written in the ABI: `ptr`, `rank`, `count`, `capacity`,
+  /// or `count_<i>` for a rectangular descriptor.
+  pub name: String,
+  /// Byte offset from the start of the descriptor.
+  pub offset: u64,
+  /// Field width in bytes.
+  pub size: u64,
+}
+
+/// The ABI layout of a dynamic-array descriptor, field by field.
+///
+/// Every descriptor field is one 8-byte word, so a descriptor is 8-byte aligned
+/// whatever its rank, and the field table always agrees with
+/// [`dynamic_array_descriptor_size`]. Rank 1 carries `capacity`; a rectangular
+/// descriptor carries one `count_<i>` per dimension and no capacity, because a
+/// rectangular array is always compact (LDP-0003 §4.2.4).
+///
+/// Returns `None` for rank 0.
+pub fn dynamic_array_descriptor_fields(rank: u64) -> Option<Vec<DescriptorField>> {
+  // Reject a rank whose descriptor size cannot be represented, so callers see
+  // one answer for "this rank is unusable" from both helpers.
+  dynamic_array_descriptor_size(rank)?;
+
+  let mut fields = vec![
+    DescriptorField {
+      name: "ptr".to_string(),
+      offset: 0,
+      size: 8,
+    },
+    DescriptorField {
+      name: "rank".to_string(),
+      offset: 8,
+      size: 8,
+    },
+  ];
+
+  if rank == 1 {
+    fields.push(DescriptorField {
+      name: "count".to_string(),
+      offset: 16,
+      size: 8,
+    });
+    fields.push(DescriptorField {
+      name: "capacity".to_string(),
+      offset: 24,
+      size: 8,
+    });
+  } else {
+    for dimension in 1..=rank {
+      fields.push(DescriptorField {
+        name: format!("count_{dimension}"),
+        offset: 8 + 8 * dimension,
+        size: 8,
+      });
+    }
+  }
+
+  Some(fields)
+}
+
 impl IrType {
   /// Returns true if this is a signed integer type.
   pub fn is_signed_int(&self) -> bool {
@@ -262,6 +325,64 @@ impl fmt::Display for IrType {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// The descriptor field table is the ABI contract (LDP-0003 §4.2.4): rank 1
+  /// carries `capacity`, a rectangular rank carries one `count_<i>` per
+  /// dimension and no capacity, and every field is one 8-byte word.
+  #[test]
+  fn descriptor_fields_match_the_abi_table() {
+    let rank_one = dynamic_array_descriptor_fields(1).expect("rank 1 has a layout");
+    assert_eq!(
+      rank_one
+        .iter()
+        .map(|field| (field.name.as_str(), field.offset, field.size))
+        .collect::<Vec<_>>(),
+      vec![
+        ("ptr", 0, 8),
+        ("rank", 8, 8),
+        ("count", 16, 8),
+        ("capacity", 24, 8),
+      ]
+    );
+
+    let rank_two = dynamic_array_descriptor_fields(2).expect("rank 2 has a layout");
+    assert_eq!(
+      rank_two
+        .iter()
+        .map(|field| (field.name.as_str(), field.offset))
+        .collect::<Vec<_>>(),
+      vec![("ptr", 0), ("rank", 8), ("count_1", 16), ("count_2", 24)]
+    );
+    assert!(
+      rank_two.iter().all(|field| field.name != "capacity"),
+      "a rectangular descriptor has no capacity"
+    );
+  }
+
+  /// Every rank's field table must tile the descriptor exactly: no gaps, no
+  /// overlaps, and the same total size the size helper reports.
+  #[test]
+  fn descriptor_fields_tile_the_descriptor() {
+    for rank in 1..=16 {
+      let fields = dynamic_array_descriptor_fields(rank).expect("layout");
+      let mut expected_offset = 0u64;
+      for field in &fields {
+        assert_eq!(field.offset, expected_offset, "rank {rank} field table");
+        assert_eq!(field.size, 8, "rank {rank} fields are one word each");
+        expected_offset += field.size;
+      }
+      assert_eq!(
+        expected_offset,
+        dynamic_array_descriptor_size(rank).expect("size") as u64,
+        "rank {rank} size must agree with the field table"
+      );
+    }
+  }
+
+  #[test]
+  fn descriptor_fields_reject_rank_zero() {
+    assert!(dynamic_array_descriptor_fields(0).is_none());
+  }
 
   #[test]
   fn test_integer_classification() {

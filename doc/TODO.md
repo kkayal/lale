@@ -32,19 +32,17 @@ convenience only and may change.
 20. ✅ ~~Runtime-error formatting in the IR (AOT/self-hosting consistency)~~ — Medium–Large (~3–7 d)
 21. Remaining constant-propagation extensions — Medium–Large (~3–7 d) — _after #10, #12_
 22. Narrow integer widths — Large (~1–2 w)
-23. `v3_store`/`v3_load` bridge — Large (~1–2 w)
+23. AOT materialises values in canonical little-endian — Small (~0.5–1 d) — _once AOT exists_
 24. Review error reporting pipeline — Large (~1–2 w)
 25. Resource types with destructors — Large (~1–2 w)
-26. Little-endian ABI enforcement — Small (~0.5–1 d) — _blocked on #23_
-27. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #24 (soft)_
+26. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #24 (soft)_
 
 Notes on the non-obvious placements:
 
 - **#6 after #2** — the trailing-comments change should follow the comment-representation decision to avoid rework.
 - **#16 after #15** — rename is built on go-to-references (hard dependency).
 - **#21 after #10 and #12** — `pow` folding must match integer-power semantics, and `eval_const_value` consolidation assumes `#switch` exists.
-- **#26 after #23** — Little-endian enforcement is trivial _but_ it can't be done until the `v3_store`/`v3_load` bridge lands (hard dependency). It jumps the Large items only because its prerequisite is also Large.
-- **#27 after #24** — the audit is a _soft_ "ideally after" the error-pipeline refactor; if you'd rather run it at the next release boundary regardless, it can move up to the Medium tier.
+- **#26 after #24** — the audit is a _soft_ "ideally after" the error-pipeline refactor; if you'd rather run it at the next release boundary regardless, it can move up to the Medium tier.
 
 ## Next Priority Features (ranked by impact)
 
@@ -188,8 +186,7 @@ The following items must be resolved before Lale 1.0.0.
 The interpreter's SSA registers hold integers as `Value::Int(i64)` /
 `Value::Uint(u64)` regardless of declared width. The main `Store`/`Load`
 instructions use the field-based `MemoryManager`, which does not truncate
-to `i8`/`i16`/`i32`. Width-aware truncation only exists in the FFI
-`v3_store`/`v3_load` path.
+to `i8`/`i16`/`i32`.
 
 Result: under `--unchecked-overflow`, `127 as i8 + 1` prints `128` instead
 of wrapping to `-128`. The addition wraps at 64 bits in the register and is
@@ -197,8 +194,7 @@ never truncated at the declared width.
 
 #### Fix
 
-Make the main data path width-aware. Either route `Store`/`Load` through
-`v3_store`/`v3_load` (raw bytes) or teach `MemoryManager::store`/`load` to
+Make the main data path width-aware: teach `MemoryManager::store`/`load` to
 truncate/sign-extend using the value's declared `IrType`. This touches the
 core memory representation and should be a dedicated pass.
 
@@ -214,7 +210,7 @@ Large (~1–2 weeks) — touches the core `Store`/`Load` memory representation a
 
 #### Depends on
 
-None required — standalone via teaching `MemoryManager` to truncate. The alternative raw-bytes route reuses the `v3_store`/`v3_load` bridge [T-010]: direct on that bridge, indirect on its metadata system.
+None required — standalone via teaching `MemoryManager` to truncate.
 
 4. **[T-004] Euclidean remainder for negative operands** ✅ Resolved
 
@@ -406,7 +402,7 @@ None. Overlaps Additional stdlib functions [T-001].
 
    #### Status
 
-   🟡 In progress — 7 of 9 handlers resolved (see Resolution below). V3 memory migration: complete. All allocations on real heap via `AllocLog`. `MemoryManager` serves as typed‑value cache with regions at every address. No dual‑mode reads, no `unsafe` fallbacks. FFI reads raw bytes directly. `v3_store`/`v3_load` raw‑bytes bridge deferred (requires metadata system).
+   🟡 In progress — 7 of 9 handlers resolved (see Resolution below). V3 memory migration: complete. All allocations on real heap via `AllocLog`. `MemoryManager` serves as typed‑value cache with regions at every address. No dual‑mode reads, no `unsafe` fallbacks. FFI reads raw bytes directly.
 
    #### Source
 
@@ -430,13 +426,12 @@ None. Overlaps Additional stdlib functions [T-001].
 
    ##### Remaining
 
-   (3 items):
+   (2 items):
 
-   | Item                                  | Description                                                                                                                                                                                                                                                                       |
-   | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-   | `v3_store`/`v3_load` raw‑bytes bridge | Store/Load serialise `Value` ↔ bytes. Helpers written but integration blocked — needs a metadata system that distinguishes raw‑byte addresses from `Value`‑enum addresses.                                                                                                        |
-   | `__lale_read_line`                    | ✅ Deferred (same as strto\*). `TODO(AOT)` comment added. Stdin fd=0 support in `read` extern is done. Full stdlib implementation would require byte‑by‑byte reads + dynamic buffer growth — not practical in pure Lale today. When AOT exists, call libc getline/fgets directly. |
-   | `strtod` / `strtol` / `strtoul`       | ✅ Deferred. `TODO(AOT)` comment added. Thin FFI wrappers — AOT would call libc directly.                                                                                                                                                                                         |
+   | Item                            | Description                                                                                                                                                                                                                                                                       |
+   | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | `__lale_read_line`              | ✅ Deferred (same as strto\*). `TODO(AOT)` comment added. Stdin fd=0 support in `read` extern is done. Full stdlib implementation would require byte‑by‑byte reads + dynamic buffer growth — not practical in pure Lale today. When AOT exists, call libc getline/fgets directly. |
+   | `strtod` / `strtol` / `strtoul` | ✅ Deferred. `TODO(AOT)` comment added. Thin FFI wrappers — AOT would call libc directly.                                                                                                                                                                                         |
 
    #### Already Resolved
 
@@ -465,10 +460,11 @@ None. Overlaps Additional stdlib functions [T-001].
 
    ##### Impact
 
-   The 3 remaining items are deferred until AOT: `v3_store`/`v3_load` (needs metadata system),
-   `__lale_read_line` (complex to implement in pure Lale — byte‑by‑byte reads, dynamic buffer
-   growth), and `strtod`/`strtol`/`strtoul` (thin FFI wrappers). All have `TODO(AOT)` comments.
-   The `read` extern already supports fd=0 (stdin) — enough groundwork for AOT.
+   The 2 remaining items are deferred until AOT: `__lale_read_line` (complex to
+   implement in pure Lale — byte‑by‑byte reads, dynamic buffer growth), and
+   `strtod`/`strtol`/`strtoul` (thin FFI wrappers). Both have `TODO(AOT)`
+   comments. The `read` extern already supports fd=0 (stdin) — enough groundwork
+   for AOT.
 
    ##### Resolution Order
 
@@ -476,11 +472,11 @@ None. Overlaps Additional stdlib functions [T-001].
 
    #### Effort
 
-   Large (~1–2 weeks) for the `v3_store`/`v3_load` bridge (needs a metadata system); `__lale_read_line` and `strtod`/`strtol`/`strtoul` are deferred to AOT.
+   None remaining in the interpreter; `__lale_read_line` and `strtod`/`strtol`/`strtoul` are deferred to AOT.
 
    #### Depends on
 
-   None — foundational. Little-endian ABI [T-014] depends on it directly; Narrow integer widths [T-003] only if the raw-bytes route is chosen.
+   None — foundational.
 
 2. **[T-011] Symbol table oddities** 🟡 Partial (reopened Aug 2026)
 
@@ -516,6 +512,49 @@ None. Overlaps Additional stdlib functions [T-001].
    - The IR spec is color-free. The interpreter renders it and wraps it in ANSI color plus a trailing newline at the output boundary (`render_parts_and_abort` / `reject_non_finite` in `src/interpreter.rs`).
    - Added `--color=auto|always|never` (default `auto`, TTY-detected); the legacy `--no-color` flag is preserved and forces `never` (`src/main.rs`, `src/config/mod.rs`).
    - Golden tests assert byte-identical output for bounds, checked-overflow, `NaN`, and infinity traps (`tests/runtime_error_format_tests.rs`).
+
+4. **[T-014] Canonical little-endian must be enforced when values are materialised in memory**
+
+   #### Status
+
+   🟢 Not started — latent until an AOT backend writes values to memory
+
+   #### Source
+
+   `doc/ABI_SPECIFICATION.md` §2 ("Endianness: little-endian") and the future AOT
+   backend.
+
+   #### Severity
+
+   Low today — no multi-byte value is materialised as bytes yet. Binding on AOT
+   from the start.
+
+   #### Problem
+
+   The ABI fixes little-endian, but nothing currently writes a multi-byte number
+   into memory as bytes: the interpreter keeps values as typed `Value`s in
+   `MemoryManager` regions, and its only real-heap writes are byte copies of
+   text/binary payloads. An AOT backend will emit stores, and those stores must
+   produce the canonical byte order rather than the host's, or a little-endian
+   Lale program would behave differently on a big-endian target.
+
+   The former interpreter helpers `v3_store`/`v3_load`, which an earlier version
+   of this item referenced, had no callers and have been deleted.
+
+   #### Fix
+
+   Emit explicit little-endian stores in the AOT backend (or byte-swap on a
+   big-endian target), and add an ABI conformance test asserting the byte order
+   of a multi-byte value written to memory.
+
+   #### Effort
+
+   Small (~0.5–1 day) once AOT code generation exists.
+
+   #### Depends on
+
+   The AOT backend. No longer depends on [T-010]: the interpreter has no
+   raw-byte path.
 
 ### 🟡 Control Flow Simplification (from proposal.md) — ✅ Implemented August 2026
 
@@ -661,42 +700,6 @@ Not registered
 #### Formatting
 
 Not registered — basic indentation and spacing rules
-
-1. **[T-014] Little-endian canonical ABI documented but not enforced in interpreter**
-
-   #### Status
-
-   🟢 Not started
-
-   #### Source
-
-   `doc/ABI_SPECIFICATION.md` §2 / §5 and `src/interpreter.rs` `v3_store` / `v3_load`
-
-   #### Severity
-
-   Low — documentation/implementation discrepancy; latent on big-endian hosts only.
-
-   #### Problem
-
-   The ABI documentation says Lale is little-endian canonical, but
-   `v3_store`/`v3_load` use host-native `write_unaligned`/`read_unaligned`
-   instead of `to_le_bytes`/`from_le_bytes`. On little-endian hosts (x86/ARM)
-   this is correct by accident; on a big-endian host it would silently produce
-   the host's byte order.
-
-   #### Fix
-
-   Route raw-byte serialization through `to_le_bytes`/`from_le_bytes` (or add
-   an explicit canonical-endianness path) once the `v3_store`/`v3_load` bridge
-   is integrated. Add an ABI conformance test asserting little-endian byte order.
-
-   #### Effort
-
-   Small (~0.5–1 day), but blocked on the `v3_store`/`v3_load` bridge.
-
-   #### Depends on
-
-   Direct: the `v3_store`/`v3_load` bridge [T-010]. Indirect: the metadata system that bridge needs.
 
 ### 📐 Code Quality
 
@@ -967,11 +970,11 @@ Not registered — basic indentation and spacing rules
 
    None.
 
-9. **[T-036] Interpreter struct/optional layout does not match the AAPCS64 ABI**
+9. **[T-036] Interpreter optional layout does not match the AAPCS64 ABI**
 
    #### Status
 
-   🔴 Not started — ABI conformance gap
+   🟡 Partial — struct layout implemented; optional layout still fixed 16 bytes
 
    #### Source
 
@@ -980,18 +983,19 @@ Not registered — basic indentation and spacing rules
    #### Problem
 
    The ABI specification documents precise AAPCS64 layout for structs (natural
-   alignment and padding in declaration order) and optionals (`{ is_present: bool,
-value: T }`). The interpreter still allocates structs conservatively (a fixed
-   64 bytes) and optionals as a fixed 16 bytes, regardless of the declared fields.
-   This is consistent for Lale-to-Lale code, but it does not match the documented
-   ABI, so a struct or optional crossing the FFI boundary would not have the
-   layout the spec promises.
+   alignment and padding in declaration order) and optionals
+   (`{ is_present: bool, value: T }`). Struct layout now follows it:
+   `Module::struct_layout` computes field offsets, padding, and alignment, and
+   both the interpreter's struct store/load and the FFI field addressing share
+   it. Optionals are still a fixed 16 bytes (`{ is_some @0, value @8 }`)
+   regardless of the payload type, so an optional crossing the FFI boundary does
+   not have the layout the spec promises.
 
    #### Fix
-   - Implement precise AAPCS64 struct/optional layout in the interpreter's memory
-     model (natural alignment, declaration-order padding).
-   - Add ABI conformance tests asserting that the on-heap layout of representative
-     structs and optionals matches the §2 tables (sizes, offsets, padding).
+   - Implement AAPCS64 optional packing in the interpreter's memory model so an
+     optional's size and field offsets follow its payload type.
+   - Add ABI conformance tests asserting the on-heap layout of representative
+     optionals matches the §2 tables (sizes, offsets, padding).
 
    #### Effort
 
@@ -999,8 +1003,8 @@ value: T }`). The interpreter still allocates structs conservatively (a fixed
 
    #### Depends on
 
-   None directly. Related to the `v3_store`/`v3_load` bridge [T-010] and
-   little-endian enforcement [T-014], the other two ABI-conformance gaps.
+   None directly. Related to little-endian enforcement [T-014], the other
+   ABI-conformance gap.
 
 ---
 

@@ -221,14 +221,48 @@ arrays reach the language in Phase 2b, so their enforcement follows that
 switch. No `ir_gen` binding rules exist yet: the primitives are reachable from
 hand-built IR only until Phase 3.
 
+The ABI half is recorded in code and in the specification:
+`dynamic_array_descriptor_fields(rank)` is the field table (rank 1:
+`ptr`/`rank`/`count`/`capacity`; rank `r > 1`: `ptr`/`rank`/`count_1 … count_r`),
+and `ABI_SPECIFICATION.md §2` plus the new `§3.2` carry the layout, the
+zero-product null-`ptr` rule, the reference capacity rule, and the rank
+agreement rule. The behavioural halves of those rules attach to descriptor
+construction (Phase 3) and references (Phase 4). Static extents are already
+threaded correctly: the dynamic form reaches IR as rank only, the `inline`
+field form consumes its extents as `[N x T]`, and extent clauses do not affect
+type compatibility.
+
 ### Phase 2b — the atomic source-language switch (§4.2.15 + §4.2.14)
 
 Phase 2 is **not complete** until this switch lands; it is the phase's final gate.
-It is one coordinated change, not a later follow-up:
+
+**Why it is split (approved option b).** The switch's exit criterion requires the
+workspace to stay green after the bracketed spellings disappear, but every
+migrated declaration would then hit the semantic gate
+(`dynamic array types (array of T) are not implemented yet`). The runtime must
+therefore exist before the syntax flips. Three steps, each independently green:
+
+1. **2b-i — runtime first, both spellings accepted.** Implement descriptor-based
+   arrays behind `IrType::DynamicArray`: construction from an initialiser,
+   indexing with bounds checks, `#count of` / `#size of`, and destruction. The
+   bracketed spellings keep working and remain the regression baseline.
+   _Exit:_ new-syntax programs construct, index, size, and free rank-1 arrays
+   correctly; the existing suite is unchanged and green.
+2. **2b-ii — flip the syntax.** Remove the bracket grammar and the semantic gate;
+   make `array of T` / `ND array of T` the only array type spellings, and land
+   the operator/diagnostic rename (`#count of` → `.elements` / `.dimensions`,
+   `#size of` → runtime `size of` returning `u64 in <bytes>`). Migrate every use
+   in `tests/`, `examples/`, `stdlib/`, and documentation.
+   _Exit:_ the workspace builds and tests pass with no bracketed type spelling
+   and no `#count of` / `#size of` left.
+3. **2b-iii — cleanup.** Delete the gate and any dead machinery, confirm the IR
+   spelling in `IR_SPECIFICATION.md`, re-run `lale-validate`.
+
+Work items carried by 2b-ii and 2b-iii (unchanged from the original statement):
 
 - Remove the bracketed type spellings (`i32[5]`, `[i32]`) from `type_name`.
   `array of T` / `ND array of T` become the only array type spellings, and they
-  must reach IR as arrays (through this phase's descriptor), not as scalars.
+  must reach IR as arrays (through the descriptor), not as scalars.
 - Land the **operator/diagnostic rename of §4.2.14 here, not in Phase 6**:
   diagnostics report `elements=5`; `#count of` is removed in favour of
   `.elements`/`.dimensions`; `#size of` becomes the runtime `size of` returning
@@ -247,6 +281,24 @@ It is one coordinated change, not a later follow-up:
 **Exit criterion.** The workspace builds and its tests pass with no bracketed type
 spellings and no `#size of`/`#count of` uses remaining, and `array of T` reaches
 IR as a dynamic array.
+
+**Standing reminders for this workstream.**
+
+- Tag the concluding commit `v0.2.0` once 2b-iii lands and the suite is green;
+  that tag marks the array implementation.
+- Refresh `doc/silent_errors_audit.md` at this release boundary (`doc/TODO.md`
+  [T-018]); it still records compiler version 0.1.0.
+- `[T-036]` optional packing: the interpreter still uses a fixed 16-byte
+  `{ is_some @0, value @8 }` rather than the ABI's AAPCS64 layout, so an
+  optional crossing the boundary does not have the specified size or offsets.
+  Decide whether this blocks the array milestone or follows it.
+- `[T-014]` AOT endianness: canonical little-endian is now an obligation of the
+  AOT backend (the interpreter materialises no multi-byte value as bytes), and it
+  carries the ABI conformance test the item proposes.
+
+**Release.** `Cargo.toml` is already at `0.2.0`, and the specifications record
+`Snapshot: Lale v0.2.0`. The tag and audit obligations are listed in the
+standing reminders above.
 
 ## Phase 3 — Value semantics, static storage, and the jagged lifecycle
 

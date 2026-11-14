@@ -2,7 +2,7 @@
 
 **Status:** Authoritative reference for the line-oriented IR serialization format
 **IR format version:** 1.0
-**Snapshot:** Lale v0.1.0
+**Snapshot:** Lale v0.2.0
 
 This document is the single source of truth for the Lale Intermediate
 Representation (IR) text format. It is produced by `src/ir/printer.rs` and
@@ -140,10 +140,17 @@ block          := name ":" instruction*
 | `char`                        | Unicode scalar               |
 | `ptr`                         | opaque pointer (`Ptr(Void)`) |
 | `ptr<T>`                      | typed pointer                |
-| `[N x T]`                     | array                        |
+| `array<T>`                    | dynamic array, rank 1        |
+| `2D array<T>` … `ND array<T>` | dynamic array, rank N        |
+| `[N x T]`                     | inline fixed array (field)   |
 | `%Name`                       | struct reference             |
 | `vec2<T>` `vec3<T>` `vec4<T>` | vectors                      |
 | `T?`                          | optional                     |
+
+`array<T>` carries the element type and the rank only. Extents are values, not
+part of the type: `array of i32 of 5 elements` and `array of i32` are the same
+IR type (LDP-0003 §2.1.1, §2.1.10). `[N x T]` survives for an `inline` field,
+which has compile-time extents and no descriptor.
 
 Nested pointer and vector types use nested angle brackets, e.g.
 `ptr<ptr<i32>>`, `vec3<f64>`.

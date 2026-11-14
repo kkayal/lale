@@ -1,7 +1,7 @@
 # Lale Compiler — Security Audit
 
 **Audit date**: 2026-09-22
-**Compiler version**: 0.1.0 (per `Cargo.toml`)
+**Compiler version**: 0.1.0 (audited); `Cargo.toml` is now 0.2.0
 **Status**: Initial audit — completed with limitations (see "Limitations")
 
 This document records a security review of the Lale compiler and its reference
@@ -61,13 +61,13 @@ Attack surfaces considered:
 | -------- | ----- | ----------------------- |
 | Critical | 0     | —                       |
 | High     | 0     | —                       |
-| Medium   | 2     | §4.2–4.3                |
+| Medium   | 1     | §4.2                    |
 | Low      | 3     | §4.4–4.6                |
 | Info     | —     | Positive controls in §5 |
 
 No critical or high-severity issues were found. The dependency vulnerability
 scan (§4.1) completed with **no known vulnerabilities**; the remaining findings
-are two Medium and three Low issues described below.
+are one Medium and three Low issues described below.
 
 ## 4. Findings
 
@@ -118,30 +118,26 @@ reject sizes above a documented limit), or document the interpreter as
 untrusted-input-unsafe. This matters most if Lale programs are ever executed
 with untrusted input.
 
-### 4.3 `v3_store` / `v3_load` raw-bytes bridge is incomplete — Medium
+### 4.3 `v3_store` / `v3_load` raw-bytes bridge — withdrawn (2026-11-13)
 
-**Location**: `src/interpreter.rs`, `v3_store` (≈ line 876) and `v3_load`
-(≈ line 911).
+**Former finding** (Medium): the helpers serialized and deserialized `Value`s to
+and from raw memory with `unsafe` pointer accesses keyed by IR type, and the
+roadmap recorded them as incomplete, so a raw-byte address passed where a
+`Value` enum was expected could have been reinterpreted (type confusion).
 
-These helpers serialize and deserialize `Value`s to and from raw memory using
-`unsafe` pointer reads and writes keyed by IR type. The project's own roadmap
-flags them as incomplete:
+**Withdrawn because the code no longer exists.** Both helpers had no callers and
+were removed as dead code. The interpreter has no raw-byte serialisation path:
+`Store`/`Load` move typed `Value`s inside `MemoryManager`, struct fields are
+placed at `Module::struct_layout` offsets, and its only real-heap writes are
+byte copies of text/binary payloads, which never reinterpret bytes as a `Value`.
 
-> `v3_store`/`v3_load` raw‑bytes bridge — helpers written but integration
-> blocked — needs a metadata system that distinguishes raw‑byte addresses from
-> `Value`‑enum addresses.
+Two related concerns remain, and neither is a current finding:
 
-The risk is **type confusion**: if a raw-byte address is passed where a `Value`
-enum is expected (or vice versa), bytes are reinterpreted as the wrong type,
-which can corrupt memory or produce an invalid `Value`.
-
-**Impact**: Memory unsafety is possible, but only behind the language's
-`unsafe bitcast` / `value at` constructs, which already require the programmer
-to opt in.
-
-**Recommendation**: Complete the metadata system that tracks address kinds
-(raw bytes vs. `Value` enum), or add a runtime tag check before interpreting an
-address. Track progress in `doc/TODO.md` item 23.
+- `unsafe value at` / `unsafe bitcast` still let a program reinterpret memory by
+  type with no runtime tag check. That is a deliberate, documented language
+  decision gated on `unsafe`.
+- An AOT backend must materialise values in canonical little-endian; tracked as
+  [T-014] in `doc/TODO.md`.
 
 ### 4.4 Silent error swallowing in the FFI `read` handler — Low
 
@@ -236,7 +232,6 @@ This audit has known gaps that should be closed in future passes:
 ## 7. Recommended follow-ups
 
 1. Bound the FFI `read` buffer size (§4.2).
-2. Finish the `v3_store`/`v3_load` address-kind metadata (§4.3, TODO item 23).
-3. Replace the silent error swallowing in §4.4 and the silent truncation in §4.5.
-4. Run the interpreter under Miri or an address sanitizer to validate the
+2. Replace the silent error swallowing in §4.4 and the silent truncation in §4.5.
+3. Run the interpreter under Miri or an address sanitizer to validate the
    `unsafe` code, and add parser fuzzing.

@@ -1,8 +1,8 @@
 # Lale Runtime ABI Specification
 
 **Status:** Authoritative reference for the Lale runtime ABI and FFI boundary
-**ABI version:** 1.0 (first authoritative freeze)
-**Snapshot:** Lale v0.1.0
+**ABI version:** 2.0 (dynamic-array descriptors; supersedes 1.0)
+**Snapshot:** Lale v0.2.0
 
 This document freezes the runtime contract shared by the interpreter and future
 AOT backends.
@@ -18,9 +18,10 @@ determinism is preserved; native interop is direct.
 Any change to a layout rule or extern signature is a **breaking change** and
 requires a major-version bump with a changelog entry.
 
-| Version | Date       | Summary                                                                                                                |
-| ------- | ---------- | ---------------------------------------------------------------------------------------------------------------------- |
-| 1.0     | 2026-08-16 | First authoritative freeze: AAPCS64 internal ABI + platform C ABI FFI. Supersedes the provisional conservative layout. |
+| Version | Date       | Summary                                                                                                                                                                                                                                                                                                                                                                  |
+| ------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 2.0     | 2026-11-13 | Dynamic-array descriptors replace the fixed-size array type: `array of T` (rank 1, 32 bytes) and `rD array of T` (rank `r > 1`, `8 * (2 + r)` bytes); `inline` fields keep a contiguous fixed layout. Breaking: the array layout row is replaced and the legacy `T[n]` array type spelling is superseded by `array of T` / `inline array of T of n elements` (LDP-0003). |
+| 1.0     | 2026-08-16 | First authoritative freeze: AAPCS64 internal ABI + platform C ABI FFI. Supersedes the provisional conservative layout.                                                                                                                                                                                                                                                   |
 
 ---
 
@@ -41,22 +42,24 @@ Lale-to-Lale code. It is fixed and deterministic.
 
 ### Type layout
 
-| Type                  | Size / alignment                                       |
-| --------------------- | ------------------------------------------------------ |
-| `bool`                | 1 byte (0 = false, 1 = true)                           |
-| `i8` / `u8`           | 1 byte                                                 |
-| `byte`                | 1 byte                                                 |
-| `i16` / `u16` / `f16` | 2 bytes, 2-byte aligned                                |
-| `i32` / `u32` / `f32` | 4 bytes, 4-byte aligned                                |
-| `i64` / `u64` / `f64` | 8 bytes, 8-byte aligned                                |
-| `char`                | 4 bytes, 4-byte aligned                                |
-| `pointer`             | 8 bytes, 8-byte aligned                                |
-| `f128` (future)       | 16 bytes, 16-byte aligned                              |
-| array `T[n]`          | `n * sizeof(T)` contiguous bytes                       |
-| `vec2<T>`             | `2 * sizeof(T)`, alignment of `T`                      |
-| `vec3<T>`             | `3 * sizeof(T)`, alignment of `T`                      |
-| `vec4<T>`             | `4 * sizeof(T)`, alignment of `T`                      |
-| struct                | fields in declaration order, AAPCS64 padding/alignment |
+| Type                              | Size / alignment                                                          |
+| --------------------------------- | ------------------------------------------------------------------------- |
+| `bool`                            | 1 byte (0 = false, 1 = true)                                              |
+| `i8` / `u8`                       | 1 byte                                                                    |
+| `byte`                            | 1 byte                                                                    |
+| `i16` / `u16` / `f16`             | 2 bytes, 2-byte aligned                                                   |
+| `i32` / `u32` / `f32`             | 4 bytes, 4-byte aligned                                                   |
+| `i64` / `u64` / `f64`             | 8 bytes, 8-byte aligned                                                   |
+| `char`                            | 4 bytes, 4-byte aligned                                                   |
+| `pointer`                         | 8 bytes, 8-byte aligned                                                   |
+| `f128` (future)                   | 16 bytes, 16-byte aligned                                                 |
+| `array of T` (rank 1)             | 32 bytes: `{ ptr, rank, count, capacity }`, 8-byte aligned                |
+| `rD array of T` (rank r > 1)      | `8 * (2 + r)` bytes: `{ ptr, rank, count_1 ... count_r }`, 8-byte aligned |
+| `inline array of T of n elements` | `n * sizeof(T)` contiguous bytes, alignment of `T`                        |
+| `vec2<T>`                         | `2 * sizeof(T)`, alignment of `T`                                         |
+| `vec3<T>`                         | `3 * sizeof(T)`, alignment of `T`                                         |
+| `vec4<T>`                         | `4 * sizeof(T)`, alignment of `T`                                         |
+| struct                            | fields in declaration order, AAPCS64 padding/alignment                    |
 
 ### Optional type `T?`
 
@@ -99,6 +102,67 @@ binary = { ptr: pointer, bytes: u64 }
   deep-copied on by-value parameters).
 - At the FFI boundary, `binary` is marshaled to `ptr` (a `void*`) plus `bytes`
   (a `size_t`); it has no C representation of its own.
+
+### 3.2 The dynamic array
+
+An owned array value carries a _descriptor_: a small record that says
+where the elements are and how many there are. The descriptor is the value; the
+elements live in a separate buffer the descriptor points at. A rank-1 descriptor
+is four 8-byte words; a rectangular descriptor is `2 + r` words for rank `r`,
+because it carries one count per dimension and no capacity. An `inline` array
+field has no descriptor at all (see below).
+
+```text
+array of T    = { ptr: pointer, rank: u64, count: u64, capacity: u64 }
+2D array of T = { ptr: pointer, rank: u64, count_1: u64, count_2: u64 }
+rD array of T = { ptr: pointer, rank: u64, count_1: u64, ..., count_r: u64 }
+```
+
+- **Rank 1** is 32 bytes: `ptr` at offset 0, `rank` at 8, `count` at 16,
+  `capacity` at 24. `count` is the live number of elements and is what source
+  code reads as `.elements`.
+- **Rank `r > 1`** is `8 * (2 + r)` bytes: `ptr` at 0, `rank` at 8, then one
+  `count_i` word per dimension starting at 16. A rectangular descriptor has
+  **no capacity**, because a rectangular array is always compact.
+- `count_i` is the live size of dimension `i` in elements, and count fields are
+  element counts: physical units never affect layout. `.elements` is zero when
+  any extent is zero, otherwise the product of all `count_i` values.
+  `.dimensions` returns those values in a new, independent rank-1 array, so
+  `.dimensions[i]` is `count_i`.
+- The buffer holds exactly `product(count_i)` element slots in compact row-major
+  order, so `ptr` exposes a dense, C-compatible block.
+- A **jagged** array (`array of array of T`) is a rank-1 array whose elements
+  are themselves descriptors; each inner array owns its own buffer.
+- The stored `rank` must agree with the static type. A mismatch is rejected at
+  any boundary that accepts a Lale array descriptor, including a call across
+  compiled-module boundaries. At the platform C boundary an array is passed as a
+  data pointer plus scalar counts, not as this descriptor, so the stored `rank`
+  is neither received nor validated there. Rank never changes at run time.
+- An `array of T` **owns** its buffer; it is freed at scope exit.
+- A **reference** to an array is non-owning and cannot resize.
+  - A `ref of array of T` to a descriptorless origin (an `inline` field or an
+    FFI `ref` result): `capacity = count` is synthetic metadata describing what
+    the reference may read, not a claim about the foreign allocator. A
+    zero-count reference keeps the origin pointer verbatim instead of nulling
+    it.
+  - `ref to` an owning rank-1 array: the reference copies the origin's
+    descriptor, so `capacity` is the origin's capacity and may exceed `count`.
+  - `ref to` a rectangular array: the reference copies the counts; there is no
+    capacity to copy.
+- An owning array with a zero-product shape has a **null `ptr`** and no payload
+  allocation. That invariant applies to owning arrays only; a zero-count
+  reference keeps its origin pointer, as described above.
+- A rectangular array has **no spare capacity**: resizing it to a
+  nonzero-product shape allocates a fresh compact buffer, moves the surviving
+  elements, destroys the dropped ones, and releases the old buffer only once the
+  transfer is safe.
+- An `inline array of T of n elements` field has **no descriptor**: its
+  elements are inline bytes in the enclosing struct, and field access yields a
+  reference.
+- Descriptor fields are **read-only** from source code. For rank 1,
+  `capacity >= count`; `grow` never decreases capacity and `shrink` never
+  increases it. Descriptor layout is fixed per rank so independently compiled
+  Lale modules agree.
 
 ---
 
@@ -170,11 +234,15 @@ builds buffered/stream abstractions **in Lale** on top of the single unbuffered
 
 ## 5. Known gaps
 
-- The interpreter's raw-byte path (`v3_store`/`v3_load`) currently uses
-  host-native endianness, not explicit `to_le_bytes`/`from_le_bytes`. This must be
-  corrected for the canonical little-endian internal ABI (tracked in
-  `doc/TODO.md` [T-014]).
-- Struct/optional field packing described here is the **target**; the interpreter
-  still allocates structs conservatively (64 bytes) and optionals as fixed 16
-  bytes. Precise AAPCS64 layout is pending implementation and conformance tests
-  (tracked in `doc/TODO.md` [T-036]).
+- The byte-level FFI paths use host-native byte order rather than explicit
+  `to_le_bytes`/`from_le_bytes`; the AOT backend must use the canonical
+  little-endian order when it materialises values in memory (tracked in
+  `doc/TODO.md` [T-014]). The unused `v3_store`/`v3_load` helpers this gap
+  previously named have been removed.
+- Struct layout follows this table: `Module::struct_layout` computes field
+  offsets, padding, and alignment, and the interpreter and FFI layers share it.
+  Optionals still use a fixed 16-byte representation (`{ is_some @0, value @8 }`)
+  rather than the AAPCS64 packing of `{ bool, T }`, so the optional layout is
+  not yet frozen (tracked in `doc/TODO.md` [T-036]).
+- Dynamic-array descriptors (§3.2) are specified here but not yet produced by
+  the compiler; the source-language switch lands with LDP-0003 Phase 2b.

@@ -1970,7 +1970,7 @@ The interpreter uses a **split representation** to balance performance and fidel
 
 - **SSA registers** (`HashMap<ValueId, Value>`): tagged `Value` enums for zero‑cost arithmetic, comparisons, and logic. No serialisation overhead for the 95%+ of instructions that don't touch memory.
 - **The heap**: raw `[u8]` bytes allocated via `libc::malloc`, matching the AOT memory layout bit‑for‑bit. A `Value::Pointer(usize)` holds a real host address.
-- **The bridge**: `MemoryManager` serves as a typed‑value cache with regions at every real address. `Store` and `Load` write and read `Value` enums to lazily‑created regions. String data is stored to both real heap (raw bytes for zero‑copy FFI) and MemoryManager (`Value::Uint` per byte for internal readers). No dual‑mode reads, no `unsafe` fallbacks. The raw‑byte serialisation helpers (`v3_store`/`v3_load` via `to_le_bytes`/`from_le_bytes`) are written but deferred — blocked by the need for a metadata system that distinguishes raw‑byte addresses from `Value`‑enum addresses.
+- **The bridge**: `MemoryManager` serves as a typed‑value cache with regions at every real address. `Store` and `Load` write and read `Value` enums in those regions, addressing struct fields by the offsets in `Module::struct_layout`. String data is stored to both the real heap (raw bytes for zero‑copy FFI) and `MemoryManager` (`Value::Uint` per byte for internal readers). No dual‑mode reads, no `unsafe` fallbacks.
 
 #### Memory Layout: The Lale ABI
 
@@ -2042,14 +2042,14 @@ marshal Lale-only types (`text`, `T?`) to C-compatible forms at the boundary.
 
 #### Key Instructions
 
-| Instruction                                   | Behaviour                                                                                                                             |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `Alloca`                                      | `AllocLog` allocation (real heap via `libc::malloc`)                                                                                  |
-| `Store(ptr, Value::I32(n))`                   | Write `Value` enum to `MemoryManager` region at `ptr` (also writes raw bytes via `v3_store` for primitives when the bridge is active) |
-| `Load(ptr, I32)`                              | Read `Value` enum from `MemoryManager` region at `ptr`                                                                                |
-| `GetFieldPtr(base, struct_name, byte_offset)` | `ptr + byte_offset` from canonical layout                                                                                             |
-| `GetElementPtr(arr_ptr, indices…)`            | `ptr + (index − 1) * sizeof(element)` (1‑based)                                                                                       |
-| `BuildStruct`                                 | Packs SSA values into `Value::Struct`; serialisation to bytes happens in `Store`                                                      |
+| Instruction                                   | Behaviour                                                                                              |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `Alloca`                                      | `AllocLog` allocation (real heap via `libc::malloc`)                                                   |
+| `Store(ptr, Value::I32(n))`                   | Write the `Value` enum into the `MemoryManager` region at `ptr`; struct fields go to their ABI offsets |
+| `Load(ptr, I32)`                              | Read `Value` enum from `MemoryManager` region at `ptr`                                                 |
+| `GetFieldPtr(base, struct_name, byte_offset)` | `ptr + byte_offset` from canonical layout                                                              |
+| `GetElementPtr(arr_ptr, indices…)`            | `ptr + (index − 1) * sizeof(element)` (1‑based)                                                        |
+| `BuildStruct`                                 | Packs SSA values into `Value::Struct`; serialisation to bytes happens in `Store`                       |
 
 #### Test Execution
 
