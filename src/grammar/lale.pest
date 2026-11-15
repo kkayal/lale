@@ -175,6 +175,7 @@ n_literal = { (float | u_int | int) ~ (os ~ &"<" ~ unit)? }
 h_literal = @{ "0x" ~ hex+ }
 a_literal = {
     "[" ~ os_ln ~ "]" |
+    "[" ~ os_ln ~ "fill" ~ ms_ln ~ expression ~ ms_ln ~ element_word ~ ms_ln ~ "with" ~ ms_ln ~ expression ~ os_ln ~ "]" |
     "[" ~ os_ln ~ "fill" ~ ms_ln ~ "with" ~ ms_ln ~ expression ~ os_ln ~ "]" |
     "[" ~ os_ln ~ expression ~ (os_ln ~ "," ~ os_ln ~ expression)* ~ (os_ln ~ ",")? ~ os_ln ~ "]"
 }

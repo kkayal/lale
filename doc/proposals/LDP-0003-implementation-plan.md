@@ -347,6 +347,9 @@ Phase 4 feature. Phase 2 completes with the rename. The steps are:
      temporary is released after the call, and a returned local is moved out at
      run time without a static moved-from check. Both are Phase 3 work; programs
      are correct, only allocation counts and the missing linear diagnostic differ.
+     _Status (Phase 3a, step c):_ the moved-from linear check and the `return` /
+     binding moves are implemented; the rvalue-_argument_ move remains deferred, so
+     only the argument allocation count still differs from the specification.
    - **Done (increment 1): the semantic gate.** Rank 1 and every rectangular
      rank are accepted in a variable declaration (local or global), as a
      by-value parameter, and as a return type; the jagged spelling reports Phase
@@ -504,6 +507,106 @@ into one increment. Three increments, each independently green:
 **Goal.** Un-gate arrays whose elements own heap data, make copy vs move
 observable, and land the fill literal.
 
+_Progress and handover._
+
+- **Done (step a): the fill grammar (§4.2.13).** `[fill N elements with v]`
+  states its own count, `[]` is the empty literal, and `[0]` a one-element zero
+  array. The refined element-ownership predicate
+  (`dynamic_array_element_owns_heap_data` in `src/ir_gen.rs`) is the single gate
+  for per-element work: `text`, `binary`, a struct with an owning field, an
+  owning optional or vector, and a nested array own heap data; scalars,
+  scalar-only structs, and scalar vectors do not.
+- **Done (step b): per-element destruction.** `emit_dynamic_array_destroy`
+  emits an element loop before the descriptor-level `Destroy` when the element
+  type owns heap data, so each element's payload is released and only then the
+  element buffer. Every release site routes through it: locals
+  (`emit_dynamic_array_auto_destroy`), globals
+  (`emit_global_dynamic_array_auto_destroy`), an unused call-result temporary,
+  the loop-reuse release at a `var` declaration, and temporary array arguments.
+  The loop reads its bound as `i64` (`load_dynamic_array_count_i64`), so a
+  descriptor that is still in its zeroed, never-constructed state (the first
+  iteration of a loop body) is an empty loop rather than a variant mismatch,
+  and a zero count runs zero iterations. A moved-out return slot is cleared
+  whole (`emit_dynamic_array_clear_descriptor`: null `ptr`, zero extents), so
+  the frame cleanup's loop and `Destroy` are both no-ops on that path. A `text`
+  element whose bytes come from a literal carries static provenance, so
+  `release_buffer` leaves them alone.
+- **Done (step b): per-element deep copy.** `emit_dynamic_array_deep_copy`
+  allocates a fresh payload of the same shape and `DeepCopy`s one element at a
+  time; the destination descriptor is rebuilt from the source words with the
+  new `ptr`. It backs `var a = b`, a by-value parameter of an owning element
+  type, and the returned-global materialisation. The zero-product shape stays a
+  null `ptr` with no allocation. The word-level `DeepCopy` of a descriptor value
+  (`deep_copy_descriptor` in `src/interpreter.rs`) therefore only ever sees
+  element types that own nothing, and its documentation records that invariant.
+- **Done (step b): construction, indexing, and fill un-gated.** A literal
+  element is an rvalue this frame owns, so it is moved into the new buffer;
+  one that reads another array's element is copied first. Indexing returns the
+  element _value_, which borrows the array's payload for an owning element, so
+  every consumer that takes ownership copies: a `var` binding, a store into
+  another element, a struct-field assignment, a whole-variable assignment, a
+  `return`, and a literal element. An indexed store releases the element it
+  overwrites before storing the new value, so repeatedly overwriting an element
+  in a loop is leak-free. `[fill N elements with v]` gives each slot its own
+  deep copy — a shared seed would alias N slots onto one buffer and be freed N
+  times — and evaluates the seed only when the count is non-zero.
+- **Done (step b): formatting of owning elements.** A `text` element is copied
+  (`copy_text`) before it reaches `Concat`, which frees what it consumes, so
+  `write xs` and `"{xs}"` no longer free the array's element data; the debug
+  `values` list quotes `text` elements so the JSON stays valid.
+- **Done (step b): IR round-trip for descriptor values.** The instructions that
+  carry a struct name (`buildstruct`, `extractfield`, `insertfield`, `fieldptr`,
+  `getfieldptr`, `unwrapoptional`) accept a composite spelling such as
+  `array<%text>`, which the tokenizer splits at `<` and `>`. Without that, every
+  owning-element program failed `--roundtrip`.
+- **Done (step c): the binding asymmetry (§3.1.2, lines 1043–1053).**
+  `var a as array of text = b` and `var a = m[1]` deep-copy (the source keeps
+  its buffer), while `var a = f()` moves: the binding stores the descriptor the
+  call returned, so there is one allocation and nothing left to release. A
+  literal is still constructed directly in the variable. The difference is
+  asserted on the generated IR (`tests/ir/ownership_move_tests.rs`): the move
+  binding emits neither a `dyncopy` loop nor a second `__lale_malloc_u64`, and
+  the copy binding emits both.
+- **Done (step c): the `return` move for every owning value type (§3.1.2,
+  lines 1017–1027).** A returned _local_ hands its heap buffers to the caller.
+  `generate_return` clears the owner at the return site — `emit_ownership_clear`
+  writes an empty `text`/`binary` (null pointer, zero lengths) into each owning
+  slot, recursively through struct fields, optional payloads, and fixed-array
+  elements — so the frame cleanup's free is a no-op on that path only. A returned
+  local dynamic array additionally has its whole descriptor cleared (null `ptr`,
+  zero extents). Clearing per path matters: a compile-time "this local was
+  returned" marker would also skip the free on a sibling path that did not
+  return, which leaked a `text` local whenever the other branch fell through
+  (`tests/runtime/ownership_tests.rs` covers the sibling and one-sided cases).
+  Before this, only `text`/`binary` identifiers were marked, so returning a local
+  struct left the caller with a freed `text` field. A returned value that only
+  borrows buffers owned elsewhere — an array element, a struct field, or a
+  global — is deep-copied instead, because its owner keeps them (only `return a`
+  of a named local moves).
+- **Done (step c): the moved-from linear check (§3.1.2, lines 1031–1036;
+  §8.1.2, "Moved-from detection").** A new pass in `SemanticAnalyzer` tracks
+  which function-local variables own heap buffers and which have been moved by
+  a `return` on the current linear path. Reading one is a compile error naming
+  the move, and so is writing an element or a field of one; assigning the whole
+  variable reinitialises it and clears the state. The state is flow-sensitive:
+  each branch of `if` / `when` / `match` / `switch` / `loop` is analysed from
+  the same entry state, and the join keeps a variable moved-from only when
+  every path that can reach the join moved it, so a `return` in one branch
+  never poisons a sibling branch or the code after a one-sided construct. A
+  parameter is a move source too, because a by-value parameter owns its copy; a
+  global is not, because the global binding is never moved-from.
+- **Still open in 3a:** the rvalue-move optimisation for _arguments_ — a call
+  result passed to a by-value parameter is still copied and the temporary
+  released (binding and `return` now move, per §3.1.2 lines 1052–1053, but the
+  argument case remains the recorded temporary non-conformance). Also open:
+  `xs = ys` whole-array reassignment (still rejected), `ref` / `copy` parameter
+  modes (Phase 4), the jagged spelling (Phase 3c), and static folding of
+  globals (Phase 3b). A call result used directly as an expression
+  (`write "{f().name}"`) is not released at the end of its statement (§3.1.2,
+  lines 1037–1042), and a fresh temporary used as a fill seed, and the text
+  replaced by `s = xs[1]` when `s` already held a value, are not released — the
+  general temporary-ownership gap recorded under 2b-i, not new aliasing.
+
 **Work items.**
 
 - Un-gate `array of text` / `array of struct`: construction, indexing,
@@ -531,6 +634,58 @@ observable, and land the fill literal.
 ### Phase 3b — Static folding of global arrays
 
 **Goal.** Make module load allocation-free for global array literals.
+
+_Progress and handover._
+
+- **Done: folding to static storage.** A global whose value is a dynamic-array
+  literal becomes the IR global's `initializer`: a nested `Constant::Array` of
+  `Constant` elements that keeps the source literal's shape (`[[1, 2], [3, 4]]`
+  for rank 2), so the printed IR renders a folded global exactly like the literal
+  that produced it and `--roundtrip` re-materialises the same value. When the
+  interpreter initialises globals it lays that constant out before `main` runs:
+  the element payload in a fresh static region, every element recursively, and
+  then the descriptor words from `dynamic_array_descriptor_fields(rank)`. A zero
+  extent stores a null `ptr` and allocates no payload. `MemoryManager::store_value`
+  is the one placement primitive shared with `Instruction::Store`, so a folded
+  value is laid out exactly as a value written at run time — including the memory
+  model's rule that a struct stores one entry per field while a `text` stores its
+  three words (§2.1.6).
+- **Done: owning elements fold completely.** A `text` element (or a struct
+  field of one, however deeply nested) puts its bytes in their own static region
+  through `alloc_static_string`, so `array of text`, `2D array of text`, and
+  `array of struct-with-text` fold like scalars. Folded shapes: scalar elements
+  (including `char` code points), `text` string literals, struct constructor
+  calls folded field by field (nested structs included), `[fill N elements with v]`
+  with a constant count and value, every rectangular rank, and `[]`.
+- **Done: provenance.** Every folded buffer lives in a `Storage::Static` region,
+  so `release_owned` refuses it and each destructive path — the per-element
+  destroy loop, `destroy_descriptor`, the program-exit sweep, and a moved copy's
+  own cleanup — treats it as non-owning. A copy of a folded global (a binding, a
+  by-value argument, a `return`) is a fresh heap copy, so nothing static ever
+  reaches the deallocator, and folding a mutable global stays safe because the
+  storage is merely _not freed_, not read-only.
+- **Not folded (module load keeps the runtime construction path):** an element
+  that is not a compile-time constant, a non-constant fill count, an interpolated
+  string (folding it would need the runtime's number formatting), an optional
+  element, an inline fixed-array element (no single-value constant form), a
+  jagged element (Phase 3c), and an initialiser above 1,048,576 elements (the
+  fold is also the compiler's memory cost).
+- **Known gaps.** §2.1.6 requires a _non-constant_ global initialiser to be a
+  compile error (`var b as array of i32 = [x, y]`); today it is accepted and
+  constructed at module load, which is pre-existing leniency unchanged here.
+  §2.1.6's "declared without an element initializer" case is not expressible in
+  today's grammar (a global `var` needs `= expr`, and the `of N by M elements`
+  extent clause is not parsed). Dynamic arrays in a non-root user module remain
+  unsupported for a pre-existing reason (that module's IR does not declare
+  `__lale_malloc_u64`).
+- **Tests:** `tests/runtime/static_folding_tests.rs` asserts, on the printed IR,
+  that a folded global carries its literal initialiser and that the entry point
+  contains no `__lale_malloc_u64` call — the direct form of "module load performs
+  no allocation" — plus that a moved/returned folded global keeps its value with
+  no `HEAP LEAK`, that scalars, floats, `bool`, `char`, rectangular blocks, and
+  struct-with-`text` elements all read back, that a fill folds, that a
+  non-constant initialiser keeps the runtime path, and that the folded value
+  survives `--roundtrip`.
 
 **Work items.**
 

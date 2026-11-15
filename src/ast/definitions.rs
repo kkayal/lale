@@ -1831,9 +1831,13 @@ pub enum StringPart {
 pub struct ArrayLiteral {
   /// The array elements.
   pub elements: Vec<Expr>,
-  /// If Some, this is a fill literal: [fill with value]
-  /// The count is always inferred from the type annotation.
+  /// If Some, this is a fill literal. The element value, used by both the legacy
+  /// `[fill with v]` form and the new `[fill N elements with v]` form.
   pub fill: Option<Box<Expr>>,
+  /// Explicit element count for the new `[fill N elements with v]` form. `None`
+  /// for the legacy `[fill with v]` form, whose count comes from the type
+  /// annotation (LDP-0003 §4.2.13).
+  pub fill_count: Option<Box<Expr>>,
   /// Location of the array literal.
   pub location: SourceLocation,
 }

@@ -340,6 +340,42 @@ impl<'a> Cursor<'a> {
     }
   }
 
+  /// Read a struct name, which may be a composite type spelling.
+  ///
+  /// Most structs are a single `%name` token, but a dynamic array's descriptor
+  /// value is carried as a struct whose name is the type's rendering
+  /// (`array<%text>`, `2D array<i32>`). The tokenizer splits that spelling at
+  /// every `<` and `>`, so the tokens up to the matching `>` are re-joined here.
+  fn expect_struct_name(&mut self) -> Result<String, String> {
+    let first = self.expect_ident()?;
+    if !matches!(self.peek(), Some(Tok::Punct('<'))) {
+      return Ok(first.trim_start_matches('%').to_string());
+    }
+    let mut name = first;
+    let mut depth = 0usize;
+    while let Some(tok) = self.next() {
+      match tok {
+        Tok::Punct('<') => {
+          depth += 1;
+          name.push('<');
+        }
+        Tok::Punct('>') => {
+          if depth == 0 {
+            return Err(format!("unbalanced '>' in struct name '{name}'"));
+          }
+          depth -= 1;
+          name.push('>');
+          if depth == 0 {
+            return Ok(name.trim_start_matches('%').to_string());
+          }
+        }
+        Tok::Ident(part) => name.push_str(part),
+        other => return Err(format!("unexpected {:?} in struct name '{name}'", other)),
+      }
+    }
+    Err(format!("unterminated struct name '{name}'"))
+  }
+
   fn at_end(&self) -> bool {
     self.pos >= self.tokens.len()
   }
@@ -941,7 +977,7 @@ fn parse_value_instruction(
       Ok(Instruction::GetElementPtr { dst, base, indices })
     }
     "getfieldptr" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       let base = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let byte_offset = parse_u64_ident(&cursor.expect_ident()?)?;
@@ -986,7 +1022,7 @@ fn parse_value_instruction(
       Ok(Instruction::Move { dst, src })
     }
     "buildstruct" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       cursor.expect_punct('{')?;
       let mut fields = Vec::new();
       while !matches!(cursor.peek(), Some(Tok::Punct('}'))) {
@@ -1040,7 +1076,7 @@ fn parse_value_instruction(
       })
     }
     "extractfield" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       let src = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let field_index = parse_u32_ident(&cursor.expect_ident()?)?;
@@ -1052,7 +1088,7 @@ fn parse_value_instruction(
       })
     }
     "insertfield" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       let src = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let field_index = parse_u32_ident(&cursor.expect_ident()?)?;
@@ -1067,7 +1103,7 @@ fn parse_value_instruction(
       })
     }
     "fieldptr" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       let struct_ptr = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let field_name = cursor.expect_ident()?;
@@ -1084,7 +1120,7 @@ fn parse_value_instruction(
     }
     "none" => Ok(Instruction::None { dst }),
     "unwrapoptional" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       let src = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let parts = parse_parts(cursor)?;

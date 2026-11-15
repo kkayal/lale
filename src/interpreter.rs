@@ -277,6 +277,16 @@ impl MemoryManager {
       );
 
       if let Some(init) = &global.initializer {
+        // A folded global dynamic array stores its descriptor here and its
+        // elements, including the bytes of any `text` element, in static
+        // storage, so module load performs no runtime allocation
+        // (LDP-0003 §2.1.6).
+        if let IrType::DynamicArray { element, rank } = &global.ty
+          && matches!(init, Constant::Array(_))
+        {
+          self.init_static_dynamic_array(base, element, *rank, init, module)?;
+          continue;
+        }
         // text globals need a pointer to separate string data, matching the
         // AOT layout (.rodata for bytes, .data for the struct wrapper).
         // Without this special case, init_constant would store raw bytes
@@ -395,6 +405,309 @@ impl MemoryManager {
       Constant::Zero => {}
     }
     Ok(())
+  }
+
+  /// Reserve `size` bytes of static (`.data`-like) storage and return its
+  /// address.
+  ///
+  /// Static storage is laid out once, ahead of the program, and is never tracked
+  /// by the heap allocator, so materialising a folded constant here is not a
+  /// runtime allocation (LDP-0003 §2.1.6). The region is marked
+  /// `Storage::Static`, which is what makes every later destructor treat a value
+  /// that points into it as non-owning.
+  fn alloc_static_bytes(&mut self, size: usize) -> i64 {
+    const ALIGN: i64 = 8;
+    let size = (size as i64).max(1);
+    let base = self.next_static_addr;
+    self.next_static_addr += (size + ALIGN - 1) & !(ALIGN - 1);
+    self.regions.insert(
+      base,
+      MemoryRegion {
+        base_address: base,
+        size,
+        fields: HashMap::new(),
+        storage: Storage::Static,
+      },
+    );
+    base
+  }
+
+  /// Materialise a constant dynamic-array value at `descriptor`: the element
+  /// payload in a fresh static buffer and the descriptor words into the
+  /// global's own static region (LDP-0003 §2.1.6, $4.2.4).
+  ///
+  /// A zero-product shape stores a null `ptr` and allocates no payload, exactly
+  /// like the construction rule for a zero extent.
+  fn init_static_dynamic_array(
+    &mut self,
+    descriptor: i64,
+    element: &IrType,
+    rank: u64,
+    constant: &Constant,
+    module: &Module,
+  ) -> Result<(), Box<dyn Error>> {
+    let (extents, elements) = Self::flatten_array_constant(constant, rank).ok_or_else(|| {
+      format!("folded dynamic-array initialiser does not nest {rank} levels deep with equal rows")
+    })?;
+    let count = extents
+      .iter()
+      .try_fold(1u64, |product, extent| product.checked_mul(*extent));
+    let Some(count) = count else {
+      return Err("folded dynamic-array initialiser overflows its element count".into());
+    };
+    let element_size = Self::compute_type_size(element, module);
+    let payload = if count == 0 {
+      0
+    } else {
+      let bytes = count.checked_mul(element_size as u64).ok_or_else(|| {
+        format!("folded dynamic-array payload of {count} x {element_size} bytes is too large")
+      })?;
+      let bytes = usize::try_from(bytes).map_err(|_| {
+        format!("folded dynamic-array payload of {bytes} bytes does not fit in memory")
+      })?;
+      let payload = self.alloc_static_bytes(bytes);
+      for (index, value) in elements.iter().enumerate() {
+        let address = payload + (index as i64) * element_size;
+        self.init_value_at(address, element, value, module)?;
+      }
+      payload
+    };
+
+    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
+      Some(fields) => fields,
+      None => {
+        return Err(format!("no dynamic-array descriptor layout for rank {rank}").into());
+      }
+    };
+    for field in fields {
+      let address = descriptor + field.offset as i64;
+      self.store(
+        address,
+        match field.name.as_str() {
+          "ptr" => {
+            if payload == 0 {
+              Value::Null
+            } else {
+              Value::Pointer(payload as u64)
+            }
+          }
+          "rank" => Value::Uint(rank),
+          // A rank-1 descriptor carries the live count as its capacity; a
+          // rectangular descriptor has no capacity word (§4.2.4).
+          "capacity" => Value::Uint(count),
+          "count" => Value::Uint(extents[0]),
+          name if name.starts_with("count_") => {
+            let dimension = name["count_".len()..].parse::<usize>().map_err(|_| {
+              format!("dynamic-array descriptor field '{name}' has no dimension index")
+            })?;
+            match extents.get(dimension.wrapping_sub(1)) {
+              Some(extent) => Value::Uint(*extent),
+              None => {
+                return Err(
+                  format!("rank {rank} descriptor has a '{name}' field but only {rank} extents")
+                    .into(),
+                );
+              }
+            }
+          }
+          other => {
+            return Err(format!("unexpected dynamic-array descriptor field '{other}'").into());
+          }
+        },
+      )?;
+    }
+    Ok(())
+  }
+
+  /// Flatten a (possibly nested) array constant to its per-dimension extents and
+  /// its flat row-major element list.
+  ///
+  /// The constant keeps the source literal's nesting, which is what lets the IR
+  /// text render a folded global exactly like the literal that produced it.
+  /// Returns `None` when the nesting does not match `rank` or the rows are
+  /// ragged, which a compiler-generated constant never is.
+  fn flatten_array_constant(constant: &Constant, rank: u64) -> Option<(Vec<u64>, Vec<&Constant>)> {
+    let mut extents = Vec::with_capacity(rank as usize);
+    let mut level: Vec<&Constant> = match constant {
+      Constant::Array(elements) => elements.iter().collect(),
+      _ => return None,
+    };
+    extents.push(level.len() as u64);
+    for _ in 1..rank {
+      let mut next = Vec::new();
+      let mut extent: Option<usize> = None;
+      for element in &level {
+        let Constant::Array(row) = element else {
+          return None;
+        };
+        if let Some(expected) = extent {
+          if row.len() != expected {
+            return None;
+          }
+        } else {
+          extent = Some(row.len());
+        }
+        next.extend(row.iter());
+      }
+      // A dimension with no rows has extent zero: the product is then zero and
+      // the descriptor takes the zero-product shape.
+      let extent = match extent {
+        Some(extent) => extent as u64,
+        None => 0,
+      };
+      extents.push(extent);
+      level = next;
+    }
+    Some((extents, level))
+  }
+
+  /// Materialise a constant of `ty` at `address` in static storage.
+  ///
+  /// The constant is first built as the value the same expression would produce
+  /// at run time — `text` bytes going into their own static region, the
+  /// `.rodata` equivalent — and then placed with the same layout rules a `Store`
+  /// uses, so a folded value is indistinguishable from one written by module
+  /// load (LDP-0003 §2.1.6).
+  fn init_value_at(
+    &mut self,
+    address: i64,
+    ty: &IrType,
+    constant: &Constant,
+    module: &Module,
+  ) -> Result<(), Box<dyn Error>> {
+    let value = self.constant_value(ty, constant, module)?;
+    self.store_value(address, &value, ty, module)
+  }
+
+  /// Build the in-register value of a folded constant (LDP-0003 §2.1.6).
+  fn constant_value(
+    &mut self,
+    ty: &IrType,
+    constant: &Constant,
+    module: &Module,
+  ) -> Result<Value, Box<dyn Error>> {
+    match (ty, constant) {
+      (IrType::Struct { name }, Constant::String(bytes))
+        if matches!(name.as_str(), "text" | "binary") =>
+      {
+        let data = self.alloc_static_string(bytes);
+        let mut fields = vec![Value::Pointer(data as u64), Value::Uint(bytes.len() as u64)];
+        if name == "text" {
+          fields.push(Value::Uint(bytes.chars().count() as u64));
+        }
+        Ok(Value::Struct(name.clone(), fields))
+      }
+      (IrType::Struct { name }, Constant::Struct(values)) => {
+        let fields = match module.struct_def(name) {
+          Some(def) => def.fields.clone(),
+          None => {
+            return Err(format!("folded '{name}' value has no struct definition").into());
+          }
+        };
+        let mut field_values = Vec::with_capacity(fields.len());
+        for (field_name, field_ty) in &fields {
+          match values.iter().find(|(candidate, _)| candidate == field_name) {
+            Some((_, value)) => field_values.push(self.constant_value(field_ty, value, module)?),
+            // An unmentioned field keeps the zeroed storage it would have.
+            None => field_values.push(Value::Int(0)),
+          }
+        }
+        Ok(Value::Struct(name.clone(), field_values))
+      }
+      (_, Constant::Int(value)) => Ok(Value::Int(*value)),
+      (_, Constant::Uint(value)) => Ok(Value::Uint(*value)),
+      (_, Constant::Float(value)) => Ok(Value::Float(*value)),
+      (_, Constant::Bool(value)) => Ok(Value::Bool(*value)),
+      (_, Constant::Null) => Ok(Value::Null),
+      (_, other) => {
+        Err(format!("folded value {other:?} does not match declared type '{ty}'").into())
+      }
+    }
+  }
+
+  /// Flatten a (possibly nested) array constant to its per-dimension extents and
+  /// Place a value of `ty` at `address`, expanding one level the way the memory
+  /// model stores it: a descriptor as one 8-byte word per field, a struct as one
+  /// entry per field at its ABI offset, an optional as its tag and payload, and a
+  /// scalar as a single entry.
+  ///
+  /// Both `Instruction::Store` and the constant materialiser use this, so a
+  /// folded value is laid out exactly as the same value written at run time
+  /// (LDP-0003 §2.1.6).
+  fn store_value(
+    &mut self,
+    address: i64,
+    value: &Value,
+    ty: &IrType,
+    ir_module: &Module,
+  ) -> Result<(), Box<dyn Error>> {
+    if let Value::Struct(name, fields) = value
+      && Value::is_descriptor_struct(name)
+    {
+      // Every descriptor field is one 8-byte word, in ABI order (§4.2.4).
+      for (index, field) in fields.iter().enumerate() {
+        self.store(address + 8 * index as i64, field.clone())?;
+      }
+      return Ok(());
+    }
+    if let Value::Struct(name, fields) = value {
+      let is_static = address >= STATIC_ADDR_BASE;
+      // Field offsets come from the shared ABI layout, not an 8-byte slot
+      // convention: a struct such as `{ u32, u32 }` is 8 bytes in total and
+      // writing slot 1 at +8 would leave its own region.
+      let offsets = match ir_module.struct_layout(name) {
+        Some(layout) => layout.offsets,
+        None => ice!("Store: no ABI layout for struct '{name}'; cannot place its fields"),
+      };
+      if offsets.len() != fields.len() {
+        return Err(
+          format!(
+            "Store: struct '{name}' has {} fields but {} layout offsets",
+            fields.len(),
+            offsets.len()
+          )
+          .into(),
+        );
+      }
+      for (field, field_offset) in fields.iter().zip(offsets) {
+        let field_val = if name == "text" && field_offset == 0 {
+          match field {
+            Value::String(s) => {
+              let ptr = if is_static {
+                self.alloc_static_string(s)
+              } else {
+                self.alloc_null_terminated_string(s)?
+              };
+              Value::Pointer(ptr as u64)
+            }
+            other => other.clone(),
+          }
+        } else {
+          field.clone()
+        };
+        self.store(address + field_offset as i64, field_val)?;
+      }
+      return Ok(());
+    }
+    if let Value::Optional {
+      is_some,
+      value: inner,
+    } = value
+    {
+      // The payload sits wherever this module's optional representation puts it;
+      // see `optional_payload_offset`.
+      let payload = match ty {
+        IrType::Optional(inner_ty) => optional_payload_offset(ir_module, inner_ty),
+        other => ice!(
+          "Store: optional value stored through non-optional type '{}'",
+          other
+        ),
+      };
+      self.store(address, Value::Bool(*is_some))?;
+      self.store(address + payload, inner.as_ref().clone())?;
+      return Ok(());
+    }
+    self.store(address, value.clone())
   }
 
   /// Release the bookkeeping for an owning buffer, honouring provenance.
@@ -880,8 +1193,14 @@ fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dy
 /// the copy owns an independent buffer with the same live elements. The payload's
 /// byte size is the size of the region the descriptor points at (a constructed
 /// array is compact, so this covers exactly `product(count_i)` element slots);
-/// the element type is not needed here, and element types that own heap data are
-/// rejected at construction and indexing, so a word-level copy is complete.
+/// the element type is not needed here.
+///
+/// The element values are copied at the word level, which is complete only for
+/// an element type that owns no heap data of its own. An owning element type
+/// (`text`, a struct with an owning field, an owning optional) is copied
+/// element by element by the code generator, which emits a `DeepCopy` for each
+/// element before this instruction can see the descriptor, so this function is
+/// never reached with aliased element payloads.
 ///
 /// The descriptor layout depends on the rank: rank 1 is
 /// `{ ptr, rank, count, capacity }`, a rectangular rank `r` is
@@ -3125,69 +3444,7 @@ fn execute_instruction_with_memory(
           }
         };
 
-        if let Value::Struct(name, fields) = &value
-          && Value::is_descriptor_struct(name)
-        {
-          // Every descriptor field is one 8-byte word, in ABI order (§4.2.4).
-          for (index, field) in fields.iter().enumerate() {
-            mem_manager.store(address + 8 * index as i64, field.clone())?;
-          }
-        } else if let Value::Struct(name, fields) = &value {
-          let is_static = address >= STATIC_ADDR_BASE;
-          // Field offsets come from the shared ABI layout, not an 8-byte slot
-          // convention: a struct such as `{ u32, u32 }` is 8 bytes in total and
-          // writing slot 1 at +8 would leave its own region.
-          let offsets = match ir_module.struct_layout(name) {
-            Some(layout) => layout.offsets,
-            None => ice!("Store: no ABI layout for struct '{name}'; cannot place its fields"),
-          };
-          if offsets.len() != fields.len() {
-            return Err(
-              format!(
-                "Store: struct '{name}' has {} fields but {} layout offsets",
-                fields.len(),
-                offsets.len()
-              )
-              .into(),
-            );
-          }
-          for (field, field_offset) in fields.iter().zip(offsets) {
-            let field_val = if name == "text" && field_offset == 0 {
-              match field {
-                Value::String(s) => {
-                  let ptr = if is_static {
-                    mem_manager.alloc_static_string(s)
-                  } else {
-                    mem_manager.alloc_null_terminated_string(s)?
-                  };
-                  Value::Pointer(ptr as u64)
-                }
-                other => other.clone(),
-              }
-            } else {
-              field.clone()
-            };
-            mem_manager.store(address + field_offset as i64, field_val)?;
-          }
-        } else if let Value::Optional {
-          is_some,
-          value: inner,
-        } = &value
-        {
-          // The payload sits wherever this module's optional representation
-          // puts it; see `optional_payload_offset`.
-          let payload = match ty {
-            IrType::Optional(inner_ty) => optional_payload_offset(ir_module, inner_ty),
-            other => ice!(
-              "Store: optional value stored through non-optional type '{}'",
-              other
-            ),
-          };
-          mem_manager.store(address, Value::Bool(*is_some))?;
-          mem_manager.store(address + payload, inner.as_ref().clone())?;
-        } else {
-          mem_manager.store(address, value)?;
-        }
+        mem_manager.store_value(address, &value, ty, ir_module)?;
       }
       Ok(())
     }

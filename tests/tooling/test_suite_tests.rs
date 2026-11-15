@@ -560,6 +560,30 @@ check()
   assert_eq!(output.trim(), "4", "got: {output}");
 }
 
+/// An array of an owning element type carries its descriptor as a struct value
+/// whose name is the type rendering (`array<%text>`). The name reaches
+/// `alloca`, `load`, `store`, `destroy`, `buildstruct`, and `extractfield`, so
+/// the tokenizer's split at `<` and `>` must not break the round trip.
+#[test]
+fn test_roundtrip_with_text_element_array() {
+  let code = r#"
+fn first(ys as array of text) returns text
+    return ys[1]
+end fn
+
+fn check() returns nothing
+    var xs as array of text = ["alice", "bob"]
+    write first(xs)
+    write xs
+end fn
+
+check()
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with a text-element array must succeed");
+  assert_eq!(output.trim(), "alice\n[alice, bob]", "got: {output}");
+}
+
 /// A vector parameter spells `vec3<f64>` in the source type, which embeds angle
 /// brackets in the qualified name.
 #[test]

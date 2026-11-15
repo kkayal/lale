@@ -587,6 +587,9 @@ fn collect_from_expr(expr: &Expr, paths: &mut Vec<ExitPath>) {
       if let Some(val) = &arr.fill {
         collect_from_expr(val, paths);
       }
+      if let Some(count) = &arr.fill_count {
+        collect_from_expr(count, paths);
+      }
     }
     Expr::ArrayIndex(ai) => {
       collect_from_expr(&ai.array, paths);

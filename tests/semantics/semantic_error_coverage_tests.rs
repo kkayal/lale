@@ -807,3 +807,157 @@ var m as array of u64 = n.dimensions
     "requires an array",
   );
 }
+
+// ==================== MOVED-FROM (LDP-0003 §3.1.2) ====================
+
+/// A `return` of a local that owns heap buffers transfers them to the caller,
+/// so the local is moved-from: reading it afterwards would read freed storage.
+#[test]
+fn test_use_after_return_of_dynamic_array_is_rejected() {
+  assert_error(
+    r#"
+fn take() returns array of text
+    var xs as array of text = ["a"]
+    return xs
+    write xs[1]
+end fn
+"#,
+    "moved-from",
+  );
+}
+
+/// The rule covers any owning value type, not just arrays: a returned struct
+/// with a `text` field moves that text out.
+#[test]
+fn test_use_after_return_of_struct_is_rejected() {
+  assert_error(
+    r#"
+type Person
+    name as text
+    age as i32
+end type
+
+fn take() returns Person
+    var p as Person = Person("ann", 30)
+    return p
+    write "{p.name}"
+end fn
+"#,
+    "moved-from",
+  );
+}
+
+/// Returning the same local twice would hand the caller one buffer twice.
+#[test]
+fn test_double_return_of_a_local_is_rejected() {
+  assert_error(
+    r#"
+fn take() returns text
+    var t as text = "x"
+    return t
+    return t
+end fn
+"#,
+    "moved-from",
+  );
+}
+
+/// Writing an element of a moved-from array touches the buffer it no longer
+/// owns; only reinitialising the whole variable is allowed.
+#[test]
+fn test_write_through_moved_from_array_is_rejected() {
+  assert_error(
+    r#"
+fn take() returns array of text
+    var xs as array of text = ["a", "b"]
+    return xs
+    xs[1] = "c"
+end fn
+"#,
+    "use-after-move",
+  );
+}
+
+/// A scalar is copied on return, so it is never moved-from.
+#[test]
+fn test_scalar_return_is_not_a_move() {
+  let analyzer = analyze_code(
+    r#"
+fn take() returns i32
+    var n as i32 = 1
+    return n
+    write n
+end fn
+"#,
+  );
+  assert!(
+    !has_error(&analyzer, "moved-from"),
+    "a scalar return copies, so 'n' stays readable: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// A `return` in one branch must not poison a sibling branch that keeps using
+/// the value.
+#[test]
+fn test_return_in_one_branch_does_not_move_on_the_other() {
+  let analyzer = analyze_code(
+    r#"
+fn take(flag as bool) returns array of text
+    var xs as array of text = ["a", "b"]
+    if flag
+        return xs
+    else
+        write xs[1]
+    end if
+    return xs
+end fn
+"#,
+  );
+  assert!(
+    !has_error(&analyzer, "moved-from"),
+    "the else branch keeps its own array: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// A global is never moved-from: returning it copies, so the global stays
+/// readable (LDP-0003 §3.1.2, "the global binding is never moved-from").
+#[test]
+fn test_returning_a_global_is_not_a_move() {
+  let analyzer = analyze_code(
+    r#"
+var g as text = "global"
+
+fn take() returns text
+    return g
+    write g
+end fn
+"#,
+  );
+  assert!(
+    !has_error(&analyzer, "moved-from"),
+    "returning a global copies: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// Reinitialising a moved-from variable makes it usable again.
+#[test]
+fn test_reinitialising_a_moved_from_variable_is_allowed() {
+  let analyzer = analyze_code(
+    r#"
+fn take() returns text
+    var t as text = "one"
+    return t
+    t = "two"
+    return t
+end fn
+"#,
+  );
+  assert!(
+    !has_error(&analyzer, "moved-from"),
+    "assigning the variable reinitialises it: {:?}",
+    analyzer.get_errors()
+  );
+}

@@ -925,6 +925,10 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
     self.print_node("ArrayLiteral", &lit.location);
 
     self.with_indent(|p| {
+      if let Some(count) = &lit.fill_count {
+        p.print_node("fill_count", &lit.location);
+        p.with_indent(|pp| pp.visit_expr(count));
+      }
       if let Some(value) = &lit.fill {
         p.print_node("fill", &lit.location);
         p.with_indent(|pp| pp.visit_expr(value));

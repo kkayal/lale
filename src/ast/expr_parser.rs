@@ -548,17 +548,25 @@ fn build_array_literal(pair: Pair<Rule>) -> Result<Expr, String> {
     }
   }
 
-  // Check if this is a fill literal: [fill with value]
-  let fill = if expressions.len() == 1 && raw_text.contains("fill") && raw_text.contains("with") {
-    Some(Box::new(expressions.remove(0)))
+  // Check if this is a fill literal. The new form `[fill N elements with v]`
+  // yields two expressions (count, value); the legacy `[fill with v]` yields one
+  // (value). The explicit count lets the new form state its own count instead of
+  // reading it from the type annotation (LDP-0003 §4.2.13).
+  let (fill, fill_count) = if raw_text.contains("fill") && expressions.len() == 2 {
+    let value = expressions.pop();
+    let count = expressions.pop();
+    (value, count)
+  } else if raw_text.contains("fill") && expressions.len() == 1 {
+    (expressions.pop(), None)
   } else {
     elements = expressions;
-    None
+    (None, None)
   };
 
   Ok(Expr::ArrayLiteral(ArrayLiteral {
     elements,
-    fill,
+    fill: fill.map(Box::new),
+    fill_count: fill_count.map(Box::new),
     location,
   }))
 }

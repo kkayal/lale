@@ -1,13 +1,14 @@
-//! Dynamic arrays (LDP-0003 2b-i).
+//! Dynamic arrays (LDP-0003 2b-i, 3a).
 //!
 //! `array of T` is a descriptor `{ ptr, rank, count, capacity }` whose payload
 //! lives in a separate buffer (LDP-0003 §4.2.4, ABI §3.2). A rectangular
 //! `ND array of T` shares the descriptor shape but carries one `count_i` per
 //! dimension and no capacity, with elements in compact row-major order. This
 //! suite covers construction from a literal, `.elements` / `.dimensions`,
-//! `size of`, indexing, scope-exit release, and by-value parameters/returns
-//! (2b-i-3, 2b-i-4). Whole-array formatting and element destruction are later
-//! increments.
+//! `size of`, indexing, scope-exit release, by-value parameters/returns
+//! (2b-i-3, 2b-i-4), whole-array formatting, and the per-element copy and
+//! destruction that an owning element type (`text`, a struct with an owning
+//! field) requires (3a).
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -1208,5 +1209,410 @@ check()
   assert!(
     stderr.contains("array index out of bounds (index=4, elements=3)"),
     "expected the elements vocabulary, got: {stderr}"
+  );
+}
+
+/// The new fill form `[fill N elements with v]` states its own count and fills a
+/// rank-1 array; a zero count stores an empty array without evaluating the value.
+#[test]
+fn fill_literal_states_its_own_count() {
+  let code = r#"
+var xs as array of i32 = [fill 10 elements with 7]
+write xs.elements
+write size of xs
+
+var n as u64 = 3
+var zs as array of i32 = [fill n elements with 5]
+write zs
+
+var empty as array of i32 = [fill 0 elements with 99]
+write empty.elements
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "10\n40\n[5, 5, 5]\n0");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "fill arrays must be released, got: {stderr}"
+  );
+}
+
+/// A scalar-only struct (no owning field) is a safe array element: a word-level
+/// buffer copy/destroy is sufficient, so `array of Sample` works without the
+/// per-element lifecycle that `array of text` still requires (LDP-0003 §3.1.2).
+#[test]
+fn array_of_scalar_struct_is_supported() {
+  let code = r#"
+type Sample
+  x as f64
+  y as f64
+  z as f64
+end type
+
+var samples as array of Sample = [Sample(1.0, 2.0, 3.0), Sample(4.0, 5.0, 6.0)]
+write samples.elements
+write samples[1].x
+write samples[2].z
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "2\n1\n6");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "scalar-struct arrays own no per-element buffers, got: {stderr}"
+  );
+}
+
+/// An `array of text` owns each element's bytes, so construction, indexing, and
+/// scope-exit destruction must each be element-aware: indexing hands out the
+/// element value, and the descriptor's destructor releases every element before
+/// the element buffer itself (LDP-0003 §3.1.1, Phase 3a).
+#[test]
+fn array_of_text_constructs_indexes_copy_and_destroys() {
+  let code = r#"
+fn mutate(ys as array of text) returns nothing
+    ys[1] = "MUTATED"
+    write "{ys[1]} {ys[2]}"
+end fn
+
+fn check() returns nothing
+    var xs as array of text = ["alice", "bob"]
+    write xs.elements
+    write "{xs[1]} {xs[2]}"
+    mutate(xs)
+    write "{xs[1]} {xs[2]}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  // The by-value parameter is a deep copy: mutating it leaves `xs` intact.
+  assert_eq!(stdout.trim(), "2\nalice bob\nMUTATED bob\nalice bob");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "owning elements must be released one by one, got: {stderr}"
+  );
+}
+
+/// A struct with an owning field is an owning element too: the deep copy of a
+/// by-value parameter must copy the nested `text`, and the destructor must
+/// release it once per element.
+#[test]
+fn array_of_struct_with_text_is_isolated_and_leak_free() {
+  let code = r#"
+type Person
+  name as text
+  age as i32
+end type
+
+fn relabel(people as array of Person) returns nothing
+    people[1] = Person("changed", 99)
+    write "{people[1].name} {people[1].age}"
+end fn
+
+fn check() returns nothing
+    var people as array of Person = [Person("ann", 30), Person("bob", 40)]
+    write people.elements
+    write "{people[1].name} {people[2].name}"
+    relabel(people)
+    write "{people[1].name} {people[2].name}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "2\nann bob\nchanged 99\nann bob");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "struct elements own their text fields, got: {stderr}"
+  );
+}
+
+/// `var a = b` deep-copies an owning element array: the two variables never
+/// share an element buffer.
+#[test]
+fn binding_an_owning_element_array_deep_copies() {
+  let code = r#"
+fn check() returns nothing
+    var b as array of text = ["p", "q"]
+    var a as array of text = b
+    a[1] = "zzz"
+    write "{a[1]} {a[2]}"
+    write "{b[1]} {b[2]}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "zzz q\np q");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "a binding copy must not alias its source, got: {stderr}"
+  );
+}
+
+/// Storing into an owning element releases the value it overwrites, and a value
+/// read from another array's element is copied in rather than aliased.
+#[test]
+fn owning_element_stores_release_and_copy() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of text = ["one", "two"]
+    var b as array of text = ["uno", "dos"]
+    b[1] = a[2]
+    a[2] = "TWO"
+    write "{b[1]} {a[2]}"
+
+    loop var i as i32 from 1 to 3
+        a[1] = "overwritten"
+    end loop
+    write "{a[1]} {a[2]}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "two TWO\noverwritten TWO");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "each overwritten element must be released, got: {stderr}"
+  );
+}
+
+/// Whole-array formatting of `array of text` renders each element as `write`
+/// renders it on its own, and releases only the copies it concatenates.
+#[test]
+fn text_element_array_formats_without_leaking() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of text = ["alice", "bob"]
+    write xs
+    write "names: {xs}"
+    debug xs
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "[alice, bob]\nnames: [alice, bob]");
+  // `debug` writes to the diagnostics stream; the element type and unit appear
+  // once for the whole array and a `text` value stays a JSON string.
+  assert!(
+    stderr.contains("\"type\": \"text\"")
+      && stderr.contains("\"dimensions\": [2]")
+      && stderr.contains("\"values\": [\"alice\", \"bob\"]"),
+    "debug form missing or malformed: {stderr}"
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "formatting must not free the array's element data, got: {stderr}"
+  );
+}
+
+/// A by-value parameter of an owning element type keeps the whole value local:
+/// the callee releases its copy even when it only reads.
+#[test]
+fn owning_element_parameter_copy_is_released() {
+  let code = r#"
+fn show(ys as array of text) returns u64
+    write "{ys[1]}"
+    return ys.elements
+end fn
+
+fn check() returns nothing
+    var xs as array of text = ["solo", "duo"]
+    write show(xs)
+    write "{xs[2]}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "solo\n2\nduo");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the callee owns its copy and must release it, got: {stderr}"
+  );
+}
+
+/// A returned local's element buffer transfers to the caller: the callee's
+/// frame cleanup must not touch it, and the caller owns and releases it.
+#[test]
+fn returned_owning_element_array_outlives_the_callee() {
+  let code = r#"
+fn make() returns array of text
+    var local as array of text = ["x", "y"]
+    return local
+end fn
+
+fn check() returns nothing
+    var got as array of text = make()
+    write "{got[1]} {got[2]}"
+    got[2] = "Y"
+    write "{got[2]}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "x y\nY");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "a transferred payload must be released exactly once, got: {stderr}"
+  );
+}
+
+/// A rectangular array of an owning element type copies per element too, so a
+/// by-value parameter shares no `text` payload with its caller.
+#[test]
+fn rectangular_owning_element_parameter_is_isolated() {
+  let code = r#"
+fn show_grid(g as 2D array of text) returns nothing
+    g[1][1] = "ZZ"
+    write "{g[1][1]} {g[2][2]}"
+end fn
+
+fn check() returns nothing
+    var grid as 2D array of text = [["a", "b"], ["c", "d"]]
+    write grid.elements
+    write "{grid[1][1]} {grid[2][2]}"
+    show_grid(grid)
+    write "{grid[1][1]} {grid[2][2]}"
+    write grid
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "4\na d\nZZ d\na d\n[[a, b], [c, d]]");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "a rectangular copy must own its own element payloads, got: {stderr}"
+  );
+}
+
+/// Writing (or debugging) a single owning element must not free the array's
+/// element data: the array still owns it and releases it once at scope exit.
+#[test]
+fn writing_an_owning_element_does_not_free_it() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of text = ["alice", "bob"]
+    write xs[1]
+    write "{xs[2]}"
+    write xs
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "alice\nbob\n[alice, bob]");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the element's bytes belong to the array, got: {stderr}"
+  );
+}
+
+/// Reading a local after a `return` transferred it is a compile error, not a
+/// runtime use-after-free (LDP-0003 §3.1.2, the moved-from linear check).
+#[test]
+fn use_after_move_is_a_compile_error() {
+  let code = r#"
+fn take() returns array of text
+    var xs as array of text = ["a", "b"]
+    return xs
+    write xs[1]
+end fn
+
+var got as array of text = take()
+write "{got[1]}"
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(!success, "the program must be rejected; stdout: {stdout}");
+  assert!(
+    stderr.contains("moved-from"),
+    "the diagnostic must name the move, got: {stderr}"
+  );
+  assert!(
+    !stderr.contains("internal compiler error"),
+    "a use-after-move is a semantic error, not a crash: {stderr}"
+  );
+}
+
+/// Returning a local struct transfers its owning field: the caller keeps a
+/// usable `text`, and the callee's frame cleanup does not free it.
+#[test]
+fn returned_struct_keeps_its_text_field() {
+  let code = r#"
+type Person
+    name as text
+    age as i32
+end type
+
+fn make_person() returns Person
+    var n as i32 = 7
+    var p as Person = Person("ann-{n}", 30)
+    return p
+end fn
+
+fn check() returns nothing
+    var q as Person = make_person()
+    write "{q.name} {q.age}"
+    // A later allocation must not be able to reuse bytes the callee freed.
+    var i as i32 = 1
+    var filler as text = "padding-padding-padding-{i}"
+    write "{filler}"
+    write "{q.name}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "ann-7 30\npadding-padding-padding-1\nann-7");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the transferred text is released exactly once by the caller, got: {stderr}"
+  );
+}
+
+/// A returned *field* of a local struct is copied: the field's owner (the local)
+/// still owns it, so handing it out directly would dangle.
+#[test]
+fn returned_struct_field_is_copied() {
+  let code = r#"
+type Person
+    name as text
+    age as i32
+end type
+
+fn make_name() returns text
+    var n as i32 = 9
+    var p as Person = Person("bob-{n}", 40)
+    return p.name
+end fn
+
+fn check() returns nothing
+    var name as text = make_name()
+    write "{name}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "bob-9");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the returned copy is released exactly once, got: {stderr}"
   );
 }

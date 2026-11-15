@@ -230,6 +230,9 @@ fn structurally_equal(a: &Expr, b: &Expr) -> bool {
       if a.fill.is_some() != b.fill.is_some() {
         return false;
       }
+      if a.fill_count.is_some() != b.fill_count.is_some() {
+        return false;
+      }
       let elements_eq = a
         .elements
         .iter()
@@ -239,7 +242,11 @@ fn structurally_equal(a: &Expr, b: &Expr) -> bool {
         (Some(av), Some(bv)) => structurally_equal(av, bv),
         _ => true,
       };
-      elements_eq && fill_eq
+      let count_eq = match (&a.fill_count, &b.fill_count) {
+        (Some(ac), Some(bc)) => structurally_equal(ac, bc),
+        _ => true,
+      };
+      elements_eq && fill_eq && count_eq
     }
     (Expr::FnCallExpr(a), Expr::FnCallExpr(b)) => {
       a.target.node == b.target.node
@@ -736,6 +743,31 @@ pub struct SemanticAnalyzer<'a> {
   seen_test_suite_names: std::collections::HashSet<String>,
   /// Name of the suite whose cases are currently being visited (for scope keys).
   current_suite_name: Option<String>,
+  /// Function-local variables whose value owns heap buffers, so a `return` of
+  /// one moves those buffers to the caller (LDP-0003 §3.1.2). Parameters and
+  /// globals are never move sources, so they are not recorded here.
+  local_owned_vars: std::collections::HashMap<String, SourceLocation>,
+  /// Moved-from and reachability state along the current linear path.
+  flow: FlowState,
+  /// Entry state of the branch currently being visited (one per `begin_branch`).
+  flow_entry_stack: Vec<FlowState>,
+  /// Exit states of the branches of each open control-flow construct (innermost
+  /// last). `end_branch` records one per branch; the construct's join consumes
+  /// them.
+  flow_exits_stack: Vec<Vec<FlowState>>,
+}
+
+/// Moved-from and reachability state along one linear path (LDP-0003 §3.1.2).
+///
+/// A variable whose owned buffer has been transferred (a `return` of a local)
+/// is *moved-from*: reading it is a compile error until it is reinitialised.
+/// `terminated` records that the path has already left the function, which is
+/// what lets conditional moves join correctly: a branch that returns does not
+/// constrain the state after the construct.
+#[derive(Debug, Clone, Default)]
+struct FlowState {
+  moved: std::collections::HashSet<String>,
+  terminated: bool,
 }
 
 impl<'a> SemanticAnalyzer<'a> {
@@ -777,6 +809,10 @@ impl<'a> SemanticAnalyzer<'a> {
       in_test_case: false,
       seen_test_suite_names: std::collections::HashSet::new(),
       current_suite_name: None,
+      local_owned_vars: std::collections::HashMap::new(),
+      flow: FlowState::default(),
+      flow_entry_stack: Vec::new(),
+      flow_exits_stack: Vec::new(),
     }
   }
 
@@ -1399,13 +1435,25 @@ impl<'a> SemanticAnalyzer<'a> {
 
   /// Push a fresh branch frame (before visiting a branch body).
   fn begin_branch(&mut self) {
+    self.flow_entry_stack.push(self.flow.clone());
     self.branch_def_stack.push(BranchDefs::default());
   }
 
   /// Pop and return the definitions captured while visiting the current branch,
   /// and mark those names as sibling-defined so a later branch of the same
   /// construct treats a same-named definition as a join rather than a duplicate.
+  ///
+  /// The branch's moved-from state is recorded for the construct's join, and the
+  /// state is rewound to the branch entry so each sibling starts from the same
+  /// point (LDP-0003 §3.1.2).
   fn end_branch(&mut self) -> BranchDefs {
+    let exit = self.flow.clone();
+    if let Some(entry) = self.flow_entry_stack.pop() {
+      self.flow = entry;
+    }
+    if let Some(exits) = self.flow_exits_stack.last_mut() {
+      exits.push(exit);
+    }
     let defs = match self.branch_def_stack.pop() {
       Some(d) => d,
       None => {
@@ -1426,11 +1474,120 @@ impl<'a> SemanticAnalyzer<'a> {
     self
       .sibling_defined_stack
       .push(std::collections::HashSet::new());
+    self.flow_exits_stack.push(Vec::new());
   }
 
   /// Exit a control-flow construct: drop its sibling-defined set.
   fn exit_construct(&mut self) {
     self.sibling_defined_stack.pop();
+    self.flow_exits_stack.pop();
+  }
+
+  /// Capture the current moved-from / reachability state.
+  fn flow_snapshot(&self) -> FlowState {
+    self.flow.clone()
+  }
+
+  /// Take the branch exit states recorded for the construct being finished.
+  fn flow_take_construct_exits(&mut self) -> Vec<FlowState> {
+    match self.flow_exits_stack.last_mut() {
+      Some(exits) => std::mem::take(exits),
+      None => Vec::new(),
+    }
+  }
+
+  /// Join the branches of a construct: a variable is moved-from afterwards only
+  /// when every branch that can reach the join moved it, so a `return` on one
+  /// path never poisons another (LDP-0003 §3.1.2).
+  ///
+  /// `exits` holds one state per branch; a caller whose construct may not
+  /// execute at all (`when`, `loop`, `switch`) passes the entry state as an extra
+  /// branch, which is the not-taken path.
+  fn flow_join(&mut self, entry: &FlowState, exits: Vec<FlowState>) {
+    let live: Vec<&FlowState> = exits.iter().filter(|exit| !exit.terminated).collect();
+    if live.is_empty() {
+      // Every branch left the function, so what follows is unreachable. Keep the
+      // union of the moves so a read in that dead region still names the move it
+      // makes, and stay terminated.
+      self.flow.moved = exits
+        .iter()
+        .flat_map(|exit| exit.moved.iter().cloned())
+        .collect();
+      self.flow.terminated = true;
+      return;
+    }
+    let mut joined = live[0].moved.clone();
+    for branch in &live[1..] {
+      joined.retain(|name| branch.moved.contains(name));
+    }
+    self.flow.moved = joined;
+    self.flow.terminated = entry.terminated;
+  }
+
+  /// Whether a value of this declared type owns heap buffers, so returning a
+  /// local of the type hands them to the caller instead of letting the frame
+  /// cleanup free them (LDP-0003 §3.1.2).
+  ///
+  /// This mirrors `IrGenerator::type_owns_heap_data` on the rendered type string
+  /// the symbol table stores. A reference or a view owns nothing (§3.1.4).
+  fn type_owns_heap_data(&self, type_str: &str) -> bool {
+    let ty = type_str.trim();
+    if ty.is_empty() || ty == "unknown" || ty == "nothing" {
+      return false;
+    }
+    for prefix in [
+      "ref of ",
+      "view of ",
+      "readonly ref of ",
+      "readonly view of ",
+    ] {
+      if ty.starts_with(prefix) {
+        return false;
+      }
+    }
+    // `T?` owns exactly what `T` owns.
+    if let Some(inner) = ty.strip_suffix('?') {
+      return self.type_owns_heap_data(inner);
+    }
+    if ty == "text" || ty == "binary" {
+      return true;
+    }
+    // `array of T` / `ND array of T` owns its payload.
+    if TypeInference::dynamic_array_rank(ty).is_some() {
+      return true;
+    }
+    // `vec2<T>` / `vec3<T>` / `vec4<T>` own what their component owns.
+    for prefix in ["vec2<", "vec3<", "vec4<"] {
+      if let Some(rest) = ty.strip_prefix(prefix)
+        && let Some(inner) = rest.strip_suffix('>')
+      {
+        return self.type_owns_heap_data(inner);
+      }
+    }
+    // A fixed array `T[N][M]` owns what its element type owns.
+    if ty.ends_with(']')
+      && let Some(open) = ty.find('[')
+    {
+      return self.type_owns_heap_data(&ty[..open]);
+    }
+    // A struct owns heap data when any of its fields does.
+    match self.symbols.lookup_type(ty) {
+      Some(def) => def
+        .fields
+        .iter()
+        .any(|(_, field_ty, _, _)| self.type_owns_heap_data(field_ty)),
+      None => false,
+    }
+  }
+
+  /// The variable a `return` expression moves out, if it is a plain (possibly
+  /// parenthesised) identifier.
+  fn moved_identifier(expr: &Expr) -> Option<String> {
+    match expr {
+      Expr::Identifier(id) if id.path.len() == 1 => Some(id.name().to_string()),
+      Expr::Grouped(inner) => Self::moved_identifier(inner),
+      _ => None,
+    }
   }
 
   /// True if `name` was defined in a previously-visited sibling branch of the
@@ -2088,6 +2245,9 @@ impl<'a> SemanticAnalyzer<'a> {
         }
         if let Some(val_expr) = &arr.fill {
           self.validate_expr_type(val_expr, location);
+        }
+        if let Some(count_expr) = &arr.fill_count {
+          self.validate_expr_type(count_expr, location);
         }
       }
       Expr::ArrayIndex(ai) => {
@@ -3082,6 +3242,30 @@ impl<'a> SemanticAnalyzer<'a> {
       return;
     };
     if arr.fill.is_some() {
+      // The new `[fill N elements with v]` form is rank-1 only and needs an
+      // integer count; the element value is validated below the same way as a
+      // legacy fill.
+      if let Some(count_expr) = &arr.fill_count {
+        // The count is a `u64` (the descriptor's count width), so infer a bare
+        // literal in that context instead of leaving it "unknown".
+        let count_type = self.expr_type_with_context(count_expr, Some("u64"));
+        let is_integer = matches!(
+          count_type.as_str(),
+          "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+        );
+        if !is_integer {
+          self.add_error(
+            format!("array fill count must be an integer, got '{count_type}'"),
+            &arr.location,
+          );
+        }
+        if declared_type.rank > 1 {
+          self.add_error(
+            "fill initialises a rank-1 array; a multi-dimensional array needs a nested list",
+            &arr.location,
+          );
+        }
+      }
       return;
     }
     let rank = declared_type.rank.max(1);
@@ -3373,6 +3557,7 @@ impl<'a> SemanticAnalyzer<'a> {
     // Branch definitions for definite-assignment across case/default bodies.
     let mut switch_branch_defs: Vec<BranchDefs> = Vec::new();
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
 
     for case in &switch_stmt.cases {
       let SwitchPattern::Enum {
@@ -3526,6 +3711,11 @@ impl<'a> SemanticAnalyzer<'a> {
     switch_branch_defs.push(self.end_branch());
 
     self.join_branch_defs(switch_branch_defs);
+    // Each case is a path; include the entry state so a non-exhaustive switch
+    // (already an error) cannot invent a move on an unmatched path.
+    let mut flow_exits = self.flow_take_construct_exits();
+    flow_exits.push(flow_entry.clone());
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
   }
 
@@ -3538,6 +3728,7 @@ impl<'a> SemanticAnalyzer<'a> {
     let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut switch_branch_defs: Vec<BranchDefs> = Vec::new();
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
 
     // For bool, the value space is {true, false}; track coverage for exhaustiveness.
     let is_bool = scrutinee_type == "bool";
@@ -3665,6 +3856,11 @@ impl<'a> SemanticAnalyzer<'a> {
     switch_branch_defs.push(self.end_branch());
 
     self.join_branch_defs(switch_branch_defs);
+    // Each case is a path; include the entry state so a non-exhaustive switch
+    // (already an error) cannot invent a move on an unmatched path.
+    let mut flow_exits = self.flow_take_construct_exits();
+    flow_exits.push(flow_entry.clone());
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
   }
 }
@@ -3894,6 +4090,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       return;
     }
     self.symbols.enter_test_case_scope(scope_key);
+
+    // A test case is its own frame: no variable is moved-from yet and no path
+    // has left it (LDP-0003 §3.1.2).
+    self.local_owned_vars.clear();
+    self.flow = FlowState::default();
+    self.flow_entry_stack.clear();
+    self.flow_exits_stack.clear();
 
     // Save scope symbols to check for unused case-local variables.
     let scope_start = self.scope_symbols.len();
@@ -4578,6 +4781,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         .optional_vars_in_scope
         .insert(def.name.node.clone(), def.name.span.clone());
     }
+
+    // A local whose value owns heap buffers is a move source for `return`
+    // (LDP-0003 §3.1.2). A definition also reinitialises the variable, so a
+    // previous move no longer applies.
+    if self.symbols.current_scope() != &VarScope::Global && self.type_owns_heap_data(&branch_ty) {
+      self
+        .local_owned_vars
+        .insert(def.name.node.clone(), def.location.clone());
+    }
+    self.flow.moved.remove(&def.name.node);
   }
 
   /// Register unsafe variable declaration.
@@ -4623,6 +4836,24 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
       self.mark_symbol_used(&assign.target.node[1]);
       return;
+    }
+
+    // A moved-from variable owns nothing, so writing an element or a field of
+    // it would touch freed storage. Assigning the whole variable reinitialises
+    // it, which is the documented way to make it usable again (LDP-0003
+    // §3.1.2).
+    if self.flow.moved.contains(target_name) {
+      if assign.indices.is_empty() && assign.target.node.len() == 1 {
+        self.flow.moved.remove(target_name);
+      } else {
+        self.add_error(
+          format!(
+            "Variable '{target_name}' was moved by an earlier `return`, so writing through it \
+             is a use-after-move. Assign it a new value first (design: LDP-0003 §3.1.2)"
+          ),
+          &assign.location,
+        );
+      }
     }
 
     // Update constant tracking: reassignment sets the variable's constant value
@@ -5118,6 +5349,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.optional_vars_in_scope.clear();
     self.checked_optional_vars.clear();
 
+    // Clear ownership tracking for the new function scope: no variable is
+    // moved-from yet, and no path has left the function (LDP-0003 §3.1.2).
+    self.local_owned_vars.clear();
+    self.flow = FlowState::default();
+    self.flow_entry_stack.clear();
+    self.flow_exits_stack.clear();
+
     // Track T? function parameters for unchecked-optional warnings
     for param in &fn_def.parameters {
       let param_type = TypeInference::type_name_to_string(&param.type_annotation);
@@ -5125,6 +5363,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         self
           .optional_vars_in_scope
           .insert(param.name.node.clone(), param.name.span.clone());
+      }
+      // A by-value parameter owns its copy, so returning it moves that copy to
+      // the caller (LDP-0003 §3.1.2). A scalar parameter owns nothing and is
+      // never moved-from.
+      if self.type_owns_heap_data(&param_type) {
+        self
+          .local_owned_vars
+          .insert(param.name.node.clone(), param.location.clone());
       }
     }
 
@@ -5292,6 +5538,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Track definite assignment: capture `var` definitions per branch, then
     // join them so a variable defined in only one branch is flagged branch-only.
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
     self.begin_branch();
     self.push_guard_frame(extract_facts(&if_stmt.condition.expr, then_polarity));
     self.push_ordering_guard_frame(extract_ordering_facts(
@@ -5306,6 +5553,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let then_defs = self.end_branch();
 
     for (cond, branch) in &if_stmt.else_if_branches {
+      // `else if` is rejected above; keep its body analysis independent of the
+      // then branch so a move there cannot leak into a sibling.
+      self.flow = flow_entry.clone();
       self.visit_condition(cond);
       let ei_polarity = !cond.negated;
       self.push_guard_frame(extract_facts(&cond.expr, ei_polarity));
@@ -5317,6 +5567,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.pop_ordering_guard_frame();
     }
 
+    self.flow = flow_entry.clone();
     self.begin_branch();
     if let Some(else_branch) = &if_stmt.else_branch {
       // For else-branch, we combine: facts from original condition being false,
@@ -5346,6 +5597,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let else_defs = self.end_branch();
 
     self.join_branch_defs(vec![then_defs, else_defs]);
+    // `if` always has an `else` branch, so the two exits are every path.
+    let flow_exits = self.flow_take_construct_exits();
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
   }
 
@@ -5373,6 +5627,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     let polarity = !when_stmt.condition.negated;
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
     self.begin_branch();
     self.push_guard_frame(extract_facts(&when_stmt.condition.expr, polarity));
     self.push_ordering_guard_frame(extract_ordering_facts(&when_stmt.condition.expr, polarity));
@@ -5385,6 +5640,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // `when` is one-sided: the body may not execute, so any `var` defined in it
     // is not definitely assigned afterwards.
     self.join_branch_defs(vec![body_defs, BranchDefs::default()]);
+    // The not-taken path is a live branch of the moved-from join as well.
+    let mut flow_exits = self.flow_take_construct_exits();
+    flow_exits.push(flow_entry.clone());
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
   }
 
@@ -5470,6 +5729,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let mut seen_guards: Vec<&Condition> = Vec::new();
     let mut branch_defs: Vec<BranchDefs> = Vec::new();
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
     for arm in &match_stmt.arms {
       if seen_guards
         .iter()
@@ -5501,6 +5761,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     branch_defs.push(self.end_branch());
 
     self.join_branch_defs(branch_defs);
+    // Every arm and the else arm is a path; include the entry state so an
+    // unmatched path (after an earlier error) cannot invent a move.
+    let mut flow_exits = self.flow_take_construct_exits();
+    flow_exits.push(flow_entry.clone());
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
   }
 
@@ -5559,12 +5824,18 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // with a non-positive range, etc.), so any `var` defined only in the body is
     // not definitely assigned after the loop.
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
     self.begin_branch();
     for stmt in &loop_stmt.body {
       self.visit_stmt(stmt);
     }
     let body_defs = self.end_branch();
     self.join_branch_defs(vec![body_defs, BranchDefs::default()]);
+    // A `return` in the body moves on that path only; the loop may also run
+    // zero times, so the entry state is a live branch of the join.
+    let mut flow_exits = self.flow_take_construct_exits();
+    flow_exits.push(flow_entry.clone());
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
 
     if let Some(cond) = &loop_stmt.post_condition {
@@ -5643,10 +5914,26 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         // No expected type and no return value - no checks needed
       }
     }
+
+    // A returned local hands its heap buffers to the caller, so the local is
+    // moved-from from here on: reading it again is a compile error until it is
+    // reinitialised (LDP-0003 §3.1.2). A parameter is caller-owned and a global
+    // is never moved-from, so only a recorded local moves. The return also ends
+    // this path.
+    if let Some(value) = &ret.value
+      && let Some(name) = Self::moved_identifier(value)
+      && self.local_owned_vars.contains_key(&name)
+    {
+      self.flow.moved.insert(name);
+    }
+    self.flow.terminated = true;
   }
 
   /// Exit program statement (no semantic analysis needed).
-  fn visit_exit_program(&mut self, _exit_program: &ExitProgramStmt) {}
+  fn visit_exit_program(&mut self, _exit_program: &ExitProgramStmt) {
+    // `exit program` ends this path, like a `return` (without moving anything).
+    self.flow.terminated = true;
+  }
 
   /// Exit loop statement (no semantic analysis needed).
   fn visit_exit_loop(&mut self, _exit_loop: &ExitLoopStmt) {}
@@ -5678,6 +5965,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// The variable is defined by a synthetic VarDefStmt injected by the AST builder.
   fn visit_stdin(&mut self, stdin: &StdinStmt) {
     let var_name = stdin.target.node.join(".");
+    // `read` reinitialises the target, so a previous move no longer applies
+    // (LDP-0003 §3.1.2).
+    self.flow.moved.remove(&var_name);
     if let Some(symbol) = self.symbols.lookup_var_symbol(&var_name).unwrap_or(None) {
       if symbol.data_type != "text" {
         self.add_error(
@@ -6237,6 +6527,20 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     let name = id.name();
 
+    // A moved-from variable owns nothing: reading it would read freed storage.
+    // The source is only a `return` of a local, so only the linear use after it
+    // is reported here (LDP-0003 §3.1.2).
+    if self.flow.moved.contains(name) {
+      self.add_error(
+        format!(
+          "Variable '{name}' was moved by an earlier `return`, so it is moved-from here. \
+           Reading it is a compile error; assign it a new value before using it \
+           (design: LDP-0003 §3.1.2)"
+        ),
+        &id.location,
+      );
+    }
+
     // Check for post-branch access of arm-bound variables
     if self.branch_only_vars.contains_key(name) {
       self.add_error(
@@ -6365,6 +6669,12 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   fn visit_array_literal(&mut self, lit: &ArrayLiteral) {
     for elem in &lit.elements {
       self.visit_expr(elem);
+    }
+    if let Some(fill) = &lit.fill {
+      self.visit_expr(fill);
+    }
+    if let Some(count) = &lit.fill_count {
+      self.visit_expr(count);
     }
   }
 

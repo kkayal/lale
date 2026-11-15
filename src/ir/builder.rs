@@ -1355,6 +1355,23 @@ impl IrBuilder {
     dst
   }
 
+  /// Build a dynamic-array descriptor value from its words.
+  ///
+  /// The value's IR type is the dynamic-array type (`array<T>`), while the
+  /// interpreter represents it as a descriptor struct; `BuildStruct`+
+  /// `DeepCopy`/`Store` dispatch on `Value::is_descriptor_struct`, so the
+  /// struct name is the type's rendering (for example `array<%text>`).
+  pub fn build_dynamic_array_value(&mut self, ty: IrType, fields: Vec<ValueId>) -> ValueId {
+    let struct_name = ty.to_string();
+    let dst = self.alloc_value(ty);
+    self.emit(Instruction::BuildStruct {
+      dst,
+      struct_name,
+      fields,
+    });
+    dst
+  }
+
   /// Build a 2-component vector value from element values.
   pub fn build_vec2(&mut self, x: ValueId, y: ValueId, inner: IrType) -> ValueId {
     let dst = self.alloc_value(IrType::vec2(inner));
