@@ -70,8 +70,11 @@ builder and every check below still look for brackets.
 
 **Work items.**
 
-- Introduce a structural `is_array_type` (and a rectangular/jagged split) and
-  route every one of these call sites through it instead of a bracket test:
+- Recognise `array of T` / `ND array of T` everywhere instead of a bare bracket
+  test. The string predicate `is_array_type_str` recognises both spellings
+  (`contains('[') || contains("array of")`), and the rectangular/jagged split is
+  structural via `TypeName::is_rectangular` / `is_jagged` (which consult
+  `array_element` / `rank`). Route these call sites through it:
   - `src/ast/expr_parser.rs` `build_type_name` — build `array of T` instead of
     rejecting the bracket-prefix form.
   - `src/ir_gen.rs` `generate_unary_expr` (`#count of`), `compute_type_size`,
@@ -126,9 +129,11 @@ builder and every check below still look for brackets.
   matches (the shared predicate plus the retained bracket form).
 - The bracketed spellings still parse. They are removed at the switch in
   Phase 3b, not here.
-- A rectangular initialiser with inconsistent row lengths is rejected, and a
-  jagged initialiser with differing row lengths is accepted. (A jagged array
-  rejected where a rectangular operand is required is a Phase 6 operator check.)
+- A rectangular initialiser with inconsistent row lengths is rejected. The
+  jagged form is distinguished here but gated until Phase 3, where jagged
+  initialiser acceptance (differing row lengths) lands with the jagged
+  lifecycle. (A jagged array rejected where a rectangular operand is required is
+  a Phase 6 operator check.)
 - The type-level forms `ref of T` / `view of T` / `readonly` and `inline` are
   recognised, gated with "not implemented yet", and rejected in invalid positions
   (`inline` outside a `type_field`, `0D`).

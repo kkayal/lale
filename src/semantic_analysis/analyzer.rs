@@ -4392,6 +4392,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         // values, not part of the type. The initializer's element types are checked when
         // the descriptor is constructed, so no second error is reported here.
         true
+      } else if def
+        .type_annotation
+        .as_ref()
+        .is_some_and(|t| t.is_reference())
+      {
+        // A reference type is gated in `visit_type_name` ("not implemented yet");
+        // its initialiser has no inferable type yet, so do not add a redundant
+        // type-mismatch error on top of the gate diagnostic.
+        true
       } else {
         // Any mismatch: reject (e.g., variable f64 to i32, string to int, etc.)
         false
