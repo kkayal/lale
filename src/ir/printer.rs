@@ -659,8 +659,8 @@ impl IrPrinter {
       Instruction::Move { dst, src } => {
         format!("{} = move {}", dst, src)
       }
-      Instruction::Destroy { value } => {
-        format!("destroy {}", value)
+      Instruction::Destroy { value, ty } => {
+        format!("destroy {}, {}", value, ty)
       }
 
       // Struct ops

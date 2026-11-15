@@ -434,7 +434,7 @@ var t as text = #type of x
 fn test_sizeof_returns_unitless() {
   let code = r#"
 var x as i64 in <m> = 5
-var s as i64 = #size of x
+var s as i64 = size of x
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
@@ -1116,4 +1116,55 @@ var d as Data = Data(5.0)
   if !analyzer.is_valid() {
     assert!(has_error_containing(&analyzer, "unit mismatch"));
   }
+}
+
+// ==================== ARRAY INTROSPECTION UNITS (LDP-0003 §4.2.14) ====================
+
+#[test]
+fn test_elements_carries_elements_unit() {
+  let code = r#"
+var xs as array of i32 = [1, 2]
+var n as u64 in <m> = xs.elements
+"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(has_error_containing(&analyzer, "Unit mismatch"));
+}
+
+#[test]
+fn test_dimensions_carries_elements_unit() {
+  let code = r#"
+var grid as 2D array of i32 = [[1, 2], [3, 4]]
+var d as array of u64 in <m> = grid.dimensions
+"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(has_error_containing(&analyzer, "Unit mismatch"));
+}
+
+#[test]
+fn test_size_of_carries_bytes_unit() {
+  let code = r#"
+var xs as array of i32 = [1, 2]
+var s as u64 in <m> = size of xs
+"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(has_error_containing(&analyzer, "Unit mismatch"));
+}
+
+#[test]
+fn test_array_introspection_accepts_matching_units() {
+  let code = r#"
+var xs as array of i32 = [1, 2]
+var n as u64 in <elements> = xs.elements
+var d as array of u64 in <elements> = xs.dimensions
+var s as u64 in <bytes> = size of xs
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "matching units must be accepted: {:?}",
+    analyzer.get_errors()
+  );
 }

@@ -3627,7 +3627,7 @@ This section catalogs the semantic errors emitted by the analyzer. The analysis 
 
 **Allowed:** Exact type matches (`i32 + i32`), power with float base and integer exponent (`f64 ^ i32` for LLVM powi).
 
-For `var` definitions and assignments, a numeric _literal_ or _introspection_ result (`#size of`, `#count of`) infers to any numeric type, and a binary arithmetic result may be assigned to a _wider_ numeric type (e.g. `i64` → `f64`). Narrowing and same-width signed↔unsigned assignments (`u64` → `i64`, `u64` → `u8`) are rejected and require `unsafe bitcast`.
+For `var` definitions and assignments, a numeric _literal_ or _introspection_ result (`size of`, `.elements`) infers to any numeric type, and a binary arithmetic result may be assigned to a _wider_ numeric type (e.g. `i64` → `f64`). Narrowing and same-width signed↔unsigned assignments (`u64` → `i64`, `u64` → `u8`) are rejected and require `unsafe bitcast`.
 
 **Rejected:** Cross‑category operations (`"string" + 5`), non‑boolean conditions (`if x` where x is i32).
 

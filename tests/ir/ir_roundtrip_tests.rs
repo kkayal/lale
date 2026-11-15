@@ -170,6 +170,7 @@ fn build_broad_module() -> Module {
     },
     Instruction::Destroy {
       value: ValueId::new(70),
+      ty: IrType::I64,
     },
     Instruction::BuildStruct {
       dst: ValueId::new(24),
@@ -428,7 +429,7 @@ fn build_broad_module() -> Module {
       parts: vec![
         RenderPart::Text("ERROR at main.lale:70:3: out of bounds (index=".to_string()),
         RenderPart::Value(ValueId::new(0)),
-        RenderPart::Text(", length=".to_string()),
+        RenderPart::Text(", elements=".to_string()),
         RenderPart::Value(ValueId::new(1)),
         RenderPart::Text(")".to_string()),
       ],
@@ -503,6 +504,68 @@ fn parses_globals_and_structs() {
 
   let text = print_module(&m);
   let parsed = parse_module(&text).expect("parse");
+  assert_eq!(print_module(&parsed), text);
+}
+
+/// An optional composite value type (`vec3<f64>?`) must survive print/parse:
+/// after a closing `>` the `?` is a separate token, which the type parser has
+/// to accept on any base type. The helper struct's name must be tokenizable
+/// too (no `<`, `>` or `?`).
+#[test]
+fn optional_composite_value_type_round_trips() {
+  let opt_type = IrType::optional(IrType::vec3(IrType::F64));
+  let mut m = Module::new_empty("opt_vec");
+
+  let mut helper = StructDef::new(lale::ir::optional_struct_name(&IrType::vec3(IrType::F64)));
+  helper.add_field("is_present", IrType::Bool);
+  helper.add_field("value", IrType::vec3(IrType::F64));
+  m.add_struct(helper);
+
+  let fid = m.add_function("f", opt_type.clone(), Linkage::Export);
+  let func = m.function_mut(fid).expect("function exists");
+
+  let entry = BlockId::new(0);
+  let mut entry_block = BasicBlock::new(entry, "entry");
+  entry_block.instructions = vec![
+    Instruction::Alloca {
+      dst: ValueId::new(0),
+      ty: opt_type.clone(),
+    },
+    Instruction::None {
+      dst: ValueId::new(1),
+    },
+    Instruction::Store {
+      val: ValueId::new(1),
+      ptr: ValueId::new(0),
+      ty: opt_type.clone(),
+    },
+    Instruction::Load {
+      dst: ValueId::new(2),
+      ptr: ValueId::new(0),
+      ty: opt_type.clone(),
+    },
+    Instruction::Some {
+      dst: ValueId::new(3),
+      value: ValueId::new(2),
+    },
+    Instruction::Ret {
+      val: ValueId::new(3),
+    },
+  ];
+  func.blocks = vec![entry_block];
+  func.entry_block = entry;
+
+  let text = print_module(&m);
+  assert!(
+    text.contains("vec3<f64>?"),
+    "the optional composite spelling must be printed:\n{text}"
+  );
+  let parsed = parse_module(&text).expect("parse printed module with an optional vector");
+  assert_eq!(
+    parsed.function_by_name("f").map(|f| f.return_type.clone()),
+    Some(opt_type),
+    "the optional composite return type must survive the round trip"
+  );
   assert_eq!(print_module(&parsed), text);
 }
 

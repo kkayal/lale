@@ -47,8 +47,39 @@ impl QualifiedFunctionName {
     if param_types.is_empty() {
       QualifiedFunctionName(simple_name.to_string())
     } else {
-      QualifiedFunctionName(format!("{}_{}", simple_name, param_types.join("_")))
+      let components: Vec<String> = param_types
+        .iter()
+        .map(|ty| Self::sanitize_type_component(ty))
+        .collect();
+      QualifiedFunctionName(format!("{}_{}", simple_name, components.join("_")))
     }
+  }
+
+  /// Make a parameter type string safe to embed in a function name.
+  ///
+  /// The IR tokenizer splits on whitespace and on `= : , ( ) { } [ ] < > ; "`,
+  /// so a source spelling such as `array of i32`, `i32[3]`, or `vec3<f64>`
+  /// cannot appear verbatim in a printed function name: the IR would not parse
+  /// back, which broke `--roundtrip` for any function taking such a parameter.
+  /// Keep ASCII alphanumerics and `_`; replace every other character with `_`
+  /// and collapse the resulting runs.
+  ///
+  /// This is crate-visible because every site that embeds a type string in a
+  /// mangled name must agree with this one: the IR definition, the call target,
+  /// and the symbol table's key are all built from it.
+  pub(crate) fn sanitize_type_component(ty: &str) -> String {
+    let mut sanitized = String::with_capacity(ty.len());
+    let mut previous_was_separator = false;
+    for ch in ty.chars() {
+      if ch.is_ascii_alphanumeric() || ch == '_' {
+        sanitized.push(ch);
+        previous_was_separator = false;
+      } else if !previous_was_separator {
+        sanitized.push('_');
+        previous_was_separator = true;
+      }
+    }
+    sanitized
   }
 
   /// Extract simple name from qualified name
@@ -235,6 +266,54 @@ impl fmt::Display for QualifiedTypeName {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Characters the IR tokenizer treats as punctuation or separators. A mangled
+  /// name may contain none of them (or whitespace), or the printed IR cannot be
+  /// tokenized again.
+  const IR_UNSAFE_CHARS: &[char] = &[
+    ' ', '\t', '\n', '=', ':', ',', '(', ')', '{', '}', '[', ']', '<', '>', ';', '"',
+  ];
+
+  /// Every composite type spelling the front end can hand to a mangled name must
+  /// produce a tokenizer-safe component (LDP-0003 `--roundtrip` fix).
+  #[test]
+  fn test_sanitized_parameter_types_are_ir_safe() {
+    for ty in [
+      "array of i32",
+      "2D array of f64",
+      "i32[3]",
+      "vec3<f64>",
+      "ptr<text>",
+    ] {
+      let mangled = QualifiedFunctionName::new("f", vec![ty]).0;
+      assert!(
+        !mangled.chars().any(|c| IR_UNSAFE_CHARS.contains(&c)),
+        "mangled name '{mangled}' for type '{ty}' contains an IR-unsafe character"
+      );
+      assert!(
+        !mangled.chars().any(char::is_whitespace),
+        "mangled name '{mangled}' for type '{ty}' contains whitespace"
+      );
+    }
+  }
+
+  /// Plain types must keep the existing mangling exactly, so golden names such as
+  /// `sum_i32_i32` are unchanged.
+  #[test]
+  fn test_plain_types_keep_the_existing_mangling() {
+    assert_eq!(
+      QualifiedFunctionName::new("sum", vec!["i32", "i32"]).as_str(),
+      "sum_i32_i32"
+    );
+    assert_eq!(
+      QualifiedFunctionName::new("f", vec!["text"]).as_str(),
+      "f_text"
+    );
+    assert_eq!(
+      QualifiedFunctionName::new("g", vec!["Point"]).as_str(),
+      "g_Point"
+    );
+  }
 
   #[test]
   fn test_qualified_function_name_construction() {

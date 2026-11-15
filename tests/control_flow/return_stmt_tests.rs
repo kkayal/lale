@@ -261,7 +261,7 @@ fn test_return_invert() {
 
 #[test]
 fn test_return_size_of() {
-  let result = LaleParser::parse(Rule::return_stmt, "return #size of arr");
+  let result = LaleParser::parse(Rule::return_stmt, "return size of arr");
   assert!(result.is_ok());
 }
 

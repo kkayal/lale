@@ -30,20 +30,23 @@ It is repeated here because the rest of the plan follows it:
 1. The `is_array_type` predicate rewrite and the gated type grammar come
    **first** (Phase 1) — recognition only. Every dynamic-array form stops here
    with "not implemented yet", and the bracketed spellings remain the only
-   working array syntax until the switch below.
+   working array syntax until the switch in Phase 3b.
 2. Then the type system and the descriptor / ABI changes (Phase 2), including
    carrying static extents through to IR. That phase closes with the
-   **source-language switch** (§4.2.15): the bracketed type spellings are removed
-   in the same change that makes `array of T` reachable in IR, together with the
-   operator/diagnostic rename (§4.2.14). Recognition-only Phase 1 deliberately
-   does _not_ remove them.
-3. Then value semantics, static storage, and the jagged lifecycle (Phase 3).
-4. Then the semantic safety checks — root freeze before element-level freeze,
+   **operator/diagnostic rename** (§4.2.14), which is independent of the type
+   spelling: `#count of` / `#size of` already work on `array of T` as of 2b-i.
+3. Then value semantics, static storage, and the jagged lifecycle (Phase 3),
+   including the fill grammar of §4.2.13.
+4. Then the **source-language switch** (Phase 3b, §4.2.15): the bracketed type
+   spellings are removed once the constructs they express — fill literals,
+   `array of text`, `ref` array parameters — have a new-model equivalent.
+   Recognition-only Phase 1 deliberately does _not_ remove them.
+5. Then the semantic safety checks — root freeze before element-level freeze,
    `grow` / `shrink`, `ref to` / `copy of`, and `readonly` variance after
    `ref of T` is in the predicates (Phase 4).
-5. Then the FFI boundary (Phase 5).
-6. Then the vector/matrix operator migration (Phase 6).
-7. The `C` modifier comes **last** (Phase 7).
+6. Then the FFI boundary (Phase 5).
+7. Then the vector/matrix operator migration (Phase 6).
+8. The `C` modifier comes **last** (Phase 7).
 
 Two further constraints bind the sequence: `grow` / `shrink` must **not** land
 before the freeze-tracking pass that makes them reference-safe, and the
@@ -56,8 +59,8 @@ silent miss there produces wrong compilation, not a loud failure).
 prefix) as an array everywhere, and land the type-level grammar — `ref of T`,
 `view of T`, `readonly`, and `inline` — as parse-and-gate forms. This phase is
 **recognition only**: no dynamic-array value is lowered to IR, and the bracketed
-spellings remain the working array syntax until the source-language switch at the
-end of Phase 2 (§4.2.15).
+spellings remain the working array syntax until the source-language switch in
+Phase 3b (§4.2.15).
 
 **Current state.** Arrays are recognised by _string shape_: a type string like
 `f64[5]` or `i32[3][4]` is tested with `contains('[')` / `starts_with('[')`. The
@@ -94,14 +97,13 @@ builder and every check below still look for brackets.
     there is no separate lexer pass, so outside a type position `2D` still reads
     as `2` then `D`.
 
-  The _value-side_ forms (`ref to x`, `copy of x`, `grow` / `shrink`) and the
-  runtime `size of` operator are **not** in this phase: they land with the
-  reference/resizing work in Phase 4 and the operator migration in Phase 6.
+  The _value-side_ forms (`ref to x`, `copy of x`, `grow` / `shrink`) are
+  **not** in this phase: they land with the reference/resizing work in Phase 4.
+  The runtime `size of` operator lands in Phase 2b (§4.2.14).
 
 - Do **not** remove the bracketed type spellings here. They are removed at the
-  source-language switch that closes Phase 2 (§4.2.15), in the same change that
-  makes `array of T` reachable in IR. (`arr_index` keeps its indexing and
-  array-literal roles, with `[]` the empty literal.)
+  source-language switch in Phase 3b (§4.2.15). (`arr_index` keeps its indexing
+  and array-literal roles, with `[]` the empty literal.)
 - Distinguish rectangular (`2D array of T`) from jagged (`array of array of T`)
   in semantic analysis, and reject mismatched initialiser shapes for the
   rank-prefixed rectangular form (§4.2.12).
@@ -110,7 +112,7 @@ builder and every check below still look for brackets.
   argument is a **type** and chained forms nest right; and the extent clause
   (`of N elements`, `of n bytes`, `of n chars`) and `size of`, where the
   argument is a value or count. The grammar keeps these contexts distinct. (The
-  `size of` operator itself lands in Phase 6.)
+  `size of` operator itself lands in Phase 2b.)
 - Clean the grammar comment that still points at
   `doc/dynamic_arrays_and_views.md` and `§13.15`; update it to
   `doc/proposals/LDP-0003-dynamic-arrays-and-views.md` and `§4.2.15`.
@@ -122,8 +124,8 @@ builder and every check below still look for brackets.
   IR in this phase; the dynamic-array descriptor and IR reachability are Phase 2.
 - A grep for `contains('[')` / `starts_with('[')` returns only intentional
   matches (the shared predicate plus the retained bracket form).
-- The bracketed spellings still parse. They are removed at the switch that closes
-  Phase 2, not here.
+- The bracketed spellings still parse. They are removed at the switch in
+  Phase 3b, not here.
 - A rectangular initialiser with inconsistent row lengths is rejected, and a
   jagged initialiser with differing row lengths is accepted. (A jagged array
   rejected where a rectangular operand is required is a Phase 6 operator check.)
@@ -217,8 +219,8 @@ memory regions (static payloads are never released), and the `Move` and
 clone primitive. Read-only descriptor fields are enforced for `text` and
 `binary`; the array descriptor's own fields (`ptr`, `rank`, `count`,
 `capacity`, `.elements`, `.dimensions`) become assignable targets only once
-arrays reach the language in Phase 2b, so their enforcement follows that
-switch. No `ir_gen` binding rules exist yet: the primitives are reachable from
+`.elements` / `.dimensions` exist (Phase 2b), so their rejection lands with that
+rename. No `ir_gen` binding rules exist yet: the primitives are reachable from
 hand-built IR only until Phase 3.
 
 The ABI half is recorded in code and in the specification:
@@ -232,15 +234,27 @@ threaded correctly: the dynamic form reaches IR as rank only, the `inline`
 field form consumes its extents as `[N x T]`, and extent clauses do not affect
 type compatibility.
 
-### Phase 2b — the atomic source-language switch (§4.2.15 + §4.2.14)
+### Phase 2b — operator/diagnostic rename (§4.2.14); the syntax flip is Phase 3b
 
-Phase 2 is **not complete** until this switch lands; it is the phase's final gate.
+**Why it is split.** Phase 2b originally bundled the operator/diagnostic rename of
+§4.2.14 with the atomic removal of the bracketed type spellings. The two halves
+do not share a dependency after all: `#count of` and `#size of` operate on
+`array of T` values as of 2b-i (measured: `3` and `12` for both `array of i32`
+and `i32[3]`). The flip, by contrast, is blocked until Phase 3 capabilities
+exist, because six in-repo lines cannot be expressed without them:
 
-**Why it is split (approved option b).** The switch's exit criterion requires the
-workspace to stay green after the bracketed spellings disappear, but every
-migrated declaration would then hit the semantic gate
-(`dynamic array types (array of T) are not implemented yet`). The runtime must
-therefore exist before the syntax flips. Three steps, each independently green:
+| Location                                                        | Construct                      | Needed capability                    |
+| --------------------------------------------------------------- | ------------------------------ | ------------------------------------ |
+| `examples/complex.lale:73`                                      | `Sample[41] = [fill with …]`   | fill construction (§4.2.13, Phase 3) |
+| `tests/runtime/array_bounds_checking_tests.rs:284`              | `i32[1000] = [fill with 0]`    | same                                 |
+| `tests/declarations/function_parameters_tests.rs:241`           | `fn mutate(ref arr as i32[3])` | `ref` array parameters (Phase 4)     |
+| `tests/declarations/function_parameters_tests.rs:318, 334, 338` | `text[2]` arrays               | element destruction (Phase 3)        |
+
+`examples/complex.lale` is the byte-identical regression fixture, so the flip
+cannot land while its only array spelling is bracketed. The flip therefore moves
+to **Phase 3b** (after Phase 3). `test_array_ref_mutation_visible` is converted
+there into an expected-diagnostic test, because `ref` array parameters are a
+Phase 4 feature. Phase 2 completes with the rename. The steps are:
 
 1. **2b-i — runtime first, both spellings accepted.** Implement descriptor-based
    arrays behind `IrType::DynamicArray`: construction from an initialiser,
@@ -248,43 +262,191 @@ therefore exist before the syntax flips. Three steps, each independently green:
    bracketed spellings keep working and remain the regression baseline.
    _Exit:_ new-syntax programs construct, index, size, and free rank-1 arrays
    correctly; the existing suite is unchanged and green.
-2. **2b-ii — flip the syntax.** Remove the bracket grammar and the semantic gate;
-   make `array of T` / `ND array of T` the only array type spellings, and land
-   the operator/diagnostic rename (`#count of` → `.elements` / `.dimensions`,
-   `#size of` → runtime `size of` returning `u64 in <bytes>`). Migrate every use
-   in `tests/`, `examples/`, `stdlib/`, and documentation.
-   _Exit:_ the workspace builds and tests pass with no bracketed type spelling
-   and no `#count of` / `#size of` left.
-3. **2b-iii — cleanup.** Delete the gate and any dead machinery, confirm the IR
-   spelling in `IR_SPECIFICATION.md`, re-run `lale-validate`.
 
-Work items carried by 2b-ii and 2b-iii (unchanged from the original statement):
+   _Progress and handover._
+   - **Done:** the destructor primitive. `Destroy { value, ty }` carries the
+     value's IR type; for `DynamicArray` the interpreter reads the descriptor's
+     `ptr` field at offset 0, releases it through `release_owned` (so static
+     payloads survive), and clears the field so a second destroy is a no-op
+     (`destroy_descriptor` in `src/interpreter.rs`). The destructor accepts the
+     memory model's representation of a null `ptr` word (a zero integer or
+     `null`), which the zero-product shape stores. `Destroy` keeps the descriptor
+     pointer live, because the frame reclamation that frees the slot still uses
+     it.
+   - **Done (increment 1): construction from a literal.** A local or global
+     (`var xs as array of i32 = [1, 2, 3]`) now builds the descriptor and a
+     compact payload via `initialize_dynamic_array_from_literal` in
+     `src/ir_gen.rs`: `__lale_malloc_u64` for `count * sizeof(T)` bytes, each
+     element stored at `payload + i * sizeof(T)`, then `ptr@0`, `rank@8`, and the
+     count words from `dynamic_array_descriptor_fields(rank)` (rank 1 also
+     writes `capacity@24`). A zero-count literal stores a null `ptr` and
+     allocates nothing. Rejected with a clear error: the fill form
+     `[fill with ...]` (Phase 3 grammar), jagged nesting, element types that own
+     heap data (element destruction is Phase 3), and an element whose generated
+     type differs from the declared element type.
+   - **Done (increment 1): observation.** `#count of` reads the descriptor's
+     count word — the product of the per-dimension `count_i` words for a
+     rectangular array — and `#size of` returns `count * sizeof(T)`, for an
+     identifier (or parenthesised identifier) bound to a dynamic array, local or
+     global. Fixed `i32[N]` operands keep their compile-time behaviour.
+   - **Done (increment 1): indexing.** A dynamic array is indexed for both read
+     and write through `dynamic_array_element_address`, which loads `ptr`
+     (offset 0) and, per dimension, that dimension's `count_i` word, emits the
+     same 1-based `BoundsCheck` the fixed-array path uses, and computes the
+     row-major offset `((i1-1)*c2 + (i2-1))*c3 + ...` scaled by `sizeof(T)`.
+     Indexed assignment, compound assignment (`xs[i] += v`), and
+     `pointer to xs[i]` share that address; `#type of` and `debug` of an element
+     report the element type. Semantic analysis strips the `array of T` spelling
+     when computing an element type (for reads and for indexed assignment) and
+     requires exactly one index per dimension. Element types that own heap data
+     stay rejected at indexing as well as construction.
+   - **Done (increment 1): release.** `emit_auto_free` emits
+     `Destroy %slot, array<T>` for every dynamic-array local in scope before the
+     frame's allocas are freed, and a test case releases its own arrays before
+     the case scope is popped. Overwriting a local's descriptor (a `var` inside a
+     loop body reuses one slot) destroys the previous payload first, so only the
+     zeroed first iteration sees an empty slot. Globals are released at program
+     exit by `emit_global_dynamic_array_auto_destroy`, mirroring the global text
+     pass (including suite-scope globals); a global descriptor is static storage,
+     so only its heap payload is released. `ref` parameters are caller-owned and
+     are skipped.
+   - **Done (increment 1): by-value parameters and returns (2b-i-3).** A
+     descriptor crosses a by-value boundary as a _value_: `Load` of a
+     `DynamicArray` materialises its `2 + rank` words as an `array<T>` struct
+     value, `Store` writes them back at the ABI offsets, and `deep_copy_value`
+     copies the words and duplicates the payload into a fresh buffer (so the
+     callee owns an independent copy and mutating an element never reaches the
+     caller). The copy derives the live count from the descriptor's `rank` and
+     extent words, so it works for every rectangular rank too. By-value array
+     parameters join the existing aggregate deep-copy path and the by-value copy
+     warning now fires for them; their copies are released with the callee's
+     frame. A returned local's payload transfers with no copy — the return site
+     clears that slot's `ptr` word, so the frame cleanup is a no-op on that path
+     and a sibling branch's local is still released. Returning a global (or
+     imported global) materialises a heap copy, because static storage must
+     never reach the deallocator and a global is never moved-from (§3.1.2).
+     Binding an existing array variable (`var b = a`) deep-copies, and an unused
+     call result is released at the end of its statement. `ref` / `copy` array
+     parameters stay gated (Phase 4), as are whole-array reassignment, optional
+     arrays, array loop variables, array literals passed directly to a
+     parameter, and rvalue arrays in `#count of` / `#size of` / indexing /
+     interpolation / `debug`.
+   - **Temporary non-conformance (recorded, not a design change):** rvalue
+     arguments are always deep-copied and the moved-from linear pass is absent.
+     §3.1.2 promises that an rvalue argument (a call result, a temporary) _moves_
+     into a by-value parameter, so allocation counts stay deterministic (lines
+     1052–1053), and that a moved-from source is a compile error until
+     reinitialised. Today a call result passed to a parameter is copied and the
+     temporary is released after the call, and a returned local is moved out at
+     run time without a static moved-from check. Both are Phase 3 work; programs
+     are correct, only allocation counts and the missing linear diagnostic differ.
+   - **Done (increment 1): the semantic gate.** Rank 1 and every rectangular
+     rank are accepted in a variable declaration (local or global), as a
+     by-value parameter, and as a return type; the jagged spelling reports Phase
+     3, and `ref of` / `view of` stay rejected. Non-`inline` struct fields and
+     enum variant fields still report a clear "not implemented yet" error
+     instead of reaching code generation. Fields spelled
+     `inline array of T of N elements` remain the descriptorless `[N x T]` form
+     and are accepted. A rendered type string (`array of T`, `ND array of T`)
+     maps back to `IrType::DynamicArray` in `type_string_to_ir_type`, so
+     type-string lookups (debug output, imported globals) no longer stop at an
+     internal error.
+   - **Done (increment 1): rectangular ranks (2b-i-4).** `ND array of T` is a
+     `2 + rank`-word descriptor `{ ptr, rank, count_1, ..., count_r }` with no
+     `capacity` word (a rectangular array is always compact) and a payload of
+     `product(count_i)` element slots in row-major order (ABI §3.2). Construction
+     derives the extents from the nested literal (equal extents per depth,
+     otherwise a compile error), allocates the product in one block, and writes
+     every `count_i` at its `dynamic_array_descriptor_fields(rank)` offset; a
+     zero extent in any dimension yields a null `ptr` and no allocation.
+     `#count of` and `#size of` multiply the extent words at run time. Indexing
+     bounds-checks every dimension against its own live count and accumulates
+     the row-major stride, so reads, writes, compound assignment, and
+     `pointer to` work for rank 2 and above (rank 3 is covered by tests). The
+     descriptor deep copy and the `Destroy` payload release are rank-generic, so
+     rectangular locals, globals, parameters, and returns are leak-free.
+   - **Done (increment 1): IR round-trip for optional composites.** Optional
+     helper structs now take one shared, IR-safe name from `optional_struct_name`
+     in `src/ir/types.rs`: the inner IR type rendering is passed through the same
+     sanitiser as qualified function names, so `vec3<f64>?` registers
+     `%optional_vec3_f64_` instead of an unparseable `%optional_vec3<f64>`, and
+     the IR generator and interpreter agree on the struct definition, its field
+     layout lookup, and the `optional_` prefix test. `parse_type` accepts a `?`
+     suffix after any base type — scalars, `ptr<T>`, vectors, `array<T>`,
+     `ND array<T>`, `[N x T]`, and `%Struct` — and `parse_const` reads its type
+     through the same parser, so `const vec3<f64> 0` no longer leaks `?` or `<`
+     into value-id parsing. An absent optional with a composite payload is built
+     with the first-class `none` instruction, because the IR constant set has no
+     typed zero for aggregates; this also fixes `var t as text? = nothing` at run
+     time.
+   - **Done (increment 1): whole-array formatting (LDP-0003 §3.4).** `write`
+     and string embedding render a dynamic array as plain bracketed values with
+     no type or unit annotations — `[1, 2, 3]`, `[]` for a zero-count rank-1
+     array, and `[0]` for a one-element zero array, matching the source
+     literals. §3.4 is explicit only for rank 1 and silent on nested rows, so a
+     rectangular rank nests brackets exactly as the literal that constructs it
+     (`[[1, 2], [3, 4]]`, `[[], []]` for a `2 by 0` shape). `debug` emits the
+     §3.4 JSON form — the element type and unit appear once for the whole array,
+     with a runtime `dimensions` list and the flat row-major `values`, e.g.
+     `{"type": "i32", "unit": "", "dimensions": [3], "values": [1, 2, 3]}`.
+     Element rendering reuses the scalar conversions, so an element formats
+     exactly as `write element` does (a `char` element is a `u32` in IR and
+     renders as its code point, like a scalar char write). Both forms are real
+     IR loops — a counter slot, condition/body/exit blocks with a back-edge, and
+     an accumulating `text` slot fed by `Concat`, which frees both operands as
+     it builds the result — so no interpreter-only logic is involved. The
+     accumulator alloca is reclaimed with the frame and the final text is
+     consumed by `write`/`debug`, so formatting is leak-free.
+   - **Next (after the 2b-ii rename):** the Phase 3 items: element destruction,
+     the jagged lifecycle, the fill-literal grammar, value-semantics assignment
+     (release-then-copy), the moved-from linear pass, and the rvalue-move
+     optimisation above. The 2b-i runtime increments are complete.
+   - **Still open beyond this increment:** whole-array reassignment (`xs = ys`)
+     is rejected rather than implemented; element types that own heap data are
+     rejected rather than constructed, indexed, or formatted;
+     descriptor-carrying struct and enum fields, and the jagged lifecycle, are
+     Phase 3.
 
-- Remove the bracketed type spellings (`i32[5]`, `[i32]`) from `type_name`.
-  `array of T` / `ND array of T` become the only array type spellings, and they
-  must reach IR as arrays (through the descriptor), not as scalars.
-- Land the **operator/diagnostic rename of §4.2.14 here, not in Phase 6**:
-  diagnostics report `elements=5`; `#count of` is removed in favour of
-  `.elements`/`.dimensions`; `#size of` becomes the runtime `size of` returning
-  `u64 in <bytes>` with shallow content size. It must move with the type spelling
-  because an array operand of `#size of`/`#count of` is unusable once its type
-  string is `array of T`; both currently fail loudly on that spelling.
-- Migrate every in-repository use of the old **type** spelling _and_ the old
-  operators in the same change (`examples/`, `tests/`, `std/`, documentation):
-  `i32[10]` becomes `array of i32`, or `array of i32 of 10 elements` where the
-  count is fixed; `#count of xs` becomes `xs.elements`. The fill literal
-  `[fill with …]` is left untouched here; its grammar changes in Phase 3
-  (§4.2.13), so examples that use it are touched again there — expected.
-- `arr_index` keeps its indexing and array-literal roles; `[]` stays the empty
-  literal and `[0]` a one-element zero array.
+2. **2b-ii — operator/diagnostic rename (§4.2.14).** Land the rename against
+   both spellings; the bracketed type spellings stay valid.
 
-**Exit criterion.** The workspace builds and its tests pass with no bracketed type
-spellings and no `#size of`/`#count of` uses remaining, and `array of T` reaches
-IR as a dynamic array.
+**Work items for 2b-ii.**
+
+- `.elements` replaces `#count of`: the total element count, mapping to `count`
+  (rank 1) or the product of the `count_i` words (rectangular). It carries
+  `<elements>`.
+- `.dimensions` returns a rank-1 `array of u64` holding the per-dimension counts,
+  in order. It carries `<elements>`.
+- `#size of` becomes the runtime `size of`, returning `u64 in <bytes>` with the
+  shallow **content** size: `.elements × sizeof(T)` for an array, `.bytes` for
+  `text` and `binary` — not the descriptor. It may still be folded when the value
+  is known. `#type of` and `#unit of` are unchanged.
+- Diagnostics report `elements=5`, replacing `size` in compile-time messages and
+  `length` in runtime ones: `array index out of bounds (index=6, elements=5)`.
+- `.elements`, `.dimensions`, and the descriptor fields are read-only;
+  assignment to them is rejected (§4.2.16).
+- Migrate every in-repo use: 21 `#count of` (all in
+  `tests/runtime/dynamic_array_tests.rs`) and 22 `#size of` occurrences, plus
+  the parser and unit tests that parse the old spelling. The single `#count of`
+  on a fixed `i32[2][3]` operand (`dynamic_array_tests.rs:839`) migrates to
+  `2D array of i32` here, since rectangular dynamic arrays are implemented.
+- Leave the bracketed type spellings, the fill literal, and the semantic gate
+  untouched; they belong to Phase 3b.
+
+**Exit criteria for 2b-ii.**
+
+- No `#count of` or `#size of` remains in `src/`, `tests/`, `examples/`,
+  `stdlib/`, or documentation (except the proposal and this plan, which record
+  the history).
+- `.elements` and `.dimensions` work for rank-1 and rectangular dynamic arrays;
+  `size of` returns the content size for arrays, `text`, and `binary`; bounds
+  diagnostics report `elements=`.
+- The workspace builds and every suite passes with the bracketed spellings still
+  accepted as the regression baseline.
 
 **Standing reminders for this workstream.**
 
-- Tag the concluding commit `v0.2.0` once 2b-iii lands and the suite is green;
+- Tag the concluding commit `v0.2.0` once Phase 3b lands and the suite is green;
   that tag marks the array implementation.
 - Refresh `doc/silent_errors_audit.md` at this release boundary (`doc/TODO.md`
   [T-018]); it still records compiler version 0.1.0.
@@ -333,7 +495,7 @@ are specified (§3.1.2) but not yet uniform.
   `.dimensions`, units, `grow` / `shrink`, value semantics, parameter passing
   (`copy`/`ref`/`readonly ref`), and the fill rewrite (`[fill with 42]` →
   `[fill 10 elements with 42]`). The `i32[10]` → `array of i32` example rewrites
-  land with the type-spelling switch at the end of Phase 2.
+  land with the type-spelling switch in Phase 3b.
 - Land the fill value grammar (§4.2.13): `[fill 10 elements with 0]` states its
   own count; `[]` is the empty literal, `[0]` a one-element zero array.
 
@@ -347,6 +509,43 @@ are specified (§3.1.2) but not yet uniform.
   destruction does not double-free or leak.
 - Rendering matches §3.4 (empty rank-1 prints `[]`, one-element zero prints
   `[0]`).
+
+## Phase 3b — The source-language switch (§4.2.15)
+
+**Goal.** Remove the bracketed type spellings (`i32[5]`, `[i32]`) and the
+semantic gate, so that `array of T` / `ND array of T` are the only array type
+spellings and reach IR as descriptors.
+
+**Preconditions.** Phase 3 is complete: the fill grammar (§4.2.13), element
+destruction, and the jagged lifecycle exist, so every construct the bracketed
+spellings express has a new-model equivalent. The blocker table in Phase 2b
+lists the four constructs that force this ordering.
+
+**Work items.**
+
+- Remove both bracketed forms from `type_name`: the `[T]` prefix and the
+  `T[N]` / `T[N][M]` postfix. `arr_index` keeps its indexing and array-literal
+  roles; `[]` stays the empty literal and `[0]` a one-element zero array.
+- Migrate the ~110 bracketed declarations in 17 test files, plus `examples/` and
+  the documentation. `i32[10]` becomes `array of i32`, or `array of i32 of 10
+elements` where the declared count is load-bearing.
+- Rewrite `examples/complex.lale:73` to the new fill form (count 41, unchanged).
+- Rework the bounds suite (`tests/runtime/array_bounds_checking_tests.rs`, 25
+  declarations). Compile-time rejections that relied on a bracketed extent become
+  runtime aborts, which is what §2.1.4 requires; keep a static check only where a
+  declared extent literal is still visible to the analyzer.
+- Convert `test_array_ref_mutation_visible`
+  (`tests/declarations/function_parameters_tests.rs:241`) into an
+  expected-diagnostic test, because `ref` array parameters are Phase 4.
+- Delete the semantic gate and any dead machinery, confirm the IR spelling in
+  `IR_SPECIFICATION.md`, and re-run `lale-validate`.
+
+**Exit criteria.**
+
+- No bracketed type spelling remains in `src/`, `tests/`, `examples/`, or
+  `stdlib/`; the workspace builds and every suite passes.
+- `array of T` reaches IR as a dynamic array with no gate in the way.
+- `cargo run --bin lale-validate` reports no increase in silent-error counts.
 
 ## Phase 4 — Resizing and references (the safety-critical phase)
 
@@ -467,9 +666,9 @@ xs.elements)`), and passing the array in place of both parameters is an arity
   is rejected (no implicit row-vector operation) (§4.2.8). The canonical
   elimination algorithm in §3.7 (iterating `k = 1 … n`, including the final
   diagonal pivot) is the normative reference.
-- The operator/diagnostic rename (§4.2.14) already landed with the Phase 2b
-  switch; Phase 6 consumes `.elements` / `.dimensions` / `size of` in the migrated
-  vector/matrix operations.
+- The operator/diagnostic rename (§4.2.14) landed in Phase 2b; Phase 6 consumes
+  `.elements` / `.dimensions` / `size of` in the migrated vector/matrix
+  operations.
 - Re-adapt `roadmap.md` and `TODO.md` (§4.2.8): retire `[T-009]`
   (`matN`/`matNxM`), reword `roadmap.md §3.2 item 11`, and bring
   `roadmap.md §3.2 row 16` and `TODO.md [T-038]` into line with the rank-1 +
@@ -541,9 +740,9 @@ check; "1.0.0" means it is also a final acceptance gate.
 | `array of T` / rank prefix recognised        | 1           | parser, semantic          | parse + recognition test; grep checklist | Phase |
 | Rectangular vs jagged distinction            | 1           | semantic                  | initialiser-shape tests                  | Phase |
 | `ref of` / `view of` / `readonly` gated      | 1           | grammar, semantic         | gated-rejection tests                    | Phase |
-| Bracket spellings removed atomically         | 2b (switch) | grammar, AST, IR          | build + migrated tests                   | Phase |
-| Operator/diagnostic rename (§4.2.14)         | 2b (switch) | semantic, interpreter     | rename + `.elements` tests               | Phase |
-| `array of T` reaches IR as a dynamic array   | 2b (switch) | IR, interpreter           | descriptor tests                         | Phase |
+| Bracket spellings removed atomically         | 3b (switch) | grammar, AST, IR          | build + migrated tests                   | Phase |
+| Operator/diagnostic rename (§4.2.14)         | 2b-ii       | semantic, interpreter     | rename + `.elements` tests               | Phase |
+| `array of T` reaches IR as a dynamic array   | 2b-i        | IR, interpreter           | descriptor tests                         | Phase |
 | `inline` field-only modifier                 | 1           | grammar, semantic         | context-rejection tests                  | Phase |
 | Static extents preserved to IR               | 2           | IR, symbol, serialisation | extent round-trip test                   | Phase |
 | Descriptor layout (rank-1 32 B, no capacity) | 2           | IR, ABI, interpreter      | offset/size tests                        | Phase |
@@ -580,9 +779,9 @@ must be moved and destructed correctly even when the transfer is partial
 
 - **Silent array mis-recognition** (Phase 1) — the only gap that yields wrong
   compilation rather than a loud failure; hence the merged-PR grep checklist.
-- **Source-language switch** (end of Phase 2) — removing the bracketed type
-  spellings is a breaking, workspace-wide change; it must land with the descriptor
-  and migrate every example, test, and standard-library use in one commit.
+- **Source-language switch** (Phase 3b, after Phase 3) — removing the bracketed
+  type spellings is a breaking, workspace-wide change; it must migrate every
+  example, test, and standard-library use in one commit.
 - **Vector-type removal** (Phase 6) — removing `vec2`/`vec3`/`vec4` and
   `vector_type` is a second breaking source change; it must run the §4.2.8 audit
   and migrate every use atomically, like the bracket switch.

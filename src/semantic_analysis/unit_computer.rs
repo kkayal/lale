@@ -65,7 +65,7 @@ impl<'a> UnitComputer<'a> {
       }
       Expr::Unary(un) => {
         let ou = self.expr_unit(&un.operand);
-        self.unit_for_unary(&un.operator, &ou, &un.operand, &un.location)
+        self.unit_for_unary(&un.operator, &ou, &un.location)
       }
       Expr::Identifier(id) if id.is_pi() => ExprUnit::Unitless,
       Expr::Identifier(id) => self.symbols.lookup_var_unit(id.name()),
@@ -92,6 +92,18 @@ impl<'a> UnitComputer<'a> {
         }
       }
       Expr::MemberAccess(acc) => {
+        // Array introspection carries the element-count unit (LDP-0003
+        // §4.2.14): `.elements` is the total and `.dimensions` holds the
+        // per-dimension extents, which are themselves counts.
+        if let Expr::Identifier(obj) = &*acc.object
+          && let Some(obj_type) = self.symbols.lookup_var_type(obj.name())
+          && super::type_compatibility::is_array_type_str(&obj_type)
+        {
+          return match acc.member.node.as_str() {
+            "elements" | "dimensions" => ExprUnit::from_string("elements"),
+            _ => ExprUnit::Unitless,
+          };
+        }
         // `text.bytes` and `text.chars` carry their units (defined in
         // builtins.lale). Resolve them directly, since the `text` type may not
         // be resolvable through the type registry in every analysis path.
@@ -322,13 +334,7 @@ impl<'a> UnitComputer<'a> {
   }
 
   /// Compute the unit for a unary operation.
-  fn unit_for_unary(
-    &mut self,
-    op: &UnaryOp,
-    u: &ExprUnit,
-    operand: &Expr,
-    loc: &SourceLocation,
-  ) -> ExprUnit {
+  fn unit_for_unary(&mut self, op: &UnaryOp, u: &ExprUnit, loc: &SourceLocation) -> ExprUnit {
     match op {
       UnaryOp::Neg => u.clone(),
 
@@ -351,11 +357,10 @@ impl<'a> UnitComputer<'a> {
 
       UnaryOp::TypeOf | UnaryOp::UnitOf => ExprUnit::Unitless,
 
-      // `#size of` is always a compile-time storage size in bytes.
+      // `size of` reports the shallow content size in bytes (LDP-0003
+      // §4.2.14): elements × element size for an array, `.bytes` for `text`
+      // and `binary`.
       UnaryOp::SizeOf => ExprUnit::from_string("bytes"),
-
-      // `#count of` is the number of array elements.
-      UnaryOp::CountOf => self.count_of_unit(operand),
 
       UnaryOp::PointerTo => ExprUnit::Unitless,
 
@@ -368,26 +373,6 @@ impl<'a> UnitComputer<'a> {
       }
 
       UnaryOp::ValueOf => u.clone(),
-    }
-  }
-
-  /// Determine the unit of a `#count of` result from the operand's type.
-  ///
-  /// `<elements>` for arrays (element count). Scalars and structs have no
-  /// meaningful count and are rejected by the semantic analyzer; the unit is
-  /// marked unknown here.
-  fn count_of_unit(&self, operand: &Expr) -> ExprUnit {
-    let type_str = match operand {
-      Expr::ArrayLiteral(_) => Some("[]".to_string()),
-      Expr::Identifier(id) => self.symbols.lookup_var_type(id.name()),
-      _ => None,
-    };
-
-    match type_str.as_deref() {
-      Some(t) if super::type_compatibility::is_array_type_str(t) => {
-        ExprUnit::from_string("elements")
-      }
-      _ => ExprUnit::Unknown,
     }
   }
 
@@ -447,7 +432,7 @@ impl<'a> UnitComputer<'a> {
       }
       Expr::Unary(un) => {
         let ou = self.expr_unit_with_substitution(&un.operand, param_map);
-        self.unit_for_unary(&un.operator, &ou, &un.operand, &un.location)
+        self.unit_for_unary(&un.operator, &ou, &un.location)
       }
       Expr::Identifier(id) => {
         let name = id.name();

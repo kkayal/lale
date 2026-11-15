@@ -94,7 +94,7 @@ fn test_expression_type_of() {
 
 #[test]
 fn test_expression_size_of() {
-  let result = LaleParser::parse(Rule::expression, "#size of x");
+  let result = LaleParser::parse(Rule::expression, "size of x");
   assert!(result.is_ok());
 }
 

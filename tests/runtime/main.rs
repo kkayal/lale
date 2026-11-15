@@ -7,6 +7,7 @@ mod assert_tests;
 mod assign_tests;
 mod compound_assign_tests;
 mod division_by_zero_tests;
+mod dynamic_array_tests;
 mod logging_tests;
 mod move_on_tests;
 mod nan_trapping_tests;

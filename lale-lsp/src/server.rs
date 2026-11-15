@@ -1354,7 +1354,7 @@ fn compute_completions() -> Vec<CompletionItem> {
   let introspections: &[(&str, &str)] = &[
     ("#type of", "Get type of expression"),
     ("#unit of", "Get unit of expression"),
-    ("#size of", "Get size of value in bytes"),
+    ("size of", "Get content size in bytes"),
   ];
   for (op, doc) in introspections {
     items.push(CompletionItem {

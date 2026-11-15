@@ -2393,7 +2393,7 @@ to write into). `length of`, `angle of`, and `conjugate of` are read-only rvalue
 `length of z = 5` is an error.
 
 This is the first assignable `of`-operator. Every existing `of`-operator (`value of`,
-`#type of`, `#unit of`, `#size of`, `#count of`) is a read-only query, and the existing
+`#type of`, `#unit of`, `size of`) is a read-only query, and the existing
 assignable operators (`value at`, the array index `samples[i]`) use `at` or brackets. The
 `of` spelling therefore does not by itself promise read-only; `real of` and `imaginary of`
 are the deliberate exceptions because they name a mutable component.
@@ -2405,8 +2405,8 @@ width (`length of (vec3 of f64)` → `f64`) and carries the element unit, and it
 with the dot product: `length of v = √(v ⋅ v)`. The operand must be a floating-point vector
 or a complex number; an integer vector is rejected until it is cast (`v as vec3 of f32`).
 Applying `length of` to an array is a semantic error whose message states that `length of`
-is reserved for vector and complex types, and that arrays use `#count of` (how many
-elements) and `#size of` (bytes). Vector `length of` lands at the same milestone as complex
+is reserved for vector and complex types, and that arrays use `.elements` (how many
+elements) and `size of` (bytes). Vector `length of` lands at the same milestone as complex
 types.
 
 #### Construction

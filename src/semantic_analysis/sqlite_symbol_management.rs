@@ -431,12 +431,12 @@ CREATE TABLE IF NOT EXISTS metadata (
   /// Construct a qualified function name from simple name and parameter types.
   /// Pattern: simple_name + "_" + param_types.join("_")
   /// If no parameters, just returns simple_name.
+  ///
+  /// Every embedded type component goes through the shared sanitiser, so the
+  /// symbol table's key matches the IR definition and call target.
   fn make_qualified_function_name(simple_name: &str, param_types: &[String]) -> String {
-    if param_types.is_empty() {
-      simple_name.to_string()
-    } else {
-      format!("{}_{}", simple_name, param_types.join("_"))
-    }
+    let refs: Vec<&str> = param_types.iter().map(String::as_str).collect();
+    crate::semantic_analysis::QualifiedFunctionName::new(simple_name, refs).0
   }
 
   /// Returns all symbol tables (global + function scopes).
@@ -1513,17 +1513,15 @@ CREATE TABLE IF NOT EXISTS metadata (
     // reconstructed on demand for cache misses.)
     self.fn_info_cache.insert(name.to_string(), fn_info.clone());
 
-    // Build qualified name from function name and parameter types
+    // Build qualified name from function name and parameter types. The shared
+    // constructor sanitises each type component, so the stored key matches the
+    // IR definition and the call target.
     let param_types: Vec<String> = fn_info
       .parameters
       .iter()
       .map(|p| TypeInference::type_name_to_string(&p.type_annotation))
       .collect();
-    let qualified_name = if param_types.is_empty() {
-      name.to_string()
-    } else {
-      format!("{}_{}", name, param_types.join("_"))
-    };
+    let qualified_name = Self::make_qualified_function_name(name, &param_types);
 
     // Insert into functions table directly with the qualified name
     let module_path = self.current_module_path.clone();

@@ -108,5 +108,6 @@ pub use parser::parse_module;
 pub use printer::print_module;
 pub use types::{
   DescriptorField, IrType, dynamic_array_descriptor_fields, dynamic_array_descriptor_size,
+  optional_struct_name,
 };
 pub use values::{BlockId, FuncId, GlobalId, Operand, ValueId, ValueInfo};

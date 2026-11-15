@@ -39,7 +39,10 @@
 
 use crate::ir::module::Constant;
 use crate::ir::values::{BlockId, GlobalId};
-use crate::ir::{BasicBlock, FuncRef, Function, Instruction, IrType, Module, RenderPart, ValueId};
+use crate::ir::{
+  BasicBlock, FuncRef, Function, Instruction, IrType, Module, RenderPart, ValueId,
+  dynamic_array_descriptor_fields,
+};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
@@ -81,6 +84,23 @@ enum Value {
   Vec3(Box<Value>, Box<Value>, Box<Value>),
   /// 4-component vector value.
   Vec4(Box<Value>, Box<Value>, Box<Value>, Box<Value>),
+}
+
+impl Value {
+  /// Name of the struct value that represents a dynamic array's descriptor.
+  ///
+  /// A descriptor is four (or `2 + rank`) 8-byte words; carrying it as a struct
+  /// value is what lets a by-value copy touch the words without aliasing the
+  /// storage they describe (LDP-0003 §4.2.4). Mirrors `IrType`'s rendering, so
+  /// `array<i32>` and `3D array<f64>` are recognisable by name.
+  fn descriptor_name(ty: &IrType) -> String {
+    ty.to_string()
+  }
+
+  /// True when `name` denotes a dynamic-array descriptor value.
+  fn is_descriptor_struct(name: &str) -> bool {
+    name.ends_with('>') && (name.starts_with("array<") || name.contains("D array<"))
+  }
 }
 
 /// Represents an allocated memory region (for records/structs)
@@ -461,6 +481,29 @@ impl MemoryManager {
     Ok(base)
   }
 
+  /// Allocate a heap region with no byte image, for values the memory model stores
+  /// as typed entries (a dynamic-array payload copy, for instance).
+  fn alloc_raw(&mut self, size: usize) -> i64 {
+    let ptr = ALLOC_LOG.with(|log| {
+      #[allow(clippy::unwrap_used, clippy::expect_used)]
+      log
+        .lock()
+        .expect("mutex poisoned")
+        .alloc_log(size, None, None)
+    });
+    let base = ptr as i64;
+    self.regions.insert(
+      base,
+      MemoryRegion {
+        base_address: base,
+        size: size as i64,
+        fields: HashMap::new(),
+        storage: Storage::Heap,
+      },
+    );
+    base
+  }
+
   /// Allocate string data in the static memory pool (emulating .rodata).
   /// Does NOT use AllocLog — static data lives for the program's lifetime
   /// and never appears in heap leak reports.
@@ -776,6 +819,9 @@ fn extract_value_string(val: &Value, mm: &MemoryManager) -> String {
 /// recurse into their fields/components.
 fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dyn Error>> {
   match val {
+    Value::Struct(name, fields) if Value::is_descriptor_struct(name) => {
+      deep_copy_descriptor(name, fields, mem)
+    }
     Value::Struct(name, fields) if name == "text" => {
       let s = extract_value_string(val, mem);
       let data_addr = mem.alloc_null_terminated_string(&s)?;
@@ -820,6 +866,105 @@ fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dy
     )),
     other => Ok(other.clone()),
   }
+}
+
+/// Deep-copy a dynamic-array descriptor value (LDP-0003 §3.1.1).
+///
+/// The descriptor's words are copied verbatim and its payload is duplicated, so
+/// the copy owns an independent buffer with the same live elements. The payload's
+/// byte size is the size of the region the descriptor points at (a constructed
+/// array is compact, so this covers exactly `product(count_i)` element slots);
+/// the element type is not needed here, and element types that own heap data are
+/// rejected at construction and indexing, so a word-level copy is complete.
+///
+/// The descriptor layout depends on the rank: rank 1 is
+/// `{ ptr, rank, count, capacity }`, a rectangular rank `r` is
+/// `{ ptr, rank, count_1, ..., count_r }` with no capacity (LDP-0003 §4.2.4).
+fn deep_copy_descriptor(
+  name: &str,
+  fields: &[Value],
+  mem: &mut MemoryManager,
+) -> Result<Value, Box<dyn Error>> {
+  let rank = match fields.get(1) {
+    Some(Value::Uint(rank)) => *rank,
+    Some(Value::Int(rank)) => *rank as u64,
+    other => {
+      return Err(
+        format!(
+          "dynamic-array deep-copy: descriptor `rank` word is not an integer, got {:?}",
+          other
+        )
+        .into(),
+      );
+    }
+  };
+  if fields.len() as u64 != if rank == 1 { 4 } else { rank + 2 } {
+    return Err(
+      format!(
+        "dynamic-array deep-copy: rank {rank} descriptor has {} words",
+        fields.len()
+      )
+      .into(),
+    );
+  }
+  let base = match fields.first() {
+    Some(Value::Pointer(addr)) => *addr as i64,
+    Some(Value::Int(0) | Value::Uint(0) | Value::Null) => {
+      // A zero-product array owns no payload; its null `ptr` word is the value.
+      return Ok(Value::Struct(name.to_string(), fields.to_vec()));
+    }
+    other => {
+      return Err(
+        format!(
+          "dynamic-array deep-copy: descriptor `ptr` word is not a pointer, got {:?}",
+          other
+        )
+        .into(),
+      );
+    }
+  };
+  // Extents live in the words after `ptr` and `rank`; their product is the live
+  // element count (a capacity word exists only at rank 1, after the count).
+  let mut count: u64 = 1;
+  for word in fields.iter().skip(2).take(rank as usize) {
+    let extent = match word {
+      Value::Uint(extent) => *extent,
+      Value::Int(extent) => *extent as u64,
+      other => {
+        return Err(
+          format!(
+            "dynamic-array deep-copy: descriptor extent word is not an integer, got {:?}",
+            other
+          )
+          .into(),
+        );
+      }
+    };
+    count = count.checked_mul(extent).ok_or_else(|| {
+      format!("dynamic-array deep-copy: extent product overflows u64 ({count} × {extent})")
+    })?;
+  }
+  if count == 0 {
+    return Ok(Value::Struct(name.to_string(), fields.to_vec()));
+  }
+  let source = match mem.regions.get(&base) {
+    Some(region) => region.clone(),
+    None => {
+      return Err(
+        format!("dynamic-array deep-copy: payload at {base:#x} is not a tracked allocation").into(),
+      );
+    }
+  };
+  let new_base = mem.alloc_raw(source.size.max(0) as usize);
+  // The element values are richer than a byte image (an `i32` is stored as an
+  // integer, not four bytes), so copy the region's typed contents rather than
+  // writing a byte image.
+  if let Some(region) = mem.regions.get_mut(&new_base) {
+    region.fields = source.fields.clone();
+  }
+  let mut copied = fields.to_vec();
+  copied[0] = Value::Pointer(new_base as u64);
+  Ok(Value::Struct(name.to_string(), copied))
 }
 
 /// Deep-copy a `binary` value by copying its raw byte buffer (no null
@@ -1870,6 +2015,36 @@ fn free_text_data(val: &Value, mm: &mut MemoryManager) {
   }
 }
 
+/// Release the payload a dynamic-array descriptor owns.
+///
+/// The descriptor's first word is its `ptr` field (LDP-0003 §4.2.4). Releasing it
+/// honours provenance, so a static payload survives; the field is then cleared,
+/// which makes a second destroy a no-op. A zero-product shape stores a null `ptr`
+/// and no payload (§4.2.4); the memory model materialises that word as a zero
+/// integer, and a moved-from value as `null`, so both mean "nothing to release".
+fn destroy_descriptor(mm: &mut MemoryManager, descriptor: i64) -> Result<(), Box<dyn Error>> {
+  let payload = match mm.load(descriptor) {
+    Value::Pointer(addr) => Some(addr as i64),
+    Value::Int(0) | Value::Uint(0) | Value::Null => None,
+    other => {
+      return Err(
+        format!(
+          "Destroy: descriptor at {:#x} does not start with a pointer, got {:?}",
+          descriptor, other
+        )
+        .into(),
+      );
+    }
+  };
+  if let Some(payload) = payload
+    && payload != 0
+  {
+    release_buffer(mm, payload);
+    mm.store(descriptor, Value::Pointer(0))?;
+  }
+  Ok(())
+}
+
 /// Release `base` when the program owns it, and deallocate a heap buffer.
 /// Static payloads are never released (LDP-0003 §3.1.2).
 fn release_buffer(mm: &mut MemoryManager, base: i64) {
@@ -2475,7 +2650,9 @@ fn execute_function_with_args_inner(
 /// this function: the named struct's ABI offset when the module defines it,
 /// otherwise the intrinsic +8 slot.
 fn optional_payload_offset(ir_module: &Module, inner: &IrType) -> i64 {
-  let name = format!("optional_{}", inner.to_string().replace('%', ""));
+  // One shared name for the helper struct, so the definition registered by IR
+  // generation, this layout lookup, and `is_optional_struct_type` always agree.
+  let name = crate::ir::optional_struct_name(inner);
   match ir_module
     .struct_layout(&name)
     .and_then(|layout| layout.offsets.get(1).copied())
@@ -2508,6 +2685,27 @@ fn load_complex_mem(
         is_some,
         value: Box::new(value),
       },
+    );
+    return Ok(());
+  }
+
+  // A dynamic array's value is its descriptor: one 8-byte word per ABI field
+  // (LDP-0003 §4.2.4). Materialise the words as a struct value so a by-value
+  // pass or return can copy the descriptor without aliasing its storage.
+  if let IrType::DynamicArray { rank, .. } = ty {
+    let descriptor_fields = match dynamic_array_descriptor_fields(*rank) {
+      Some(fields) => fields,
+      None => {
+        return Err(format!("Load: invalid dynamic-array rank {rank}").into());
+      }
+    };
+    let field_values = descriptor_fields
+      .iter()
+      .map(|field| mem_manager.load(address + field.offset as i64))
+      .collect();
+    values.insert(
+      *dst,
+      Value::Struct(Value::descriptor_name(ty), field_values),
     );
     return Ok(());
   }
@@ -2571,6 +2769,14 @@ fn coerce_load_value(value: Value, load_ty: &IrType) -> Value {
     (Value::Int(i), IrType::F32) => Value::Float(f32::from_bits(*i as u32) as f64),
     (Value::Uint(u), IrType::F64) => Value::Float(f64::from_bits(*u)),
     (Value::Uint(u), IrType::F32) => Value::Float(f32::from_bits(*u as u32) as f64),
+    // The memory model stores scalars as either `Int` or `Uint` independently
+    // of the IR type they were written through. A load declares the type the
+    // reader expects, so normalise the variant to it (a text descriptor's
+    // `.bytes` word, for example, is written as an `Int` but read as `u64`).
+    (Value::Int(i), IrType::U64 | IrType::U32 | IrType::U16 | IrType::U8 | IrType::Byte) => {
+      Value::Uint(*i as u64)
+    }
+    (Value::Uint(u), IrType::I64 | IrType::I32 | IrType::I16 | IrType::I8) => Value::Int(*u as i64),
     // Default: return as-is (already correct type, or no applicable coercion)
     _ => value,
   }
@@ -2846,12 +3052,32 @@ fn execute_instruction_with_memory(
       values.insert(*src, Value::Null);
       Ok(())
     }
-    Instruction::Destroy { value } => {
+    Instruction::Destroy { value, ty } => {
       let val = values
         .get(value)
         .cloned()
         .ok_or("Destroy: value not found")?;
-      destroy_value(&val, mem_manager);
+      match ty {
+        IrType::DynamicArray { .. } => {
+          // The value is a pointer to a descriptor in memory. The buffer the
+          // descriptor owns is its `ptr` field at offset 0; releasing it must
+          // honour provenance, so a static or referenced payload survives.
+          let descriptor = match val {
+            Value::Pointer(addr) => addr as i64,
+            other => ice!(
+              "Destroy: dynamic-array value must be a descriptor pointer, got {:?}",
+              other
+            ),
+          };
+          destroy_descriptor(mem_manager, descriptor)?;
+          // The value is the descriptor's *address*, not the descriptor itself,
+          // so it stays live: the frame reclamation that frees the slot still
+          // needs it. The destructor cleared the `ptr` field instead, which is
+          // what makes a second destroy a no-op.
+          return Ok(());
+        }
+        _ => destroy_value(&val, mem_manager),
+      }
       values.insert(*value, Value::Null);
       Ok(())
     }
@@ -2897,7 +3123,14 @@ fn execute_instruction_with_memory(
           }
         };
 
-        if let Value::Struct(name, fields) = &value {
+        if let Value::Struct(name, fields) = &value
+          && Value::is_descriptor_struct(name)
+        {
+          // Every descriptor field is one 8-byte word, in ABI order (§4.2.4).
+          for (index, field) in fields.iter().enumerate() {
+            mem_manager.store(address + 8 * index as i64, field.clone())?;
+          }
+        } else if let Value::Struct(name, fields) = &value {
           let is_static = address >= STATIC_ADDR_BASE;
           // Field offsets come from the shared ABI layout, not an 8-byte slot
           // convention: a struct such as `{ u32, u32 }` is 8 bytes in total and
@@ -5079,6 +5312,83 @@ mod tests {
     );
   }
 
+  /// Destroying a descriptor releases only the payload the program owns, and
+  /// clears the field so a second destroy is harmless.
+  #[test]
+  fn destroy_descriptor_releases_only_owned_payloads() {
+    let mut mem = MemoryManager::new();
+    let heap = mem
+      .alloc_null_terminated_string("payload")
+      .expect("allocate payload");
+    let static_base = 0x7fff_0000_0000_0000_i64;
+    mem.regions.insert(
+      static_base,
+      MemoryRegion {
+        base_address: static_base,
+        size: 16,
+        fields: HashMap::new(),
+        storage: Storage::Static,
+      },
+    );
+
+    let heap_descriptor = 0x1000_i64;
+    let static_descriptor = 0x2000_i64;
+    for (descriptor, payload) in [
+      (heap_descriptor, heap as i64),
+      (static_descriptor, static_base),
+    ] {
+      mem.regions.insert(
+        descriptor,
+        MemoryRegion {
+          base_address: descriptor,
+          size: 32,
+          fields: HashMap::from([(0, Value::Pointer(payload as u64))]),
+          storage: Storage::Stack,
+        },
+      );
+    }
+
+    destroy_descriptor(&mut mem, heap_descriptor).expect("destroy heap descriptor");
+    assert!(
+      !mem.regions.contains_key(&(heap as i64)),
+      "a heap payload must be released"
+    );
+    assert!(matches!(mem.load(heap_descriptor), Value::Pointer(0)));
+
+    destroy_descriptor(&mut mem, static_descriptor).expect("destroy static descriptor");
+    assert!(
+      mem.regions.contains_key(&static_base),
+      "a static payload must survive"
+    );
+
+    // Destroying the same descriptor again releases nothing.
+    destroy_descriptor(&mut mem, heap_descriptor).expect("second destroy");
+  }
+
+  /// A zero-product array stores a null `ptr` word and owns no payload
+  /// (LDP-0003 §4.2.4). The destructor must treat the memory model's zero word as
+  /// "nothing to release" instead of failing.
+  #[test]
+  fn destroy_descriptor_treats_a_null_payload_as_no_payload() {
+    let mut mem = MemoryManager::new();
+    for (descriptor, word) in [
+      (0x3000_i64, Value::Int(0)),
+      (0x4000_i64, Value::Uint(0)),
+      (0x5000_i64, Value::Null),
+    ] {
+      mem.regions.insert(
+        descriptor,
+        MemoryRegion {
+          base_address: descriptor,
+          size: 32,
+          fields: HashMap::from([(0, word)]),
+          storage: Storage::Stack,
+        },
+      );
+      destroy_descriptor(&mut mem, descriptor).expect("destroy an empty descriptor");
+    }
+  }
+
   /// The Move and Destroy instructions run through the interpreter.
   #[test]
   fn move_and_destroy_execute() {
@@ -5086,8 +5396,8 @@ mod tests {
     builder.start_function("main", IrType::I64, Linkage::Internal);
     let src = builder.const_int(IrType::I64, 7);
     let moved = builder.move_value(src, IrType::I64);
-    builder.destroy(src);
-    builder.destroy(moved);
+    builder.destroy(src, IrType::I64);
+    builder.destroy(moved, IrType::I64);
     let result = builder.const_int(IrType::I64, 1);
     builder.ret(result);
     let module = builder.build();

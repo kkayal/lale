@@ -1687,8 +1687,6 @@ pub enum UnaryOp {
   TypeOf,
   /// Size query: `size of x`
   SizeOf,
-  /// Count query: `#count of x` (number of array elements)
-  CountOf,
   /// Unit query: `unit of x`
   UnitOf,
   /// Pointer creation: `pointer to x`

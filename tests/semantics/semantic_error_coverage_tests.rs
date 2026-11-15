@@ -678,3 +678,132 @@ var c as u64 = t.chars
     errors
   );
 }
+
+// ==================== DYNAMIC-ARRAY INITIALISER SHAPE (LDP-0003 2b-i-4) ====================
+
+/// A rank-2 type needs rows: a flat list cannot say what each row's extent is.
+/// This used to surface as a bare IR-generation error.
+#[test]
+fn test_rank_two_dynamic_array_flat_initializer_is_rejected() {
+  assert_error(
+    r#"
+var g as 2D array of i32 = [1, 2]
+"#,
+    "2D array of i32 initialiser must be a nested list of rows; got a flat list of 2 elements",
+  );
+}
+
+/// Ragged rows stay a semantic error (the runtime suite duplicates this
+/// end-to-end to prove the compile fails before IR generation).
+#[test]
+fn test_rank_two_dynamic_array_ragged_rows_are_rejected_semantically() {
+  assert_error(
+    r#"
+var g as 2D array of i32 = [[1, 2], [3]]
+"#,
+    "rows of differing lengths",
+  );
+}
+
+/// A rank-1 type is a flat list; a nested literal is the jagged shape.
+#[test]
+fn test_rank_one_dynamic_array_nested_initializer_is_rejected() {
+  assert_error(
+    r#"
+var xs as array of i32 = [[1], [2]]
+"#,
+    "array of i32 initialiser must be a flat list of elements; got a nested list",
+  );
+}
+
+/// The shape rule generalises: a rank-3 literal must be three lists deep.
+#[test]
+fn test_rank_three_dynamic_array_shallow_initializer_is_rejected() {
+  assert_error(
+    r#"
+var c as 3D array of i32 = [[1, 2], [3, 4]]
+"#,
+    "3D array of i32 initialiser must be a nested list of 3 levels",
+  );
+}
+
+/// The valid rectangular shape must not trip the new check.
+#[test]
+fn test_rank_two_dynamic_array_equal_rows_are_accepted() {
+  let code = r#"
+var g as 2D array of i32 = [[1, 2], [3, 4]]
+"#;
+  let analyzer = analyze_code(code);
+  let errors = analyzer.get_errors();
+  assert!(
+    !errors.iter().any(|e| e.contains("initialiser must be")),
+    "a nested rectangular initialiser must be accepted, got: {:?}",
+    errors
+  );
+}
+
+/// A rank-1 flat list (including the empty one) is still accepted.
+#[test]
+fn test_rank_one_dynamic_array_flat_initializer_is_accepted() {
+  let code = r#"
+var xs as array of i32 = [1, 2]
+var empty as array of i32 = []
+"#;
+  let analyzer = analyze_code(code);
+  let errors = analyzer.get_errors();
+  assert!(
+    !errors.iter().any(|e| e.contains("initialiser must be")),
+    "a flat rank-1 initialiser must be accepted, got: {:?}",
+    errors
+  );
+}
+
+// ==================== ARRAY INTROSPECTION (LDP-0003 §4.2.14) ====================
+
+/// `.elements` and `.dimensions` describe the buffer an array owns, so assigning
+/// to them would fabricate a descriptor (§4.2.16).
+#[test]
+fn test_array_elements_assignment_is_rejected() {
+  assert_error(
+    r#"
+var xs as array of i32 = [1, 2]
+xs.elements = 5 as u64
+"#,
+    "read-only field 'elements'",
+  );
+}
+
+#[test]
+fn test_array_dimensions_assignment_is_rejected() {
+  assert_error(
+    r#"
+var xs as array of i32 = [1, 2]
+xs.dimensions = [1]
+"#,
+    "read-only field 'dimensions'",
+  );
+}
+
+/// Introspection on a non-array is a semantic error, never a runtime field
+/// lookup.
+#[test]
+fn test_elements_on_non_array_is_rejected() {
+  assert_error(
+    r#"
+var n as i32 = 5
+var m as u64 = n.elements
+"#,
+    "requires an array",
+  );
+}
+
+#[test]
+fn test_dimensions_on_non_array_is_rejected() {
+  assert_error(
+    r#"
+var n as i32 = 5
+var m as array of u64 = n.dimensions
+"#,
+    "requires an array",
+  );
+}

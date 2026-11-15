@@ -516,6 +516,157 @@ fn test_run_roundtrip_flag_executes_reconstructed_ir() {
   assert!(output.contains("hello roundtrip"), "got: {}", output);
 }
 
+/// A function taking a dynamic array by value must survive IR serialization: its
+/// qualified name embeds the type spelling (`array of i32`), which the IR
+/// tokenizer can only re-read if the name is sanitized. Before the fix this
+/// failed with `expected '(', found Some(Ident("of"))`.
+#[test]
+fn test_roundtrip_with_dynamic_array_parameter() {
+  let code = r#"
+fn show(xs as array of i32) returns i32
+    return xs[1] + xs[2] as i32
+end fn
+
+fn check() returns nothing
+    var a as array of i32 = [10, 20]
+    write show(a)
+end fn
+
+check()
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with an array parameter must succeed");
+  assert_eq!(output.trim(), "30", "got: {output}");
+}
+
+/// The legacy fixed-size spelling (`i32[3]`) embeds brackets in the qualified
+/// name; it must be sanitized too.
+#[test]
+fn test_roundtrip_with_fixed_array_parameter() {
+  let code = r#"
+fn show(xs as i32[3]) returns i32
+    return xs[1] + xs[3] as i32
+end fn
+
+fn check() returns nothing
+    var a as i32[3] = [1, 2, 3]
+    write show(a)
+end fn
+
+check()
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with a fixed-array parameter must succeed");
+  assert_eq!(output.trim(), "4", "got: {output}");
+}
+
+/// A vector parameter spells `vec3<f64>` in the source type, which embeds angle
+/// brackets in the qualified name.
+#[test]
+fn test_roundtrip_with_vector_parameter() {
+  let code = r#"
+fn dot_of(v as vec3 of f64) returns f64
+    return v ⋅ v
+end fn
+
+fn check() returns nothing
+    var v as vec3 of f64 = vec3(1.5, 2.5, 3.0)
+    write dot_of(v)
+end fn
+
+check()
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with a vector parameter must succeed");
+  assert_eq!(output.trim(), "17.5", "got: {output}");
+}
+
+/// An optional composite type spells `vec3<f64>?`. The `?` arrives as its own
+/// token after the closing `>`, and the helper struct must carry a tokenizable
+/// name. Both previously broke the IR round trip.
+#[test]
+fn test_roundtrip_with_optional_vector_parameter() {
+  let code = r#"
+fn magnitude2(v as vec3 of f64?) returns f64
+    if v has value
+        var inner as vec3 of f64 = value of v
+        return inner ⋅ inner
+    else
+        return 0.0 as f64
+    end if
+end fn
+
+var base as vec3 of f64 = vec3(1.0, 2.0, 2.0)
+write magnitude2(base)
+"#;
+  let output = run_lale(code, &["--roundtrip"])
+    .expect("roundtrip with an optional vector parameter must succeed");
+  assert_eq!(output.trim(), "9", "got: {output}");
+}
+
+/// Locals of optional composite type exercise the `alloca vec3<f64>?`,
+/// `store ... vec3<f64>?` and `none` instruction forms.
+#[test]
+fn test_roundtrip_with_optional_vector_local() {
+  let code = r#"
+fn maybe(flag as bool) returns vec3 of f64?
+    if flag
+        return vec3(1.5, 2.5, 3.5)
+    else
+        return nothing
+    end if
+end fn
+
+var present as vec3 of f64? = maybe(true)
+var absent as vec3 of f64? = nothing
+if present has value
+    var inner as vec3 of f64 = value of present
+    write "{inner}"
+else
+    write "missing"
+end if
+if absent has no value
+    write "absent"
+else
+    move on
+end if
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with an optional vector local must succeed");
+  assert!(
+    output.contains("vec3(1.5, 2.5, 3.5)"),
+    "present optional must carry its value, got: {output}"
+  );
+  assert!(
+    output.contains("absent"),
+    "nothing must stay absent, got: {output}"
+  );
+}
+
+/// Regression: the scalar optional spelling (`i32?`) keeps its fused marker.
+#[test]
+fn test_roundtrip_with_optional_scalar() {
+  let code = r#"
+fn maybe_int(flag as bool) returns i32?
+    if flag
+        return 7 as i32
+    else
+        return nothing
+    end if
+end fn
+
+var v as i32? = maybe_int(true)
+if v has value
+    write value of v
+else
+    write "absent"
+end if
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with an optional scalar must succeed");
+  assert_eq!(output.trim(), "7", "got: {output}");
+}
+
 #[test]
 fn test_lale_test_subcommand_reports_failures() {
   let code = r#"

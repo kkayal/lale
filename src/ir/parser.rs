@@ -350,6 +350,29 @@ impl<'a> Cursor<'a> {
 // ---------------------------------------------------------------------------
 
 fn parse_type(cursor: &mut Cursor) -> Result<IrType, String> {
+  let base = parse_base_type(cursor)?;
+  // The optional marker may arrive as its own token after a composite spelling
+  // (`vec3<f64>?`, `array<i32>?`, `ptr<u8>?`, `%Pair?` fused) because `>`/an
+  // identifier ends the previous token. A scalar marker is fused into the
+  // identifier (`i32?`) and `parse_base_type` already applied it.
+  match cursor.peek() {
+    Some(Tok::Ident(marker)) if marker == "?" => {
+      cursor.next();
+      if matches!(base, IrType::Optional(_)) {
+        return Err("`?` applied twice to the same type".to_string());
+      }
+      Ok(IrType::optional(base))
+    }
+    Some(Tok::Ident(marker)) if marker.starts_with('?') => Err(format!(
+      "unexpected optional marker '{}' after a type: `?` may appear only once",
+      marker
+    )),
+    _ => Ok(base),
+  }
+}
+
+/// Parse a type without consuming a trailing, separately-tokenized `?`.
+fn parse_base_type(cursor: &mut Cursor) -> Result<IrType, String> {
   let tok = cursor
     .next()
     .ok_or_else(|| "expected type, found end of line".to_string())?;
@@ -429,6 +452,12 @@ fn parse_type(cursor: &mut Cursor) -> Result<IrType, String> {
     }
     other => {
       if let Some(base) = other.strip_suffix('?') {
+        if base.is_empty() {
+          return Err("expected a type before `?`".to_string());
+        }
+        if base.ends_with('?') {
+          return Err("`?` applied twice to the same type".to_string());
+        }
         return parse_type_from_ident(base).map(IrType::optional);
       }
       if let Some(name) = other.strip_prefix('%') {
@@ -1198,7 +1227,9 @@ fn parse_effect_instruction(
     }
     "destroy" => {
       let value = parse_value_id(&cursor.expect_ident()?)?;
-      Ok(Instruction::Destroy { value })
+      cursor.expect_punct(',')?;
+      let ty = parse_type(cursor)?;
+      Ok(Instruction::Destroy { value, ty })
     }
     "drainerrors" => {
       let target = cursor.expect_ident()?;
@@ -1298,41 +1329,30 @@ fn conversion_instruction(op: &str, dst: ValueId, src: ValueId, to_ty: IrType) -
 }
 
 fn parse_const(dst: ValueId, cursor: &mut Cursor) -> Result<Instruction, String> {
-  let ty = cursor.expect_ident()?;
-  match ty.as_str() {
-    "bool" => {
-      let val = cursor.expect_ident()?;
-      Ok(Instruction::ConstBool {
-        dst,
-        val: val == "true",
-      })
-    }
-    "text" => {
-      let val = cursor.expect_str()?;
-      Ok(Instruction::ConstString { dst, val })
-    }
-    "ptr" => {
-      if matches!(cursor.peek(), Some(Tok::Ident(s)) if s == "null") {
-        cursor.next();
-        Ok(Instruction::ConstNull { dst })
-      } else {
-        let mut ty = IrType::raw_ptr();
-        if matches!(cursor.peek(), Some(Tok::Punct('<'))) {
-          cursor.next();
-          let inner = parse_type(cursor)?;
-          cursor.expect_punct('>')?;
-          ty = IrType::ptr(inner);
-        }
-        let val = cursor.expect_ident()?;
-        make_const(dst, ty, &val)
-      }
-    }
-    other => {
-      let val = cursor.expect_ident()?;
-      let ty = parse_type_from_ident(other)?;
-      make_const(dst, ty, &val)
-    }
+  // `text` constants carry a quoted payload and are printed with the C-like
+  // spelling `const text "..."` rather than the `%text` struct name.
+  if matches!(cursor.peek(), Some(Tok::Ident(s)) if s == "text") {
+    cursor.next();
+    let val = cursor.expect_str()?;
+    return Ok(Instruction::ConstString { dst, val });
   }
+  // Every other constant names its type in full. That type may be composite
+  // (`vec3<f64>`, `ptr<u8>`, `i32?`, `%Pair`), so it goes through the type
+  // parser rather than being read as a single identifier.
+  let ty = parse_type(cursor)?;
+  if matches!(ty, IrType::Bool) {
+    let val = cursor.expect_ident()?;
+    return Ok(Instruction::ConstBool {
+      dst,
+      val: val == "true",
+    });
+  }
+  if matches!(cursor.peek(), Some(Tok::Ident(s)) if s == "null") {
+    cursor.next();
+    return Ok(Instruction::ConstNull { dst });
+  }
+  let val = cursor.expect_ident()?;
+  make_const(dst, ty, &val)
 }
 
 fn make_const(dst: ValueId, ty: IrType, val: &str) -> Result<Instruction, String> {

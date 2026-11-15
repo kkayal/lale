@@ -14,8 +14,8 @@ use pest::iterators::Pair;
 ///
 /// 1. The nested spelling `array of array of T` **parses** and is the explicit **jagged** form
 ///    (LDP-0003 §4.2.12). `array of T` (rank 1) and `ND array of T` (rectangular) are the other
-///    two spellings. All three are recognised by the front end but gated on IR generation
-///    (Phase 2), so they are reported as "not implemented yet" for now.
+///    two spellings. The front end recognises all three; the rectangular and rank-1 forms are
+///    implemented (LDP-0003 2b-i), while the jagged form is reported as "not implemented yet".
 /// 2. `2D` / `3D` / `4D` are read as a **rank token**, not as the literal `2` followed by
 ///    the identifier `D` (§6, and the lexical note in §8.2).
 ///
@@ -291,12 +291,12 @@ fn test_jagged_spelling_in_a_parameter_is_allowed() {
 }
 
 #[test]
-fn test_valid_dynamic_array_is_reported_as_unimplemented() {
-  // `array of i32` is valid notation but not implemented on this branch. It must be reported,
-  // never silently treated as its element type.
+fn test_rank_one_dynamic_array_is_no_longer_reported_as_unimplemented() {
+  // `array of i32` was valid notation but gated until LDP-0003 2b-i. It is now
+  // implemented for construction from a literal, so the gate must not fire.
   let analyzer = analyze("var xs as array of i32 = [1, 2, 3]\n");
   assert!(
-    has_error(analyzer.get_errors(), "not implemented yet"),
+    !has_error(analyzer.get_errors(), "not implemented yet"),
     "errors: {:?}",
     analyzer.get_errors()
   );
@@ -619,12 +619,29 @@ fn test_inline_field_on_non_array_is_rejected() {
 }
 
 #[test]
-fn test_inline_array_field_reaches_array_gate() {
+fn test_inline_array_field_is_accepted() {
+  // An `inline` array field has no descriptor: its elements are inline bytes in
+  // the enclosing struct (LDP-0003 §4.2.11), so it is not gated with the
+  // descriptor forms.
   let analyzer = analyze("type S\n  values as inline array of i32 of 3 elements\nend type\n");
   assert!(
-    has_error(analyzer.get_errors(), "not implemented yet"),
-    "errors: {:?}",
+    analyzer.get_errors().is_empty(),
+    "an inline array field must be accepted; errors: {:?}",
     analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_inline_array_field_has_a_fixed_array_ir_type() {
+  use lale::ir::IrType;
+  use lale::ir_gen::inline_field_ir_type;
+
+  // The `inline` modifier is a field-only keyword, so the type itself is the
+  // descriptorless array spelling.
+  let field_type = build_type("array of i32 of 3 elements");
+  assert_eq!(
+    inline_field_ir_type(&field_type),
+    IrType::array(IrType::I32, 3)
   );
 }
 
@@ -648,6 +665,154 @@ fn test_reference_in_enum_variant_field_is_gated() {
     "a reference variant field must be gated; errors: {:?}",
     analyzer.get_errors()
   );
+}
+
+// ==================== 12b. RANK-1 IS ACCEPTED, THE REST STAY GATED (2b-i) ====
+
+#[test]
+fn test_rank_one_dynamic_array_local_is_accepted() {
+  // LDP-0003 2b-i: a rank-1 dynamic array is constructible from a literal.
+  let analyzer = analyze("fn f() returns nothing\n  var xs as array of i32 = [1, 2, 3]\nend fn\n");
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "a rank-1 dynamic array local must be accepted; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_rank_two_dynamic_array_is_accepted() {
+  // LDP-0003 2b-i-4: a rectangular dynamic array is constructible from a nested
+  // literal once its descriptor and row-major payload are implemented.
+  let analyzer =
+    analyze("fn f() returns nothing\n  var grid as 2D array of i32 = [[1], [2]]\nend fn\n");
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "a 2D array local must be accepted; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_jagged_dynamic_array_is_rejected_with_a_clear_message() {
+  let analyzer =
+    analyze("fn f() returns nothing\n  var xs as array of array of i32 = [[1]]\nend fn\n");
+  assert!(
+    has_error(analyzer.get_errors(), "jagged"),
+    "a jagged array must be rejected until its lifecycle lands; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_by_value_dynamic_array_parameter_is_accepted() {
+  // 2b-i-3: a rank-1 array parameter is passed by value (deep copy).
+  let analyzer = analyze("fn f(xs as array of i32) returns nothing\n  move on\nend fn\n");
+  assert!(
+    !has_error(analyzer.get_errors(), "not implemented yet"),
+    "a by-value array parameter is implemented; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_ref_and_copy_dynamic_array_parameters_are_gated() {
+  for decl in [
+    "fn f(ref xs as array of i32) returns nothing\n  move on\nend fn\n",
+    "fn f(copy xs as array of i32) returns nothing\n  move on\nend fn\n",
+  ] {
+    let analyzer = analyze(decl);
+    assert!(
+      has_error(analyzer.get_errors(), "Phase 4"),
+      "ref/copy array parameters need Phase 4; errors: {:?}",
+      analyzer.get_errors()
+    );
+  }
+}
+
+#[test]
+fn test_dynamic_array_return_type_is_accepted() {
+  // 2b-i-3: returning a local array transfers its payload to the caller.
+  let code =
+    "fn f() returns array of i32\n  var xs as array of i32 = [1, 2]\n  return xs\nend fn\n";
+  let analyzer = analyze(code);
+  assert!(
+    !has_error(analyzer.get_errors(), "not implemented yet"),
+    "an array return is implemented; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_dynamic_array_struct_field_is_gated() {
+  let analyzer = analyze("type S\n  xs as array of i32\nend type\n");
+  assert!(
+    has_error(analyzer.get_errors(), "dynamic array struct fields"),
+    "a descriptor field is owned by the struct lifecycle; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_dynamic_array_index_yields_the_element_type() {
+  // `xs[1]` must be `i32`, so assigning it to an `i64` is a type mismatch that
+  // names `i32` as the initializer's type (not `array of i32`).
+  let analyzer = analyze(
+    "fn f() returns nothing\n  var xs as array of i32 = [1, 2, 3]\n  var y as i64 = xs[1]\n  write y\nend fn\n",
+  );
+  assert!(
+    has_error(analyzer.get_errors(), "initializer has type 'i32'"),
+    "indexing must yield the element type; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_rank_two_dynamic_array_partial_index_is_reported() {
+  let analyzer = analyze(
+    "fn f() returns nothing\n  var grid as 2D array of i32 = [[1, 2], [3, 4]]\n  write grid[1]\nend fn\n",
+  );
+  assert!(
+    has_error(analyzer.get_errors(), "takes exactly 2 indices"),
+    "a 2D array needs one index per dimension; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_rank_two_dynamic_array_full_index_is_accepted() {
+  let analyzer = analyze(
+    "fn f() returns nothing\n  var grid as 2D array of i32 = [[1, 2], [3, 4]]\n  write grid[1][2]\nend fn\n",
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "one index per dimension must be accepted; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_dynamic_array_rendered_type_helpers() {
+  assert_eq!(TypeInference::dynamic_array_rank("array of i32"), Some(1));
+  assert_eq!(
+    TypeInference::dynamic_array_rank("2D array of f64"),
+    Some(2)
+  );
+  assert_eq!(TypeInference::dynamic_array_rank("i32[3]"), None);
+
+  assert_eq!(
+    TypeInference::dynamic_array_element_type("array of i32"),
+    Some("i32")
+  );
+  assert_eq!(
+    TypeInference::dynamic_array_element_type("2D array of f64"),
+    Some("f64")
+  );
+  assert_eq!(
+    TypeInference::dynamic_array_element_type("array of array of i32"),
+    Some("array of i32")
+  );
+  assert_eq!(TypeInference::dynamic_array_element_type("i32[3]"), None);
 }
 
 // ==================== 13. SOURCE TYPE → IR TYPE (LDP-0003 Phase 2) ====================

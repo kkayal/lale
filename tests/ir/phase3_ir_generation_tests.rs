@@ -299,7 +299,7 @@ fn test_phase3_3_dereference_chain() {
 fn test_phase3_4_size_of_operator() {
   let source = r#"
         var x as i32 = 42
-        var sz as u32 = #size of x
+        var sz as u32 = size of x
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -341,7 +341,7 @@ fn test_phase3_4_unit_of_operator() {
 fn test_phase3_4_query_operators_combined() {
   let source = r#"
         var x as i32 = 42
-        var sz as u32 = #size of x
+        var sz as u32 = size of x
         var typ as text = #type of x
         var unit as text = #unit of x
     "#;
@@ -358,7 +358,7 @@ fn test_phase3_4_size_of_in_expression() {
   let source = r#"
         var x as i32 = 42
         var y as i32 = 10
-        var result as u32 = #size of x
+        var result as u32 = size of x
     "#;
   let result = generate_ir_for_source(source);
   assert!(

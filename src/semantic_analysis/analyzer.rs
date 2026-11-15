@@ -312,9 +312,13 @@ fn is_float_scalar_type(ty: &str) -> bool {
 /// not own. `private` is the wrong tool here, because it would also block reads
 /// from other modules (LDP-0003 §4.2.16).
 fn is_readonly_descriptor_field(type_name: &str, field_name: &str) -> bool {
-  match type_name.trim_start_matches('%') {
+  let type_name = type_name.trim_start_matches('%');
+  match type_name {
     "text" => matches!(field_name, "ptr" | "bytes" | "chars"),
     "binary" => matches!(field_name, "ptr" | "bytes"),
+    // An array's element count and shape are facts about the buffer it owns;
+    // assigning them would fabricate a descriptor (LDP-0003 §4.2.16).
+    _ if is_array_type_str(type_name) => matches!(field_name, "elements" | "dimensions"),
     _ => false,
   }
 }
@@ -1043,6 +1047,37 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::ArrayIndex(a) => a.location.clone(),
       Expr::CompilerConst(c) => c.location.clone(),
       _ => SourceLocation::dummy(),
+    }
+  }
+
+  /// True when `expr` names existing storage (a variable, or a parenthesised
+  /// one). Only that form of dynamic-array operand is implemented today.
+  fn names_dynamic_array_storage(expr: &Expr) -> bool {
+    match expr {
+      Expr::Identifier(_) => true,
+      Expr::Grouped(inner) => Self::names_dynamic_array_storage(inner),
+      _ => false,
+    }
+  }
+
+  /// Reject an rvalue dynamic-array operand in a context this increment does not
+  /// implement.
+  ///
+  /// A temporary descriptor would have to be constructed (or released) at the end
+  /// of its statement, which is the value-semantics work of LDP-0003 Phase 3.
+  /// Until then the operand must be a variable; failing loudly here beats
+  /// generating an internal error or leaking the temporary.
+  fn reject_rvalue_dynamic_array_operand(&mut self, expr: &Expr, context: &str) {
+    let ty = self.expr_type(expr);
+    if TypeInference::dynamic_array_rank(&ty).is_some() && !Self::names_dynamic_array_storage(expr)
+    {
+      let location = self.expr_location(expr);
+      self.add_error(
+        format!(
+          "{context} a dynamic-array value is not implemented yet; bind it to a variable first (design: LDP-0003 Phase 3)"
+        ),
+        &location,
+      );
     }
   }
 
@@ -2156,7 +2191,7 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::Unary(un) => match un.operator {
         UnaryOp::Not => "bool".to_string(),
         UnaryOp::TypeOf | UnaryOp::UnitOf => "text".to_string(),
-        UnaryOp::SizeOf | UnaryOp::CountOf => "u64".to_string(),
+        UnaryOp::SizeOf => "u64".to_string(),
         UnaryOp::PointerTo => "pointer".to_string(),
         UnaryOp::ValueAt => self.infer_value_at_type(&un.operand),
         UnaryOp::ValueOf => {
@@ -2393,6 +2428,23 @@ impl<'a> SemanticAnalyzer<'a> {
             "bytes" => "u64".to_string(),
             _ => "unknown".to_string(),
           }
+        } else if is_array_type_str(&object_type) {
+          // Array introspection (LDP-0003 §4.2.14): the total element count and
+          // the per-dimension extents. The descriptor fields themselves
+          // (`count`, `count_i`) are not source-level members.
+          match acc.member.node.as_str() {
+            "elements" => "u64".to_string(),
+            "dimensions" => "array of u64".to_string(),
+            other => {
+              self.add_error(
+                format!(
+                  "Array type '{object_type}' has no member '{other}'; arrays expose '.elements' and '.dimensions'"
+                ),
+                &acc.location,
+              );
+              "unknown".to_string()
+            }
+          }
         } else if let Some(type_def) = self.symbols.lookup_type(&object_type) {
           // Look up the field type in the type definition.
           type_def
@@ -2417,10 +2469,13 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::ArrayIndex(idx) => {
         let mut arr_type = self.expr_type_with_context(&idx.array, context);
         // Remove N dimensions where N = number of indices
-        // E.g., f64[3][4] with 1 index → f64[4], with 2 indices → f64
+        // E.g., f64[3][4] with 1 index → f64[4], with 2 indices → f64;
+        // `array of i32` with 1 index → i32 (extents are values, not type).
         for _ in 0..idx.indices.len() {
           if let Some(last_bracket) = arr_type.rfind('[') {
             arr_type = arr_type[..last_bracket].to_string();
+          } else if let Some(element) = TypeInference::dynamic_array_element_type(&arr_type) {
+            arr_type = element.to_string();
           } else {
             break;
           }
@@ -2554,6 +2609,21 @@ impl<'a> SemanticAnalyzer<'a> {
       .zip(fn_call.arguments.iter())
       .enumerate()
     {
+      // Passing a literal would need a temporary descriptor constructed at the
+      // call site; rvalue construction and moves are LDP-0003 Phase 3.
+      let mut unwrapped_arg: &Expr = arg;
+      while let Expr::Grouped(inner) = unwrapped_arg {
+        unwrapped_arg = inner;
+      }
+      if param.type_annotation.is_array() && matches!(unwrapped_arg, Expr::ArrayLiteral(_)) {
+        self.add_error(
+          format!(
+            "passing an array literal directly to parameter '{}' is not implemented yet; bind it to a variable first (design: LDP-0003 Phase 3)",
+            param.name.node
+          ),
+          &fn_call.location,
+        );
+      }
       if let Some(ref declared_unit) = param.unit {
         let declared = ExprUnit::from_string(&declared_unit.raw);
         let arg_unit = self.expr_unit(arg);
@@ -2991,19 +3061,21 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// Reject a rectangular array initialiser whose rows have differing lengths.
+  /// Validate a dynamic-array initialiser's shape against its declared type.
   ///
-  /// A rectangular type (`ND array of T`) promises one contiguous block, so every row at a
-  /// given depth must have the same length. The jagged spelling (`array of array of T`)
-  /// explicitly permits ragged rows and is not checked here. A rank-1 array has no nested
-  /// rows, so it needs no check either (LDP-0003 §4.2.12).
+  /// A rectangular rank `r` promises one contiguous block, so the literal must
+  /// nest `r` levels deep (`[[1, 2], [3, 4]]` for rank 2) and every list at a
+  /// given depth must have the same length. A rank-1 array takes a flat list;
+  /// a nested literal there is the jagged shape. The jagged spelling
+  /// (`array of array of T`) is rejected elsewhere and is not checked here
+  /// (LDP-0003 §4.2.12).
   fn validate_rectangular_initializer_shape(
     &mut self,
     declared_type: &TypeName,
     value: &Expr,
     location: &SourceLocation,
   ) {
-    if !declared_type.is_rectangular() || declared_type.rank < 2 {
+    if !declared_type.is_rectangular() {
       return;
     }
     let Expr::ArrayLiteral(arr) = value else {
@@ -3012,7 +3084,48 @@ impl<'a> SemanticAnalyzer<'a> {
     if arr.fill.is_some() {
       return;
     }
-    if Self::has_ragged_rows(&arr.elements, declared_type.rank as usize) {
+    let rank = declared_type.rank.max(1);
+    let type_str = TypeInference::type_name_to_string(declared_type);
+
+    if rank == 1 {
+      if arr
+        .elements
+        .iter()
+        .any(|element| matches!(element, Expr::ArrayLiteral(_)))
+      {
+        self.add_error(
+          format!("{type_str} initialiser must be a flat list of elements; got a nested list"),
+          &arr.location,
+        );
+      }
+      return;
+    }
+
+    // Nesting: every level above the innermost must be a list. A shallow
+    // literal cannot say what each row's (or plane's) extent is, so it is a
+    // compile error at the declaration, not an IR-generation failure.
+    if let Some((depth, elements)) = Self::first_flat_level(&arr.elements, rank) {
+      let expected = if rank == 2 {
+        "rows".to_string()
+      } else {
+        format!("{rank} levels")
+      };
+      let at_depth = if depth == 1 {
+        String::new()
+      } else {
+        format!(" at depth {depth}")
+      };
+      self.add_error(
+        format!(
+          "{type_str} initialiser must be a nested list of {expected}; \
+           got a flat list of {elements} elements{at_depth}"
+        ),
+        &arr.location,
+      );
+      return;
+    }
+
+    if Self::has_ragged_rows(&arr.elements, rank as usize) {
       let jagged = Self::jagged_spelling(declared_type);
       self.add_error(
         format!(
@@ -3022,6 +3135,24 @@ impl<'a> SemanticAnalyzer<'a> {
         location,
       );
     }
+  }
+
+  /// The first depth below the outermost list at which a list was expected but
+  /// a scalar was found, together with the number of elements at that level.
+  /// `None` means the literal nests as deep as `rank` requires.
+  fn first_flat_level(values: &[Expr], rank: u64) -> Option<(u64, usize)> {
+    let mut level: Vec<&Expr> = values.iter().collect();
+    for depth in 1..rank {
+      let mut next: Vec<&Expr> = Vec::new();
+      for value in &level {
+        match value {
+          Expr::ArrayLiteral(arr) => next.extend(arr.elements.iter()),
+          _ => return Some((depth, level.len())),
+        }
+      }
+      level = next;
+    }
+    None
   }
 
   /// True when any row at a depth below `rank` differs in length from its siblings.
@@ -3990,6 +4121,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           &field.location,
         );
       }
+      // A descriptor field is constructed and destroyed by the struct's own
+      // lifecycle, which is LDP-0003 Phase 3; only the descriptorless `inline`
+      // form has an implemented byte layout today.
+      if !field.is_inline {
+        self.reject_dynamic_array_in_position(
+          &field.field_type,
+          "dynamic array struct fields (only `inline array of T of N elements` fields are supported)",
+        );
+      }
     }
 
     // Register the type in the type definition registry (not symbol table)
@@ -4054,6 +4194,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // be reported here rather than slipping through to IR generation.
       for field in &variant.fields {
         self.visit_type_name(&field.type_annotation);
+        self.reject_dynamic_array_in_position(
+          &field.type_annotation,
+          "dynamic array enum variant fields",
+        );
         if let BaseType::Custom(type_name) = &field.type_annotation.base_type
           && !self.symbols.lookup_type(type_name).is_some()
         {
@@ -4243,9 +4387,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         .as_ref()
         .is_some_and(|t| t.array_element.is_some())
       {
-        // The declared type is a dynamic array, which was already rejected above — either the
-        // forbidden nested spelling or "not implemented yet". The flattened declared type would
-        // make this comparison misleading, so no second error is reported.
+        // The declared type is a dynamic array whose rendered spelling (`array of i32`)
+        // cannot be compared with a literal's bracketed type (`i32[3]`): the extents are
+        // values, not part of the type. The initializer's element types are checked when
+        // the descriptor is constructed, so no second error is reported here.
         true
       } else {
         // Any mismatch: reject (e.g., variable f64 to i32, string to int, etc.)
@@ -4508,6 +4653,21 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.on_exit_released_vars.remove(target_name);
     }
 
+    // Reassigning a whole dynamic array is "release the old buffer, then store a
+    // copy or a moved rvalue" (LDP-0003 §3.1.2). That release-and-move order is
+    // the value-semantics work of Phase 3, so reject it here instead of aliasing
+    // the two descriptors' payloads.
+    if assign.indices.is_empty()
+      && assign.target.node.len() == 1
+      && let Some(declared_type) = self.symbols.lookup_var_type(target_name)
+      && TypeInference::dynamic_array_rank(&declared_type).is_some()
+    {
+      self.add_error(
+        "assigning to a whole dynamic array is not implemented yet; assign elements individually (design: LDP-0003 Phase 3)",
+        &assign.location,
+      );
+    }
+
     // Descriptor fields describe the buffer the value owns. Lale code may read
     // them (FFI needs the address) but must not fabricate them by assignment
     // (LDP-0003 §4.2.16).
@@ -4524,6 +4684,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         ),
         &assign.location,
       );
+      // The field is a fact about the buffer, not a slot; a type check against
+      // it would only add a confusing second diagnostic.
+      return;
     }
 
     // Check private field access: obj.private_field = value from outside the defining module
@@ -4856,6 +5019,22 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_type_name(&param.type_annotation);
     }
 
+    // By-value dynamic-array parameters and returns are implemented for rank 1
+    // (LDP-0003 2b-i-3): the callee receives an independent copy and returns
+    // transfer their payload. Rectangular ranks stay gated by `visit_type_name`.
+    // `ref` / `copy` array parameters are Phase 4, so a non-default pass mode is
+    // rejected here rather than being miscompiled as a by-value copy.
+    for param in &fn_def.parameters {
+      if param.type_annotation.is_array()
+        && (param.pass_mode.is_ref() || param.pass_mode.is_explicit_copy())
+      {
+        self.add_error(
+          "`ref` / `copy` dynamic array parameters are not implemented yet (design: LDP-0003 Phase 4)",
+          &param.location,
+        );
+      }
+    }
+
     // Warn (once, at the definition site) about aggregate parameters that are
     // copied by value without an explicit modifier. The default is by-value, so
     // a struct/array/str/enum parameter does an O(n) deep copy at every call.
@@ -5015,6 +5194,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Check return type for backend restrictions
     if let ReturnTypeKind::Type(return_type_name) = &fn_signature.return_type.kind {
       self.visit_type_name(return_type_name);
+      self.reject_dynamic_array_in_position(
+        return_type_name,
+        "dynamic array return types (use a `ref` parameter or a struct field)",
+      );
+    }
+    for param in &fn_signature.parameters {
+      self.reject_dynamic_array_in_position(&param.type_annotation, "dynamic array parameters");
     }
 
     let return_type = match &fn_signature.return_type.kind {
@@ -5476,6 +5662,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   fn visit_debug(&mut self, debug: &DebugStmt) {
     self.visit_expr(&debug.value);
     self.check_expr_type_is_concrete(&debug.value, &debug.location, "debug");
+    self.reject_rvalue_dynamic_array_operand(&debug.value, "`debug` of");
   }
 
   /// Stdin statement: validates the target is of type text.
@@ -5910,18 +6097,8 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       UnaryOp::TypeOf | UnaryOp::SizeOf | UnaryOp::UnitOf
     ) {
       // Query operators: valid on any expression
-      self.visit_expr(&un.operand);
-    } else if un.operator == UnaryOp::CountOf {
-      // `#count of` is only valid on arrays.
-      let operand_type = self.expr_type_with_context(&un.operand, None);
-      if !is_array_type_str(&operand_type) {
-        self.add_error(
-          format!(
-            "`#count of` requires an array, got: {}. Use `text.chars` or `text.bytes` for text length.",
-            operand_type
-          ),
-          &un.location,
-        );
+      if un.operator == UnaryOp::SizeOf {
+        self.reject_rvalue_dynamic_array_operand(&un.operand, "`size of` on");
       }
       self.visit_expr(&un.operand);
     } else {
@@ -5942,6 +6119,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.visit_expr(&conv.operand);
     // Check target type for backend restrictions
     self.visit_type_name(&conv.target_type);
+
+    // Converting to a dynamic array would have to produce an independent
+    // descriptor and payload; that is the by-value copy of LDP-0003 2b-i-3.
+    if conv.target_type.array_element.is_some() {
+      self.add_error(
+        "conversions to a dynamic array type are not implemented yet (design: LDP-0003 2b-i-3)",
+        &conv.location,
+      );
+      return;
+    }
 
     let target_type_str = TypeInference::type_name_to_string(&conv.target_type);
 
@@ -6160,6 +6347,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     for part in &lit.parts {
       if let StringPart::EmbeddedValue(expr) = part {
         self.visit_expr(expr);
+        self.reject_rvalue_dynamic_array_operand(expr, "interpolating");
       }
     }
   }
@@ -6310,6 +6498,41 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Check private field access for reads
     let object_type = self.expr_type(&acc.object);
+
+    // Array introspection (LDP-0003 §4.2.14). A dynamic array's descriptor is
+    // runtime storage, so reading its shape follows the same rule as indexing:
+    // the operand must name a variable today (rvalue array ownership is Phase 3).
+    if matches!(acc.member.node.as_str(), "elements" | "dimensions")
+      && !is_array_type_str(&object_type)
+      && object_type != "unknown"
+    {
+      self.add_error(
+        format!(
+          "'.{}' requires an array, got '{object_type}'",
+          acc.member.node
+        ),
+        &acc.location,
+      );
+      return;
+    }
+    if is_array_type_str(&object_type) {
+      if matches!(acc.member.node.as_str(), "elements" | "dimensions")
+        && TypeInference::dynamic_array_rank(&object_type).is_some()
+        && !Self::names_dynamic_array_storage(&acc.object)
+      {
+        self.add_error(
+          format!(
+            "reading '{}' on a dynamic-array value is not implemented yet; bind it to a variable first (design: LDP-0003 Phase 3)",
+            acc.member.node
+          ),
+          &acc.location,
+        );
+      }
+      // Unknown array members are reported by `expr_type`; nothing else to
+      // validate here.
+      return;
+    }
+
     if object_type != "text"
       && object_type != "unknown"
       && let Some(type_info) = self.symbols.lookup_type(&object_type)
@@ -6344,6 +6567,37 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Try to get the array type to check bounds
     let array_type = self.expr_type(&idx.array);
 
+    // A dynamic array takes exactly one index per dimension. Fewer would yield a
+    // sub-array (a row), which needs its own descriptor and is Phase 3 work;
+    // more would index a scalar. Both are reported here so code generation never
+    // sees an arity it cannot honour.
+    if let Some(rank) = TypeInference::dynamic_array_rank(&array_type) {
+      let given = idx.indices.len() as u64;
+      if given != rank {
+        let message = if rank == 1 {
+          match TypeInference::dynamic_array_element_type(&array_type) {
+            Some(element) => format!(
+              "`[...]` was applied {given} times to a rank-1 dynamic array: one index yields '{element}', which is not an array"
+            ),
+            None => format!("`[...]` was applied {given} times to a rank-1 dynamic array"),
+          }
+        } else {
+          format!("a {rank}D dynamic array takes exactly {rank} indices, got {given}")
+        };
+        self.add_error(message, &idx.location);
+      }
+    }
+    // Indexing a temporary array would need a descriptor constructed at the
+    // expression's position; only a variable is implemented today.
+    if TypeInference::dynamic_array_rank(&array_type).is_some()
+      && !Self::names_dynamic_array_storage(&idx.array)
+    {
+      self.add_error(
+        "indexing a dynamic-array value is not implemented yet; bind it to a variable first (design: LDP-0003 Phase 3)",
+        &idx.location,
+      );
+    }
+
     for (dim_idx, index) in idx.indices.iter().enumerate() {
       // Check for 1-based indexing violations: literal 0 or negative indices
       match index {
@@ -6364,7 +6618,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           {
             self.add_error(
                 format!(
-                  "Array index out of bounds: dimension {} has size {} but got literal {}. Valid range is 1..{}.",
+                  "Array index out of bounds: dimension {} has {} elements but got literal {}. Valid range is 1..{}.",
                   dim_idx + 1, dimension_size, int_lit.value, dimension_size
                 ),
                 &idx.location,
@@ -6385,7 +6639,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           {
             self.add_error(
                 format!(
-                  "Array index out of bounds: dimension {} has size {} but got literal {}. Valid range is 1..{}.",
+                  "Array index out of bounds: dimension {} has {} elements but got literal {}. Valid range is 1..{}.",
                   dim_idx + 1, dimension_size, uint_lit.value, dimension_size
                 ),
                 &idx.location,
@@ -6435,11 +6689,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// Type name validation: checks for backend-specific restrictions, and the language's
   /// array-notation rules (LDP-0003 §4.2.12).
   ///
-  /// The dynamic array type (`array of T`, `ND array of T`, and the nested jagged
-  /// `array of array of T`) is recognised by the front end, but its IR generation is Phase 2 of
-  /// LDP-0003. Until then the type stops here rather than reaching code generation. The nested
-  /// spelling is no longer rejected: `array of array of T` is the explicit jagged form, while
-  /// `ND array of T` is the rectangular form (LDP-0003 §4.2.12).
+  /// A dynamic array (`array of T` or `ND array of T`) is implemented as of LDP-0003
+  /// 2b-i: it is a `2 + rank`-word descriptor whose payload is constructed from a
+  /// literal and indexed per dimension. The jagged form (`array of array of T`)
+  /// still stops here rather than reaching code generation.
   fn visit_type_name(&mut self, type_name: &TypeName) {
     if type_name.is_reference() {
       self.add_error(
@@ -6448,8 +6701,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       );
     }
 
-    if type_name.array_element.is_none() {
+    let Some(element) = &type_name.array_element else {
       return;
+    };
+
+    if type_name.is_optional {
+      self.add_error(
+        "optional dynamic arrays (`array of T?`) are not implemented yet (design: LDP-0003 Phase 3)",
+        &type_name.location,
+      );
     }
 
     if type_name.rank == 0 {
@@ -6460,10 +6720,29 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       return;
     }
 
-    self.add_error(
-      "dynamic array types (`array of T`) are not implemented yet (design: LDP-0003)",
-      &type_name.location,
-    );
+    if type_name.rank > 1 {
+      // Every rank has a descriptor layout and a row-major payload. A rank whose
+      // descriptor size does not fit the ABI's u32 size field has no layout, so
+      // reject it clearly rather than reaching code generation.
+      if crate::ir::dynamic_array_descriptor_fields(type_name.rank).is_none() {
+        self.add_error(
+          format!(
+            "a {}D array has no descriptor layout (the descriptor size must fit in 32 bits)",
+            type_name.rank
+          ),
+          &type_name.location,
+        );
+      }
+    }
+
+    // The jagged form nests a descriptor inside a descriptor; each inner array owns
+    // its own buffer, which is the jagged lifecycle of LDP-0003 Phase 3.
+    if element.is_array() {
+      self.add_error(
+        "jagged dynamic array types (`array of array of T`) are not implemented yet (design: LDP-0003 Phase 3)",
+        &type_name.location,
+      );
+    }
   }
 
   /// Parameter (analyzed via enter_function).
@@ -6494,6 +6773,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// The shadowing check is handled by visit_var_var on the synthetic VarDefStmt.
   fn visit_range(&mut self, range: &Range) {
     self.visit_type_name(&range.var_type);
+    // A loop variable is a counter, never a container. Code generation rejects
+    // array-typed loop variables, so report it here with a real diagnostic.
+    if range.var_type.is_array() {
+      self.add_error(
+        "a loop variable cannot have an array type (design: LDP-0003 Phase 3)",
+        &range.location,
+      );
+    }
     self.visit_expr(&range.from);
     self.visit_expr(&range.to);
     if let Some(step) = &range.step {
@@ -6744,6 +7031,21 @@ fn is_widening_numeric_conversion(source: &str, target: &str) -> bool {
 
 // Implement check_binary_operand_types as a method on SemanticAnalyzer
 impl<'a> SemanticAnalyzer<'a> {
+  /// Reject a dynamic-array type in a position that LDP-0003 2b-i does not implement.
+  ///
+  /// Rank-1 dynamic arrays are constructible from a literal as locals and as globals.
+  /// Every other type position (parameters, returns, and data-carrying fields) still
+  /// needs an ABI the backends do not implement yet, so it is reported here rather than
+  /// reaching code generation and being silently miscompiled.
+  fn reject_dynamic_array_in_position(&mut self, type_name: &TypeName, position: &str) {
+    if type_name.array_element.is_some() {
+      self.add_error(
+        format!("{position} are not implemented yet (design: LDP-0003 2b-i)"),
+        &type_name.location,
+      );
+    }
+  }
+
   fn check_binary_operand_types(&mut self, bin: &BinaryExpr) {
     check_binary_operand_types_impl(self, bin);
   }
@@ -6919,11 +7221,15 @@ impl<'a> SemanticAnalyzer<'a> {
   fn extract_element_type(type_str: &str) -> String {
     // Find the first '[' and return everything before it
     if let Some(bracket_pos) = type_str.find('[') {
-      type_str[..bracket_pos].to_string()
-    } else {
-      // Not an array type, return as-is
-      type_str.to_string()
+      return type_str[..bracket_pos].to_string();
     }
+    // The dynamic spelling carries its element type after `array of `; extents
+    // are values, so one index yields the element type (LDP-0003 §4.2.1).
+    if let Some(element) = TypeInference::dynamic_array_element_type(type_str) {
+      return element.to_string();
+    }
+    // Not an array type, return as-is
+    type_str.to_string()
   }
 
   /// Evaluate a compile-time condition expression.

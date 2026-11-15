@@ -25,7 +25,7 @@ fn test_type_op_with_extra_whitespace() {
 
 #[test]
 fn test_size_op() {
-  let result = LaleParser::parse(Rule::size_op, "#size of u32");
+  let result = LaleParser::parse(Rule::size_op, "size of u32");
   assert!(result.is_ok());
 }
 
@@ -294,7 +294,7 @@ fn test_infix_all_operators_parseable() {
 fn test_prefix_unary_operators() {
   let ops = vec![
     "#type of u32",
-    "#size of u32",
+    "size of u32",
     "#unit of x",
     "not x",
     "invert x",

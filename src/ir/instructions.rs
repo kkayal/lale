@@ -444,7 +444,11 @@ pub enum Instruction {
   /// Static payloads (a global's initialiser) are never released. This is the
   /// ownership-aware counterpart of a bytewise overwrite: a descriptor copy is
   /// not a deep copy, and a destructor must not be either.
-  Destroy { value: ValueId },
+  ///
+  /// `ty` is the value's IR type. It is what lets the destructor reach the
+  /// payload of a descriptor: a dynamic array is a pointer to a descriptor in
+  /// memory, and the owned buffer is the `ptr` field the descriptor holds.
+  Destroy { value: ValueId, ty: IrType },
 
   // ========== Struct Operations ==========
   /// Build a struct value from individual field values: dst = struct { fields... }
@@ -701,7 +705,7 @@ impl Instruction {
       Instruction::TextCopy { src, .. } => vec![*src],
       Instruction::DeepCopy { src, .. } => vec![*src],
       Instruction::Move { src, .. } => vec![*src],
-      Instruction::Destroy { value } => vec![*value],
+      Instruction::Destroy { value, .. } => vec![*value],
 
       // Unary ops
       Instruction::Neg { src, .. }

@@ -83,7 +83,7 @@ fn test_append_with_invert() {
 
 #[test]
 fn test_append_with_size_of() {
-  assert!(parse_fully(Rule::expression, "#size of a ~ #size of b").is_ok());
+  assert!(parse_fully(Rule::expression, "size of a ~ size of b").is_ok());
 }
 
 #[test]

@@ -79,7 +79,7 @@ These are LOUD by design and are listed only to show remaining incomplete work,
 
 - `:887` — `eval_const` — unknown boolean operator.
 - `:1588` — `load_stdlib_into_module` — `StdlibLevel::None` unexpected.
-- `:5077` — `generate_unary_expr` — `#count of` on non-array (should be rejected).
+- `:5077` — `generate_unary_expr` — `.elements` on non-array (should be rejected).
 - `:5252` — `generate_unary_op` — type-query ops should be handled elsewhere.
 - `:6229` — `generate_fn_call_expr` — unknown call arm.
 - `:7882` — `value_to_text_ptr` — unknown vec dim.

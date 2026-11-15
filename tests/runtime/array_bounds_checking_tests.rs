@@ -89,7 +89,10 @@ var y as u32 = arr[6]
   let analyzer = analyze_code(code);
   assert!(!analyzer.is_valid());
   assert!(has_error_containing(&analyzer, "Array index out of bounds"));
-  assert!(has_error_containing(&analyzer, "dimension 1 has size 5"));
+  assert!(has_error_containing(
+    &analyzer,
+    "dimension 1 has 5 elements"
+  ));
 }
 
 #[test]
@@ -101,7 +104,10 @@ var y as f64 = arr[100]
   let analyzer = analyze_code(code);
   assert!(!analyzer.is_valid());
   assert!(has_error_containing(&analyzer, "Array index out of bounds"));
-  assert!(has_error_containing(&analyzer, "dimension 1 has size 3"));
+  assert!(has_error_containing(
+    &analyzer,
+    "dimension 1 has 3 elements"
+  ));
 }
 
 #[test]
@@ -170,7 +176,10 @@ var x as i32 = matrix[4][1]
   let analyzer = analyze_code(code);
   assert!(!analyzer.is_valid());
   assert!(has_error_containing(&analyzer, "Array index out of bounds"));
-  assert!(has_error_containing(&analyzer, "dimension 1 has size 3"));
+  assert!(has_error_containing(
+    &analyzer,
+    "dimension 1 has 3 elements"
+  ));
 }
 
 #[test]
@@ -182,7 +191,10 @@ var x as f64 = matrix[1][5]
   let analyzer = analyze_code(code);
   assert!(!analyzer.is_valid());
   assert!(has_error_containing(&analyzer, "Array index out of bounds"));
-  assert!(has_error_containing(&analyzer, "dimension 2 has size 4"));
+  assert!(has_error_containing(
+    &analyzer,
+    "dimension 2 has 4 elements"
+  ));
 }
 
 #[test]

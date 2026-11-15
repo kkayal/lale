@@ -873,7 +873,7 @@ impl IrBuilder {
       parts: vec![
         RenderPart::Text(prefix),
         RenderPart::Value(index),
-        RenderPart::Text(", length=".to_string()),
+        RenderPart::Text(", elements=".to_string()),
         RenderPart::Value(length),
         RenderPart::Text(")".to_string()),
       ],
@@ -1272,9 +1272,10 @@ impl IrBuilder {
   }
 
   /// Destroy a value, recursively releasing the heap-owned buffers it reaches.
-  /// Static payloads are never released.
-  pub fn destroy(&mut self, value: ValueId) {
-    self.emit(Instruction::Destroy { value });
+  /// `ty` is the value's IR type; a dynamic array's descriptor tells the
+  /// destructor which buffer the value owns. Static payloads are never released.
+  pub fn destroy(&mut self, value: ValueId, ty: IrType) {
+    self.emit(Instruction::Destroy { value, ty });
   }
 
   // ========== text Struct Operations ==========

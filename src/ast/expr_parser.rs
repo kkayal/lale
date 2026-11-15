@@ -311,7 +311,6 @@ fn build_unary_op(pair: Pair<Rule>) -> Result<UnaryOp, String> {
       Rule::invert_op => return Ok(UnaryOp::Invert),
       Rule::type_op => return Ok(UnaryOp::TypeOf),
       Rule::size_op => return Ok(UnaryOp::SizeOf),
-      Rule::count_op => return Ok(UnaryOp::CountOf),
       Rule::unit_op => return Ok(UnaryOp::UnitOf),
       Rule::ptr_op => return Ok(UnaryOp::PointerTo),
       Rule::val_at_op => return Ok(UnaryOp::ValueAt),

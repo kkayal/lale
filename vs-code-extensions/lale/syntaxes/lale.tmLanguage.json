@@ -63,7 +63,7 @@
 				},
 				{
 					"name": "support.function",
-					"match": "#type of|#unit of|#size of"
+					"match": "#type of|#unit of|size of"
 				}
 			]
 		},

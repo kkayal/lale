@@ -281,11 +281,10 @@ superscript_power = { ("⁺" | "⁻")? ~ superscript+ }
 // ==================== OPERATORS ====================
 
 // Unary operators
-unary = { type_op | size_op | count_op | not_op | invert_op | ptr_op | val_at_op | unsafe_bitcast_op | unit_op | value_of_op | neg_op }
+unary = { type_op | size_op | not_op | invert_op | ptr_op | val_at_op | unsafe_bitcast_op | unit_op | value_of_op | neg_op }
 type_op = { "#type of" ~ ms_ln }
 unit_op = { "#unit of" ~ ms_ln }
-size_op = { "#size of" ~ ms_ln }
-count_op = { "#count of" ~ ms_ln }
+size_op = { "size of" ~ ms_ln }
 invert_op = { "invert" ~ ms_ln }
 not_op = { kw_not ~ ms_ln }
 val_at_op = { kw_unsafe ~ ms_ln ~ kw_value_at ~ ms_ln }

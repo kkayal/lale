@@ -78,6 +78,27 @@ pub fn dynamic_array_descriptor_size(rank: u64) -> Option<u32> {
   Some(bytes as u32)
 }
 
+/// Name of the helper struct that carries an optional value `T?`.
+///
+/// The IR prints a struct name verbatim after `%`, so the name may not contain
+/// the tokenizer's punctuation. A composite inner type would otherwise leak its
+/// spelling into the name — `vec3<f64>` produced `%optional_vec3<f64>`, which
+/// broke struct-definition parsing and therefore `--roundtrip`. The inner type
+/// is rendered, its `%` prefixes are dropped (so `%Pair` stays `Pair`), and the
+/// result goes through the shared name sanitiser.
+///
+/// The definition (`ensure_optional_struct` in IR generation), the layout lookup
+/// (`optional_payload_offset` in the interpreter), and
+/// `is_optional_struct_type` all derive the name from this one function, so they
+/// cannot disagree. The `optional_` prefix is part of that contract.
+pub fn optional_struct_name(inner: &IrType) -> String {
+  let rendered = inner.to_string().replace('%', "");
+  format!(
+    "optional_{}",
+    crate::semantic_analysis::QualifiedFunctionName::sanitize_type_component(&rendered)
+  )
+}
+
 /// One field of a dynamic-array descriptor (LDP-0003 §4.2.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescriptorField {
@@ -431,6 +452,33 @@ mod tests {
       format!("{}", IrType::dynamic_array(IrType::F64, 3)),
       "3D array<f64>"
     );
+  }
+
+  /// The optional helper-struct name is embedded in printed IR, so it must not
+  /// contain characters the IR tokenizer treats as punctuation. `vec3<f64>?`
+  /// would otherwise print as `%optional_vec3<f64>?`, which cannot be re-read
+  /// as a struct name.
+  #[test]
+  fn optional_struct_name_is_ir_safe() {
+    let name = optional_struct_name(&IrType::vec3(IrType::F64));
+    assert_eq!(name, "optional_vec3_f64_");
+    for forbidden in [
+      '<', '>', '?', ' ', '=', ':', ',', '(', ')', '{', '}', '[', ']', ';', '"', '%',
+    ] {
+      assert!(
+        !name.contains(forbidden),
+        "optional struct name '{name}' must not contain '{forbidden}'"
+      );
+    }
+    // The `optional_` prefix is how `is_optional_struct_type` recognises the
+    // struct, so it must survive sanitising.
+    assert!(name.starts_with("optional_"));
+    // Distinct inner types must not collide after sanitising.
+    assert_ne!(
+      name,
+      optional_struct_name(&IrType::dynamic_array(IrType::I32, 1))
+    );
+    assert_ne!(name, optional_struct_name(&IrType::I32));
   }
 
   #[test]

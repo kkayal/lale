@@ -22,6 +22,50 @@ pub fn is_array_type_str(type_str: &str) -> bool {
 pub struct TypeInference;
 
 impl TypeInference {
+  /// Rank of a rendered dynamic-array type string.
+  ///
+  /// `array of i32` is rank 1 and `2D array of f64` is rank 2. Returns `None`
+  /// for every other spelling, including the bracketed forms (`i32[3]`,
+  /// `i32[3][4]`) whose extents are part of the type.
+  pub fn dynamic_array_rank(type_str: &str) -> Option<u64> {
+    Self::split_dynamic_array(type_str).map(|(rank, _)| rank)
+  }
+
+  /// Element type of a rendered dynamic-array type string.
+  ///
+  /// `array of i32` yields `i32` and `2D array of f64` yields `f64`. Extents are
+  /// values, not part of the type, so `array of i32 of 5 elements` renders
+  /// without them. Returns `None` for a non-dynamic spelling.
+  pub fn dynamic_array_element_type(type_str: &str) -> Option<&str> {
+    Self::split_dynamic_array(type_str).map(|(_, element)| element)
+  }
+
+  /// Split a rendered dynamic-array type into its rank and its element spelling.
+  ///
+  /// Both spellings are handled: `array of T` is rank 1 and `ND array of T` is
+  /// rank N. Anything that is not a dynamic-array type — including the bracketed
+  /// forms — returns `None`.
+  fn split_dynamic_array(type_str: &str) -> Option<(u64, &str)> {
+    if let Some(inner) = type_str.strip_prefix("array of ") {
+      return Some((1, inner));
+    }
+    let (digits, element) = type_str.split_once("D array of ")?;
+    // The rank token is ASCII digits; anything else means this is not a
+    // dynamic-array spelling. Parsing by hand keeps a malformed prefix from
+    // being reported as an error: "not a rank" is an answer, not a failure.
+    let mut rank: u64 = 0;
+    for byte in digits.bytes() {
+      if !byte.is_ascii_digit() {
+        return None;
+      }
+      rank = rank.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
+    }
+    if rank == 0 {
+      return None;
+    }
+    Some((rank, element))
+  }
+
   // Convert a BaseType to its string representation.
   pub fn base_type_to_string(base_type: &BaseType) -> String {
     match base_type {
@@ -175,7 +219,9 @@ impl TypeInference {
   /// aggregate. Optionals classify by their inner type (`text?` is aggregate,
   /// `i32?` is not).
   pub fn is_aggregate(type_name: &TypeName) -> bool {
-    if !type_name.array_dimensions.is_empty() {
+    // Arrays are aggregates in both spellings: the bracketed extents are
+    // dimensions, and `array of T` carries its element instead.
+    if type_name.is_array() || !type_name.array_dimensions.is_empty() {
       return true;
     }
     match &type_name.base_type {
@@ -297,7 +343,7 @@ impl TypeChecker {
   /// - Grouped/parenthesized numeric expressions
   /// - Binary arithmetic operations (which produce numeric results)
   /// - Unary operations on numeric values (except logical NOT)
-  /// - Introspection operations that return numeric types (#size of)
+  /// - Introspection operations that return numeric types (`size of`)
   pub fn is_numeric_valued(expr: &Expr) -> bool {
     match expr {
       // Direct numeric literals
@@ -319,7 +365,7 @@ impl TypeChecker {
       Expr::Unary(un) => match un.operator {
         UnaryOp::Not => false,
         UnaryOp::TypeOf | UnaryOp::UnitOf => false, // String results
-        UnaryOp::SizeOf | UnaryOp::CountOf => true, // Returns numeric u64
+        UnaryOp::SizeOf => true,                    // Returns numeric u64
         UnaryOp::Neg | UnaryOp::Invert => Self::is_numeric_valued(&un.operand),
         _ => false,
       },
@@ -328,7 +374,7 @@ impl TypeChecker {
   }
 
   /// Check if an expression is a numeric *literal* or numeric *introspection*
-  /// (`#size of` / `#count of`) that can infer its type from an assignment
+  /// (`size of`) that can infer its type from an assignment
   /// context, possibly parenthesized or negated.
   ///
   /// Unlike [`Self::is_numeric_valued`], this deliberately excludes binary
@@ -342,7 +388,7 @@ impl TypeChecker {
       }
       Expr::Grouped(inner) => Self::is_numeric_literal_expr(inner),
       Expr::Unary(un) => match un.operator {
-        UnaryOp::SizeOf | UnaryOp::CountOf => true,
+        UnaryOp::SizeOf => true,
         UnaryOp::Neg | UnaryOp::Invert => Self::is_numeric_literal_expr(&un.operand),
         _ => false,
       },
