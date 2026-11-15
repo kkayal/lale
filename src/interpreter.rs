@@ -829,8 +829,8 @@ fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dy
         "text".to_string(),
         vec![
           Value::Pointer(data_addr as u64),
-          Value::Int(s.len() as i64),
-          Value::Int(s.chars().count() as i64),
+          Value::Uint(s.len() as u64),
+          Value::Uint(s.chars().count() as u64),
         ],
       ))
     }
@@ -2503,8 +2503,8 @@ fn execute_function_with_args_inner(
                   "text".to_string(),
                   vec![
                     Value::Pointer(data_addr as u64),
-                    Value::Int(s.len() as i64),
-                    Value::Int(s.chars().count() as i64),
+                    Value::Uint(s.len() as u64),
+                    Value::Uint(s.chars().count() as u64),
                   ],
                 )
               }
@@ -2769,15 +2769,11 @@ fn coerce_load_value(value: Value, load_ty: &IrType) -> Value {
     (Value::Int(i), IrType::F32) => Value::Float(f32::from_bits(*i as u32) as f64),
     (Value::Uint(u), IrType::F64) => Value::Float(f64::from_bits(*u)),
     (Value::Uint(u), IrType::F32) => Value::Float(f32::from_bits(*u as u32) as f64),
-    // The memory model stores scalars as either `Int` or `Uint` independently
-    // of the IR type they were written through. A load declares the type the
-    // reader expects, so normalise the variant to it (a text descriptor's
-    // `.bytes` word, for example, is written as an `Int` but read as `u64`).
-    (Value::Int(i), IrType::U64 | IrType::U32 | IrType::U16 | IrType::U8 | IrType::Byte) => {
-      Value::Uint(*i as u64)
-    }
-    (Value::Uint(u), IrType::I64 | IrType::I32 | IrType::I16 | IrType::I8) => Value::Int(*u as i64),
-    // Default: return as-is (already correct type, or no applicable coercion)
+    // Default: return as-is. The int ↔ uint reinterpretation above is the only
+    // place a signed/unsigned width may change; ordinary typed loads rely on the
+    // producer having stored the correct variant for the declared type, so no
+    // further normalisation is applied here (see LDP-0003 §4.2.16 and the
+    // descriptor producers, which store `bytes`/`chars`/count words as `Uint`).
     _ => value,
   }
 }
@@ -3006,8 +3002,8 @@ fn execute_instruction_with_memory(
           "text".to_string(),
           vec![
             Value::Pointer(data_addr as u64),
-            Value::Int(result.len() as i64),
-            Value::Int(result.chars().count() as i64),
+            Value::Uint(result.len() as u64),
+            Value::Uint(result.chars().count() as u64),
           ],
         ),
       );
@@ -3025,8 +3021,8 @@ fn execute_instruction_with_memory(
           "text".to_string(),
           vec![
             Value::Pointer(data_addr as u64),
-            Value::Int(s.len() as i64),
-            Value::Int(s.chars().count() as i64),
+            Value::Uint(s.len() as u64),
+            Value::Uint(s.chars().count() as u64),
           ],
         ),
       );
@@ -3385,8 +3381,8 @@ fn execute_instruction_with_memory(
               .alloc_log(24, None, None)
           }) as i64;
           mem_manager.store(struct_addr, Value::Pointer(text_data_addr as u64))?;
-          mem_manager.store(struct_addr + 8, Value::Int(s.len() as i64))?;
-          mem_manager.store(struct_addr + 16, Value::Int(s.chars().count() as i64))?;
+          mem_manager.store(struct_addr + 8, Value::Uint(s.len() as u64))?;
+          mem_manager.store(struct_addr + 16, Value::Uint(s.chars().count() as u64))?;
 
           // Update the value map to use the allocated version going forward
           values.insert(*base, Value::Pointer(struct_addr as u64));
@@ -4860,8 +4856,8 @@ fn execute_instruction_with_memory(
 
             Value::Pointer(ptr as u64)
           } else if *field_index == 1 {
-            // .len field
-            Value::Int(s.len() as i64)
+            // .len / .bytes field (the text struct's first width word)
+            Value::Uint(s.len() as u64)
           } else {
             return Err(
               format!(
@@ -5119,7 +5115,7 @@ fn execute_instruction_with_memory(
         "Nothing".to_string()
       };
       // Return as a text struct
-      let byte_len = msg.len() as i64;
+      let byte_len = msg.len() as u64;
       let ptr = ALLOC_LOG.with(|log| {
         #[allow(clippy::unwrap_used, clippy::expect_used)]
         log
@@ -5136,8 +5132,8 @@ fn execute_instruction_with_memory(
           "text".to_string(),
           vec![
             Value::Pointer(ptr as u64),
-            Value::Int(byte_len),
-            Value::Int(msg.chars().count() as i64),
+            Value::Uint(byte_len),
+            Value::Uint(msg.chars().count() as u64),
           ],
         ),
       );

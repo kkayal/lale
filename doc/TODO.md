@@ -1006,6 +1006,49 @@ Not registered — basic indentation and spacing rules
    None directly. Related to little-endian enforcement [T-014], the other
    ABI-conformance gap.
 
+10. **[T-039] Interpreter `Store` discards the destination type — add type-directed stores**
+
+    #### Status
+
+    🟢 Not started — surfaced by the LDP-0003 2b-ii rename (operator/diagnostic)
+
+    #### Source
+
+    `src/ir/builder.rs` (`IrBuilder::store`), `src/interpreter.rs`
+    (`Instruction::Store` handler, `coerce_load_value`), `src/ir/instructions.rs`
+
+    #### Problem
+
+    The IR `Store` instruction carries a `ty`, but that `ty` is the **value's** type —
+    `IrBuilder::store` derives it from the stored SSA value, not from the destination
+    field — and the interpreter ignores `ty` on `Store` entirely. So a store whose
+    value's Rust variant disagrees with the destination field's declared width is never
+    checked. The load-side `int ↔ uint` normalisation that used to paper over this was
+    removed (LDP-0003 2b-ii); the descriptor producers were corrected to store the
+    right variant (`text`/`binary` `.bytes`/`.chars`, dynamic-array descriptor words),
+    but nothing now **enforces** the invariant, so a future producer can regress
+    silently.
+
+    #### Fix
+    - Give `Store` a destination type (or add `store_typed(val, ptr, dest_ty)`),
+      deriving `dest_ty` from `Module::struct_layout` for struct fields and from
+      `dynamic_array_descriptor_fields` for descriptor words.
+    - Have codegen emit an explicit conversion to `dest_ty` (or have the interpreter
+      normalise to it on store), and make the IR verifier reject a store whose value
+      type is not the destination type.
+    - Keep reinterpretation only where it is intentional: the
+      `unsafe value at p unsafe bitcast` path, not the generic load/store.
+
+    #### Effort
+
+    To estimate.
+
+    #### Depends on
+
+    None directly. Relates to narrow-width enforcement [T-003] and the ABI layout
+    conformance items [T-014] / [T-036]; it completes the LDP-0003 §4.2.16
+    descriptor-field typing story.
+
 ---
 
 ## Design Proposals and Decisions

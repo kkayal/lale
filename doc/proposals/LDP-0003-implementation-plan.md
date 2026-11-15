@@ -457,6 +457,11 @@ Phase 4 feature. Phase 2 completes with the rename. The steps are:
 - `[T-014]` AOT endianness: canonical little-endian is now an obligation of the
   AOT backend (the interpreter materialises no multi-byte value as bytes), and it
   carries the ABI conformance test the item proposes.
+- `[T-039]` type-directed stores: the interpreter's `Store` still carries the
+  value's type rather than the destination field's, so the load-side `int↔uint`
+  normalisation was removed (2b-ii) and the producers were corrected instead.
+  The store/verifier enforcement that prevents a future regression is a separate
+  `doc/TODO.md` item, not part of Phase 2b.
 
 **Release.** `Cargo.toml` is already at `0.2.0`, and the specifications record
 `Snapshot: Lale v0.2.0`. The tag and audit obligations are listed in the

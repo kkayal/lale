@@ -443,16 +443,18 @@ impl IrBuilder {
   /// (used by write statements).
   pub fn const_string(&mut self, val: impl Into<String>) -> ValueId {
     let s: String = val.into();
-    let byte_len = s.len() as i64; // UTF-8 byte count
-    let char_len = s.chars().count() as i64; // Unicode code point count
+    let byte_len = s.len() as u64; // UTF-8 byte count
+    let char_len = s.chars().count() as u64; // Unicode code point count
 
     // Create the string constant (produces ptr to string data - i8 bytes)
     let ptr = self.alloc_value(IrType::ptr(IrType::I8));
     self.emit(Instruction::ConstString { dst: ptr, val: s });
 
-    // Create the byte length and code point count constants
-    let byte_len_val = self.const_int(IrType::I64, byte_len);
-    let char_len_val = self.const_int(IrType::I64, char_len);
+    // Create the byte length and code point count constants. Both descriptor
+    // words are `u64`, so they are emitted as `Uint` to match their declared
+    // type (LDP-0003 §4.2.16) rather than relying on a load-time coercion.
+    let byte_len_val = self.const_uint(IrType::U64, byte_len);
+    let char_len_val = self.const_uint(IrType::U64, char_len);
 
     // Build and return the text struct value (not a pointer)
     self.build_text_value(ptr, byte_len_val, char_len_val)
