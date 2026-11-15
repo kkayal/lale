@@ -410,6 +410,14 @@ Phase 4 feature. Phase 2 completes with the rename. The steps are:
 2. **2b-ii — operator/diagnostic rename (§4.2.14).** Land the rename against
    both spellings; the bracketed type spellings stay valid.
 
+   **Done (2026-11-15).** `.elements` / `.dimensions` (read-only), the runtime
+   `size of` (shallow content bytes for arrays, `text`, and `binary`), and the
+   `elements=` bounds vocabulary are live against both spellings. `#count of` and
+   `#size of` are gone in-repo (except this plan and the proposal). The text / binary
+   and descriptor width words were corrected to store as `u64` (so the load-side
+   `int↔uint` normalisation was removed); the typed-store follow-up is `[T-039]`.
+   Bracketed type spellings, the fill literal, and the semantic gate are untouched.
+
 **Work items for 2b-ii.**
 
 - `.elements` replaces `#count of`: the total element count, mapping to `count`
@@ -450,10 +458,10 @@ Phase 4 feature. Phase 2 completes with the rename. The steps are:
   that tag marks the array implementation.
 - Refresh `doc/silent_errors_audit.md` at this release boundary (`doc/TODO.md`
   [T-018]); it still records compiler version 0.1.0.
-- `[T-036]` optional packing: the interpreter still uses a fixed 16-byte
-  `{ is_some @0, value @8 }` rather than the ABI's AAPCS64 layout, so an
-  optional crossing the boundary does not have the specified size or offsets.
-  Decide whether this blocks the array milestone or follows it.
+- `[T-036]` optional packing: **resolved** — `T?` now uses the AAPCS64 packing
+  `{ is_present: bool, value: T }` (payload at `align_up(1, align(T))`), and the
+  fixed 16-byte layout is gone (`src/ir/module.rs`, `src/interpreter.rs`,
+  `src/ir_gen.rs`).
 - `[T-014]` AOT endianness: canonical little-endian is now an obligation of the
   AOT backend (the interpreter materialises no multi-byte value as bytes), and it
   carries the ABI conformance test the item proposes.

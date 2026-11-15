@@ -70,6 +70,15 @@ T? = { is_present: bool, value: T }
 ```
 
 with AAPCS64 field layout (declaration order, natural alignment and padding).
+`is_present` is `bool` (1 byte); `value` begins at `align_up(1, align(T))` and the
+whole optional is rounded up to `align(T)`:
+
+| `T`                               | `is_present` offset | `value` offset | size |
+| --------------------------------- | ------------------- | -------------- | ---- |
+| `i8` / `u8` / `bool` / `byte`     | 0                   | 1              | 2    |
+| `i16` / `u16` / `f16`             | 0                   | 2              | 4    |
+| `i32` / `u32` / `f32` / `char`    | 0                   | 4              | 8    |
+| `i64` / `u64` / `f64` / `pointer` | 0                   | 8              | 16   |
 
 ---
 
@@ -239,10 +248,11 @@ builds buffered/stream abstractions **in Lale** on top of the single unbuffered
   little-endian order when it materialises values in memory (tracked in
   `doc/TODO.md` [T-014]). The unused `v3_store`/`v3_load` helpers this gap
   previously named have been removed.
-- Struct layout follows this table: `Module::struct_layout` computes field
-  offsets, padding, and alignment, and the interpreter and FFI layers share it.
-  Optionals still use a fixed 16-byte representation (`{ is_some @0, value @8 }`)
-  rather than the AAPCS64 packing of `{ bool, T }`, so the optional layout is
-  not yet frozen (tracked in `doc/TODO.md` [T-036]).
+- Struct and optional layout follow this table: `Module::struct_layout` computes
+  field offsets, padding, and alignment, and the interpreter and FFI layers share
+  it. `T?` is `{ is_present: bool, value: T }` packed per AAPCS64 (`bool` at 0,
+  `value` at `align_up(1, align(T))`); `Module::optional_payload_offset` exposes
+  the payload offset so the interpreter's intrinsic `Some`/`none` pair and the
+  named `optional_<T>` struct agree by construction.
 - Dynamic-array descriptors (§3.2) are specified here but not yet produced by
   the compiler; the source-language switch lands with LDP-0003 Phase 2b.

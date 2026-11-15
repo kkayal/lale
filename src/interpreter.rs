@@ -326,7 +326,13 @@ impl MemoryManager {
       IrType::Bool => 1,
       IrType::Char => 4,
       IrType::Void => 0,
-      IrType::Optional(_) => 16, // 8 bytes tag (is_some) + 8 bytes value
+      IrType::Optional(_) => match module.type_size(ty) {
+        Some(size) => size as i64,
+        None => ice!(
+          "compute_type_size: optional layout unavailable for '{:?}'",
+          ty
+        ),
+      },
       IrType::Vec2(inner) => Self::compute_type_size(inner, module) * 2,
       IrType::Vec3(inner) => Self::compute_type_size(inner, module) * 3,
       IrType::Vec4(inner) => Self::compute_type_size(inner, module) * 4,
@@ -2650,14 +2656,14 @@ fn execute_function_with_args_inner(
 /// this function: the named struct's ABI offset when the module defines it,
 /// otherwise the intrinsic +8 slot.
 fn optional_payload_offset(ir_module: &Module, inner: &IrType) -> i64 {
-  // One shared name for the helper struct, so the definition registered by IR
-  // generation, this layout lookup, and `is_optional_struct_type` always agree.
-  let name = crate::ir::optional_struct_name(inner);
-  match ir_module
-    .struct_layout(&name)
-    .and_then(|layout| layout.offsets.get(1).copied())
-  {
+  // The payload offset is `align_up(1, align(T))` per the AAPCS64 packing of
+  // `{ is_present: bool, value: T }` (§2). The module computes it from the
+  // inner type's natural alignment, so the interpreter and FFI agree without
+  // depending on a synthetic `optional_<T>` struct having been registered.
+  match ir_module.optional_payload_offset(inner) {
     Some(offset) => offset as i64,
+    // Only a recursive by-value struct (already a type error) yields `None`;
+    // 8 is the 64-bit alignment fallback and is unreachable for valid input.
     None => 8,
   }
 }

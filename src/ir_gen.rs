@@ -7493,7 +7493,10 @@ impl<'a> IrGenerator<'a> {
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
       IrType::Void => 0,
-      IrType::Optional(_) => 16, // 8 bytes for tag (is_some boolean) + 8 bytes for value
+      IrType::Optional(_) => match self.builder.module().type_size(ty) {
+        Some(size) => size as i64,
+        None => ice!("ir_type_size: optional layout unavailable for '{:?}'", ty),
+      },
       IrType::Vec2(inner) => self.ir_type_size(inner) * 2,
       IrType::Vec3(inner) => self.ir_type_size(inner) * 3,
       IrType::Vec4(inner) => self.ir_type_size(inner) * 4,

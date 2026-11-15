@@ -970,36 +970,31 @@ Not registered — basic indentation and spacing rules
 
    None.
 
-9. **[T-036] Interpreter optional layout does not match the AAPCS64 ABI**
+9. **[T-036] Interpreter optional layout does not match the AAPCS64 ABI** ✅ Resolved
 
    #### Status
 
-   🟡 Partial — struct layout implemented; optional layout still fixed 16 bytes
+   ✅ Resolved — `T?` now uses the AAPCS64 packing `{ is_present: bool, value: T }`,
+   not the fixed 16-byte `{ is_some @0, value @8 }`.
 
-   #### Source
-
-   `doc/ABI_SPECIFICATION.md` §2 / §5 and `src/interpreter.rs` (struct/optional allocation)
-
-   #### Problem
-
-   The ABI specification documents precise AAPCS64 layout for structs (natural
-   alignment and padding in declaration order) and optionals
-   (`{ is_present: bool, value: T }`). Struct layout now follows it:
-   `Module::struct_layout` computes field offsets, padding, and alignment, and
-   both the interpreter's struct store/load and the FFI field addressing share
-   it. Optionals are still a fixed 16 bytes (`{ is_some @0, value @8 }`)
-   regardless of the payload type, so an optional crossing the FFI boundary does
-   not have the layout the spec promises.
-
-   #### Fix
-   - Implement AAPCS64 optional packing in the interpreter's memory model so an
-     optional's size and field offsets follow its payload type.
-   - Add ABI conformance tests asserting the on-heap layout of representative
-     optionals matches the §2 tables (sizes, offsets, padding).
+   #### Done
+   - `Module::type_size_inner` / `type_align_inner` compute the packed layout for
+     `IrType::Optional(inner)` (payload at `align_up(1, align(T))`, size rounded to
+     `align(T)`); `Module::type_align` and `Module::optional_payload_offset` are
+     public (`src/ir/module.rs`).
+   - The interpreter's `MemoryManager::compute_type_size` and `ir_gen::ir_type_size`
+     delegate optional sizing to `Module::type_size` instead of hardcoding 16.
+   - `optional_payload_offset` in `src/interpreter.rs` derives the offset from
+     `Module::optional_payload_offset`, so the intrinsic `Some`/`none` pair and the
+     named `optional_<T>` struct agree by construction.
+   - ABI conformance tests assert sizes/offsets for `i8`/`u16`/`i32`/`i64`/`bool`
+     payloads and for an optional field inside a struct (`src/ir/module.rs`).
+   - `doc/ABI_SPECIFICATION.md` §2 gained the concrete optional layout table and §5
+     dropped the fixed-16-byte gap.
 
    #### Effort
 
-   To estimate.
+   Complete.
 
    #### Depends on
 

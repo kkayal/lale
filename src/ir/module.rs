@@ -505,6 +505,19 @@ impl Module {
     self.type_size_inner(ty, &mut Vec::new())
   }
 
+  /// Natural alignment in bytes of an IR type using the ABI layout.
+  pub fn type_align(&self, ty: &IrType) -> Option<u64> {
+    self.type_align_inner(ty, &mut Vec::new())
+  }
+
+  /// Byte offset of the payload (field 1) of `{ is_present: bool, value: T }`.
+  ///
+  /// `bool` occupies 1 byte, so the payload begins at `align_up(1, align(T))`.
+  pub fn optional_payload_offset(&self, inner: &IrType) -> Option<u64> {
+    let align = self.type_align_inner(inner, &mut Vec::new())?;
+    Some(align_up(1, align))
+  }
+
   fn type_size_inner(&self, ty: &IrType, stack: &mut Vec<String>) -> Option<u64> {
     Some(match ty {
       IrType::Void => 0,
@@ -512,8 +525,15 @@ impl Module {
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
-      // The interpreter lays an optional out as `{ is_some @0, value @8 }`.
-      IrType::Optional(_) => 16,
+      // `{ is_present: bool, value: T }` with AAPCS64 packing (§2): `bool` is
+      // 1 byte, `value` is aligned to `T`, and the whole optional is rounded
+      // up to `T`'s alignment.
+      IrType::Optional(inner) => {
+        let inner_align = self.type_align_inner(inner, stack)?;
+        let inner_size = self.type_size_inner(inner, stack)?;
+        let payload_offset = align_up(1, inner_align);
+        align_up(payload_offset + inner_size, inner_align)
+      }
       IrType::DynamicArray { rank, .. } => crate::ir::dynamic_array_descriptor_size(*rank)? as u64,
       IrType::Array { element, size } => self.type_size_inner(element, stack)? * *size,
       IrType::Vec2(inner) => self.type_size_inner(inner, stack)? * 2,
@@ -529,7 +549,8 @@ impl Module {
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
-      IrType::Optional(_) | IrType::DynamicArray { .. } => 8,
+      IrType::Optional(inner) => self.type_align_inner(inner, stack)?,
+      IrType::DynamicArray { .. } => 8,
       IrType::Array { element, .. } => self.type_align_inner(element, stack)?,
       IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
         self.type_align_inner(inner, stack)?
@@ -566,6 +587,48 @@ mod tests {
     let layout = module.struct_layout("S").expect("layout");
     assert_eq!(layout.offsets, vec![0, 4]);
     assert_eq!(layout.size, 16);
+    assert_eq!(layout.align, 4);
+  }
+
+  #[test]
+  fn test_optional_layout_is_aapcs64_packed() {
+    let module = Module::new("t");
+
+    // bool @0, i32 @4 → size 8, align 4, payload offset 4.
+    assert_eq!(module.type_size(&IrType::optional(IrType::I32)), Some(8));
+    assert_eq!(module.type_align(&IrType::optional(IrType::I32)), Some(4));
+    assert_eq!(module.optional_payload_offset(&IrType::I32), Some(4));
+
+    // 8-byte payloads keep the old offset of 8 and stay 16 bytes.
+    assert_eq!(module.type_size(&IrType::optional(IrType::I64)), Some(16));
+    assert_eq!(module.type_align(&IrType::optional(IrType::I64)), Some(8));
+    assert_eq!(module.optional_payload_offset(&IrType::I64), Some(8));
+
+    // 1-byte payloads need no padding.
+    assert_eq!(module.type_size(&IrType::optional(IrType::I8)), Some(2));
+    assert_eq!(module.type_align(&IrType::optional(IrType::I8)), Some(1));
+    assert_eq!(module.optional_payload_offset(&IrType::I8), Some(1));
+
+    // 2-byte payloads: bool @0, u16 @2 → size 4.
+    assert_eq!(module.type_size(&IrType::optional(IrType::U16)), Some(4));
+    assert_eq!(module.optional_payload_offset(&IrType::U16), Some(2));
+
+    // bool payload: { bool, bool } = 2 bytes.
+    assert_eq!(module.type_size(&IrType::optional(IrType::Bool)), Some(2));
+    assert_eq!(module.optional_payload_offset(&IrType::Bool), Some(1));
+  }
+
+  #[test]
+  fn test_optional_field_in_struct_uses_packed_layout() {
+    let mut module = Module::new("t");
+    let mut s = StructDef::new("S");
+    s.add_field("tag", IrType::I8);
+    s.add_field("maybe", IrType::optional(IrType::I32));
+    module.add_struct(s);
+    let layout = module.struct_layout("S").expect("layout");
+    // i8 @0, then `i32?` (align 4, size 8) at offset 4 → total 12, align 4.
+    assert_eq!(layout.offsets, vec![0, 4]);
+    assert_eq!(layout.size, 12);
     assert_eq!(layout.align, 4);
   }
 
