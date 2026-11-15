@@ -30,14 +30,14 @@ It is repeated here because the rest of the plan follows it:
 1. The `is_array_type` predicate rewrite and the gated type grammar come
    **first** (Phase 1) — recognition only. Every dynamic-array form stops here
    with "not implemented yet", and the bracketed spellings remain the only
-   working array syntax until the switch in Phase 3b.
+   working array syntax until the switch in Phase 3d.
 2. Then the type system and the descriptor / ABI changes (Phase 2), including
    carrying static extents through to IR. That phase closes with the
    **operator/diagnostic rename** (§4.2.14), which is independent of the type
    spelling: `#count of` / `#size of` already work on `array of T` as of 2b-i.
 3. Then value semantics, static storage, and the jagged lifecycle (Phase 3),
    including the fill grammar of §4.2.13.
-4. Then the **source-language switch** (Phase 3b, §4.2.15): the bracketed type
+4. Then the **source-language switch** (Phase 3d, §4.2.15): the bracketed type
    spellings are removed once the constructs they express — fill literals,
    `array of text`, `ref` array parameters — have a new-model equivalent.
    Recognition-only Phase 1 deliberately does _not_ remove them.
@@ -60,7 +60,7 @@ prefix) as an array everywhere, and land the type-level grammar — `ref of T`,
 `view of T`, `readonly`, and `inline` — as parse-and-gate forms. This phase is
 **recognition only**: no dynamic-array value is lowered to IR, and the bracketed
 spellings remain the working array syntax until the source-language switch in
-Phase 3b (§4.2.15).
+Phase 3d (§4.2.15).
 
 **Current state.** Arrays are recognised by _string shape_: a type string like
 `f64[5]` or `i32[3][4]` is tested with `contains('[')` / `starts_with('[')`. The
@@ -105,7 +105,7 @@ builder and every check below still look for brackets.
   The runtime `size of` operator lands in Phase 2b (§4.2.14).
 
 - Do **not** remove the bracketed type spellings here. They are removed at the
-  source-language switch in Phase 3b (§4.2.15). (`arr_index` keeps its indexing
+  source-language switch in Phase 3d (§4.2.15). (`arr_index` keeps its indexing
   and array-literal roles, with `[]` the empty literal.)
 - Distinguish rectangular (`2D array of T`) from jagged (`array of array of T`)
   in semantic analysis, and reject mismatched initialiser shapes for the
@@ -128,7 +128,7 @@ builder and every check below still look for brackets.
 - A grep for `contains('[')` / `starts_with('[')` returns only intentional
   matches (the shared predicate plus the retained bracket form).
 - The bracketed spellings still parse. They are removed at the switch in
-  Phase 3b, not here.
+  Phase 3d, not here.
 - A rectangular initialiser with inconsistent row lengths is rejected. The
   jagged form is distinguished here but gated until Phase 3, where jagged
   initialiser acceptance (differing row lengths) lands with the jagged
@@ -210,11 +210,13 @@ store/load in the interpreter still uses 8-byte slots rather than the layout
   offsets, alignment, and padding.
 - Descriptor-field assignment is a compile error; `cargo build --workspace`
   passes without the 64-byte struct assumption.
-- IR serialisation round-trips rank-1, rectangular, jagged, and `inline` types
-  without loss.
+- IR serialisation round-trips rank-1, rectangular, and `inline` types
+  without loss. Jagged serialisation is deferred to Phase 3: the jagged type is
+  gated here and never reaches IR.
 - The clone/move/destroy primitives are distinguishable (a deep copy is not a
-  descriptor copy), and nested owning values clone/move/destroy correctly. The
-  binding and moved-from rules are verified in Phase 3.
+  descriptor copy), and rank-1 / rectangular values clone, move, and destroy
+  through the descriptor. Nested owning values (arrays of `text`/struct, jagged
+  nesting) and the binding / moved-from rules are Phase 3.
 
 **Status (2026-11-13).** The type/layout/provenance/primitive work has landed:
 `IrType::DynamicArray`, the descriptor sizes, the shared `Module::struct_layout`
@@ -239,7 +241,7 @@ threaded correctly: the dynamic form reaches IR as rank only, the `inline`
 field form consumes its extents as `[N x T]`, and extent clauses do not affect
 type compatibility.
 
-### Phase 2b — operator/diagnostic rename (§4.2.14); the syntax flip is Phase 3b
+### Phase 2b — operator/diagnostic rename (§4.2.14); the syntax flip is Phase 3d
 
 **Why it is split.** Phase 2b originally bundled the operator/diagnostic rename of
 §4.2.14 with the atomic removal of the bracketed type spellings. The two halves
@@ -257,7 +259,7 @@ exist, because six in-repo lines cannot be expressed without them:
 
 `examples/complex.lale` is the byte-identical regression fixture, so the flip
 cannot land while its only array spelling is bracketed. The flip therefore moves
-to **Phase 3b** (after Phase 3). `test_array_ref_mutation_visible` is converted
+to **Phase 3d** (after Phase 3). `test_array_ref_mutation_visible` is converted
 there into an expected-diagnostic test, because `ref` array parameters are a
 Phase 4 feature. Phase 2 completes with the rename. The steps are:
 
@@ -444,7 +446,7 @@ Phase 4 feature. Phase 2 completes with the rename. The steps are:
   on a fixed `i32[2][3]` operand (`dynamic_array_tests.rs:839`) migrates to
   `2D array of i32` here, since rectangular dynamic arrays are implemented.
 - Leave the bracketed type spellings, the fill literal, and the semantic gate
-  untouched; they belong to Phase 3b.
+  untouched; they belong to Phase 3d.
 
 **Exit criteria for 2b-ii.**
 
@@ -459,7 +461,7 @@ Phase 4 feature. Phase 2 completes with the rename. The steps are:
 
 **Standing reminders for this workstream.**
 
-- Tag the concluding commit `v0.2.0` once Phase 3b lands and the suite is green;
+- Tag the concluding commit `v0.2.0` once Phase 3d lands and the suite is green;
   that tag marks the array implementation.
 - Refresh `doc/silent_errors_audit.md` at this release boundary (`doc/TODO.md`
   [T-018]); it still records compiler version 0.1.0.
@@ -487,57 +489,101 @@ nested (jagged) values.
 
 **Current state.** `text` literals already lower to `ConstString` static data;
 arrays and nested values do not. Move semantics for `return` and rvalue binding
-are specified (§3.1.2) but not yet uniform.
+are specified (§3.1.2) but not yet uniform. Array rendering (`write` + JSON
+`debug`) is already done for rank-1 and rectangular arrays (2b-i); only jagged
+rendering remains.
+
+**Why it is split (approved).** The original single-phase scope had two
+sequencing conflicts — the static→heap transition depends on Phase 4's
+`grow`/`shrink`, and the §4.2.7 documentation bundled Phase 4's reference and
+pass-mode material — and it otherwise packed a large amount of independent work
+into one increment. Three increments, each independently green:
+
+### Phase 3a — Element ownership, binding, and the fill grammar
+
+**Goal.** Un-gate arrays whose elements own heap data, make copy vs move
+observable, and land the fill literal.
 
 **Work items.**
 
-- Implement the **binding and linearity rules** on top of Phase 2's
-  clone/move/destroy primitives: deep copy on `var a = b` / `var a = m[1]`, the
-  `return` move, rvalue-binding move, and the moved-from linear check. Binding is
-  asymmetric: `var a = f()` moves the rvalue, while `var a = b` and `var a = m[1]`
-  deep-copy (§3.1.2, §4.2.7).
-- Complete the ownership-provenance lifecycle started in Phase 2: classify
-  static, stack, and heap storage; preserve provenance when an outer array is
-  moved or grown; and transition a static- or stack-backed buffer to heap
-  ownership when a resize requires a new buffer. Recursive destruction frees
-  only heap-owned buffers.
+- Un-gate `array of text` / `array of struct`: construction, indexing,
+  per-element deep copy, and per-element destruction (recursive destroy of each
+  owning element).
+- Implement the binding asymmetry (§3.1.2): `var a = b` and `var a = m[1]`
+  deep-copy, while `var a = f()` moves the rvalue. Implement the `return` move
+  and the rvalue-binding move.
+- Implement the moved-from linear check (a new semantic pass over assignments
+  and returns).
+- Land the fill value grammar (§4.2.13): `[fill 10 elements with 0]` states its
+  own count; `[]` is the empty literal, `[0]` a one-element zero array.
+- Land the value-semantics / type-notation / `.elements` / `.dimensions` / units
+  parts of the §4.2.7 `lale.md` updates (partly landed in 2b / 2b-ii).
+
+**Exit criteria.**
+
+- `array of text = ["alice", "bob"]` constructs, indexes, deep-copies, and
+  destroys without leak; a mutated copy is isolated from its source.
+- `var a = b` deep-copies while `var a = f()` moves; use-after-move is a compile
+  error.
+- `[fill 10 elements with 0]` constructs a 10-element array and a zero-count fill
+  does not evaluate its element expression.
+
+### Phase 3b — Static folding of global arrays
+
+**Goal.** Make module load allocation-free for global array literals.
+
+**Work items.**
+
 - Fold global array initialisers to **static storage** — descriptors _and_ every
   payload, including nested buffers and `text`/`binary` bytes — so module load
   performs no allocation (§2.1.6). Extend the `ConstString` treatment to arrays
   and nested values.
-- Implement the full **jagged-array lifecycle**: construction, indexing, copying,
-  moving, resizing the outer array, and recursive destruction of nested arrays.
-  An outer-array move must preserve the ownership metadata of its inner arrays.
-- Implement array rendering (`write` and JSON `debug`) per §3.4.
-- Land the §4.2.7 `lale.md` updates: the type notation, `.elements` /
-  `.dimensions`, units, `grow` / `shrink`, value semantics, parameter passing
-  (`copy`/`ref`/`readonly ref`), and the fill rewrite (`[fill with 42]` →
-  `[fill 10 elements with 42]`). The `i32[10]` → `array of i32` example rewrites
-  land with the type-spelling switch in Phase 3b.
-- Land the fill value grammar (§4.2.13): `[fill 10 elements with 0]` states its
-  own count; `[]` is the empty literal, `[0]` a one-element zero array.
+- Mark folded buffers `Storage::Static` so recursive destruction skips them, and
+  preserve that provenance when the outer value is moved.
 
 **Exit criteria.**
 
-- Copying, moving, and moved-from detection behave per §3.1.2; a global
-  `array of text = ["alice", "bob"]` requires no runtime allocation.
-- A global array that begins in static storage and is later resized transitions
-  correctly to heap ownership, and destruction frees only heap buffers.
+- `var xs as array of text = ["alice", "bob"]` at global scope performs no
+  runtime allocation.
+- A folded global that is later moved preserves static provenance and is not
+  freed.
+
+### Phase 3c — The jagged lifecycle
+
+**Goal.** Make `array of array of T` a first-class value.
+
+**Work items.**
+
+- Un-gate the jagged type in `visit_type_name`.
+- Implement construction from a ragged nested literal, indexing, copying, moving,
+  resizing the outer array, and recursive destruction of nested arrays.
+- An outer-array move must preserve the ownership metadata of its inner arrays.
+- Implement jagged rendering (`write` + JSON `debug`).
+
+**Exit criteria.**
+
+- A jagged initialiser with differing row lengths is accepted (the clause
+  deferred from Phase 1).
 - A jagged array's outer move preserves its inner arrays' ownership; recursive
   destruction does not double-free or leak.
-- Rendering matches §3.4 (empty rank-1 prints `[]`, one-element zero prints
-  `[0]`).
 
-## Phase 3b — The source-language switch (§4.2.15)
+### Deferred to Phase 4
+
+- The static→heap transition when a resize requires a new buffer (resize is
+  Phase 4).
+- The `grow` / `shrink` and parameter-passing (`copy` / `ref` / `readonly ref`)
+  documentation in §4.2.7.
+
+## Phase 3d — The source-language switch (§4.2.15)
 
 **Goal.** Remove the bracketed type spellings (`i32[5]`, `[i32]`) and the
 semantic gate, so that `array of T` / `ND array of T` are the only array type
 spellings and reach IR as descriptors.
 
-**Preconditions.** Phase 3 is complete: the fill grammar (§4.2.13), element
-destruction, and the jagged lifecycle exist, so every construct the bracketed
-spellings express has a new-model equivalent. The blocker table in Phase 2b
-lists the four constructs that force this ordering.
+**Preconditions.** Phases 3a–3c are complete: the fill grammar (§4.2.13),
+element destruction, and the jagged lifecycle exist, so every construct the
+bracketed spellings express has a new-model equivalent. The blocker table in
+Phase 2b lists the four constructs that force this ordering.
 
 **Work items.**
 
@@ -593,6 +639,9 @@ tracking (§4.1).
   survivor moves, dropped-element destruction, and the zero-extent rules
   (§2.1.8). Rank-1 keeps amortised-append capacity; rectangular arrays have no
   spare capacity and always rebuild a compact buffer.
+- Transition a static- or stack-backed buffer to heap ownership when a resize
+  requires a new buffer; recursive destruction frees only heap-owned buffers
+  (moved from Phase 3).
 - Implement references for **arrays, `text`, and `binary`**: `ref of T`,
   `ref to x`, `readonly`, and the `copy` acknowledgement (§3.1.4). Reassigning a
   `text` / `binary` origin while a reference to it is live is rejected, exactly
@@ -613,7 +662,9 @@ tracking (§4.1).
   denies writes **through the holder** and is not an immutability guarantee. Land
   the read-only-reference note (§4.2.2), keeping compiler-inferred read-only as
   an optimisation only.
-- Document the escape rule in `lale.md` (§4.2.7).
+- Document the escape rule in `lale.md` (§4.2.7), together with the remaining
+  §4.2.7 material moved from Phase 3: `grow` / `shrink` and parameter passing
+  (`copy` / `ref` / `readonly ref`).
 
 **Exit criteria.**
 
@@ -758,7 +809,7 @@ check; "1.0.0" means it is also a final acceptance gate.
 | `array of T` / rank prefix recognised        | 1           | parser, semantic          | parse + recognition test; grep checklist | Phase |
 | Rectangular vs jagged distinction            | 1           | semantic                  | initialiser-shape tests                  | Phase |
 | `ref of` / `view of` / `readonly` gated      | 1           | grammar, semantic         | gated-rejection tests                    | Phase |
-| Bracket spellings removed atomically         | 3b (switch) | grammar, AST, IR          | build + migrated tests                   | Phase |
+| Bracket spellings removed atomically         | 3d (switch) | grammar, AST, IR          | build + migrated tests                   | Phase |
 | Operator/diagnostic rename (§4.2.14)         | 2b-ii       | semantic, interpreter     | rename + `.elements` tests               | Phase |
 | `array of T` reaches IR as a dynamic array   | 2b-i        | IR, interpreter           | descriptor tests                         | Phase |
 | `inline` field-only modifier                 | 1           | grammar, semantic         | context-rejection tests                  | Phase |
@@ -797,7 +848,7 @@ must be moved and destructed correctly even when the transfer is partial
 
 - **Silent array mis-recognition** (Phase 1) — the only gap that yields wrong
   compilation rather than a loud failure; hence the merged-PR grep checklist.
-- **Source-language switch** (Phase 3b, after Phase 3) — removing the bracketed
+- **Source-language switch** (Phase 3d, after Phase 3) — removing the bracketed
   type spellings is a breaking, workspace-wide change; it must migrate every
   example, test, and standard-library use in one commit.
 - **Vector-type removal** (Phase 6) — removing `vec2`/`vec3`/`vec4` and
