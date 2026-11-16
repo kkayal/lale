@@ -1044,6 +1044,66 @@ Not registered — basic indentation and spacing rules
     conformance items [T-014] / [T-036]; it completes the LDP-0003 §4.2.16
     descriptor-field typing story.
 
+11. **[T-040] Reassigning a `text` variable leaks its previous buffer**
+
+    #### Status
+
+    🟢 Not started — pre-existing; surfaced by `s = xs[1]` on an `array of text`
+
+    #### Source
+
+    `src/ir_gen.rs` (text assignment) and the `text` aliasing model
+
+    #### Problem
+
+    Assigning a new value to a `text` variable that already holds one —
+    `s = xs[1]`, or the plain scalar case `s = "a"; s = "b"` — overwrites the old
+    value without releasing its buffer. This is the `text` type's own aliasing
+    behaviour, not an array defect: the array is only a new way to produce a
+    `text` value. It leaks one buffer per reassignment.
+
+    #### Fix
+    - Release the replaced `text` buffer before storing the new value, mirroring
+      the array reassignment order (evaluate the new value, release the old, store).
+    - Cover the scalar and the `s = xs[1]` cases.
+
+    #### Effort
+
+    Small.
+
+    #### Depends on
+
+    None directly.
+
+12. **[T-041] `write` of a struct value reaches a `generate_output` ICE**
+
+    #### Status
+
+    🟢 Not started — pre-existing; unrelated to the dynamic-array work
+
+    #### Source
+
+    `src/ir_gen.rs` `generate_output`
+
+    #### Problem
+
+    `write f()` where `f` returns a struct (and therefore `write people[1]` for an
+    `array of Person`) reaches an ICE in `generate_output`; `debug` is the
+    supported path and is leak-free. This predates LDP-0003 and is a general
+    output limitation, not an array defect.
+
+    #### Fix
+    - Give `write` a struct rendering path (or a clear diagnostic) instead of the
+      ICE.
+
+    #### Effort
+
+    Small–Medium.
+
+    #### Depends on
+
+    None directly.
+
 ---
 
 ## Design Proposals and Decisions

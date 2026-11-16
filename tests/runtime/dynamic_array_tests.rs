@@ -502,8 +502,9 @@ check()
   );
 }
 
-/// A call result passed straight to a by-value parameter is copied into the
-/// parameter and the temporary is released after the call.
+/// A call result passed straight to a by-value parameter is moved into the
+/// parameter: the callee's frame releases it, and the caller keeps no
+/// temporary to free.
 #[test]
 fn call_result_argument_is_released() {
   let code = r#"
@@ -1575,5 +1576,337 @@ check()
   assert!(
     !stderr.contains("HEAP LEAK"),
     "the returned copy is released exactly once, got: {stderr}"
+  );
+}
+
+// ============ WHOLE-ARRAY REASSIGNMENT AND RValue MOVES (§3.1.2) ============
+
+/// The IR text of one function, from its `func @name` header to its closing
+/// brace. Function names are qualified with the sanitised parameter types.
+fn function_ir(ir: &str, name: &str) -> String {
+  let needle = format!("func @{name}");
+  let start = match ir.match_indices(&needle).find(|(index, _)| {
+    let rest = &ir[index + needle.len()..];
+    rest.starts_with('(') || rest.starts_with('_')
+  }) {
+    Some((index, _)) => index,
+    None => return String::new(),
+  };
+  let rest = &ir[start..];
+  let end = match rest.find("\n}") {
+    Some(end) => end + 2,
+    None => rest.len(),
+  };
+  rest[..end].to_string()
+}
+
+/// `a = b` deep-copies (LDP-0003 §3.1.2, "Reassignment — rvalue moves, lvalue
+/// copies"): the source keeps its payload, and `a`'s old buffer is released.
+#[test]
+fn whole_array_assignment_deep_copies() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of i32 = [1, 2, 3]
+    var b as array of i32 = [4, 5, 6]
+    a = b
+    a[1] = 99 as i32
+    write a[1]
+    write b[1]
+    write b.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "99\n4\n3", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the copy and the reassigned target must both be released, got: {stderr}"
+  );
+}
+
+/// `a = a` copies the right side before releasing `a`'s old buffer, so the
+/// self-assignment is safe.
+#[test]
+fn whole_array_self_assignment_is_safe() {
+  let code = r#"
+fn check() returns nothing
+    var n as i32 = 7
+    var a as array of text = ["one-{n}", "two-{n}"]
+    a = a
+    write "{a[1]} {a[2]}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "one-7 two-7", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "self-assignment must release the old payload exactly once, got: {stderr}"
+  );
+}
+
+/// `a = f()` moves the call's result into `a` (no copy) and releases `a`'s old
+/// buffer. The IR proves the move: the caller performs no `deepcopy` of the
+/// result.
+#[test]
+fn whole_array_assignment_moves_an_rvalue() {
+  let code = r#"
+fn make() returns array of i32
+    var xs as array of i32 = [7, 8, 9]
+    return xs
+end fn
+
+fn check() returns nothing
+    var a as array of i32 = [1, 2]
+    a = make()
+    write a[1]
+    write a.elements
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "7\n3", "stderr: {ir}");
+  assert!(
+    !ir.contains("HEAP LEAK"),
+    "the moved result must be released by the target, got: {ir}"
+  );
+  let check = function_ir(&ir, "check");
+  assert!(
+    !check.is_empty()
+      && !check
+        .lines()
+        .filter(|line| line.contains("deepcopy"))
+        .any(|line| line.contains("array<i32>")),
+    "`a = f()` must move, not copy; entry point was:\n{check}"
+  );
+}
+
+/// Owning element types reassign without leaking: the old payload's elements
+/// are destructed before the new value is stored.
+#[test]
+fn whole_array_text_assignment_releases_old_elements() {
+  let code = r#"
+fn make(n as i32) returns array of text
+    var xs as array of text = ["x-{n}", "y-{n}"]
+    return xs
+end fn
+
+fn check() returns nothing
+    var n as i32 = 3
+    var a as array of text = ["a-{n}", "b-{n}"]
+    var b as array of text = ["c-{n}", "d-{n}"]
+    a = b
+    a[1] = "changed-{n}"
+    write "{a[1]} {a[2]} | {b[1]} {b[2]}"
+    a = make(n)
+    write "{a[1]} {a[2]}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "changed-3 d-3 | c-3 d-3\nx-3 y-3",
+    "stderr: {stderr}"
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "reassignment must release every old element, got: {stderr}"
+  );
+}
+
+/// An rvalue argument is moved into a by-value parameter: the callee's body has
+/// no copy, so the whole call chain allocates only in `make`.
+#[test]
+fn rvalue_argument_is_moved() {
+  let code = r#"
+fn make() returns array of i32
+    var xs as array of i32 = [4, 5]
+    return xs
+end fn
+
+fn total(xs as array of i32) returns i32
+    return xs[1]
+end fn
+
+fn check() returns nothing
+    write total(make())
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "4", "stderr: {ir}");
+  assert!(
+    !ir.contains("HEAP LEAK"),
+    "the move must not leak, got: {ir}"
+  );
+  let callee = function_ir(&ir, "total_array_of_i32");
+  assert!(!callee.is_empty(), "the callee should be in the IR:\n{ir}");
+  assert!(
+    !callee.contains("deepcopy") && !callee.contains("__lale_malloc_u64"),
+    "a by-value array parameter takes ownership instead of copying; callee was:\n{callee}"
+  );
+  let caller = function_ir(&ir, "check");
+  assert!(
+    !caller.contains("__lale_malloc_u64"),
+    "`total(make())` must not allocate in the caller; entry point was:\n{caller}"
+  );
+}
+
+/// An lvalue argument is still deep-copied by the caller: mutating the copy
+/// leaves the argument untouched.
+#[test]
+fn lvalue_argument_is_copied() {
+  let code = r#"
+fn mutate(xs as array of i32) returns nothing
+    xs[1] = 99 as i32
+end fn
+
+fn check() returns nothing
+    var a as array of i32 = [1, 2]
+    mutate(a)
+    write a[1]
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "1", "stderr: {ir}");
+  assert!(
+    !ir.contains("HEAP LEAK"),
+    "the copy must be released, got: {ir}"
+  );
+  let callee = function_ir(&ir, "mutate_array_of_i32");
+  assert!(
+    !callee.contains("deepcopy") && !callee.contains("__lale_malloc_u64"),
+    "the callee must take ownership without copying; callee was:\n{callee}"
+  );
+  let caller = function_ir(&ir, "check");
+  assert!(
+    caller.contains("deepcopy"),
+    "the caller must copy an lvalue argument; entry point was:\n{caller}"
+  );
+}
+
+/// A call result indexed directly is a temporary of its statement; its payload
+/// and the copied owning element are released at the end of that statement.
+#[test]
+fn indexed_call_result_is_released_at_statement_end() {
+  let code = r#"
+fn make(n as i32) returns array of text
+    var xs as array of text = ["x-{n}", "y-{n}"]
+    return xs
+end fn
+
+fn check() returns nothing
+    var n as i32 = 5
+    write make(n)[2]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "y-5", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the temporary array and its copied element must be released, got: {stderr}"
+  );
+}
+
+/// `size of f()` evaluates and releases the temporary array.
+#[test]
+fn sized_call_result_is_released_at_statement_end() {
+  let code = r#"
+fn make() returns array of i32
+    var xs as array of i32 = [1, 2, 3]
+    return xs
+end fn
+
+fn check() returns nothing
+    write size of make()
+    write make().elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "12\n3", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "a size query must release the temporary it evaluated, got: {stderr}"
+  );
+}
+
+/// A field read from a struct rvalue borrows the temporary; the temporary (and
+/// the field's text data) is released at the end of the statement.
+#[test]
+fn struct_call_result_field_is_released_at_statement_end() {
+  let code = r#"
+type Person
+    name as text
+    age as i32
+end type
+
+fn make(n as i32) returns Person
+    var p as Person = Person("alice-{n}", 30)
+    return p
+end fn
+
+fn check() returns nothing
+    var n as i32 = 6
+    write "{make(n).name}"
+    var s as text = make(n).name
+    write s
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "alice-6\nalice-6", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the struct temporary and the bound field copy must both be released, got: {stderr}"
+  );
+}
+
+/// Reassigning from a literal constructs the new payload, then releases the old
+/// one, for both a rank-1 and a rectangular array.
+#[test]
+fn whole_array_assignment_from_a_literal() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of i32 = [1, 2]
+    a = [5, 6, 7]
+    write a.elements
+    write a[3]
+
+    var g as 2D array of i32 = [[1, 2], [3, 4]]
+    g = [[5, 6], [7, 8], [9, 10]]
+    write g.elements
+    write g[3][2]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "3\n7\n6\n10", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the old payload must be released when a literal replaces it, got: {stderr}"
   );
 }

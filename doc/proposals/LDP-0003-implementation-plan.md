@@ -348,8 +348,9 @@ Phase 4 feature. Phase 2 completes with the rename. The steps are:
      run time without a static moved-from check. Both are Phase 3 work; programs
      are correct, only allocation counts and the missing linear diagnostic differ.
      _Status (Phase 3a, step c):_ the moved-from linear check and the `return` /
-     binding moves are implemented; the rvalue-_argument_ move remains deferred, so
-     only the argument allocation count still differs from the specification.
+     binding moves are implemented; the rvalue-argument move landed with the
+     value-semantics completion (see "Still open in 3a" below), so the argument
+     allocation count now matches the specification too.
    - **Done (increment 1): the semantic gate.** Rank 1 and every rectangular
      rank are accepted in a variable declaration (local or global), as a
      by-value parameter, and as a return type; the jagged spelling reports Phase
@@ -411,11 +412,12 @@ Phase 4 feature. Phase 2 completes with the rename. The steps are:
      the jagged lifecycle, the fill-literal grammar, value-semantics assignment
      (release-then-copy), the moved-from linear pass, and the rvalue-move
      optimisation above. The 2b-i runtime increments are complete.
-   - **Still open beyond this increment:** whole-array reassignment (`xs = ys`)
-     is rejected rather than implemented; element types that own heap data are
+   - **Still open beyond this increment (as of 2b-i):** whole-array reassignment
+     (`xs = ys`) was rejected at the time; element types that own heap data were
      rejected rather than constructed, indexed, or formatted;
-     descriptor-carrying struct and enum fields, and the jagged lifecycle, are
-     Phase 3.
+     descriptor-carrying struct and enum fields, and the jagged lifecycle, were
+     Phase 3. Whole-array reassignment landed with the Phase 3a value-semantics
+     completion; the rest landed in Phases 3a–3c.
 
 2. **2b-ii — operator/diagnostic rename (§4.2.14).** Land the rename against
    both spellings; the bracketed type spellings stay valid.
@@ -595,17 +597,33 @@ _Progress and handover._
   never poisons a sibling branch or the code after a one-sided construct. A
   parameter is a move source too, because a by-value parameter owns its copy; a
   global is not, because the global binding is never moved-from.
-- **Still open in 3a:** the rvalue-move optimisation for _arguments_ — a call
-  result passed to a by-value parameter is still copied and the temporary
-  released (binding and `return` now move, per §3.1.2 lines 1052–1053, but the
-  argument case remains the recorded temporary non-conformance). Also open:
-  `xs = ys` whole-array reassignment (still rejected), `ref` / `copy` parameter
-  modes (Phase 4), the jagged spelling (Phase 3c), and static folding of
-  globals (Phase 3b). A call result used directly as an expression
-  (`write "{f().name}"`) is not released at the end of its statement (§3.1.2,
-  lines 1037–1042), and a fresh temporary used as a fill seed, and the text
-  replaced by `s = xs[1]` when `s` already held a value, are not released — the
-  general temporary-ownership gap recorded under 2b-i, not new aliasing.
+- **Done (value-semantics completion): the three remaining §3.1.2 gaps.**
+  Whole-array reassignment is implemented for `a = b` (deep copy), `a = f()`
+  (move), and `a = [ ... ]` (construct); the right side is copied or moved
+  first, then `a`'s old payload is released (per element when the element type
+  owns heap data), then the new descriptor is stored — so `a = a` is safe, and
+  the literal shape rules (flat / nested / ragged diagnostics) match a
+  declaration. A by-value dynamic-array parameter now **takes ownership** of
+  the descriptor it receives: the caller deep-copies an lvalue argument and
+  moves an rvalue one (one allocation, no copy), and the callee's frame
+  releases it exactly once. An owning rvalue used directly as an expression is
+  released at the end of its statement — `size of f()`, `f()[1]`,
+  `f().elements` / `f().dimensions`, `write "{f().name}"` — unless a binding,
+  return, argument, element/field store, or constructor moves it; a field or
+  element read out of such a temporary is deep-copied, so an escaping read
+  stays valid. This closes the rvalue-argument temporary non-conformance
+  recorded under 2b-i.
+- **Done (fill-seed release):** a fresh temporary used as a fill seed is now
+  released once after the non-zero-count fill loop, so a seed that owns heap
+  data no longer leaks; a zero-count fill still does not evaluate the seed.
+- **Still open in 3a:** the text replaced by `s = xs[1]` when `s` already held a
+  value is overwritten without releasing the old buffer — recorded as `[T-040]`.
+  `ref` / `copy` parameter modes and `grow` / `shrink` remain Phase 4.
+- **Pre-existing, unrelated to this phase:** `write` of a struct value as an
+  rvalue (e.g. `write f()` where `f` returns a struct, and therefore
+  `write people[1]`) reaches a `generate_output` ICE; `debug` is the supported
+  path and is leak-free. This predates the array work and is recorded as
+  `[T-041]`.
 
 **Work items.**
 
@@ -824,10 +842,11 @@ _Progress and handover._
   `ND array<T>`) for the dynamic form; a jagged element nests as
   `array<array<i32>>`. The fixed `[N x T]` spelling remains only for an `inline`
   field's byte layout.
-- **Remaining:** `ref` / `copy` array parameters, whole-array reassignment, and
-  `grow` / `shrink` are Phase 4. `doc/array_type.md` and the LDP-0003 proposal
-  keep the historic bracketed spellings by design (§4.2.15 calls that document
-  the historic record).
+- **Remaining:** `ref` / `copy` array parameters and `grow` / `shrink` are
+  Phase 4 (`ref` / `copy` mandatory-modifier work); whole-array reassignment
+  landed with the Phase 3a value-semantics completion. `doc/array_type.md` and
+  the LDP-0003 proposal keep the historic bracketed spellings by design
+  (§4.2.15 calls that document the historic record).
 
 **Preconditions.** Phases 3a–3c are complete: the fill grammar (§4.2.13),
 element destruction, and the jagged lifecycle exist, so every construct the

@@ -716,6 +716,59 @@ var xs as array of i32 = [[1], [2]]
   );
 }
 
+/// A whole-array assignment follows the declaration's shape rules: a rank-2
+/// target cannot take a flat literal.
+#[test]
+fn test_whole_array_assignment_flat_initializer_is_rejected() {
+  assert_error(
+    r#"
+fn check() returns nothing
+  var a as 2D array of i32 = [[1, 2], [3, 4]]
+  a = [1, 2]
+end fn
+check()
+"#,
+    "2D array of i32 initialiser must be a nested list of rows; got a flat list of 2 elements",
+  );
+}
+
+/// A ragged literal is not a rectangular value, whether it initialises a
+/// declaration or reassigns a whole array.
+#[test]
+fn test_whole_array_assignment_ragged_rows_are_rejected() {
+  assert_error(
+    r#"
+fn check() returns nothing
+  var a as 2D array of i32 = [[1, 2], [3, 4]]
+  a = [[1, 2], [3]]
+end fn
+check()
+"#,
+    "rows of differing lengths",
+  );
+}
+
+/// The valid rectangular shape is accepted on reassignment too.
+#[test]
+fn test_whole_array_assignment_equal_rows_are_accepted() {
+  let code = r#"
+fn check() returns nothing
+  var a as 2D array of i32 = [[1, 2], [3, 4]]
+  a = [[5, 6], [7, 8]]
+end fn
+check()
+"#;
+  let analyzer = analyze_code(code);
+  let errors = analyzer.get_errors();
+  assert!(
+    !errors
+      .iter()
+      .any(|e| e.contains("must be a nested list") || e.contains("differing lengths")),
+    "an equal-row reassignment is valid, got: {:?}",
+    errors
+  );
+}
+
 /// A literal nested deeper than the rank describes one array per element —
 /// the jagged shape — rather than extra dimensions of this value.
 #[test]

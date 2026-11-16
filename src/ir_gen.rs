@@ -331,6 +331,16 @@ pub struct IrGenerator<'a> {
   /// On-exit statements collected during function body generation.
   /// Emitted before every return and at end-of-function, in registration order.
   on_exit_stmts: Vec<Stmt>,
+  /// Values produced while generating the current statement that own heap data
+  /// but have not yet been moved into storage. The end of the statement releases
+  /// them (LDP-0003 §3.1.2). Entries below the innermost frame's watermark were
+  /// produced by an enclosing statement, which is responsible for releasing them.
+  statement_temporaries: Vec<(ValueId, IrType)>,
+  /// One entry per open statement: the `statement_temporaries` watermark and the
+  /// block the statement started in. A temporary is registered only when it is
+  /// defined in that block, because a value created inside a conditional branch
+  /// may never execute while the statement's continuation still runs.
+  statement_temp_frames: Vec<(usize, Option<BlockId>)>,
 }
 
 impl<'a> IrGenerator<'a> {
@@ -429,6 +439,8 @@ impl<'a> IrGenerator<'a> {
       transferred_text_data: HashSet::new(),
       param_names: HashSet::new(),
       on_exit_stmts: Vec::new(),
+      statement_temporaries: Vec::new(),
+      statement_temp_frames: Vec::new(),
     }
   }
 
@@ -1275,9 +1287,8 @@ impl<'a> IrGenerator<'a> {
   /// storage, so the compile-time `size of` paths stay untouched for fixed arrays.
   /// The count is the product of the per-dimension `count_i` words, so a
   /// rectangular array with a zero extent reports 0 and a rank-1 array keeps its
-  /// single `count` word (LDP-0003 §4.2.4). `None` means "not dynamic-array
-  /// storage"; any other producer of a dynamic-array value is rejected in
-  /// semantic analysis.
+  /// single `count` word (LDP-0003 §4.2.4). `None` means the expression is not
+  /// an array.
   fn try_load_dynamic_array_count(&mut self, expr: &Expr) -> CompileResult<Option<(ValueId, u64)>> {
     let Some((_, storage_type)) = self.dynamic_array_storage(expr)? else {
       return Ok(None);
@@ -1306,11 +1317,13 @@ impl<'a> IrGenerator<'a> {
 
   /// The descriptor address and declared type of a dynamic-array value.
   ///
-  /// Storage is a variable, a global, an imported global, or a **partial** index
+  /// Storage is a variable, a global, an imported global, a **partial** index
   /// of a jagged array whose stored element is itself an array (`rows[1]`,
-  /// LDP-0003 §2.1.7). `None` for any other expression. Resolving a partial
-  /// index can fail (an index chain that does not land on an array layer), so
-  /// the failure is propagated rather than folded into "not storage".
+  /// LDP-0003 §2.1.7), a `.dimensions` result, or an rvalue array that is
+  /// materialised into a frame slot (and registered as a statement temporary).
+  /// `None` for any other expression. Resolving a partial index can fail (an
+  /// index chain that does not land on an array layer), so the failure is
+  /// propagated rather than folded into "not storage".
   fn dynamic_array_storage(&mut self, expr: &Expr) -> CompileResult<Option<(ValueId, IrType)>> {
     if let Some(storage) = self.dynamic_array_name_storage(expr) {
       return Ok(Some(storage));
@@ -1361,20 +1374,66 @@ impl<'a> IrGenerator<'a> {
         // index yields an element, not a descriptor.
         Ok(matches!(value_type, IrType::DynamicArray { .. }).then_some((address, value_type)))
       }
-      _ => match self.dynamic_array_name_storage(expr) {
-        Some((ptr, ty)) if matches!(ty, IrType::DynamicArray { .. }) => Ok(Some((ptr, ty))),
-        // A fixed array (or any other value) is not dynamic-array storage;
-        // its indexing is the compile-time-extent path.
-        _ => Ok(None),
-      },
+      Expr::MemberAccess(access) if access.member.node == "dimensions" => {
+        // `.dimensions` builds a fresh owning rank-1 `array of u64` in a frame
+        // slot. Resolving it as storage lets the introspection result be
+        // indexed, measured, or passed on like any other array value; the
+        // statement's end releases the payload unless a consumer moves it.
+        let type_str = self.lookup_expr_type(expr);
+        if type_str.is_empty() || type_str == "unknown" {
+          return Ok(None);
+        }
+        let array_type = self.type_string_to_ir_type(&type_str);
+        if !matches!(array_type, IrType::DynamicArray { .. }) {
+          return Ok(None);
+        }
+        let slot = self.generate_dimensions_array(&access.object)?;
+        self.register_owned_temp_as(slot, array_type.clone());
+        Ok(Some((slot, array_type)))
+      }
+      _ => {
+        if let Some((ptr, ty)) = self.dynamic_array_name_storage(expr)
+          && matches!(ty, IrType::DynamicArray { .. })
+        {
+          return Ok(Some((ptr, ty)));
+        }
+        // A fixed array (or any other value) is not dynamic-array storage; its
+        // indexing is the compile-time-extent path.
+        if Self::is_dynamic_array_lvalue(expr) {
+          return Ok(None);
+        }
+        // An rvalue array (a call result, say) has no storage: materialise its
+        // descriptor in a frame slot so the value can be indexed or measured,
+        // and let the statement's end release the payload (LDP-0003 §3.1.2).
+        let type_str = self.lookup_expr_type(expr);
+        if type_str.is_empty() || type_str == "unknown" {
+          return Ok(None);
+        }
+        let array_type = self.type_string_to_ir_type(&type_str);
+        if !matches!(array_type, IrType::DynamicArray { .. }) {
+          return Ok(None);
+        }
+        let value = self.try_generate_expr_with_resolved_type(expr, Some(&array_type))?;
+        let descriptor_value = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+          self.builder.load(value, array_type.clone())
+        } else {
+          value
+        };
+        let slot = self.builder.alloca(array_type.clone());
+        self.builder.store(descriptor_value, slot);
+        if !self.is_statement_temp(descriptor_value) {
+          self.register_owned_temp(descriptor_value);
+        }
+        Ok(Some((slot, array_type)))
+      }
     }
   }
 
   /// Load the per-dimension count words (`u64`) of dynamic-array storage.
   ///
-  /// Returns `None` when the expression is not dynamic-array storage. The
-  /// storage forms are enforced in semantic analysis, because an rvalue
-  /// descriptor has no owning-storage rule yet.
+  /// Returns `None` when the expression is not an array. An rvalue array is
+  /// materialised into a frame slot and registered as a statement temporary
+  /// (LDP-0003 §3.1.2).
   fn dynamic_array_count_words(
     &mut self,
     expr: &Expr,
@@ -1406,8 +1465,8 @@ impl<'a> IrGenerator<'a> {
 
   /// Generate `.elements` (LDP-0003 §4.2.14): the total element count.
   ///
-  /// A dynamic array reads its count word(s) at run time. Semantic analysis
-  /// rejects any operand type that is not array storage.
+  /// A dynamic array reads its count word(s) at run time; an rvalue array is
+  /// materialised into a statement temporary first.
   fn generate_array_elements(&mut self, operand: &Expr) -> CompileResult<ValueId> {
     if let Some((count, _element_size)) = self.try_load_dynamic_array_count(operand)? {
       return Ok(count);
@@ -1415,8 +1474,7 @@ impl<'a> IrGenerator<'a> {
     let type_str = self.lookup_expr_type(operand);
     if is_array_type_str(&type_str) {
       return Err(CompileError::Generic(format!(
-        "`.elements` on an array value with type '{type_str}' has no descriptor to read — \
-         bind it to a variable first (LDP-0003 Phase 3)"
+        "`.elements` on an array value with type '{type_str}' has no descriptor to read"
       )));
     }
     Err(CompileError::Generic(format!(
@@ -1429,9 +1487,11 @@ impl<'a> IrGenerator<'a> {
   ///
   /// The descriptor lives in a frame slot and its payload is heap-allocated, so
   /// the result is a temporary the caller owns. `is_dimensions_expr` marks the
-  /// consumers that release it: a `var` binding (after its deep copy), a plain
-  /// `write`, and a by-value argument (through the existing temporary-release
-  /// path). A returned `.dimensions` transfers its payload to the caller.
+  /// consumers that release it directly: a `var` binding (after its deep copy)
+  /// and a plain `write`. Other consumers (indexing, `size of`, a by-value
+  /// argument) reach it through `dynamic_array_operand_storage`, which
+  /// registers it as a statement temporary; a returned `.dimensions` transfers
+  /// its payload to the caller.
   fn generate_dimensions_array(&mut self, operand: &Expr) -> CompileResult<ValueId> {
     let extents = match self.dynamic_array_count_words(operand)? {
       Some((words, _rank)) => words,
@@ -2585,11 +2645,124 @@ impl<'a> IrGenerator<'a> {
 
   /// Dispatch a statement to the appropriate generator method.
   ///
+  /// Every statement is wrapped in a temporary-ownership frame: values an
+  /// expression produces but does not store are released when the statement
+  /// ends (LDP-0003 §3.1.2, "Freeing the received value"). The wrapper records
+  /// the frame and releases anything still live after the statement's code has
+  /// been generated.
+  fn try_generate_stmt(&mut self, stmt: &Stmt) -> CompileResult<()> {
+    let frame = (
+      self.statement_temporaries.len(),
+      self.builder.get_current_block(),
+    );
+    self.statement_temp_frames.push(frame);
+    let result = self.generate_stmt_inner(stmt);
+    self.statement_temp_frames.pop();
+    self.release_statement_temporaries(frame.0);
+    result
+  }
+
+  /// Release a value that owns heap data and that no variable or container took
+  /// ownership of. A dynamic array's descriptor value is materialised in a slot
+  /// before its destructor runs, because the destructor takes an address.
+  fn release_owned_temp(&mut self, value: ValueId, ty: IrType) {
+    if let IrType::DynamicArray { .. } = &ty {
+      let descriptor = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+        value
+      } else {
+        let slot = self.builder.alloca(ty.clone());
+        self.builder.store(value, slot);
+        slot
+      };
+      self.emit_dynamic_array_destroy(descriptor, ty);
+    } else {
+      self.builder.destroy(value, ty);
+    }
+  }
+
+  /// Register a freshly produced value as owned by the current statement. It is
+  /// released at the end of that statement unless a move site claims it.
+  ///
+  /// Registration is limited to values defined in the statement's entry block:
+  /// a value created inside a conditional branch may never execute while the
+  /// statement's continuation still runs, so releasing it there would name an
+  /// undefined value. Values created in nested statements are registered and
+  /// released by those nested statements.
+  fn register_owned_temp(&mut self, value: ValueId) {
+    let Some(&(_, entry_block)) = self.statement_temp_frames.last() else {
+      return;
+    };
+    if self.builder.get_current_block() != entry_block {
+      return;
+    }
+    let ty = self.get_value_type(value);
+    // A `text` / `binary` call result is already released by the consumer that
+    // handles it (output, interpolation, binding), so registering it here would
+    // free it twice. An internal copy of a field or element is registered
+    // explicitly through `register_owned_temp_as` instead.
+    if matches!(&ty, IrType::Struct { name } if name == "text" || name == "binary") {
+      return;
+    }
+    self.register_owned_temp_as(value, ty);
+  }
+
+  /// Register a value produced by the generator itself, whose definition is on
+  /// the statement's code path by construction (a descriptor slot built by an
+  /// introspection query, a deep copy on the current path).
+  fn register_owned_temp_as(&mut self, value: ValueId, ty: IrType) {
+    if !self.type_owns_heap_data(&ty) {
+      return;
+    }
+    self.statement_temporaries.push((value, ty));
+  }
+
+  /// Claim a registered temporary: the caller moves the value into storage, so
+  /// the end-of-statement release must skip it. Returns whether it was
+  /// registered.
+  fn take_statement_temp(&mut self, value: ValueId) -> bool {
+    match self
+      .statement_temporaries
+      .iter()
+      .position(|(registered, _)| *registered == value)
+    {
+      Some(position) => {
+        self.statement_temporaries.remove(position);
+        true
+      }
+      None => false,
+    }
+  }
+
+  /// Whether a value is currently registered as a statement temporary.
+  fn is_statement_temp(&self, value: ValueId) -> bool {
+    self
+      .statement_temporaries
+      .iter()
+      .any(|(registered, _)| *registered == value)
+  }
+
+  /// Release every temporary registered after `watermark`. Removing the entries
+  /// first means a later (outer) drain never releases them a second time.
+  fn release_statement_temporaries(&mut self, watermark: usize) {
+    if self.statement_temporaries.len() <= watermark {
+      return;
+    }
+    let temporaries = self.statement_temporaries.split_off(watermark);
+    if self.builder.is_current_block_terminated() {
+      return;
+    }
+    for (value, ty) in temporaries {
+      self.release_owned_temp(value, ty);
+    }
+  }
+
+  /// Dispatch a statement to the appropriate generator method.
+  ///
   /// This is the entry point for all IR code generation from statements.
   /// Each statement type (var def, assignment, if, loop, fn call, etc.)
   /// has its own `try_generate_*` method. The dispatcher delegates and
   /// propagates errors via `CompileResult<()>`.
-  fn try_generate_stmt(&mut self, stmt: &Stmt) -> CompileResult<()> {
+  fn generate_stmt_inner(&mut self, stmt: &Stmt) -> CompileResult<()> {
     match stmt {
       Stmt::Use(_) => {
         // Use statements are compile-time only; no IR generation needed
@@ -2648,15 +2821,8 @@ impl<'a> IrGenerator<'a> {
         if self.builder.get_current_func().is_some() || self.mode == "main" {
           let result = self.generate_fn_call_expr(fn_call, None);
           // An unused call result is an rvalue released at the end of its
-          // statement (LDP-0003 §3.1.2). Only a dynamic array needs this today:
-          // the result is a descriptor value, so materialise it in a slot and
-          // destroy that slot.
-          let result_type = self.get_value_type(result);
-          if matches!(result_type, IrType::DynamicArray { .. }) {
-            let slot = self.builder.alloca(result_type.clone());
-            self.builder.store(result, slot);
-            self.emit_dynamic_array_destroy(slot, result_type);
-          }
+          // statement (LDP-0003 §3.1.2).
+          self.register_owned_temp(result);
         }
       }
       Stmt::If(if_stmt) => {
@@ -3102,6 +3268,9 @@ impl<'a> IrGenerator<'a> {
     };
 
     self.builder.store(actual_value, allocation);
+    // The variable owns the initial value now, so the end-of-statement release
+    // must not free it too (LDP-0003 §3.1.2, binding moves an rvalue).
+    self.take_statement_temp(value);
 
     // Record a compile-time-constant initializer in the global itself (§5.29),
     // so the value travels with the global during module merge instead of living
@@ -3136,6 +3305,17 @@ impl<'a> IrGenerator<'a> {
       if let Some(var_info) = self.lookup_var(var_name) {
         let ptr = self.var_ptr(&var_info);
         if assign.indices.is_empty() {
+          if matches!(var_info.var_type, IrType::DynamicArray { .. }) {
+            // Whole-array reassignment (LDP-0003 §3.1.2): an lvalue right side
+            // is deep-copied, an rvalue is moved, the target's old buffer is
+            // released, then the new descriptor is stored. The copy happens
+            // before the release, which makes `a = a` safe.
+            let value =
+              self.generate_owned_dynamic_array_value(&assign.value, &var_info.var_type)?;
+            self.emit_dynamic_array_destroy(ptr, var_info.var_type.clone());
+            self.builder.store(value, ptr);
+            return Ok(());
+          }
           // Simple variable assignment: arr = [1, 2, 3]
           let value =
             self.try_generate_expr_with_resolved_type(&assign.value, Some(&var_info.var_type))?;
@@ -3148,6 +3328,8 @@ impl<'a> IrGenerator<'a> {
           } else {
             value
           };
+          // The variable owns the stored value now (LDP-0003 §3.1.2).
+          self.take_statement_temp(value);
           self.builder.store(value, ptr);
         } else {
           // Array element assignment: arr[i] = value
@@ -3190,6 +3372,8 @@ impl<'a> IrGenerator<'a> {
               } else {
                 value
               };
+              // The element owns the stored value now (LDP-0003 §3.1.1).
+              self.take_statement_temp(value);
               self.builder.store(value, target_addr);
             }
           } else {
@@ -3207,6 +3391,7 @@ impl<'a> IrGenerator<'a> {
         // Imported global (shared by reference, §5.4): write to the shared storage.
         let ptr = self.builder.global_addr(gid);
         let value = self.try_generate_expr_with_resolved_type(&assign.value, Some(&ir_ty))?;
+        self.take_statement_temp(value);
         self.builder.store(value, ptr);
       }
     }
@@ -3244,6 +3429,8 @@ impl<'a> IrGenerator<'a> {
             } else {
               value
             };
+            // The field owns the stored value now (LDP-0003 §3.1.1).
+            self.take_statement_temp(value);
             self.builder.store(value, field_ptr);
             return Ok(());
           }
@@ -3260,11 +3447,53 @@ impl<'a> IrGenerator<'a> {
       if let Some((gid, ir_ty)) = self.module_member_global_by_name(obj_name, field_name) {
         let ptr = self.builder.global_addr(gid);
         let value = self.try_generate_expr_with_resolved_type(&assign.value, Some(&ir_ty))?;
+        self.take_statement_temp(value);
         self.builder.store(value, ptr);
         return Ok(());
       }
     }
     Ok(())
+  }
+
+  /// Produce an owned dynamic-array value for a whole-array consumer (a `var`
+  /// binding or an assignment target).
+  ///
+  /// A literal is constructed directly into a temporary slot. An lvalue right
+  /// side (`a = b`, `a = m[1]`) is deep-copied so the source keeps its payload.
+  /// An rvalue right side (`a = f()`, `a = xs.dimensions`) is moved: its
+  /// ownership transfers to the caller and the statement-temporary registry no
+  /// longer releases it (LDP-0003 §3.1.2, "Reassignment — rvalue moves, lvalue
+  /// copies").
+  fn generate_owned_dynamic_array_value(
+    &mut self,
+    expr: &Expr,
+    array_type: &IrType,
+  ) -> CompileResult<ValueId> {
+    let IrType::DynamicArray { element, rank } = array_type else {
+      return Err(CompileError::Generic(format!(
+        "expected a dynamic-array value, got '{array_type}'"
+      )));
+    };
+    if let Expr::ArrayLiteral(literal) = expr {
+      let slot = self.builder.alloca(array_type.clone());
+      self.initialize_dynamic_array_from_literal(slot, element, *rank, literal)?;
+      return Ok(self.builder.load(slot, array_type.clone()));
+    }
+    let value = self.try_generate_expr_with_resolved_type(expr, Some(array_type))?;
+    let value = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+      self.builder.load(value, array_type.clone())
+    } else {
+      value
+    };
+    if Self::is_dynamic_array_lvalue(expr) {
+      // A named place (or a stored inner row): the owner keeps its payload, so
+      // the consumer takes an independent copy.
+      Ok(self.emit_dynamic_array_deep_copy(value, array_type))
+    } else {
+      // An rvalue this statement owns: move it out of the temporary registry.
+      self.take_statement_temp(value);
+      Ok(value)
+    }
   }
 
   /// Generate code for a compound assignment, returning Result on failure.
@@ -3580,9 +3809,13 @@ impl<'a> IrGenerator<'a> {
 
         // Deep-copy aggregate parameters (str, struct, enum, optional, aggregate
         // vectors) so the callee owns an independent value; primitives and
-        // pointers are already cheap bitwise/shallow copies.
+        // pointers are already cheap bitwise/shallow copies. A by-value dynamic
+        // array parameter already arrives as an owned descriptor: the caller
+        // copies an lvalue argument and moves an rvalue one (LDP-0003 §3.1.2,
+        // "Passing by value — rvalue moves, lvalue copies"). The callee's frame
+        // cleanup releases it exactly once.
         let bound_value = if matches!(param_type, IrType::DynamicArray { .. }) {
-          self.emit_dynamic_array_deep_copy(param_value_id, &param_type)
+          param_value_id
         } else if Self::needs_deep_copy(&param_type) {
           self.builder.deep_copy(param_value_id, param_type.clone())
         } else {
@@ -4134,6 +4367,7 @@ impl<'a> IrGenerator<'a> {
           other => other,
         });
         let value = self.generate_expr_with_resolved_type(value_expr, resolved_ret_type.as_ref());
+        let generated_value = value;
         // Ownership transfer (LDP-0003 §3.1.2): a returned *local* hands its
         // heap buffers to the caller, so the frame cleanup must not release
         // them. The local is cleared at this return site — not marked
@@ -4172,6 +4406,11 @@ impl<'a> IrGenerator<'a> {
           }
           _ => value,
         };
+        // Returning an rvalue moves it to the caller (LDP-0003 §3.1.2), so the
+        // statement-temporary release must not free it here as well.
+        if !Self::expr_is_owned_place(value_expr) {
+          self.take_statement_temp(generated_value);
+        }
         // A dynamic array is returned by value: the four descriptor words travel,
         // not an address into this frame. A local's payload transfers to the
         // caller; a global's payload stays put, so the return materialises a heap
@@ -4230,6 +4469,12 @@ impl<'a> IrGenerator<'a> {
         None
       }
     };
+
+    // Any owned temporary still live at a return is dead on this path: the
+    // function is leaving, so release it before the epilogue branch. A
+    // temporary from an enclosing statement is unreachable from here and is
+    // released by the path that continues instead (LDP-0003 §3.1.2).
+    self.release_statement_temporaries(0);
 
     // Store the return value into the return slot (non-void functions).
     if let (Some(slot), Some(val)) = (self.current_return_slot, value_to_store) {
@@ -5070,6 +5315,29 @@ impl<'a> IrGenerator<'a> {
       return;
     }
 
+    // A dynamic-array rvalue (a call result, say) has no storage. Materialise
+    // its descriptor in a slot, render it, then release the payload — the
+    // operand owns it and nothing else will (LDP-0003 §3.1.2).
+    let output_type_str = self.lookup_expr_type(expr);
+    if is_array_type_str(&output_type_str) {
+      let array_type = self.type_string_to_ir_type(&output_type_str);
+      if let IrType::DynamicArray { element, rank } = &array_type {
+        let value = self.generate_expr_with_resolved_type(expr, Some(&array_type));
+        let slot = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+          value
+        } else {
+          let slot = self.builder.alloca(array_type.clone());
+          self.builder.store(value, slot);
+          slot
+        };
+        let text = self.format_dynamic_array_value(slot, element, *rank);
+        self.take_statement_temp(value);
+        self.emit_dynamic_array_destroy(slot, array_type.clone());
+        self.generate_output_text(text, inline, dest);
+        return;
+      }
+    }
+
     let value = self.generate_expr(expr);
     let value_type = self.get_value_type(value);
 
@@ -5222,6 +5490,9 @@ impl<'a> IrGenerator<'a> {
       _ => !matches!(expr, Expr::Identifier(_)) && !self.expr_borrows_dynamic_array_element(expr),
     };
     if needs_free {
+      // An internally-copied temporary is this statement's to release; the free
+      // below is that release.
+      self.take_statement_temp(value);
       self
         .builder
         .call_void_named("__lale_free_pointer", vec![ptr]);
@@ -5481,7 +5752,13 @@ impl<'a> IrGenerator<'a> {
         // Generate array literal initialization
         self.generate_array_literal(arr_lit, type_hint)
       }
-      Expr::FnCallExpr(fn_call) => self.generate_fn_call_expr(fn_call, type_hint),
+      Expr::FnCallExpr(fn_call) => {
+        let value = self.generate_fn_call_expr(fn_call, type_hint);
+        // A call result that owns heap data is a temporary of the enclosing
+        // statement unless a consumer moves it into storage (LDP-0003 §3.1.2).
+        self.register_owned_temp(value);
+        value
+      }
       Expr::MemberAccess(member_access) => {
         // Enum-variant access: `Shape.Point` where `Shape` is an enum type.
         if let Expr::Identifier(id) = &*member_access.object {
@@ -5551,9 +5828,26 @@ impl<'a> IrGenerator<'a> {
 
         // The constructor returns a pointer to the struct
         // Use ExtractField instruction which handles both struct values and pointers
-        self
-          .builder
-          .extract_field(object_val, &type_name, field_index as u32, field_type)
+        let field = self.builder.extract_field(
+          object_val,
+          &type_name,
+          field_index as u32,
+          field_type.clone(),
+        );
+        // A field read from an rvalue borrows storage that dies at the end of
+        // the statement; handing out an isolated value keeps an escaping read
+        // valid (LDP-0003 §3.1.2). The copy is itself a temporary of this
+        // statement.
+        if self.is_statement_temp(object_val) && self.type_owns_heap_data(&field_type) {
+          let copied = if matches!(field_type, IrType::DynamicArray { .. }) {
+            self.emit_dynamic_array_deep_copy(field, &field_type)
+          } else {
+            self.builder.deep_copy(field, field_type.clone())
+          };
+          self.register_owned_temp_as(copied, field_type.clone());
+          return Ok(copied);
+        }
+        field
       }
       Expr::ArrayIndex(arr_idx) => {
         // Check if there are any indices
@@ -5568,6 +5862,10 @@ impl<'a> IrGenerator<'a> {
         if let Some((descriptor, array_type)) =
           self.dynamic_array_operand_storage(&arr_idx.array)?
         {
+          // An rvalue operand (a call result) dies at the end of the statement,
+          // so a read of an owning element would dangle past it: the read takes
+          // an independent value (LDP-0003 §3.1.2).
+          let operand_is_temporary = !Self::is_dynamic_array_lvalue(&arr_idx.array);
           let (address, value_type) = self.dynamic_array_index_walk(
             descriptor,
             &array_type,
@@ -5575,9 +5873,25 @@ impl<'a> IrGenerator<'a> {
             &arr_idx.location,
           )?;
           if matches!(value_type, IrType::DynamicArray { .. }) {
-            return Ok(address);
+            if !operand_is_temporary {
+              return Ok(address);
+            }
+            // The outer temporary dies at the end of the statement, so an inner
+            // descriptor read out of it is copied (deeply) into a slot the
+            // statement's release handles.
+            let copied = self.emit_dynamic_array_deep_copy(address, &value_type);
+            let slot = self.builder.alloca(value_type.clone());
+            self.builder.store(copied, slot);
+            self.register_owned_temp_as(slot, value_type.clone());
+            return Ok(slot);
           }
-          return Ok(self.builder.load(address, value_type));
+          let loaded = self.builder.load(address, value_type.clone());
+          if operand_is_temporary && self.type_owns_heap_data(&value_type) {
+            let copied = self.builder.deep_copy(loaded, value_type.clone());
+            self.register_owned_temp(copied);
+            return Ok(copied);
+          }
+          return Ok(loaded);
         }
 
         // Generate code for the array expression. A fixed array (an `inline`
@@ -6190,6 +6504,7 @@ impl<'a> IrGenerator<'a> {
       UnaryOp::ValueOf => {
         // value of expr: unwrap an optional value
         let operand = self.generate_expr(&unary.operand);
+        let operand_is_temporary = self.is_statement_temp(operand);
         let opt_type = self.get_value_type(operand);
         if let IrType::Optional(inner) = &opt_type {
           let struct_name = crate::ir::optional_struct_name(inner);
@@ -6198,7 +6513,7 @@ impl<'a> IrGenerator<'a> {
             "unwrapped absent optional of type {}",
             self.ir_type_to_type_name_string(inner)
           );
-          self.builder.unwrap_optional(
+          let unwrapped = self.builder.unwrap_optional(
             operand,
             &struct_name,
             inner.as_ref().clone(),
@@ -6206,7 +6521,20 @@ impl<'a> IrGenerator<'a> {
             &unary.location.source_file,
             unary.location.line as i64,
             unary.location.col as i64,
-          )
+          );
+          // The payload of an optional rvalue dies with the statement, so an
+          // owning payload is read out as an independent value (LDP-0003
+          // §3.1.2).
+          if operand_is_temporary && self.type_owns_heap_data(inner) {
+            let copied = if matches!(inner.as_ref(), IrType::DynamicArray { .. }) {
+              self.emit_dynamic_array_deep_copy(unwrapped, inner)
+            } else {
+              self.builder.deep_copy(unwrapped, inner.as_ref().clone())
+            };
+            self.register_owned_temp_as(copied, inner.as_ref().clone());
+            return copied;
+          }
+          unwrapped
         } else {
           // Not an optional — pass through (semantic analysis should catch this)
           operand
@@ -6310,6 +6638,9 @@ impl<'a> IrGenerator<'a> {
     };
     let borrows = self.expr_borrows_text_data(operand);
     if !borrows {
+      // An internally-copied temporary is this statement's to release; the free
+      // below is that release.
+      self.take_statement_temp(value);
       self
         .builder
         .call_void_named("__lale_free_pointer", vec![data_ptr]);
@@ -7054,12 +7385,17 @@ impl<'a> IrGenerator<'a> {
           let value_type = self.get_value_type(value);
           let text_value = match &value_type {
             IrType::Struct { name } if name == "text" => {
-              // A text value whose backing data is owned elsewhere (variable,
-              // struct field, array element) must be deep-copied so `concat`
-              // frees the copy instead of the shared original. Temporary str
-              // values (fn results, literals, conversions) own their data and
-              // are consumed directly by `concat`.
-              if self.expr_borrows_text_data(expr.as_ref()) {
+              // A text value copied off a statement temporary is owned by this
+              // statement; concatenation consumes it directly. A text value
+              // whose backing data is owned elsewhere (variable, struct field,
+              // array element) must be deep-copied so `concat` frees the copy
+              // instead of the shared original. Temporary str values (fn
+              // results, literals, conversions) own their data and are consumed
+              // directly by `concat`.
+              if self.is_statement_temp(value) {
+                self.take_statement_temp(value);
+                value
+              } else if self.expr_borrows_text_data(expr.as_ref()) {
                 self.builder.copy_text(value)
               } else {
                 value
@@ -7151,13 +7487,14 @@ impl<'a> IrGenerator<'a> {
 
     // Generate code for each argument, with type context if available.
     // `ref` parameters take the address of the caller's variable (or a temporary);
-    // by-value array parameters make a caller-side copy and pass a pointer to it.
+    // by-value array parameters take an owned descriptor value.
+    //
+    // A type constructor (and the vecN constructors) builds its result directly
+    // from the incoming field values rather than deep-copying them, so an owning
+    // argument is moved into the constructed value.
+    let moves_arguments = self.type_layouts.contains_key(&fn_name)
+      || matches!(fn_name.as_str(), "vec2" | "vec3" | "vec4");
     let mut arg_values = Vec::new();
-    // Descriptor values created for this call (an rvalue array argument). The
-    // callee deep-copies its parameter, so the temporary's payload is released
-    // after the call. Moving rvalue arguments instead of copying them is the
-    // deferred optimisation of LDP-0003 §3.1.2.
-    let mut temporary_array_args: Vec<(ValueId, IrType)> = Vec::new();
     for (i, arg) in fn_call.arguments.iter().enumerate() {
       let resolved = pre_param_types.as_ref().and_then(|pts| pts.get(i));
       let is_ref = pre_param_modes
@@ -7167,21 +7504,32 @@ impl<'a> IrGenerator<'a> {
       if is_ref {
         arg_values.push(self.generate_ref_arg_address(arg));
       } else if let Some(dynamic_type @ IrType::DynamicArray { .. }) = resolved {
-        // By-value parameter: the callee receives the descriptor itself and
-        // makes its own copy. An argument that is a variable yields the
+        // By-value parameter: the callee takes ownership of the descriptor it
+        // receives (its frame cleanup releases it). An lvalue argument is
+        // deep-copied so the caller keeps its payload; an rvalue is moved, which
+        // is the one-allocation promise of LDP-0003 §3.1.2 ("Passing by value —
+        // rvalue moves, lvalue copies"). A variable argument yields the
         // descriptor's address, so load it into a value here.
-        let arg_val = self.generate_expr_with_resolved_type(arg, resolved);
-        let arg_val = if matches!(self.get_value_type(arg_val), IrType::Ptr(_)) {
-          self.builder.load(arg_val, dynamic_type.clone())
+        let arg_value = self.generate_expr_with_resolved_type(arg, resolved);
+        let arg_value = if matches!(self.get_value_type(arg_value), IrType::Ptr(_)) {
+          self.builder.load(arg_value, dynamic_type.clone())
         } else {
-          arg_val
+          arg_value
         };
-        if !Self::is_dynamic_array_lvalue(arg) {
-          temporary_array_args.push((arg_val, dynamic_type.clone()));
-        }
-        arg_values.push(arg_val);
+        let arg_value = if Self::is_dynamic_array_lvalue(arg) {
+          self.emit_dynamic_array_deep_copy(arg_value, dynamic_type)
+        } else {
+          // The callee owns the argument now; do not release it here.
+          self.take_statement_temp(arg_value);
+          arg_value
+        };
+        arg_values.push(arg_value);
       } else {
-        arg_values.push(self.generate_expr_with_resolved_type(arg, resolved));
+        let value = self.generate_expr_with_resolved_type(arg, resolved);
+        if moves_arguments {
+          self.take_statement_temp(value);
+        }
+        arg_values.push(value);
       }
     }
 
@@ -7362,7 +7710,7 @@ impl<'a> IrGenerator<'a> {
     // Emit the function call using qualified name
     // Always use the qualified name if it was successfully built from semantic context
     // (even if not yet in module - it will be there after stdlib is loaded)
-    let call_result = if qualified_fn_name != fn_name {
+    if qualified_fn_name != fn_name {
       // We have a qualified name from semantic analysis - use it
       // This is important for stdlib functions that are loaded after main IR generation
       self.builder.call_named_at(
@@ -7398,21 +7746,12 @@ impl<'a> IrGenerator<'a> {
         fn_call.location.line as i64,
         fn_call.location.col as i64,
       )
-    };
-
-    // Release any rvalue array argument now that the call has copied it. The
-    // value is the descriptor itself, so materialise it in a slot and destroy
-    // that slot (the slot itself is reclaimed with the frame).
-    for (value, ty) in temporary_array_args {
-      let slot = self.builder.alloca(ty.clone());
-      self.builder.store(value, slot);
-      self.emit_dynamic_array_destroy(slot, ty);
     }
-    call_result
   }
 
   /// Whether an expression denotes existing array storage (an lvalue) rather than
-  /// a temporary. An rvalue array passed by value is released after the call.
+  /// a temporary. A by-value parameter deep-copies an lvalue argument and moves
+  /// an rvalue one (LDP-0003 §3.1.2).
   fn is_dynamic_array_lvalue(expr: &Expr) -> bool {
     match expr {
       Expr::Identifier(_) | Expr::ArrayIndex(_) => true,
@@ -9372,13 +9711,16 @@ impl<'a> IrGenerator<'a> {
         // the new buffer. When it reads another array's element instead, the
         // value only borrows that array's payload, so the new buffer gets its
         // own copy (LDP-0003 §3.1.1).
-        let elem_val = if self.type_owns_heap_data(element)
-          && self.expr_borrows_dynamic_array_element(elem_expr)
-        {
+        let borrowed = self.expr_borrows_dynamic_array_element(elem_expr);
+        let elem_val = if self.type_owns_heap_data(element) && borrowed {
           self.builder.deep_copy(elem_val, (*element).clone())
         } else {
           elem_val
         };
+        if !borrowed {
+          // The new buffer owns the element now (LDP-0003 §3.1.1).
+          self.take_statement_temp(elem_val);
+        }
         self.builder.store(elem_val, elem_ptr);
       }
       payload
@@ -9564,6 +9906,13 @@ impl<'a> IrGenerator<'a> {
 
     self.builder.position_at(exit);
     self.builder.store(payload, allocation);
+    // The seed owns its own buffer. Every slot received an independent deep
+    // copy, so the seed's buffer is no longer needed — release it here, on the
+    // non-zero path only (a zero count never evaluates the seed, and a
+    // statement-end release cannot name a value a skipped branch never defined).
+    if self.type_owns_heap_data(element) {
+      self.builder.destroy(value, element.clone());
+    }
     self.builder.br(done);
 
     self.builder.position_at(done);
@@ -10165,9 +10514,8 @@ impl<'a> IrGenerator<'a> {
   ///
   /// A variable (local or global), a parenthesised variable, or a **partial**
   /// index that lands on a stored inner array (`rows[1]` of a jagged array,
-  /// LDP-0003 §2.1.7). Every other producer of a dynamic-array value
-  /// (parameters used as rvalues, returns, fields, conversions) is rejected in
-  /// semantic analysis in this increment.
+  /// LDP-0003 §2.1.7). A call result is not storage: it is materialised by
+  /// `dynamic_array_operand_storage` when code is generated for it.
   fn dynamic_array_operand_type(&self, expr: &Expr) -> Option<IrType> {
     match expr {
       Expr::Identifier(id) => {
