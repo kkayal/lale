@@ -892,8 +892,15 @@ reference and freeze work lands first and the resizing statements follow.
 statements, and (4c) the specification updates. Within 4a, array references land
 first (4a-i), then `text` / `binary` references and the element-level freeze
 (4a-ii), then the escape and global-eligibility analyses (4a-iii). Each
-increment is independently green; no increment leaves a dangling-reference hole
-that a later one closes.
+increment is independently green; they are **not** each independently safe, and
+the open points below say exactly which guarantee a later increment supplies.
+
+> **Do not release between increments.** 4a-i ends with three explicitly tracked
+> open points (O1–O3): O1 (escape through a `type`) and O2 (borrowing a mutable
+> or exported global) are **safety holes**, and O3 (`text` / `binary`
+> references) is a gated feature. 4a-iii must close O1 and O2, and 4a-ii must
+> deliver O3, before Phase 4a is complete or `v0.2.0` is tagged. The full
+> statements are under “Open points (4a-i)”.
 
 ### Phase 4a-i — Array references and rectangular partial indices
 
@@ -955,14 +962,113 @@ defects found in review and fixed:
   type-mismatch diagnostic on top of the restriction. The renderer now keeps
   every wrapper; a test asserts the declared type is spelled in full.
 
-Known limits of this increment: `copy of ref to xs` does not parse because
-prefix unary operators are not recursive (bind the reference first, then
-`copy of r`); a partial index of an rvalue (`make()[1]`) is materialised and
-deep-copied rather than rejected, while `ref to` on it is rejected; `text` /
-`binary` references stay gated for 4a-ii, and escape / global-origin eligibility
-for 4a-iii.
+**Open points (4a-i).** These are tracked open items, not acceptable
+limitations. Two are **safety holes** that 4a-iii must close before the
+reference model is sound; one is a **gated feature** that 4a-ii delivers; two are
+documented behaviours that are **not** open points, recorded here so they are
+not mistaken for defects.
 
-**Verification (4a-i).** 3592 nextest tests pass (3555 baseline + 37 new);
+| #   | Open point                                                              | State                                  | Closed by |
+| --- | ----------------------------------------------------------------------- | -------------------------------------- | --------- |
+| O1  | Returning / globally storing a struct or enum that contains a reference | **Open — safety hole**                 | 4a-iii    |
+| O2  | Borrowing a global that is mutated elsewhere or is exported / imported  | **Open — safety hole**                 | 4a-iii    |
+| O3  | `ref of text` / `ref of binary`, and the element-level freeze           | **Open — gated feature**               | 4a-ii     |
+| N1  | Unparenthesised `copy of ref to xs` does not parse                      | Not an open point — parser ergonomics  | n/a       |
+| N2  | A partial index of an rvalue is materialised and read as a value copy   | Not an open point — intended semantics | n/a       |
+
+**O1 — reference escape through a `type` (safety hole).** The escape check is
+currently per-function and only rejects a reference _type_ in a return or global
+position. It is **not transitive through `type` fields**, so a value that
+contains a reference can escape. This is accepted today:
+
+```lale
+type Holder
+    r as ref of array of i32
+end type
+
+fn make(xs as array of i32) returns Holder
+    return Holder(ref to xs)
+end fn
+```
+
+`xs` is the callee's by-value copy (or a `ref of` parameter), so `Holder.r`
+points at storage reclaimed when `make` returns: a dangling reference and a
+use-after-free hazard. The proposal requires the check to be transitive (§3.1.4,
+“The check is transitive through `type` values”), so 4a-iii adds a
+`type contains a reference` predicate over struct fields and enum variants and
+rejects returning or globally storing any value of such a type. This also covers
+“a reference received as a parameter” through a wrapper type.
+
+**O2 — borrowing a mutable or shared global (safety hole).** `ref to g` for a
+global is accepted unconditionally today. The proposal permits a global origin
+only when the global is **module-private** (not exported or imported) and
+**provably never resized or replaced**, including nested sub-objects; the proof
+is a **whole-module mutation analysis** (§8.1.2). Both an exported global and a
+module-private global reassigned in another function are accepted today:
+
+```lale
+var g as array of i32 = [1, 2, 3]
+fn mutate() returns nothing
+    g = [7, 8, 9]
+end fn
+fn check() returns nothing
+    var r as ref of array of i32 = ref to g
+    mutate()
+    write r[2]          // reads the stale descriptor: g's old payload was released
+end fn
+```
+
+The per-function root freeze in `check` sees `ref to g`, but it cannot see
+`mutate`'s assignment, so no error is reported. This is exactly the
+cross-function case the proposal says the per-function freeze cannot handle.
+4a-iii adds the whole-module scan over every assignment and `grow` / `shrink`
+target (including nested sub-objects) and the exported / imported exclusion.
+
+**O3 — `text` / `binary` references and element-level freeze (gated feature).**
+`ref of text` and `ref of binary` are rejected today with an explicit
+“not implemented yet (Phase 4a-ii)” diagnostic, so no program can create such a
+reference yet; `ref to` a `text` / `binary` origin is likewise gated. 4a-ii lifts
+the gate, implements reads / `write` / `size of` / `copy of` / parameters through
+the copied descriptor, and adds the **element-level freeze**: reassigning an
+owning element or field (a `text`, `binary`, nested array, or `inline` field)
+while a reference into it is live is a compile error. This is a planned delivery,
+not a hole, because the type gate keeps the unsafe form unrepresentable.
+
+**N1 — unparenthesised `copy of ref to xs` (not an open point).** The expression
+parser treats `copy of` and `ref to` as prefix operators, and a prefix operator
+consumes an ordinary operand rather than another prefix operator. So
+`copy of ref to xs` stops at the second `ref` with a grammar error. This is an
+ergonomics limit, not a semantic gap; both workarounds are supported and tested:
+
+```lale
+var c as array of i32 = copy of (ref to xs)   // parenthesised
+```
+
+```lale
+var r as ref of array of i32 = ref to xs
+var c as array of i32 = copy of r              // the spelling the proposal uses
+```
+
+Making prefix operators recursive (`pointer to value at p` has the same
+restriction) is a separate parser change; nothing normative is missing because
+the proposal’s examples pass a reference _value_ to `copy of`.
+
+**N2 — a partial index of an rvalue (not an open point).** `m[i]` on a
+rectangular array is an lvalue designating the stored row, and **reading** it as
+a value deep-copies the row (§2.1.7). For `make()[1]` the base is a temporary, so
+the compiler materialises the temporary’s descriptor and deep-copies the row
+into a fresh owned array; `var row = make()[1]` is therefore a correct read and
+leaks nothing. The forms that need a stable location are rejected:
+`make()[1][2] = v` is a **grammar error** (assignment targets are identifier
+paths plus indices), and `ref to make()[1]` is a **semantic error**
+(“`ref to` requires an addressable stored value”). No action is pending here.
+
+**Release impact.** 4a-i is **not a release boundary**. O1 and O2 are real
+dangling-reference holes and must be closed by 4a-iii before the reference model
+can be called sound; O3 must land in 4a-ii. Do not mark Phase 4a complete, and do
+not cut the `v0.2.0` release, while any of O1–O3 is open.
+
+**Verification (4a-i).** 3593 nextest tests pass (3555 baseline + 38 new);
 build, fmt, and clippy are clean; `examples/complex.lale` is byte-identical plain
 and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is unchanged at
 `0 HIGH / 11 MEDIUM / 151 LOW (162)`.

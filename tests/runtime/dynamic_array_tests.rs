@@ -2011,6 +2011,33 @@ check()
   );
 }
 
+/// A parenthesised `copy of (ref to xs)` is the short spelling of
+/// "materialise an owned copy from a temporary reference". Because the
+/// reference is transient (consumed by `copy of`), it does not freeze `xs`.
+#[test]
+fn copy_of_a_parenthesised_ref_to_is_independent() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var c as array of i32 = copy of (ref to xs)
+    c[1] = 9 as i32
+    write xs[1]
+    write c[1]
+    xs = [4, 5, 6]
+    write xs[1]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "1\n9\n4", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the copy owns its payload; the transient reference owns nothing, got: {stderr}"
+  );
+}
+
 /// Assigning a reference copies the 8-byte pointer (rebinding), and rebinding
 /// one reference does not change another.
 #[test]
