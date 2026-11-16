@@ -114,7 +114,7 @@ use super::expression_analysis::ExpressionAnalyzer;
 use super::memory_safety::MemorySafetyChecker;
 use super::module_resolver::{ModuleId, ModuleResolver};
 use super::sqlite_symbol_management::{
-  FnInfo, FnScopeKey, SqliteSymbolManager, TypeFieldInfo, VarScope,
+  FnInfo, FnScopeKey, SharedStorage, SqliteSymbolManager, TypeFieldInfo, VarScope,
 };
 use super::type_compatibility::{TypeChecker, TypeInference, is_array_type_str};
 use super::type_conversion::{TypeCategory, TypeValidator};
@@ -4915,18 +4915,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // reference, whether the declaration spells the type or infers it.
     self.freeze_reference_binding(&def.value, &def.location);
 
-    // A reference may not be stored in a global: references never escape their
-    // function (LDP-0003 §3.1.4, §8.1.2). A `type` or enum value can carry the
-    // reference in a field, so the rule is transitive; a global without a type
-    // annotation is checked through the initialiser's inferred type.
-    if self.symbols.current_scope() == &VarScope::Global {
+    // A reference may not be stored in long-lived storage — a module global or a
+    // suite variable shared by every case — because both outlive the frame that
+    // produced the origin (LDP-0003 §3.1.4, §8.1.2). A `type` or enum value can
+    // carry the reference in a field, so the rule is transitive; a declaration
+    // without a type annotation is checked through the initialiser's inferred
+    // type.
+    if let Some(storage) = self.declaration_storage() {
+      let storage_desc = storage.description();
       if matches!(
         def.type_annotation.as_ref().map(|t| &t.ownership),
         Some(TypeOwnership::Ref { .. })
       ) {
         self.add_error(
-          "a reference cannot be stored in a global; references never escape their \
-           function (LDP-0003 §3.1.4)",
+          format!(
+            "a reference cannot be stored in {storage_desc}; references never escape \
+             their function (LDP-0003 §3.1.4)"
+          ),
           &def.location,
         );
       } else {
@@ -4937,7 +4942,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         if let Some(path) = self.reference_path_in_type(&type_str) {
           self.add_error(
             format!(
-              "{} cannot be stored in a global; references never escape their function \
+              "{} cannot be stored in {storage_desc}; references never escape their function \
                (LDP-0003 §3.1.4)",
               Self::reference_escape_subject(&type_str, &path)
             ),
@@ -5252,18 +5257,21 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Check type for backend restrictions
     if let Some(declared_type) = &decl.type_annotation {
       self.visit_type_name(declared_type);
-      if self.symbols.current_scope() == &VarScope::Global {
+      if let Some(storage) = self.declaration_storage() {
+        let storage_desc = storage.description();
         let declared_str = TypeInference::type_name_to_string(declared_type);
         if matches!(declared_type.ownership, TypeOwnership::Ref { .. }) {
           self.add_error(
-            "a reference cannot be stored in a global; references never escape their \
-             function (LDP-0003 §3.1.4)",
+            format!(
+              "a reference cannot be stored in {storage_desc}; references never escape \
+               their function (LDP-0003 §3.1.4)"
+            ),
             &decl.location,
           );
         } else if let Some(path) = self.reference_path_in_type(&declared_str) {
           self.add_error(
             format!(
-              "{} cannot be stored in a global; references never escape their function \
+              "{} cannot be stored in {storage_desc}; references never escape their function \
                (LDP-0003 §3.1.4)",
               Self::reference_escape_subject(&declared_str, &path)
             ),
@@ -5639,17 +5647,19 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     let value_type = self.expr_type(&assign.value);
 
-    // Writing into a module-level global must not introduce a reference: the
-    // global outlives the frame that produced it (LDP-0003 §3.1.4). The target
-    // type is checked as well, because the storage decides what the next read
-    // would interpret; a local of the same name shadows the global and is not
+    // Writing into long-lived storage — a module global or a suite variable
+    // shared by every case — must not introduce a reference: it outlives the
+    // frame that produced the origin (LDP-0003 §3.1.4). The target type is
+    // checked as well, because the storage decides what the next read would
+    // interpret; a local of the same name shadows the storage and is not
     // affected.
-    if self.symbols.is_variable_global(target_name) {
+    if let Some(storage) = self.symbols.shared_storage_of(target_name) {
+      let storage_desc = storage.description();
       for candidate in [&value_type, &target_type] {
         if let Some(path) = self.reference_path_in_type(candidate) {
           self.add_error(
             format!(
-              "{} cannot be stored in a global; references never escape their function \
+              "{} cannot be stored in {storage_desc}; references never escape their function \
                (LDP-0003 §3.1.4)",
               Self::reference_escape_subject(candidate, &path)
             ),
@@ -8499,6 +8509,22 @@ impl<'a> SemanticAnalyzer<'a> {
          `binary` (LDP-0003 §3.1.4)",
         &type_name.location,
       );
+    }
+  }
+
+  /// The long-lived storage class for a declaration in the current scope, or
+  /// `None` when the declaration is function-local.
+  ///
+  /// `test suite` variables are shared by every case and outlive each case, so
+  /// the reference-escape rules treat them like globals: a reference stored
+  /// there would outlive the frame that produced its origin (LDP-0003 §3.1.4).
+  /// Suite storage is an implementation restriction recorded as O1b in the
+  /// implementation plan.
+  fn declaration_storage(&self) -> Option<SharedStorage> {
+    match self.symbols.current_scope() {
+      VarScope::Global => Some(SharedStorage::Global),
+      VarScope::Suite { .. } => Some(SharedStorage::Suite),
+      VarScope::Function { .. } => None,
     }
   }
 

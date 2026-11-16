@@ -1513,6 +1513,86 @@ end fn
 }
 
 #[test]
+fn test_suite_variable_with_reference_field_is_rejected() {
+  // Suite variables are shared by every case and outlive each case, so the
+  // escape rule covers them exactly as it covers a module global (O1b).
+  assert_error(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+test suite S
+  var holder as Holder? = nothing
+
+  test case c
+    assert true
+  end test case
+end test suite
+"#,
+    "a value of type 'Holder?' that carries a reference (at 'Holder.r') cannot be stored in a test-suite variable",
+  );
+}
+
+#[test]
+fn test_reference_cannot_be_assigned_to_a_suite_variable() {
+  let analyzer = analyze_code(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+test suite S
+  var holder as Holder? = nothing
+
+  test case escape
+    var xs as array of i32 = [1, 2, 3]
+    holder = Holder(ref to xs)
+    assert true
+  end test case
+end test suite
+"#,
+  );
+  let lines: Vec<usize> = analyzer
+    .get_errors()
+    .iter()
+    .filter(|e| {
+      e.message
+        .contains("cannot be stored in a test-suite variable")
+    })
+    .map(|e| e.location.line)
+    .collect();
+  assert_eq!(
+    lines,
+    vec![7, 11],
+    "the declaration (line 7) and the case write (line 11) are both rejected; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_ordinary_suite_variable_is_accepted() {
+  // The suite rule is about references only: ordinary shared state still works.
+  let analyzer = analyze_code(
+    r#"
+test suite S
+  var counter as i32 = 0
+
+  test case first
+    counter = 5
+    assert counter == 5
+  end test case
+end test suite
+"#,
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "an i32 suite variable is not long-lived reference storage; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
 fn test_local_struct_with_reference_field_is_accepted() {
   let analyzer = analyze_code(
     r#"

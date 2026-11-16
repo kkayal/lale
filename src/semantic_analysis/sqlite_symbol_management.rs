@@ -54,6 +54,30 @@ pub enum VarScope {
   Suite { suite_name: String },
 }
 
+/// Long-lived storage that outlives the function (or test case) that writes it.
+///
+/// The reference-escape rules treat both kinds alike: a reference stored there
+/// would outlive the frame that created its origin (LDP-0003 §3.1.4). Suite
+/// variables are an **implementation restriction** beyond the proposal's
+/// wording, which names globals only (implementation plan O1b).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SharedStorage {
+  /// A module-level global.
+  Global,
+  /// A `test suite` variable, shared by every case in the suite.
+  Suite,
+}
+
+impl SharedStorage {
+  /// The noun used in diagnostics: “a global”, “a test-suite variable”.
+  pub fn description(self) -> &'static str {
+    match self {
+      Self::Global => "a global",
+      Self::Suite => "a test-suite variable",
+    }
+  }
+}
+
 /// Information about a function for unit propagation.
 /// This is stored separately from Symbol to hold AST references needed during analysis.
 #[derive(Clone)]
@@ -2071,15 +2095,31 @@ CREATE TABLE IF NOT EXISTS metadata (
     }
   }
 
-  /// True when `name` resolves to a module-level global rather than a local
-  /// variable, parameter, or test-suite binding. Resolution order matches
-  /// `lookup_var_symbol`: the nearest scope wins, so a local shadowing a global
-  /// name is not reported as global.
-  pub fn is_variable_global(&self, name: &str) -> bool {
-    match self.resolve_variable_key(name) {
-      Ok(Some((_, is_global))) => is_global,
-      Ok(None) => false,
-      Err(e) => ice!("is_variable_global: {}", e),
+  /// The long-lived storage `name` resolves to, or `None` for a function-local
+  /// variable, parameter, `ref` parameter, or loop binding.
+  ///
+  /// Resolution order matches `lookup_var_symbol`: the nearest scope wins, so a
+  /// local shadowing a global name resolves to `None`. A suite variable is
+  /// recognised when the resolved storage key is the current suite's name, which
+  /// also covers a suite function reading a suite variable.
+  pub fn shared_storage_of(&self, name: &str) -> Option<SharedStorage> {
+    let (fqn, is_global) = match self.resolve_variable_key(name) {
+      Ok(Some(key)) => key,
+      Ok(None) => return None,
+      Err(e) => ice!("shared_storage_of: {}", e),
+    };
+    if is_global {
+      return Some(SharedStorage::Global);
+    }
+    let suite_name = match (&self.current_scope, &self.current_suite) {
+      (VarScope::Suite { suite_name }, _) => suite_name,
+      (VarScope::Function { .. }, Some(suite_name)) => suite_name,
+      _ => return None,
+    };
+    if fqn.as_deref() == Some(suite_name.as_str()) {
+      Some(SharedStorage::Suite)
+    } else {
+      None
     }
   }
 

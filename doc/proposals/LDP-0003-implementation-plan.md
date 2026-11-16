@@ -964,16 +964,15 @@ defects found in review and fixed:
   every wrapper; a test asserts the declared type is spelled in full.
 
 **Open points (4a-i).** These are tracked open items, not acceptable
-limitations. O1 was a **safety hole** now closed by 4a-iii; O3 was a **gated
-feature** delivered by 4a-ii; O2 is a **safety hole** that 4a-iii must still
-close; O1b is a scope question awaiting a decision; N1 and N2 are documented
-behaviours that are **not** open points, recorded here so they are not mistaken
-for defects.
+limitations. O1 and O1b were **safety holes** now closed by 4a-iii; O3 was a
+**gated feature** delivered by 4a-ii; O2 is a **safety hole** that 4a-iii must
+still close; N1 and N2 are documented behaviours that are **not** open points,
+recorded here so they are not mistaken for defects.
 
 | #   | Open point                                                              | State                                  | Closed by |
 | --- | ----------------------------------------------------------------------- | -------------------------------------- | --------- |
 | O1  | Returning / globally storing a struct or enum that contains a reference | **Closed — 4a-iii**                    | 4a-iii    |
-| O1b | Storing a reference-carrying value in a shared test-suite variable      | **Open — scope question**              | decision  |
+| O1b | Storing a reference-carrying value in a shared test-suite variable      | **Closed — 4a-iii (restriction)**      | 4a-iii    |
 | O2  | Borrowing a global that is mutated elsewhere or is exported / imported  | **Open — safety hole**                 | 4a-iii    |
 | O3  | `ref of text` / `ref of binary`, and the element-level freeze           | **Closed — 4a-ii-1**                   | 4a-ii     |
 | N1  | Unparenthesised `copy of ref to xs` does not parse                      | Not an open point — parser ergonomics  | n/a       |
@@ -1015,15 +1014,16 @@ names the path, for example “a value of type 'Holder' that carries a reference
 (at 'Holder.r') cannot be returned”. The array-element restriction (§2.1.9) uses
 the same predicate, so `array of Holder` and an `inline` array of a
 `ref`-carrying type are rejected too, and its diagnostic now states that the
-rule is transitive. Thirteen regression tests cover the struct, nested-struct,
+rule is transitive. Sixteen regression tests cover the struct, nested-struct,
 optional, recursive, enum-variant, parameter-origin, global-declaration,
-`unsafe decl`, assignment, array-element, global-shadowing, and accepted-local
-cases.
+`unsafe decl`, assignment, suite-variable, array-element, global-shadowing, and
+accepted-local cases.
 
-**O1b — storing a reference-carrying value in a test-suite variable (open).**
-A `test suite` may declare `var` and `fn` before its first `test case`; suite
-variables are shared by every case and outlive each case, so a value stored in
-one escapes exactly like a global. This is accepted today:
+**O1b — storing a reference-carrying value in a test-suite variable (closed by
+4a-iii; implementation restriction).** A `test suite` may declare `var` and
+`fn` before its first `test case`; suite variables are shared by every case and
+outlive each case, so a value stored in one escapes exactly like a global. This
+was accepted before 4a-iii:
 
 ```lale
 type Holder
@@ -1041,14 +1041,16 @@ test suite S
 end test suite
 ```
 
-The proposal's escape rule names only globals, and this plan's O1 says
-“globally storing”, so 4a-iii deliberately did not extend the check to
-`VarScope::Suite`. Extending it is a small change at the same four boundaries
-(treat `VarScope::Suite` like `VarScope::Global` for reference storage), but it
-is a scope question rather than an implementation obstacle: suite code is
-test-only, and the proposal does not mention it. Options: (1) extend the rule now
-and record it as an implementation restriction; (2) leave it and record it as a
-known limit; (3) raise it in the proposal's open points. **Decision pending.**
+The proposal's escape rule names only globals, so extending it to suite storage
+is an **implementation restriction**: `SqliteSymbolManager::shared_storage_of`
+reports a name as `SharedStorage::Global` or `SharedStorage::Suite` (resolving
+the nearest scope through the database), and the four boundaries reject a
+reference-carrying value in either. The decision was taken deliberately — suite
+code is not shipped, but a dangling read is equally wrong there, and the check is
+the same code path as the global rule. A suite variable of an ordinary type
+(`var counter as i32 = 0`) is unaffected, and a local inside a case shadows the
+suite variable as before. If the proposal is later amended, this restriction is
+the wording to add; nothing else in the design depends on it.
 
 **O2 — borrowing a mutable or shared global (safety hole).** `ref to g` for a
 global is accepted unconditionally today. The proposal permits a global origin
@@ -1115,9 +1117,9 @@ paths plus indices), and `ref to make()[1]` is a **semantic error**
 
 **Release impact.** 4a-i is **not** a release boundary. O2 is a real
 dangling-reference hole and must be closed by 4a-iii before the reference model
-can be called sound. O1 is closed (see above). O1b is a test-only scope question
-and does not block a release by itself. O3 has landed in 4a-ii. Do not mark
-Phase 4a complete, and do not cut the `v0.2.0` release, while O2 is open.
+can be called sound. O1 and O1b are closed (see above). O3 has landed in 4a-ii.
+Do not mark Phase 4a complete, and do not cut the `v0.2.0` release, while O2 is
+open.
 
 **Verification (4a-i).** 3593 nextest tests pass (3555 baseline + 38 new);
 build, fmt, and clippy are clean; `examples/complex.lale` is byte-identical plain
@@ -1357,7 +1359,9 @@ function that creates or receives it.
 - Reject returning a reference or a type containing one (transitively through
   struct fields and enum variants), including a reference received as a
   parameter and an FFI-origin reference.
-- Reject storing a reference, or a type containing one, in a global.
+- Reject storing a reference, or a type containing one, in long-lived storage:
+  a global, or a `test suite` variable shared by every case (O1b — an
+  implementation restriction beyond the proposal's wording).
 - Implement global-reference eligibility as a separate **whole-module**
   analysis: a reference to a global is permitted only when the global is
   module-private (not exported or imported) and provably never resized or
@@ -1372,10 +1376,11 @@ function that creates or receives it.
   imported, or mutated global may not.
 
 **Done (4a-iii O1).** Reference escape through a `type` is closed. The transitive
-predicate and the four boundaries are described under “O1” above. The
+predicate and the four boundaries are described under “O1” above, and suite
+storage is covered as an implementation restriction under “O1b”. The
 array-element rule (§2.1.9) was corrected at the same time: it now rejects a
 `ref`-carrying element type transitively and says so in the diagnostic.
-Verification: 3679 nextest tests pass (3666 baseline + 13 new); build, fmt, and
+Verification: 3682 nextest tests pass (3666 baseline + 16 new); build, fmt, and
 clippy are clean; `examples/complex.lale` is byte-identical plain and
 `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is unchanged at
 `0 HIGH / 11 MEDIUM / 151 LOW (162)`. Remaining in 4a-iii: **O2**
