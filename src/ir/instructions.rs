@@ -135,6 +135,19 @@ pub enum Instruction {
     index: u32,
     inner_ty: IrType,
   },
+  /// Extract an element from a fixed-array value by a runtime linear index.
+  ///
+  /// A fixed array (`[N x T]`, an `inline` struct field) is normally
+  /// addressable, and indexing then goes through pointer arithmetic. A field
+  /// read from an **rvalue** struct has no storage, so its value is extracted
+  /// from the in-register array instead (LDP-0003 §3.2.1). `index` is the
+  /// 0-based row-major element index; the caller emits the bounds check.
+  ExtractArrayElement {
+    dst: ValueId,
+    src: ValueId,
+    index: ValueId,
+    element_ty: IrType,
+  },
 
   // ========== Bitwise Operations ==========
   /// Bitwise AND: dst = lhs & rhs
@@ -637,7 +650,8 @@ impl Instruction {
       | Instruction::BuildVec2 { dst, .. }
       | Instruction::BuildVec3 { dst, .. }
       | Instruction::BuildVec4 { dst, .. }
-      | Instruction::ExtractVecElement { dst, .. } => Some(*dst),
+      | Instruction::ExtractVecElement { dst, .. }
+      | Instruction::ExtractArrayElement { dst, .. } => Some(*dst),
 
       // Optional ops
       Instruction::Some { dst, .. }
@@ -759,6 +773,7 @@ impl Instruction {
       Instruction::BuildVec3 { elements, .. } => elements.to_vec(),
       Instruction::BuildVec4 { elements, .. } => elements.to_vec(),
       Instruction::ExtractField { src, .. } => vec![*src],
+      Instruction::ExtractArrayElement { src, index, .. } => vec![*src, *index],
       Instruction::ExtractVecElement { src, .. } => vec![*src],
       Instruction::InsertField { src, val, .. } => vec![*src, *val],
       Instruction::StructFieldPtr { struct_ptr, .. } => vec![*struct_ptr],

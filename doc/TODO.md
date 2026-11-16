@@ -1104,6 +1104,42 @@ Not registered — basic indentation and spacing rules
 
     None directly.
 
+13. **[T-042] Reading a `text` struct field frees it (use-after-free on the next read)**
+
+    #### Status
+
+    🟢 Not started — pre-existing; surfaced while testing structs with inline fields
+
+    #### Source
+
+    `src/ir_gen.rs` (member-access `text` field read and frame cleanup) and the
+    `text` aliasing model
+
+    #### Problem
+
+    Reading a `text` field can release the field's buffer instead of borrowing
+    it. `var p as P = P("hello"); write p.name; write p.name` prints `hello` and
+    then NUL bytes; the first read freed the field. The same aliasing shows up
+    when a `text` parameter is passed to a struct constructor: the callee's frame
+    cleanup frees the parameter, so the returned struct's field is empty. Both
+    reproduce with plain structs and do not involve arrays.
+
+    #### Fix
+    - Make a field read borrow the field's buffer (no release), matching the
+      array element-read rule.
+    - Ensure a constructor copies or moves its parameter instead of aliasing a
+      frame temporary.
+    - Add regression tests for repeated field reads and for a `text` parameter
+      stored into a struct.
+
+    #### Effort
+
+    Medium.
+
+    #### Depends on
+
+    Relates to [T-040] (the `text` ownership model).
+
 ---
 
 ## Design Proposals and Decisions

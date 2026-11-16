@@ -1025,6 +1025,42 @@ impl IrBuilder {
     dst
   }
 
+  /// Emit a get-field-pointer whose result carries the field's type as its
+  /// pointee.
+  ///
+  /// A pointer-like field (`[N x T]`, an `inline` array) needs the typed form:
+  /// the array indexing path reads the extent from the value's type, and a raw
+  /// pointer would lose it (LDP-0003 §3.2.1).
+  pub fn get_field_ptr_typed(
+    &mut self,
+    base: ValueId,
+    struct_name: impl Into<String>,
+    field_index: u32,
+    field_ty: IrType,
+  ) -> ValueId {
+    let name = struct_name.into();
+    let byte_offset = match self
+      .module
+      .struct_layout(&name)
+      .and_then(|layout| layout.offsets.get(field_index as usize).copied())
+    {
+      Some(offset) => offset,
+      None => ice!(
+        "struct '{}' field {} offset unknown — struct must be registered before field access",
+        name,
+        field_index
+      ),
+    };
+    let dst = self.alloc_value(IrType::ptr(field_ty));
+    self.emit(Instruction::GetFieldPtr {
+      dst,
+      base,
+      struct_name: name,
+      byte_offset,
+    });
+    dst
+  }
+
   /// Emit a global address reference.
   /// Note: Returns a raw pointer; caller should track global type.
   pub fn global_addr(&mut self, global: GlobalId) -> ValueId {
@@ -1417,6 +1453,26 @@ impl IrBuilder {
       src,
       index,
       inner_ty,
+    });
+    dst
+  }
+
+  /// Extract an element from an in-register fixed-array value by a runtime
+  /// 0-based row-major index. A stored array is addressable and uses pointer
+  /// arithmetic instead; this is for an `inline` field read out of an rvalue
+  /// struct (LDP-0003 §3.2.1).
+  pub fn extract_array_element(
+    &mut self,
+    src: ValueId,
+    index: ValueId,
+    element_ty: IrType,
+  ) -> ValueId {
+    let dst = self.alloc_value(element_ty.clone());
+    self.emit(Instruction::ExtractArrayElement {
+      dst,
+      src,
+      index,
+      element_ty,
     });
     dst
   }

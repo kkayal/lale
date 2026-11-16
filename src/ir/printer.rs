@@ -704,6 +704,17 @@ impl IrPrinter {
       } => {
         format!("{} = extractvecelem {}, {}, {}", dst, src, index, inner_ty)
       }
+      Instruction::ExtractArrayElement {
+        dst,
+        src,
+        index,
+        element_ty,
+      } => {
+        format!(
+          "{} = extractarrayelem {}, {}, {}",
+          dst, src, index, element_ty
+        )
+      }
       Instruction::ExtractField {
         dst,
         src,

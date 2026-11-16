@@ -890,10 +890,11 @@ reference and freeze work lands first and the resizing statements follow.
 **Why it is split.** The phase covers three independently verifiable layers:
 (4a) the reference value model and the static freeze rules, (4b) the resizing
 statements, and (4c) the specification updates. Within 4a, array references land
-first (4a-i), then `text` / `binary` references and the element-level freeze
-(4a-ii), then the escape and global-eligibility analyses (4a-iii). Each
-increment is independently green; they are **not** each independently safe, and
-the open points below say exactly which guarantee a later increment supplies.
+first (4a-i), then the inline-field value path (4a-0), then `text` / `binary`
+references and the element-level freeze (4a-ii), then the escape and
+global-eligibility analyses (4a-iii). Each increment is independently green; they
+are **not** each independently safe, and the open points below say exactly which
+guarantee a later increment supplies.
 
 > **Do not release between increments.** 4a-i ends with three explicitly tracked
 > open points (O1–O3): O1 (escape through a `type`) and O2 (borrowing a mutable
@@ -1073,6 +1074,69 @@ build, fmt, and clippy are clean; `examples/complex.lale` is byte-identical plai
 and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is unchanged at
 `0 HIGH / 11 MEDIUM / 151 LOW (162)`.
 
+### Phase 4a-0 — Inline-field value path (prerequisite for 4a-ii)
+
+**Goal.** Make `inline array of T of N elements` fields usable as values:
+construct, read, index, write, copy, and pass by value. The byte layout exists
+from Phase 2, but the value path was never wired up; today even
+`write s.values[2]` reaches an internal compiler error, and no fixture exercises
+the form. 4a-ii's `ref to s.values` cannot be built without this.
+
+**Work items.**
+
+- Add a fixed-array value representation to the interpreter (`Value::Array`), so
+  an inline field's elements live inside the struct value and are independent of
+  any frame slot. The IR type stays the existing `[N x T]`.
+- Make struct construction, store, and load **type-aware for `Array` fields**:
+  `BuildStruct` loads the argument's elements into the value; `store_value`
+  writes them element-wise at the field's inline offset; and `load_complex_mem`
+  reconstructs them. Extend `deep_copy_value` and `destroy_value` accordingly.
+- Add the `Ptr(Array)` → `Array` identity conversion at the constructor call (an
+  `Array` value is pointer-like), so passing an array literal to an inline field
+  no longer ICEs.
+- For a stored struct, read an inline field as a **field pointer**
+  (`StructFieldPtr`) so indexing and writes use the existing fixed-array pointer
+  path; an rvalue struct reads the field value, with a fixed-array element
+  extraction for indexing.
+
+**Exit criteria.**
+
+- `var s as Sample = Sample(1.0, [1, 2, 3])` constructs.
+- `s.values[2]` reads the element; `s.values[2] = 9` writes it in place.
+- `var t as Sample = s` copies the struct, and mutating `t.values` does not
+  change `s.values`; passing `s` to a function preserves the inline bytes.
+- No `HEAP LEAK`; `examples/complex.lale` is byte-identical.
+- `.elements`, `write s.values`, and `ref to s.values` remain 4a-ii (they need
+  the synthesised descriptor).
+
+**Done (4a-0).** Inline `array` fields are real values. `Value::Array` carries
+the elements in row-major order; `BuildStruct`, `store_value`, and
+`load_complex_mem` are type-aware for `Array` fields, so the bytes are written
+element-wise at the field's inline offset. `Ptr([N x T]) → [N x T]` is an
+identity conversion, a stored field reads as a typed field pointer, and an
+in-register field indexes through the new `ExtractArrayElement` instruction.
+`debug` and string embedding render the elements. Element assignment
+(`s.values[i] = v`) writes in place. The deferred array views (`.elements`,
+`.dimensions`, `write`, `size of`, `ref to`, `copy of`, passing as an array) and
+a **whole-field assignment** (`s.values = ...`) produce one clear Phase 4a-ii
+diagnostic instead of an ICE, a runtime error, or a leak. `#type of s.values`
+still reports the symbol spelling `array of i32`; 4a-ii will report
+`ref of array of i32` once inline reads are references.
+
+`#unit of <member access>` now resolves the field's declared unit instead of
+hitting the identifier-only ICE, closing a pre-existing defect.
+
+Four review fixes kept the silent-error baseline flat: `get_field_ptr_typed`,
+`ExtractArrayElement`, and the two member-access type-name helpers were written
+without `unwrap_or`/`unwrap_or_else`, which would each have added a LOW
+`Silent unwrap_or` finding. The first sub-agent pass landed at 164; the
+baseline is restored to 162.
+
+**Verification (4a-0).** 3614 nextest tests pass (3593 baseline + 21 new);
+build, fmt, and clippy are clean; `examples/complex.lale` is byte-identical plain
+and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is
+`0 HIGH / 11 MEDIUM / 151 LOW (162)` — flat.
+
 ### Phase 4a-ii — Text / binary references and the element-level freeze
 
 **Goal.** Complete the reference model for `text` / `binary` and freeze the
@@ -1086,8 +1150,13 @@ sub-objects whose buffers a reference can reach.
 - Implement `ref to` for a stored `text` / `binary` variable, field, or array
   element.
 - Implement `ref to` for a jagged row / nested array-valued element, for an
-  `inline` field (a synthesised rank-1 descriptor over the inline bytes), and for
-  a rectangular row or plane (already 4a-i's partial-index work).
+  `inline` field (a synthesised descriptor over the inline bytes, using 4a-0's
+  typed field pointer and its declared extents, any rank), and for a rectangular
+  row or plane (already 4a-i's partial-index work).
+- Lift 4a-0's gate on an inline field's array view: `.elements`, `.dimensions`,
+  `write`, `size of`, `copy of`, passing it as an array value, and whole-field
+  assignment (`s.values = other`), all through the synthesised descriptor. An
+  inline read then reports `ref of array of T`, so `#type of s.values` changes.
 - Implement the **element-level freeze** (§8.1.2): reassigning an element or
   field that owns a buffer while a reference into it is live is a compile error;
   element writes through the reference stay allowed.

@@ -1328,3 +1328,190 @@ end fn
     "a `ref` array parameter cannot be returned",
   );
 }
+
+// ==================== `inline` ARRAY FIELDS (LDP-0003 §3.2.1) ====================
+
+/// An `inline` field is a fixed array with no descriptor, so its initialiser must
+/// be a literal of exactly the declared shape.
+#[test]
+fn test_inline_field_rejects_a_wrong_length_literal() {
+  assert_error(
+    r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+var s as Sample = Sample(1.0, [1, 2])
+"#,
+    "declares 3 elements, but the initialiser has shape 2",
+  );
+}
+
+/// Unequal rows cannot describe a rectangular inline field.
+#[test]
+fn test_inline_field_rejects_a_non_rectangular_literal() {
+  assert_error(
+    r#"
+type Grid
+    tag as i32
+    cells as inline 2D array of i32 of 2 by 3 elements
+end type
+
+var g as Grid = Grid(4, [[1, 2, 3], [4, 5]])
+"#,
+    "is not a rectangular literal of that shape",
+  );
+}
+
+/// An owning array's descriptor is not the field's element bytes, so passing one
+/// is rejected until 4a-ii synthesises the array view.
+#[test]
+fn test_inline_field_rejects_an_array_value_argument() {
+  assert_error(
+    r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+var xs as array of i32 = [1, 2, 3]
+var s as Sample = Sample(1.0, xs)
+"#,
+    "the initialiser is not an array literal",
+  );
+}
+
+/// Using an inline field as an array *value* needs the synthesised descriptor
+/// that Phase 4a-ii adds; only element indexing is implemented here.
+#[test]
+fn test_inline_field_array_view_is_gated_for_elements() {
+  assert_error(
+    r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+var s as Sample = Sample(1.0, [1, 2, 3])
+write s.values.elements
+"#,
+    "its array view",
+  );
+}
+
+#[test]
+fn test_inline_field_array_view_is_gated_for_write() {
+  assert_error(
+    r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+var s as Sample = Sample(1.0, [1, 2, 3])
+write s.values
+"#,
+    "its array view",
+  );
+}
+
+#[test]
+fn test_inline_field_array_view_is_gated_for_size_of() {
+  assert_error(
+    r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+var s as Sample = Sample(1.0, [1, 2, 3])
+write size of s.values
+"#,
+    "its array view",
+  );
+}
+
+#[test]
+fn test_inline_field_array_view_is_gated_for_ref_to() {
+  assert_error(
+    r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+  var s as Sample = Sample(1.0, [1, 2, 3])
+  var r as ref of array of i32 = ref to s.values
+end fn
+"#,
+    "its array view",
+  );
+}
+
+#[test]
+fn test_inline_field_array_view_is_gated_for_a_by_value_parameter() {
+  assert_error(
+    r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+fn consume(xs as array of i32) returns i32
+  return xs[1]
+end fn
+
+fn probe() returns nothing
+  var s as Sample = Sample(1.0, [1, 2, 3])
+  write consume(s.values)
+end fn
+"#,
+    "its array view",
+  );
+}
+
+/// Element indexing remains the implemented spelling, including as a write
+/// target and a `pointer to` operand.
+#[test]
+fn test_inline_field_element_indexing_is_accepted() {
+  let analyzer = analyze_code(
+    r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+  var s as Sample = Sample(1.0, [1, 2, 3])
+  s.values[2] = 9 as i32
+  var p as pointer = pointer to s.values[2]
+  write s.values[2]
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "element indexing must be accepted; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// Assigning a whole `inline` array field needs the synthesised view (4a-ii);
+/// it is diagnosed instead of miscompiling a descriptor into inline bytes.
+#[test]
+fn test_whole_inline_field_assignment_is_gated() {
+  assert_error(
+    r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+var s as Sample = Sample(1.0, [1, 2, 3])
+s.values = [4, 5, 6]
+"#,
+    "assigning a whole `inline` array field is not implemented yet",
+  );
+}

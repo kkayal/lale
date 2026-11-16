@@ -764,6 +764,18 @@ pub struct SemanticAnalyzer<'a> {
   /// last). `end_branch` records one per branch; the construct's join consumes
   /// them.
   flow_exits_stack: Vec<Vec<FlowState>>,
+  /// Fields declared `inline` in a `type` definition, keyed by the enclosing
+  /// type's name, with the declared extents (outermost first). An inline field
+  /// is a fixed array with no descriptor, so its array *view* (`.elements`,
+  /// `write`, `size of`, `ref to`, passing it as an array value) is LDP-0003
+  /// Phase 4a-ii; only element indexing and literal initialisation are
+  /// implemented.
+  inline_array_fields:
+    std::collections::HashMap<String, std::collections::HashMap<String, Vec<u64>>>,
+  /// Nesting depth of array-operand positions where an inline field is a
+  /// permitted expression: `s.values[i]` and `#type of` / `#unit of`. Every
+  /// other use is diagnosed (see `inline_array_fields`).
+  inline_array_operand_depth: usize,
 }
 
 /// Moved-from and reachability state along one linear path (LDP-0003 §3.1.2).
@@ -824,6 +836,8 @@ impl<'a> SemanticAnalyzer<'a> {
       flow: FlowState::default(),
       flow_entry_stack: Vec::new(),
       flow_exits_stack: Vec::new(),
+      inline_array_fields: std::collections::HashMap::new(),
+      inline_array_operand_depth: 0,
     }
   }
 
@@ -4489,6 +4503,33 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Register the type in the type definition registry (not symbol table)
     let type_def_name = &type_def.name.node;
 
+    // Remember which fields are `inline` fixed arrays (and their extents), so an
+    // array view of one — which needs a synthesised descriptor — can be
+    // diagnosed where it is used, and its literal initialiser can be checked
+    // against the declared shape (LDP-0003 §3.2.1, Phase 4a-ii).
+    let mut inline_fields: std::collections::HashMap<String, Vec<u64>> =
+      std::collections::HashMap::new();
+    for field in type_def.fields.iter().filter(|field| field.is_inline) {
+      let mut extents = Vec::with_capacity(field.field_type.array_dimensions.len());
+      for dim in &field.field_type.array_dimensions {
+        match dim {
+          Expr::UintLiteral(lit) => extents.push(lit.value),
+          Expr::IntLiteral(lit) if lit.value > 0 => extents.push(lit.value as u64),
+          _ => self.add_error(
+            "an `inline` array extent must be a positive compile-time constant \
+             (LDP-0003 §3.2.1)",
+            &field.location,
+          ),
+        }
+      }
+      inline_fields.insert(field.name.node.clone(), extents);
+    }
+    if !inline_fields.is_empty() {
+      self
+        .inline_array_fields
+        .insert(type_def_name.clone(), inline_fields);
+    }
+
     // Extract field information
     let fields: Vec<TypeFieldInfo> = type_def
       .fields
@@ -5048,6 +5089,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     {
       self.add_error(
         "cannot write through a `readonly` reference (LDP-0003 §3.1.4)",
+        &assign.location,
+      );
+    }
+
+    // Assigning a whole `inline` array field (`s.values = [ ... ]`) is not
+    // implemented yet: the field's symbol type is the dynamic-array spelling, so
+    // the value side would build a descriptor for an inline byte block. Element
+    // assignment (`s.values[i] = v`) is 4a-0; whole-field assignment is 4a-ii.
+    if assign.indices.is_empty()
+      && self
+        .inline_field_path_extents(&assign.target.node)
+        .is_some()
+    {
+      self.add_error(
+        "assigning a whole `inline` array field is not implemented yet; assign elements \
+         individually (design: LDP-0003 Phase 4a-ii)"
+          .to_string(),
         &assign.location,
       );
     }
@@ -5844,6 +5902,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_expr(arg);
     }
     self.check_fn_call_param_units(fn_call);
+    self.check_inline_field_constructor_args(fn_call);
     self.invalidate_ref_passed_vars(fn_call);
 
     // Mark function as used (resolving a suite function name if present).
@@ -6801,7 +6860,17 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // Query operators: valid on any expression. A dynamic-array operand may
       // be an rvalue now: code generation materialises its descriptor and
       // releases it at the end of the statement (LDP-0003 §3.1.2).
-      self.visit_expr(&un.operand);
+      //
+      // `#type of` / `#unit of` are compile-time questions, so an `inline` field
+      // may answer them. `size of` needs the runtime element count through a
+      // descriptor, which is Phase 4a-ii for an inline field (§3.2.1).
+      if matches!(un.operator, UnaryOp::TypeOf | UnaryOp::UnitOf) {
+        self.inline_array_operand_depth += 1;
+        self.visit_expr(&un.operand);
+        self.inline_array_operand_depth -= 1;
+      } else {
+        self.visit_expr(&un.operand);
+      }
     } else {
       // Other unary operators (Neg, Not, Invert, etc.)
       self.visit_expr(&un.operand);
@@ -7154,6 +7223,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_expr(arg);
     }
     self.check_fn_call_param_units(fn_call);
+    self.check_inline_field_constructor_args(fn_call);
     self.invalidate_ref_passed_vars(fn_call);
 
     // Validate module-qualified calls (`math.double`): the first path segment must
@@ -7220,6 +7290,33 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Check private field access for reads
     let object_type = self.expr_type(&acc.object);
 
+    // An `inline` field is a fixed array stored in the struct's own bytes, not a
+    // descriptor. Element indexing (`s.values[i]`) works; using the field as an
+    // array *value* needs a synthesised descriptor, which is LDP-0003 Phase
+    // 4a-ii (LDP-0003 §3.2.1).
+    let is_inline_field = self
+      .inline_array_fields
+      .get(&object_type)
+      .or_else(|| {
+        object_type
+          .rsplit('.')
+          .next()
+          .and_then(|simple| self.inline_array_fields.get(simple))
+      })
+      .is_some_and(|fields| fields.contains_key(&acc.member.node));
+    if is_inline_field && self.inline_array_operand_depth == 0 {
+      self.add_error(
+        format!(
+          "`inline` field '{}' is a fixed array: element indexing (`...{}[i]`) is implemented, but \
+           its array view (`.elements`, `.dimensions`, `write`, `size of`, `ref to`, or passing it \
+           as an array value) is not implemented yet (design: LDP-0003 Phase 4a-ii)",
+          acc.member.node, acc.member.node
+        ),
+        &acc.location,
+      );
+      return;
+    }
+
     // Array introspection (LDP-0003 §4.2.14). A dynamic array's descriptor is
     // runtime storage, so reading its shape follows the same rule as indexing:
     // the operand must name a variable today (rvalue array ownership is Phase 3).
@@ -7272,7 +7369,12 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
   /// Analyze array and all index expressions.
   fn visit_array_index(&mut self, idx: &ArrayIndex) {
+    // The array operand may be an `inline` field: indexing its compile-time
+    // extents is exactly what 4a-0 implements (LDP-0003 §3.2.1), so the operand
+    // position permits the field access that every other position diagnoses.
+    self.inline_array_operand_depth += 1;
     self.visit_expr(&idx.array);
+    self.inline_array_operand_depth -= 1;
 
     // Try to get the array type to check bounds
     let array_type = self.expr_type(&idx.array);
@@ -7728,6 +7830,162 @@ fn is_widening_numeric_conversion(source: &str, target: &str) -> bool {
 
 // Implement check_binary_operand_types as a method on SemanticAnalyzer
 impl<'a> SemanticAnalyzer<'a> {
+  /// The declared extents when `path` denotes an `inline` array field of a struct
+  /// variable, walking intermediate field types. `None` otherwise.
+  ///
+  /// Used to reject a whole-field assignment (`s.values = ...`), which needs the
+  /// synthesised array view (LDP-0003 Phase 4a-ii).
+  fn inline_field_path_extents(&self, path: &[String]) -> Option<Vec<u64>> {
+    let (root, rest) = path.split_first()?;
+    if rest.is_empty() {
+      return None;
+    }
+    let mut current_type = self.symbols.lookup_var_type(root)?;
+    for (index, segment) in rest.iter().enumerate() {
+      let type_name = match current_type.rsplit_once('.') {
+        Some((_, simple)) => simple.to_string(),
+        None => current_type.clone(),
+      };
+      if index + 1 == rest.len() {
+        return self
+          .inline_array_fields
+          .get(&type_name)?
+          .get(segment)
+          .cloned();
+      }
+      let type_info = self.symbols.lookup_type(&type_name)?;
+      current_type = type_info
+        .fields
+        .iter()
+        .find(|(name, ..)| name == segment)
+        .map(|(_, ty, ..)| ty.clone())?;
+    }
+    None
+  }
+
+  /// Validate the arguments of a type-constructor call against the type's
+  /// `inline` fields.
+  ///
+  /// An `inline` field has no descriptor: its element bytes *are* the field's
+  /// storage, so the argument must be an array literal whose shape matches the
+  /// declared extents. Anything else — an owning array's descriptor, another
+  /// inline field, a call result — would be read as raw element bytes, so it is
+  /// rejected until 4a-ii's array view exists (LDP-0003 §3.2.1).
+  fn check_inline_field_constructor_args(&mut self, fn_call: &FnCall) {
+    let Some(type_name) = fn_call.target.node.last() else {
+      return;
+    };
+    if self.symbols.lookup_type(type_name).is_none() {
+      return;
+    }
+    let Some(fields) = self.inline_array_fields.get(type_name).cloned() else {
+      return;
+    };
+    let Some(type_info) = self.symbols.lookup_type(type_name) else {
+      return;
+    };
+    for (index, (field_name, _field_type, _unit, _private)) in type_info.fields.iter().enumerate() {
+      let Some(extents) = fields.get(field_name) else {
+        continue;
+      };
+      let Some(argument) = fn_call.arguments.get(index) else {
+        continue;
+      };
+      let shape = match argument {
+        Expr::ArrayLiteral(lit) => Self::array_literal_shape(lit),
+        Expr::Grouped(inner) => match inner.as_ref() {
+          Expr::ArrayLiteral(lit) => Self::array_literal_shape(lit),
+          _ => None,
+        },
+        _ => None,
+      };
+      let rendered = Self::render_extents(extents);
+      let location = match argument {
+        Expr::Grouped(inner) => self.expr_location(inner),
+        other => self.expr_location(other),
+      };
+      match shape {
+        Some(actual) if actual == *extents => {}
+        Some(actual) => {
+          let actual_rendered = Self::render_extents(&actual);
+          self.add_error(
+            format!(
+              "inline field '{field_name}' of '{type_name}' declares {rendered} elements, but the \
+               initialiser has shape {actual_rendered}"
+            ),
+            &location,
+          );
+        }
+        None => {
+          let is_literal = match argument {
+            Expr::ArrayLiteral(_) => true,
+            Expr::Grouped(inner) => matches!(inner.as_ref(), Expr::ArrayLiteral(_)),
+            _ => false,
+          };
+          let detail = if is_literal {
+            "the initialiser is not a rectangular literal of that shape"
+          } else {
+            "the initialiser is not an array literal; passing an array value needs the \
+             synthesised view (design: LDP-0003 Phase 4a-ii)"
+          };
+          self.add_error(
+            format!(
+              "inline field '{field_name}' of '{type_name}' declares {rendered} elements, but \
+               {detail}"
+            ),
+            &location,
+          );
+        }
+      }
+    }
+  }
+
+  /// Render extents in the source's own words: `3`, or `2 by 3`.
+  fn render_extents(extents: &[u64]) -> String {
+    if extents.is_empty() {
+      "?".to_string()
+    } else {
+      extents
+        .iter()
+        .map(|extent| extent.to_string())
+        .collect::<Vec<_>>()
+        .join(" by ")
+    }
+  }
+
+  /// The rectangular extents of an array literal, outermost first.
+  ///
+  /// Returns `None` when the literal is not rectangular (a row of a different
+  /// length, or a non-literal at a nesting level that needs one) or uses the
+  /// fill form, whose extent comes from the resolved type rather than the
+  /// literal.
+  fn array_literal_shape(lit: &ArrayLiteral) -> Option<Vec<u64>> {
+    if lit.fill.is_some() {
+      return None;
+    }
+    let mut shape = vec![lit.elements.len() as u64];
+    let mut nested: Option<Vec<u64>> = None;
+    for element in &lit.elements {
+      let Expr::ArrayLiteral(inner) = element else {
+        // A mix of nested and scalar elements is not rectangular.
+        if nested.is_some() {
+          return None;
+        }
+        continue;
+      };
+      let inner_shape = Self::array_literal_shape(inner)?;
+      match &nested {
+        Some(existing) if *existing != inner_shape => return None,
+        Some(_) => {}
+        None => nested = Some(inner_shape),
+      }
+    }
+    if let Some(inner) = nested {
+      shape.extend(inner);
+    }
+    Some(shape)
+  }
+
   /// Rendered type of `object_type`'s field `field`, when the object is a user
   /// type that declares it. Used to type an indexed field target such as
   /// `obj.values[i]` (LDP-0003 §2.1.7).

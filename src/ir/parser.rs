@@ -1083,6 +1083,19 @@ fn parse_value_instruction(
         inner_ty,
       })
     }
+    "extractarrayelem" => {
+      let src = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let index = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let element_ty = parse_type(cursor)?;
+      Ok(Instruction::ExtractArrayElement {
+        dst,
+        src,
+        index,
+        element_ty,
+      })
+    }
     "extractfield" => {
       let struct_name = cursor.expect_struct_name()?;
       let src = parse_value_id(&cursor.expect_ident()?)?;

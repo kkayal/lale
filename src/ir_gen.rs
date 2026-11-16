@@ -805,25 +805,20 @@ impl<'a> IrGenerator<'a> {
           self.collect_text_allocas(comp, inner.as_ref(), out);
         }
       }
-      IrType::Array { element, size } => {
-        let elem_size = self.ir_type_size(element.as_ref());
-        for i in 0..*size {
-          let offset = self.builder.const_int(IrType::I64, (i as i64) * elem_size);
-          let elem_ptr = self.builder.add(value, offset, IrType::raw_ptr());
-          match element.as_ref() {
-            IrType::Struct { .. }
-            | IrType::Optional(_)
-            | IrType::Vec2(_)
-            | IrType::Vec3(_)
-            | IrType::Vec4(_) => {
-              let elem_val = self.builder.load(elem_ptr, (**element).clone());
-              self.collect_text_allocas(elem_val, element.as_ref(), out);
-            }
-            IrType::Array { .. } => {
-              self.collect_text_allocas(elem_ptr, element.as_ref(), out);
-            }
-            _ => {}
-          }
+      IrType::Array { .. } => {
+        // A fixed array's value is **flat** in row-major order (LDP-0003
+        // §3.2.1), so walk the innermost element count and recurse with the
+        // innermost element type. 1.0.0 excludes heap-owning element types, but
+        // collecting each element keeps the aggregate free complete if that
+        // changes.
+        let element = Self::innermost_array_element(ty);
+        let count: i64 = Self::array_dimensions_from_ir_type(ty).iter().product();
+        for i in 0..count {
+          let index = self.builder.const_int(IrType::I64, i);
+          let elem_val = self
+            .builder
+            .extract_array_element(value, index, element.clone());
+          self.collect_text_allocas(elem_val, &element, out);
         }
       }
       _ => {}
@@ -3491,8 +3486,22 @@ impl<'a> IrGenerator<'a> {
 
             // `obj.field[i] = v`: a reference-typed field reads as its target
             // array; indexing goes through the copied descriptor pointer
-            // (LDP-0003 §3.1.4).
+            // (LDP-0003 §3.1.4). An `inline` field is the struct's own bytes, so
+            // the write lands in place through the field address (§3.2.1).
             if !assign.indices.is_empty() {
+              if matches!(field_type, IrType::Array { .. }) {
+                let (linear_index, element_type) =
+                  self.fixed_array_linear_index(&field_type, &assign.indices, &assign.location)?;
+                let element_size = self.ir_type_size(&element_type);
+                let size_const = self.builder.const_int(IrType::I64, element_size);
+                let offset = self.builder.mul(linear_index, size_const, IrType::I64);
+                let target_addr = self.builder.add(field_ptr, offset, IrType::raw_ptr());
+                let value =
+                  self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
+                self.take_statement_temp(value);
+                self.builder.store(value, target_addr);
+                return Ok(());
+              }
               let array_type = match &field_type {
                 IrType::Reference { target }
                   if matches!(target.as_ref(), IrType::DynamicArray { .. }) =>
@@ -5958,7 +5967,6 @@ impl<'a> IrGenerator<'a> {
         }
 
         // Generate code for the object expression
-        let object_val = self.try_generate_expr(&member_access.object)?;
         let member_name = &member_access.member.node;
 
         // Try to determine the type and field index from type layouts
@@ -5975,6 +5983,26 @@ impl<'a> IrGenerator<'a> {
             break;
           }
         }
+
+        // An `inline` array field is the struct's own bytes, so reading it from
+        // stored storage yields the field's **address**; the fixed-array
+        // indexing and rendering paths consume that as a pointer-like array
+        // value. A field read out of an rvalue struct has no address and stays
+        // an in-register fixed-array value (LDP-0003 §3.2.1).
+        if matches!(field_type, IrType::Array { .. })
+          && !type_name.is_empty()
+          && Self::expr_designates_stored_storage(&member_access.object)
+        {
+          let base = self.generate_pointer_to(&member_access.object);
+          return Ok(self.builder.get_field_ptr_typed(
+            base,
+            type_name,
+            field_index as u32,
+            field_type,
+          ));
+        }
+
+        let object_val = self.try_generate_expr(&member_access.object)?;
 
         // The constructor returns a pointer to the struct
         // Use ExtractField instruction which handles both struct values and pointers
@@ -6045,123 +6073,42 @@ impl<'a> IrGenerator<'a> {
         }
 
         // Generate code for the array expression. A fixed array (an `inline`
-        // struct field) is pointer-like, and its element type and extents come
-        // from the value's IR type.
+        // struct field) reaches here either as an **address** (`ptr<[N x T]>`,
+        // from stored storage) or as an **in-register value** (`[N x T]`, read
+        // out of an rvalue struct). Both share one index computation; they
+        // differ only in how the element is fetched (LDP-0003 §3.2.1).
         let array_val = self.try_generate_expr(&arr_idx.array)?;
-        let array_ty = self.get_value_type(array_val);
-        if !matches!(array_ty, IrType::Array { .. }) {
-          return Err(CompileError::Generic(format!(
-            "indexing requires an array, but the operand has type '{array_ty}'"
-          )));
+        let operand_ty = self.get_value_type(array_val);
+        let array_ty = match &operand_ty {
+          IrType::Array { .. } => operand_ty.clone(),
+          IrType::Ptr(inner) if matches!(inner.as_ref(), IrType::Array { .. }) => {
+            inner.as_ref().clone()
+          }
+          other => {
+            return Err(CompileError::Generic(format!(
+              "indexing requires an array, but the operand has type '{other}'"
+            )));
+          }
+        };
+
+        let (linear_index, element_type) =
+          self.fixed_array_linear_index(&array_ty, &arr_idx.indices, &arr_idx.location)?;
+
+        // An in-register value has no address: extract the element from it.
+        if matches!(operand_ty, IrType::Array { .. }) {
+          return Ok(
+            self
+              .builder
+              .extract_array_element(array_val, linear_index, element_type),
+          );
         }
-        let element_type = Self::innermost_array_element(&array_ty);
 
-        // Array is represented as a pointer; compute offset and load
-        // Lale uses 1-based indexing like Julia/MATLAB/Fortran
-        // User writes arr[1] to access first element
-        // Memory access is 0-based, so we subtract 1 from each index
-
+        // Lale uses 1-based indexing like Julia/MATLAB/Fortran; memory access is
+        // 0-based, which the linear index has already accounted for. The array
+        // value is its storage's address, so the element is address + index×size.
         let element_size = self.ir_type_size(&element_type);
-
-        // Extents (outermost first) for multi-dimensional offset computation.
-        let dimensions = Self::array_dimensions_from_ir_type(&array_ty);
-
-        // Compute total offset for multi-dimensional arrays
-        let mut total_offset = self.builder.const_int(IrType::I64, 0);
-
-        // Collect the indices for bounds checking
-        let mut indices = Vec::new();
-        for (dim_idx, index_expr) in arr_idx.indices.iter().enumerate() {
-          let index_val =
-            self.try_generate_expr_with_resolved_type(index_expr, Some(&IrType::I64))?;
-          indices.push(index_val);
-
-          // Convert 1-based index to 0-based: subtract 1
-          // Get the index type and perform subtraction in that type
-          let idx_type = self.get_value_type(index_val);
-          let one_typed = match idx_type.clone() {
-            IrType::I32 => self.builder.const_int(IrType::I32, 1),
-            IrType::I64 => self.builder.const_int(IrType::I64, 1),
-            IrType::U32 => self.builder.const_uint(IrType::U32, 1),
-            IrType::U64 => self.builder.const_uint(IrType::U64, 1),
-            _ => self.builder.const_int(IrType::I64, 1),
-          };
-
-          let zero_based_index = self.builder.sub(index_val, one_typed, idx_type.clone());
-
-          // Compute stride for this dimension
-          // For dimension i, stride = product of dimensions[i+1..n]
-          let mut stride = 1i64;
-          for dim in dimensions.iter().skip(dim_idx + 1) {
-            stride *= dim;
-          }
-
-          // Offset contribution from this dimension: index * stride
-          // Convert zero_based_index to i64 for offset computation
-          // Properly extend based on signedness
-          let zero_based_i64 = match idx_type.clone() {
-            IrType::I64 => zero_based_index,
-            IrType::U64 => self.builder.bitcast(zero_based_index, IrType::I64),
-            IrType::I32 => {
-              // Sign extend i32 to i64
-
-              self.builder.sext(zero_based_index, IrType::I64)
-            }
-            IrType::U32 => {
-              // Zero extend u32 to i64 (bitcast to i32 first, then zext)
-              let as_i32 = self.builder.bitcast(zero_based_index, IrType::I32);
-              self.builder.zext(as_i32, IrType::I64)
-            }
-            IrType::I16 => self.builder.sext(zero_based_index, IrType::I64),
-            IrType::U16 => {
-              let as_i16 = self.builder.bitcast(zero_based_index, IrType::I16);
-              self.builder.zext(as_i16, IrType::I64)
-            }
-            IrType::I8 => self.builder.sext(zero_based_index, IrType::I64),
-            IrType::U8 => {
-              let as_i8 = self.builder.bitcast(zero_based_index, IrType::I8);
-              self.builder.zext(as_i8, IrType::I64)
-            }
-            _ => {
-              ice!(
-                "Unhandled index type {:?} in array offset computation — semantic analysis should have validated index types",
-                idx_type
-              );
-            }
-          };
-
-          let stride_const = self.builder.const_int(IrType::I64, stride);
-          let dim_offset = self.builder.mul(zero_based_i64, stride_const, IrType::I64);
-
-          // Add to total offset
-          total_offset = self.builder.add(total_offset, dim_offset, IrType::I64);
-        }
-
-        // Insert bounds checks for each dimension
-        for (dim_idx, index_val) in indices.iter().enumerate() {
-          if dim_idx < dimensions.len() {
-            let dim_size = self.builder.const_int(IrType::I64, dimensions[dim_idx]);
-            let file_name = arr_idx.location.source_file.clone();
-            let line_num = arr_idx.location.line as i64;
-            let column_num = arr_idx.location.col as i64;
-
-            self.builder.bounds_check(
-              *index_val,
-              dim_size,
-              "array index out of bounds",
-              file_name,
-              line_num,
-              column_num,
-            );
-          }
-        }
-
-        // Multiply total offset by element size
         let size_const = self.builder.const_int(IrType::I64, element_size);
-        let offset = self.builder.mul(total_offset, size_const, IrType::I64);
-
-        // Add offset to array pointer: array + offset
-        // Result is a pointer, not I64
+        let offset = self.builder.mul(linear_index, size_const, IrType::I64);
         let addr = self.builder.add(array_val, offset, IrType::raw_ptr());
 
         // Load from computed address
@@ -6525,6 +6472,29 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// The declared unit of the field a member access denotes, or `None` when the
+  /// operand is not a struct-field access or the field is not registered.
+  ///
+  /// Mirrors `UnitComputer`'s member-access rule so `unit of s.field` returns the
+  /// field's declared unit instead of reaching the identifier-only ICE.
+  fn member_field_unit(&self, operand: &Expr) -> Option<String> {
+    let Expr::MemberAccess(access) = operand else {
+      return None;
+    };
+    let object_type = self.lookup_expr_type(&access.object);
+    let type_name = match object_type.rsplit_once('.') {
+      Some((_, simple)) => simple,
+      None => object_type.as_str(),
+    };
+    let manager = self.symbol_manager?;
+    let type_info = manager.lookup_type(type_name)?;
+    type_info
+      .fields
+      .iter()
+      .find(|(name, ..)| name == &access.member.node)
+      .map(|(_, _, unit, _)| unit.clone().unwrap_or_default())
+  }
+
   /// Generate code for a unary expression, handling type queries and pointer operations.
   fn generate_unary_expr(&mut self, unary: &UnaryExpr, resolved_type: Option<&IrType>) -> ValueId {
     match &unary.operator {
@@ -6561,6 +6531,10 @@ impl<'a> IrGenerator<'a> {
                 id.name()
               );
             }
+          } else if let Some(unit) = self.member_field_unit(&unary.operand) {
+            // `unit of s.field` (`UnitComputer` resolves the same declared
+            // field unit; LDP-0003 §4.2.14).
+            unit
           } else {
             ice!(
               "unit of operator on non-identifier expression — semantic analysis should have validated operand types"
@@ -6984,61 +6958,34 @@ impl<'a> IrGenerator<'a> {
         }
 
         // Fixed-array element (an `inline` struct field): compute and return the
-        // address from the value's IR type.
+        // address from the value's IR type. A stored field arrives as an address
+        // (`ptr<[N x T]>`); an in-register value has no address to take.
         let array_val = self.generate_expr(&arr_idx.array);
-        let array_ty = self.get_value_type(array_val);
-        if !matches!(array_ty, IrType::Array { .. }) {
-          ice!("pointer to an indexed value requires an array, got '{array_ty}'");
-        }
-
-        // Get element type
-        let element_type = Self::innermost_array_element(&array_ty);
-
-        // Get dimensions (outermost first)
-        let dimensions = Self::array_dimensions_from_ir_type(&array_ty);
-
-        // Element size
-        let element_size = self.ir_type_size(&element_type);
-
-        // Compute offset (same logic as array access, but return address instead of loading)
-        let mut total_offset = self.builder.const_int(IrType::I64, 0);
-
-        for (dim_idx, index_expr) in arr_idx.indices.iter().enumerate() {
-          let index_val = self.generate_expr_with_resolved_type(index_expr, Some(&IrType::I64));
-          let idx_type = self.get_value_type(index_val);
-
-          // Convert 1-based to 0-based
-          let one_typed = match idx_type.clone() {
-            IrType::I32 => self.builder.const_int(IrType::I32, 1),
-            IrType::I64 => self.builder.const_int(IrType::I64, 1),
-            IrType::U32 => self.builder.const_uint(IrType::U32, 1),
-            IrType::U64 => self.builder.const_uint(IrType::U64, 1),
-            _ => self.builder.const_int(IrType::I64, 1),
-          };
-
-          let zero_based_index = self.builder.sub(index_val, one_typed, idx_type.clone());
-
-          // Compute stride
-          let mut stride = 1i64;
-          for dim in dimensions.iter().skip(dim_idx + 1) {
-            stride *= dim;
+        let operand_ty = self.get_value_type(array_val);
+        let array_ty = match &operand_ty {
+          IrType::Array { .. } => {
+            ice!(
+              "pointer to an element of an in-register fixed array: a temporary has no \
+               address (LDP-0003 §3.2.1)"
+            );
           }
+          IrType::Ptr(inner) if matches!(inner.as_ref(), IrType::Array { .. }) => {
+            inner.as_ref().clone()
+          }
+          other => {
+            ice!("pointer to an indexed value requires an array, got '{other}'");
+          }
+        };
 
-          // Convert to i64 for offset computation
-          let zero_based_i64 = if idx_type.clone() == IrType::I64 {
-            zero_based_index
-          } else {
-            self.builder.bitcast(zero_based_index, IrType::I64)
-          };
-
-          let stride_const = self.builder.const_int(IrType::I64, stride);
-          let dim_offset = self.builder.mul(zero_based_i64, stride_const, IrType::I64);
-
-          total_offset = self.builder.add(total_offset, dim_offset, IrType::I64);
-        }
-
+        // Same index computation, extents, and bounds checks as a read or write
+        // of the same element (LDP-0003 §3.2.4).
+        let (linear_index, element_type) = Self::unwrap_or_panic(
+          self.fixed_array_linear_index(&array_ty, &arr_idx.indices, &arr_idx.location),
+          "pointer to a fixed-array element",
+        );
+        let element_size = self.ir_type_size(&element_type);
         let size_const = self.builder.const_int(IrType::I64, element_size);
-        let offset = self.builder.mul(total_offset, size_const, IrType::I64);
+        let offset = self.builder.mul(linear_index, size_const, IrType::I64);
 
         // Return pointer to element
         self.builder.add(array_val, offset, IrType::raw_ptr())
@@ -7329,6 +7276,14 @@ impl<'a> IrGenerator<'a> {
       // loads one, so the two representations convert without an operation.
       (Ptr(_), Reference { .. }) | (Reference { .. }, Ptr(_)) => src_value,
 
+      // A fixed array (`[N x T]`, an `inline` struct field) is pointer-like: the
+      // address of its elements *is* the value. An array literal arrives as
+      // `ptr<[N x T]>` and converts with no operation; `BuildStruct` then reads
+      // the elements into the struct's value (LDP-0003 §3.2.1). Scoped to the
+      // identical array type — a generic `ptr<T> -> T` would accept values this
+      // model cannot represent.
+      (Ptr(inner), target @ Array { .. }) if **inner == *target => src_value,
+
       // Conversions that should have been caught by semantic analysis
       _ => {
         ice!(
@@ -7508,6 +7463,20 @@ impl<'a> IrGenerator<'a> {
     match expr {
       Expr::Identifier(_) | Expr::MemberAccess(_) | Expr::ArrayIndex(_) => true,
       Expr::Grouped(inner) => Self::expr_is_owned_place(inner),
+      _ => false,
+    }
+  }
+
+  /// True when an expression designates storage that outlives the statement:
+  /// a variable, a field of a stored aggregate, or an element of a stored
+  /// array. An `inline` array field read from such a place can be addressed;
+  /// one read from an rvalue (`make().values`) cannot (LDP-0003 §3.2.1).
+  fn expr_designates_stored_storage(expr: &Expr) -> bool {
+    match expr {
+      Expr::Identifier(_) => true,
+      Expr::MemberAccess(member) => Self::expr_designates_stored_storage(&member.object),
+      Expr::ArrayIndex(index) => Self::expr_designates_stored_storage(&index.array),
+      Expr::Grouped(inner) => Self::expr_designates_stored_storage(inner),
       _ => false,
     }
   }
@@ -8394,6 +8363,94 @@ impl<'a> IrGenerator<'a> {
     dims
   }
 
+  /// Compile the 0-based row-major element index of a fixed-array access and
+  /// emit the per-dimension bounds checks.
+  ///
+  /// The index is in elements, not bytes, so both representations of a fixed
+  /// array (an address, or an in-register value) share one computation: an
+  /// address multiplies by the element size and adds, while a value extracts
+  /// the element directly. The checks are 1-based against the compile-time
+  /// extents, exactly as the fixed-array path has always performed them.
+  fn fixed_array_linear_index(
+    &mut self,
+    array_ty: &IrType,
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) -> CompileResult<(ValueId, IrType)> {
+    let element_type = Self::innermost_array_element(array_ty);
+    let dimensions = Self::array_dimensions_from_ir_type(array_ty);
+
+    let mut total = self.builder.const_int(IrType::I64, 0);
+    let mut index_values = Vec::with_capacity(indices.len());
+    for (dim_idx, index_expr) in indices.iter().enumerate() {
+      let index_val = self.try_generate_expr_with_resolved_type(index_expr, Some(&IrType::I64))?;
+      index_values.push(index_val);
+
+      // Convert 1-based index to 0-based, in the index's own type.
+      let idx_type = self.get_value_type(index_val);
+      let one_typed = match idx_type.clone() {
+        IrType::I32 => self.builder.const_int(IrType::I32, 1),
+        IrType::I64 => self.builder.const_int(IrType::I64, 1),
+        IrType::U32 => self.builder.const_uint(IrType::U32, 1),
+        IrType::U64 => self.builder.const_uint(IrType::U64, 1),
+        _ => self.builder.const_int(IrType::I64, 1),
+      };
+      let zero_based_index = self.builder.sub(index_val, one_typed, idx_type.clone());
+
+      // For dimension i, the stride is the product of dimensions[i+1..n].
+      let mut stride = 1i64;
+      for dim in dimensions.iter().skip(dim_idx + 1) {
+        stride *= dim;
+      }
+
+      let zero_based_i64 = match idx_type.clone() {
+        IrType::I64 => zero_based_index,
+        IrType::U64 => self.builder.bitcast(zero_based_index, IrType::I64),
+        IrType::I32 => self.builder.sext(zero_based_index, IrType::I64),
+        IrType::U32 => {
+          let as_i32 = self.builder.bitcast(zero_based_index, IrType::I32);
+          self.builder.zext(as_i32, IrType::I64)
+        }
+        IrType::I16 => self.builder.sext(zero_based_index, IrType::I64),
+        IrType::U16 => {
+          let as_i16 = self.builder.bitcast(zero_based_index, IrType::I16);
+          self.builder.zext(as_i16, IrType::I64)
+        }
+        IrType::I8 => self.builder.sext(zero_based_index, IrType::I64),
+        IrType::U8 => {
+          let as_i8 = self.builder.bitcast(zero_based_index, IrType::I8);
+          self.builder.zext(as_i8, IrType::I64)
+        }
+        _ => {
+          ice!(
+            "Unhandled index type {:?} in array offset computation — semantic analysis should have validated index types",
+            idx_type
+          );
+        }
+      };
+
+      let stride_const = self.builder.const_int(IrType::I64, stride);
+      let dim_offset = self.builder.mul(zero_based_i64, stride_const, IrType::I64);
+      total = self.builder.add(total, dim_offset, IrType::I64);
+    }
+
+    for (dim_idx, index_val) in index_values.iter().enumerate() {
+      if dim_idx < dimensions.len() {
+        let dim_size = self.builder.const_int(IrType::I64, dimensions[dim_idx]);
+        self.builder.bounds_check(
+          *index_val,
+          dim_size,
+          "array index out of bounds",
+          location.source_file.clone(),
+          location.line as i64,
+          location.col as i64,
+        );
+      }
+    }
+
+    Ok((total, element_type))
+  }
+
   /// Generate constructor function for a type.
   /// This creates a function that takes all fields as parameters and returns the type.
   fn generate_type_constructor(&mut self, type_def: &TypeDefStmt) {
@@ -9161,6 +9218,67 @@ impl<'a> IrGenerator<'a> {
     self.builder.concat(result, close_alloc)
   }
 
+  /// Format a fixed-array **value** as `[a, b, c]`, nested by dimension.
+  ///
+  /// The complement of [`format_array_value`](Self::format_array_value), which
+  /// reads an array through its address: an `inline` field read out of an
+  /// rvalue struct lives in a register, so each element is extracted from the
+  /// value instead (LDP-0003 §3.2.1). The extents are compile-time constants, so
+  /// the sequence is unrolled; `cursor` carries the flat row-major position
+  /// across the recursion.
+  fn format_fixed_array_value(
+    &mut self,
+    value: ValueId,
+    dims: &[i64],
+    element: &IrType,
+    cursor: &mut i64,
+  ) -> ValueId {
+    let open = self.builder.const_string("[");
+    let open_alloc = self.builder.alloca(IrType::struct_ref("text"));
+    self.builder.store(open, open_alloc);
+    let mut result = open_alloc;
+
+    // An array type always has at least one dimension; the recursion peels one
+    // per level and only reaches the element at the innermost level.
+    let extent = match dims.split_first() {
+      Some((first, _)) => *first,
+      None => ice!("fixed-array formatting requires at least one dimension"),
+    };
+    for i in 0..extent {
+      if i > 0 {
+        let sep = self.builder.const_string(", ");
+        let sep_alloc = self.builder.alloca(IrType::struct_ref("text"));
+        self.builder.store(sep, sep_alloc);
+        result = self.builder.concat(result, sep_alloc);
+      }
+      let piece = if dims.len() > 1 {
+        self.format_fixed_array_value(value, &dims[1..], element, cursor)
+      } else {
+        let index = self.builder.const_int(IrType::I64, *cursor);
+        *cursor += 1;
+        let elem_val = self
+          .builder
+          .extract_array_element(value, index, element.clone());
+        if matches!(element, IrType::Struct { name } if name == "text") {
+          // The element's data is shared with the struct, so copy before the
+          // concatenation consumes it.
+          let copied = self.builder.copy_text(elem_val);
+          let alloc = self.builder.alloca(IrType::struct_ref("text"));
+          self.builder.store(copied, alloc);
+          alloc
+        } else {
+          self.value_to_text_ptr(elem_val, element, false)
+        }
+      };
+      result = self.builder.concat(result, piece);
+    }
+
+    let close = self.builder.const_string("]");
+    let close_alloc = self.builder.alloca(IrType::struct_ref("text"));
+    self.builder.store(close, close_alloc);
+    self.builder.concat(result, close_alloc)
+  }
+
   /// Format a dynamic array as plain `write` / embedding text (LDP-0003 §3.4):
   /// `[1, 2, 3]`, with nested brackets for a rectangular rank.
   ///
@@ -9768,6 +9886,15 @@ impl<'a> IrGenerator<'a> {
         let alloc = self.builder.alloca(IrType::struct_ref("text"));
         self.builder.store(text_val, alloc);
         alloc
+      }
+      // A fixed array's value form is flat and in-register, so it is rendered by
+      // extracting each element rather than through a pointer
+      // (LDP-0003 §3.2.1).
+      IrType::Array { .. } => {
+        let dims = Self::array_dimensions_from_ir_type(value_type);
+        let element = Self::innermost_array_element(value_type);
+        let mut cursor = 0i64;
+        self.format_fixed_array_value(value, &dims, &element, &mut cursor)
       }
       IrType::Char => {
         let i32_val = self.builder.bitcast(value, IrType::I32);

@@ -73,6 +73,11 @@ enum Value {
   Pointer(u64),
   /// A struct value with name and field values
   Struct(String, Vec<Value>),
+  /// An in-register fixed-array value: the elements of an `inline` struct field
+  /// (`[N x T]`), flattened in row-major order (LDP-0003 §3.2.1). Keeping the
+  /// elements in the value means a copied struct carries its own inline bytes
+  /// instead of aliasing a frame slot that dies with the constructor.
+  Array(Vec<Value>),
   /// An optional value: Some(value) or None
   Optional {
     is_some: bool,
@@ -674,7 +679,50 @@ impl MemoryManager {
           .into(),
         );
       }
-      for (field, field_offset) in fields.iter().zip(offsets) {
+      let field_types = struct_field_types(ir_module, name);
+      for (index, (field, field_offset)) in fields.iter().zip(offsets).enumerate() {
+        // An `inline` array field occupies its own bytes inside the struct, so
+        // its elements are written one after another instead of a single slot
+        // (LDP-0003 §3.2.1).
+        if let Some(field_ty @ IrType::Array { .. }) =
+          field_types.as_ref().and_then(|types| types.get(index))
+        {
+          let elements = match field {
+            Value::Array(elements) => elements.clone(),
+            Value::Pointer(source) => {
+              match load_fixed_array_value(self, *source as i64, field_ty, ir_module)? {
+                Value::Array(elements) => elements,
+                other => {
+                  return Err(
+                    format!(
+                      "Store: inline array field '{}' of '{name}' did not load as an array value, \
+                       got {other:?}",
+                      index
+                    )
+                    .into(),
+                  );
+                }
+              }
+            }
+            other => {
+              return Err(
+                format!(
+                  "Store: inline array field '{}' of '{name}' needs an array value, got {other:?}",
+                  index
+                )
+                .into(),
+              );
+            }
+          };
+          store_fixed_array_value(
+            self,
+            address + field_offset as i64,
+            &elements,
+            field_ty,
+            ir_module,
+          )?;
+          continue;
+        }
         let field_val = if name == "text" && field_offset == 0 {
           match field {
             Value::String(s) => {
@@ -1117,6 +1165,16 @@ fn extract_value_string(val: &Value, mm: &MemoryManager) -> String {
       }
     }
     Value::Struct(_, _) => "{struct}".to_string(),
+    // A fixed inline array (`[N x T]`) renders like the plain array form of
+    // LDP-0003 §3.4: `[1, 2, 3]`, with nested brackets restored from the flat
+    // row-major element list.
+    Value::Array(elements) => {
+      let rendered: Vec<String> = elements
+        .iter()
+        .map(|element| extract_value_string(element, mm))
+        .collect();
+      format!("[{}]", rendered.join(", "))
+    }
     Value::Vec2(x, y) => format!(
       "vec2({}, {})",
       extract_value_string(x, mm),
@@ -1172,6 +1230,17 @@ fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dy
         is_some: *is_some,
         value: Box::new(inner),
       })
+    }
+    // An inline array value owns its element values outright. No element type
+    // that owns heap data is allowed in an `inline` field in 1.0.0
+    // (LDP-0003 §3.2.1), but the recursion keeps the copy complete if that
+    // restriction is ever relaxed.
+    Value::Array(elements) => {
+      let mut copied = Vec::with_capacity(elements.len());
+      for element in elements {
+        copied.push(deep_copy_value(element, mem)?);
+      }
+      Ok(Value::Array(copied))
     }
     Value::Vec2(x, y) => Ok(Value::Vec2(
       Box::new(deep_copy_value(x, mem)?),
@@ -2429,6 +2498,11 @@ fn destroy_value(val: &Value, mm: &mut MemoryManager) {
         destroy_value(field, mm);
       }
     }
+    Value::Array(elements) => {
+      for element in elements {
+        destroy_value(element, mm);
+      }
+    }
     Value::Optional { is_some, value } => {
       if *is_some {
         destroy_value(value, mm);
@@ -3013,6 +3087,95 @@ fn optional_payload_offset(ir_module: &Module, inner: &IrType) -> i64 {
   }
 }
 
+/// The innermost element type and flattened element count of a fixed array type.
+///
+/// `inline 2D array of i32 of 2 by 3 elements` has IR type `[2 x [3 x i32]]`.
+/// Its value form is a flat six-element list in row-major order, because the
+/// bytes are contiguous with no padding between elements (LDP-0003 §3.2.1).
+fn fixed_array_flat_layout(ty: &IrType) -> Option<(&IrType, u64)> {
+  let mut current = ty;
+  let mut count: u64 = 1;
+  loop {
+    match current {
+      IrType::Array { element, size } => {
+        count = count.checked_mul(*size)?;
+        current = element.as_ref();
+      }
+      other => return Some((other, count)),
+    }
+  }
+}
+
+/// Read a fixed array's inline bytes as a flat `Value::Array` (row-major).
+fn load_fixed_array_value(
+  mem: &MemoryManager,
+  address: i64,
+  ty: &IrType,
+  ir_module: &Module,
+) -> Result<Value, Box<dyn Error>> {
+  let (element, count) = fixed_array_flat_layout(ty).ok_or_else(|| {
+    format!("fixed array type '{ty}' has an extent product that overflows u64").to_string()
+  })?;
+  let stride = MemoryManager::compute_type_size(element, ir_module);
+  let mut elements = Vec::with_capacity(count as usize);
+  for position in 0..count {
+    let at = address + (position as i64) * stride;
+    elements.push(coerce_load_value(mem.load(at), element));
+  }
+  Ok(Value::Array(elements))
+}
+
+/// Flatten a possibly nested `Value::Array` into its row-major element list.
+fn flatten_fixed_array_elements(elements: &[Value], out: &mut Vec<Value>) {
+  for element in elements {
+    match element {
+      Value::Array(inner) => flatten_fixed_array_elements(inner, out),
+      other => out.push(other.clone()),
+    }
+  }
+}
+
+/// Place a fixed array value's elements at `address` in row-major order.
+///
+/// The bytes are the field's own storage, so this is what makes an `inline`
+/// field inline: a descriptor or pointer that addresses the field can index the
+/// elements afterwards (LDP-0003 §3.2.1).
+fn store_fixed_array_value(
+  mem: &mut MemoryManager,
+  address: i64,
+  elements: &[Value],
+  ty: &IrType,
+  ir_module: &Module,
+) -> Result<(), Box<dyn Error>> {
+  let (element, count) = fixed_array_flat_layout(ty).ok_or_else(|| {
+    format!("fixed array type '{ty}' has an extent product that overflows u64").to_string()
+  })?;
+  let mut flat = Vec::with_capacity(elements.len());
+  flatten_fixed_array_elements(elements, &mut flat);
+  if flat.len() as u64 != count {
+    return Err(
+      format!(
+        "fixed array of type '{ty}' needs {count} elements, got {}",
+        flat.len()
+      )
+      .into(),
+    );
+  }
+  let stride = MemoryManager::compute_type_size(element, ir_module);
+  for (position, value) in flat.iter().enumerate() {
+    mem.store(address + (position as i64) * stride, value.clone())?;
+  }
+  Ok(())
+}
+
+/// The declared field types of a struct, in field order, when the module has a
+/// definition for it.
+fn struct_field_types(ir_module: &Module, name: &str) -> Option<Vec<IrType>> {
+  ir_module
+    .struct_def(name)
+    .map(|def| def.fields.iter().map(|(_, ty)| ty.clone()).collect())
+}
+
 fn load_complex_mem(
   dst: &ValueId,
   address: i64,
@@ -3088,10 +3251,27 @@ fn load_complex_mem(
         offsets.len()
       );
     }
-    let mut fields: Vec<Value> = offsets
-      .iter()
-      .map(|offset| mem_manager.load(address + *offset as i64))
-      .collect();
+    let mut fields: Vec<Value> = {
+      // An `inline` array field's bytes are part of the struct; read them as a
+      // fixed-array value rather than a single 8-byte slot (LDP-0003 §3.2.1).
+      let field_types = struct_field_types(ir_module, &name);
+      let mut loaded = Vec::with_capacity(offsets.len());
+      for (index, offset) in offsets.iter().enumerate() {
+        let at = address + *offset as i64;
+        match field_types.as_ref().and_then(|types| types.get(index)) {
+          Some(field_ty @ IrType::Array { .. }) => {
+            loaded.push(load_fixed_array_value(
+              mem_manager,
+              at,
+              field_ty,
+              ir_module,
+            )?);
+          }
+          _ => loaded.push(mem_manager.load(at)),
+        }
+      }
+      loaded
+    };
     if fields.is_empty() {
       fields.push(Value::Int(0));
     }
@@ -4964,7 +5144,7 @@ fn execute_instruction_with_memory(
       fields,
     } => {
       // Build a struct value from individual field values
-      let field_values: Vec<Value> = fields
+      let mut field_values: Vec<Value> = fields
         .iter()
         .map(|vid| {
           values.get(vid).cloned().unwrap_or_else(|| {
@@ -4976,6 +5156,33 @@ fn execute_instruction_with_memory(
           })
         })
         .collect();
+      // An `inline` array field is a value, not an address: the argument is the
+      // address of the literal's bytes, which are read into the value here so a
+      // copy of the struct carries its own elements (LDP-0003 §3.2.1).
+      let field_types = struct_field_types(ir_module, struct_name);
+      for (index, field_value) in field_values.iter_mut().enumerate() {
+        let Some(field_ty @ IrType::Array { .. }) =
+          field_types.as_ref().and_then(|types| types.get(index))
+        else {
+          continue;
+        };
+        let current = std::mem::replace(field_value, Value::Null);
+        *field_value = match current {
+          Value::Array(elements) => Value::Array(elements),
+          Value::Pointer(source) => {
+            load_fixed_array_value(mem_manager, source as i64, field_ty, ir_module)?
+          }
+          other => {
+            return Err(
+              format!(
+                "BuildStruct '{struct_name}': field {index} has fixed-array type '{field_ty}' \
+                 but the argument is {other:?}"
+              )
+              .into(),
+            );
+          }
+        };
+      }
       values.insert(*dst, Value::Struct(struct_name.clone(), field_values));
       Ok(())
     }
@@ -5085,6 +5292,57 @@ fn execute_instruction_with_memory(
         }
       };
       values.insert(*dst, *element);
+      Ok(())
+    }
+
+    Instruction::ExtractArrayElement {
+      dst,
+      src,
+      index,
+      element_ty,
+    } => {
+      // Extract an element from an in-register fixed-array value (an `inline`
+      // struct field read out of an rvalue struct, LDP-0003 §3.2.1).
+      let array_val = match values.get(src).cloned() {
+        Some(value) => value,
+        None => ice!("ExtractArrayElement: source value not found"),
+      };
+      let position = match values.get(index) {
+        Some(Value::Int(i)) => *i,
+        Some(Value::Uint(u)) => *u as i64,
+        other => {
+          return Err(
+            format!("ExtractArrayElement: index is not an integer, got {other:?}").into(),
+          );
+        }
+      };
+      let element = match array_val {
+        Value::Array(elements) => {
+          if position < 0 || position as usize >= elements.len() {
+            return Err(
+              format!(
+                "array index out of bounds (index={}, elements={})",
+                position + 1,
+                elements.len()
+              )
+              .into(),
+            );
+          }
+          elements[position as usize].clone()
+        }
+        // A zeroed slot means the defining block never ran: nothing to read.
+        Value::Int(0) | Value::Uint(0) => Value::Int(0),
+        other => {
+          return Err(
+            format!(
+              "ExtractArrayElement: expected a fixed-array value of element type '{element_ty}', \
+               got {other:?}"
+            )
+            .into(),
+          );
+        }
+      };
+      values.insert(*dst, element);
       Ok(())
     }
 

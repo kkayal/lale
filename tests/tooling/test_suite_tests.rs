@@ -516,6 +516,36 @@ fn test_run_roundtrip_flag_executes_reconstructed_ir() {
   assert!(output.contains("hello roundtrip"), "got: {}", output);
 }
 
+/// An `inline` array field is a fixed `[N x T]` in the struct's own bytes. Its
+/// IR carries `getfieldptr`/`load`/`extractarrayelem` with array types in the
+/// type operands, so the printed module must survive serialization and the
+/// `Ptr(Array)` → `Array` constructor conversion must not reach an ICE
+/// (LDP-0003 §3.2.1, Phase 4a-0).
+#[test]
+fn test_roundtrip_with_inline_array_field() {
+  let code = r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+type Grid
+    tag as i32
+    cells as inline 2D array of i32 of 2 by 2 elements
+end type
+
+var s as Sample = Sample(1.0, [1, 2, 3])
+s.values[2] = 9 as i32
+write s.values[2]
+
+var g as Grid = Grid(4, [[1, 2], [3, 4]])
+write g.cells[2][2]
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with an inline array field must succeed");
+  assert_eq!(output.trim(), "9\n4", "got: {output}");
+}
+
 /// A function taking a dynamic array by value must survive IR serialization: its
 /// qualified name embeds the type spelling (`array of i32`), which the IR
 /// tokenizer can only re-read if the name is sanitized. Before the fix this
