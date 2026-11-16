@@ -2276,3 +2276,297 @@ check()
     "an inferred reference and its copy own only the copy's payload, got: {stderr}"
   );
 }
+
+// ============ TEXT / BINARY REFERENCES (4a-ii-1, LDP-0003 §3.1.4) ============
+
+/// A `ref of text` is a pointer to a copy of the text descriptor: rendering,
+/// `.bytes`, `.chars`, `.ptr`, `size of`, and `copy of` all read the origin.
+#[test]
+fn text_reference_reads_measure_and_render() {
+  let code = r#"
+fn check() returns nothing
+    var s as text = "abc"
+    var r as ref of text = ref to s
+    write r
+    write r.bytes
+    write r.chars
+    write size of r
+    var p as pointer = r.ptr
+    assert p == s.ptr
+    var c as text = copy of r
+    write c
+    write c.bytes
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "abc\n3\n3\n3\nabc\n3", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "a text reference owns nothing, got: {stderr}"
+  );
+}
+
+/// `ref to` a stored `text` field reads the field's descriptor without copying
+/// the bytes and without freeing them.
+#[test]
+fn text_reference_to_a_struct_field_reads_the_origin() {
+  let code = r#"
+type Person
+    name as text
+    age as i32
+end type
+
+fn check() returns nothing
+    var person as Person = Person("alice", 30)
+    var r as ref of text = ref to person.name
+    write r
+    write r.chars
+    write size of r
+    var c as text = copy of r
+    write c
+    write person.name.bytes
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "alice\n5\n5\nalice\n5", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the reference and the struct own their buffers independently, got: {stderr}"
+  );
+}
+
+/// `ref to` an element of an `array of text` addresses the element's descriptor;
+/// the array still owns and frees it.
+#[test]
+fn text_reference_to_an_array_element_reads_the_origin() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of text = ["one", "two"]
+    var r as ref of text = ref to xs[2]
+    write r
+    write r.bytes
+    var c as text = copy of r
+    write c
+    write xs[1]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "two\n3\ntwo\none", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the array owns its element text and the copy owns its own, got: {stderr}"
+  );
+}
+
+/// A `ref of binary` reads the descriptor's `bytes` (and `size of`), and
+/// `copy of` produces an independent owned `binary`.
+#[test]
+fn binary_reference_measures_and_copies() {
+  let code = r#"
+use all from std.full
+
+fn check() returns nothing
+    var b as binary = binary(__lale_malloc(4 as u64), 4 as u64)
+    var r as ref of binary = ref to b
+    write r.bytes
+    write size of r
+    var c as binary = copy of r
+    write c.bytes
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "4\n4\n4", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the binary reference owns nothing, got: {stderr}"
+  );
+}
+
+/// Interpolation, concatenation, `debug`, and equality all read through the
+/// reference, and the origin's bytes survive (concatenation consumes a copy,
+/// not the origin).
+#[test]
+fn text_reference_renders_concatenates_and_compares() {
+  let code = r#"
+fn check() returns nothing
+    var s as text = "abc"
+    var r as ref of text = ref to s
+    write "embedded={r}"
+    write r ~ "!"
+    write copy of r == "abc"
+    debug r
+    write s
+    write r
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "embedded=abc\nabc!\ntrue\nabc\nabc",
+    "stderr: {stderr}"
+  );
+  assert!(
+    stderr.contains("DEBUG: r = abc"),
+    "debug must render the referenced text, got: {stderr}"
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the origin must survive concatenation, got: {stderr}"
+  );
+}
+
+/// A by-value `ref of text` parameter receives the 8-byte pointer (no copy) and
+/// reads the caller's origin; `readonly` is a static capability only.
+#[test]
+fn text_reference_parameters_read_the_origin() {
+  let code = r#"
+fn show(r as ref of text) returns nothing
+    write r
+    write r.bytes
+end fn
+
+fn show_ro(r as readonly ref of text) returns nothing
+    write r
+end fn
+
+fn check() returns nothing
+    var s as text = "hello"
+    var r as ref of text = ref to s
+    show(r)
+    show_ro(r)
+    write size of r
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "hello\n5\nhello\n5", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "passing a reference copies no payload, got: {stderr}"
+  );
+}
+
+/// `copy of` a text reference owns its bytes: the copy has its own buffer, so it
+/// is independent of the origin (and of the reference into it). Reassigning the
+/// *origin* while the reference is live is the element-level freeze, Phase
+/// 4a-ii-2, so it is not exercised here.
+#[test]
+fn text_reference_copy_is_independent() {
+  let code = r#"
+fn check() returns nothing
+    var s as text = "abc"
+    var r as ref of text = ref to s
+    var c as text = copy of r
+    write c == s
+    assert c.ptr != s.ptr
+    write s
+    write r
+    write c
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "true\nabc\nabc\nabc", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the copy owns its own buffer and both are released once, got: {stderr}"
+  );
+}
+
+// ============ ELEMENT-LEVEL FREEZE (4a-ii-2, LDP-0003 §3.1.4, §8.1.2) ========
+
+/// A write to a *different* element does not disturb a reference into `xs[2]`:
+/// the referenced element still reads its original value.
+#[test]
+fn writing_another_element_leaves_a_referenced_element_intact() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of text = ["one", "two"]
+    var r as ref of text = ref to xs[2]
+    xs[1] = "other"
+    write r
+    write r.bytes
+    write xs[1]
+    write xs.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "two\n3\nother\n2", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the array owns both elements and the reference owns nothing, got: {stderr}"
+  );
+}
+
+/// A writable reference grants element mutation: the write is visible through
+/// the origin, and the reference still reads the same storage.
+#[test]
+fn writing_through_a_writable_reference_reaches_the_origin() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var r as ref of array of i32 = ref to xs
+    r[1] = 9 as i32
+    write xs[1]
+    write r[1]
+    write xs.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "9\n9\n3", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "element mutation allocates nothing, got: {stderr}"
+  );
+}
+
+/// A reference into a jagged row permits writes *inside* that row, and the
+/// origin — the row's own descriptor and payload — sees them.
+#[test]
+fn writing_inside_a_referenced_row_reaches_the_origin() {
+  let code = r#"
+fn check() returns nothing
+    var rows as array of array of i32 = [[1, 2], [3]]
+    var r as ref of array of i32 = ref to rows[1]
+    rows[1][2] = 9 as i32
+    write r[2]
+    write rows[1][2]
+    write rows[1].elements
+    write r.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "9\n9\n2\n2", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the row descriptor is shared, not copied or freed, got: {stderr}"
+  );
+}

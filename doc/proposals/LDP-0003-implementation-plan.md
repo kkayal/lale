@@ -1137,31 +1137,159 @@ build, fmt, and clippy are clean; `examples/complex.lale` is byte-identical plai
 and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is
 `0 HIGH / 11 MEDIUM / 151 LOW (162)` — flat.
 
-### Phase 4a-ii — Text / binary references and the element-level freeze
+### Phase 4a-ii — Text / binary references, element-level freeze, inline views
 
-**Goal.** Complete the reference model for `text` / `binary` and freeze the
-sub-objects whose buffers a reference can reach.
+**Goal.** Complete the reference model for `text` / `binary`, freeze the
+sub-objects a reference can reach, and lift 4a-0's inline-field array-view gate.
+
+**Why it is split.** Three independently verifiable layers: (ii-1) the
+text/binary reference value and its read paths; (ii-2) the path-based
+element-level freeze; (ii-3) the inline-field descriptor and its array view.
+Each lands green; ii-2 uses ii-1's text/binary references, and ii-3 uses 4a-0's
+typed field pointer.
+
+#### Phase 4a-ii-1 — Text / binary references
 
 **Work items.**
 
-- Accept `ref of text` / `ref of binary` and `readonly` on them; reads, `write`,
-  `size of`, `copy of`, and reference parameters work through the copied
-  descriptor.
-- Implement `ref to` for a stored `text` / `binary` variable, field, or array
+- Accept `ref of text` / `ref of binary` and `readonly` on them. The reference
+  value is an 8-byte pointer to a copy of the 24-byte `text` / 16-byte `binary`
+  descriptor; reads load the target value from it.
+- Implement `ref to` for a stored `text` / `binary` variable, field, and array
   element.
-- Implement `ref to` for a jagged row / nested array-valued element, for an
-  `inline` field (a synthesised descriptor over the inline bytes, using 4a-0's
-  typed field pointer and its declared extents, any rank), and for a rectangular
-  row or plane (already 4a-i's partial-index work).
-- Lift 4a-0's gate on an inline field's array view: `.elements`, `.dimensions`,
-  `write`, `size of`, `copy of`, passing it as an array value, and whole-field
-  assignment (`s.values = other`), all through the synthesised descriptor. An
-  inline read then reports `ref of array of T`, so `#type of s.values` changes.
-- Implement the **element-level freeze** (§8.1.2): reassigning an element or
-  field that owns a buffer while a reference into it is live is a compile error;
-  element writes through the reference stay allowed.
+- Make the read paths work through a reference: `.ptr` / `.bytes` / `.chars`,
+  `write`, `size of`, `copy of`, interpolation, concatenation, `debug`, equality,
+  and by-value `ref of text` / `ref of binary` parameters.
+- Apply the variance rule (writable → `readonly`, never the reverse) and keep
+  text ↔ reference conversions explicit (`copy of`).
 
 **Exit criteria.**
+
+- `ref to s` (text), `ref to s.name`, and `ref to xs[i]` on an `array of text`
+  read, measure, copy, and render correctly; none frees the origin.
+- `copy of r` is independent; `write r` and `size of r` work; `r` passes to a
+  `ref of text` / `readonly ref of text` parameter.
+- `ref of text` from a non-text source, and implicit text ↔ reference
+  conversions, are compile errors.
+
+**Done (4a-ii-1).** Text and binary references are live. The value is an 8-byte
+pointer to a copy of the target's descriptor (24-byte `text`, 16-byte `binary`);
+`ref to` accepts a stored variable, struct field, or array element; reads
+(`.ptr` / `.bytes` / `.chars`, `write`, `size of`, `copy of`, interpolation, `~`,
+`debug`, equality) and by-value `ref of text` / `readonly ref of text`
+parameters work. Reference type mismatches now carry an accurate “no implicit
+conversion; use `ref to` / `copy of`” hint instead of the impossible
+`x as ref of T` cast. `copy of <text>` is registered as a statement temporary,
+fixing its pre-existing unbound-copy leak. Known remaining hole: the
+element-level freeze (4a-ii-2) — `p.name = ...` or `xs[i] = ...` after
+`ref to p.name` / `ref to xs[i]` is accepted today and leaves the reference
+stale (verified: stale read, runtime error, heap leak).
+
+**Verification (4a-ii-1).** 3631 nextest tests pass (3614 baseline + 17 new);
+build, fmt, and clippy are clean; `examples/complex.lale` is byte-identical plain
+and `--roundtrip`; `lale-validate` is `0 HIGH / 11 MEDIUM / 151 LOW (162)` —
+flat.
+
+#### Phase 4a-ii-2 — Element-level freeze
+
+**Work items.**
+
+- Track frozen **paths**, not just roots: the root plus a field/index chain.
+  Constant indices compare; a runtime index conservatively matches any element of
+  that root.
+- Binding a reference to a sub-object freezes **reassignment of that sub-object**
+  in addition to the root's whole-variable reassignment (4a-i). Element writes
+  _through_ the reference stay allowed.
+- Cover the §3.1.4 cases: `ref to s.name` freezes `s.name`; `ref to xs[i]`
+  (text / binary / nested array) freezes `xs[i]`; `ref to rows[1]` freezes
+  `rows[1]`; `ref to s.values` (inline) freezes `s.values`. Reassigning the whole
+  root remains an error.
+- Reject **replacing an owned-buffer element through a writable reference**
+  (`r[1] = "new"` for a `ref of array of text`), per the §3.1.5 operation
+  matrix; scalar element writes (`r[1] = 9`) stay allowed.
+- For `text` / `binary`, reassignment is the invalidating event.
+
+**Exit criteria.**
+
+- All six freeze cases are compile errors, including reassigning a field of a
+  local struct, an owning array element, a jagged row, and an inline field.
+- Element writes through the reference (`r[1] = v`, `s.values[i] = v`) remain
+  accepted.
+
+**Done (4a-ii-2).** Frozen **paths** are tracked per function (root + field names
+
+- optional constant indices); a runtime index matches conservatively. A bound
+  `ref to <sub-object>` freezes reassignment of that sub-object and of the whole
+  root, while a write strictly inside the referenced object stays allowed. All
+  §3.1.4 cases are covered: `p.name = ...`, `xs[i] = ...` (text / binary / nested
+  array), `rows[1] = row` (the Phase-4 gate still reports first; the mark is
+  recorded for 4b), and `s.values = ...`. §3.1.5's owned-buffer rule rejects
+  replacing a `text` / `binary` / nested-array element or field through a writable
+  reference or a `ref` parameter; scalar element/field writes remain allowed.
+
+Two review fixes closed cross-function holes the first pass missed:
+
+- a `ref` struct parameter could replace an owning field (`p.name = "bob"`),
+  freeing a buffer the caller's reference still named (verified stale read +
+  leak); owned-buffer field replacement is now rejected, scalar fields stay
+  writable;
+- a `ref` parameter could rebind the caller's `text` or owning struct
+  (`s = "new"`, `p = Person(...)`), invalidating the caller's reference
+  (verified stale read + leak). Rebinding a `ref` parameter of an owning type is
+  now rejected; a scalar `ref` parameter keeps its inout semantics.
+
+**Verification (4a-ii-2).** 3651 nextest tests pass (3631 baseline + 20 new);
+build, fmt, and clippy are clean; `examples/complex.lale` is byte-identical plain
+and `--roundtrip`; `lale-validate` is `0 HIGH / 11 MEDIUM / 151 LOW (162)` —
+flat.
+
+#### Phase 4a-ii-3 — Inline array views
+
+**Work items.**
+
+- Synthesise a descriptor over the inline bytes for any inline rank:
+  `{ ptr = field address, rank = N, counts = declared extents }` (rank 1 also
+  `capacity = count`).
+- Type an inline field read as `ref of ND array of T`; `.elements`,
+  `.dimensions`, `write`, `size of`, `copy of`, passing it as an array (via
+  `copy of` to an owning parameter), and `ref to s.values` use the descriptor.
+- Implement whole-field assignment (`s.values = other`): copy the value's
+  elements into the inline bytes, shape-checked against the declared extents.
+- Remove the 4a-0 gates.
+
+**Exit criteria.**
+
+- `ref to s.values`, `s.values.elements`, `write s.values`,
+  `size of s.values`, `copy of s.values`, and `s.values = ...` work;
+  `#type of s.values` reports `ref of array of T`; none leaks.
+
+**Done (4a-ii-3).** An inline field read is now a `ref of ND array of T` view
+synthesised over the field's own bytes: `ptr` = the field address, `rank` = the
+declared rank, `count_i` = the declared extents (rank 1 also `capacity`).
+`.elements`, `.dimensions`, `write`, `size of`, `copy of`, interpolation,
+`debug`, `ref to s.values`, and a `ref` array parameter all consume that view;
+element writes go into the inline bytes. Whole-field assignment
+(`s.values = ...`) evaluates the RHS once, checks its element count against the
+declared extents before writing (a literal mismatch is a compile error; a
+runtime mismatch aborts before the field is modified), copies the elements in
+place, and releases the temporary. Passing `s.values` to an owning array
+parameter is a compile error (use `copy of`).
+
+Two bonus fixes from review:
+
+- A `ref` array parameter now requires the exact rank and element type; a
+  `ref of 2D array` view passed to a rank-1 `ref` parameter previously read
+  `count_1` as the count (wrong sum, no diagnostic).
+- A `ref` parameter called with an rvalue or `copy of` array argument leaked the
+  materialised descriptor's payload (pre-existing, reproducible without inline
+  fields); the caller now registers it as a statement temporary.
+
+**Verification (4a-ii-3).** 3666 nextest tests pass (3651 baseline + 15 new);
+build, fmt, and clippy are clean; `examples/complex.lale` is byte-identical plain
+and `--roundtrip`; `lale-validate` is `0 HIGH / 11 MEDIUM / 151 LOW (162)` —
+flat. **Phase 4a-ii is complete.**
+
+**Phase 4a-ii exit criteria.**
 
 - `ref to s`, `ref to xs[i]`, `ref to rows[1]`, `ref to s.name`, and
   `ref to s.values` (inline) all read and render correctly; none frees the

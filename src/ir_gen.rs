@@ -1770,6 +1770,15 @@ impl<'a> IrGenerator<'a> {
     {
       return symbol.data_type;
     }
+    // A type constructor (`Sample(...)`) builds a value of that type. It is not
+    // a function, so the symbol lookup above misses it, and an `inline` field
+    // read needs the struct type to reach its layout (LDP-0003 §3.2.2).
+    if let Expr::FnCallExpr(fc) = expr
+      && let Some(type_name) = fc.target.node.last()
+      && self.type_layouts.contains_key(type_name)
+    {
+      return type_name.clone();
+    }
     // Handle indexing: each dynamic-array layer consumes its own rank of
     // indices, and a partial index leaves a lower-rank rectangular array
     // (LDP-0003 §2.1.7). Without this, the identifier fallback below would
@@ -1847,6 +1856,17 @@ impl<'a> IrGenerator<'a> {
     // Handle member access: resolve the field type from the object's type definition.
     if let Expr::MemberAccess(acc) = expr {
       let object_type = self.lookup_expr_type(&acc.object);
+      // An `inline` array field reads as a **reference** over its own bytes
+      // (LDP-0003 §3.2.2): `ref of array of T` / `ref of ND array of T`.
+      if let Some(field_ir) = self.inline_field_ir_type(&object_type, &acc.member.node) {
+        return self.fixed_array_reference_spelling(&field_ir);
+      }
+      // A reference is read through for its target's members: `r.bytes` on a
+      // `ref of text` is the text's `bytes` word (LDP-0003 §3.1.4).
+      let object_type = match TypeInference::strip_reference_prefix(&object_type) {
+        Some((_readonly, inner)) => inner.to_string(),
+        None => object_type,
+      };
       // `text` and `binary` fields are defined in builtins.lale and may not be
       // resolvable through the type registry in every path, so resolve them
       // directly (mirrors the analyzer).
@@ -3545,6 +3565,33 @@ impl<'a> IrGenerator<'a> {
               };
               self.take_statement_temp(value);
               self.builder.store(value, target_addr);
+              return Ok(());
+            }
+
+            // A whole `inline` array field assignment (`s.values = other`)
+            // copies the value's elements into the field's own bytes
+            // (LDP-0003 §3.2.1). The value is evaluated once and its element
+            // count is checked against the declared extents before any element
+            // is written, so a mismatch never leaves the field half-written.
+            if let Some(inline_field) = self.inline_field_ir_type(type_name, field_name) {
+              let typed_field_ptr = self.builder.get_field_ptr_typed(
+                obj_ptr,
+                type_name.clone(),
+                field_idx as u32,
+                inline_field.clone(),
+              );
+              let field_address = self.builder.bitcast(typed_field_ptr, IrType::raw_ptr());
+              let element = Self::innermost_array_element(&inline_field);
+              let rank = Self::array_dimensions_from_ir_type(&inline_field).len() as u64;
+              let dynamic_type = IrType::dynamic_array(element, rank);
+              self.emit_inline_field_whole_assignment(
+                field_address,
+                &inline_field,
+                &dynamic_type,
+                field_name,
+                &assign.value,
+                &assign.location,
+              )?;
               return Ok(());
             }
 
@@ -5517,6 +5564,18 @@ impl<'a> IrGenerator<'a> {
         let l = self.builder.extract_field(value, "text", 1, IrType::U64);
         (p, l)
       }
+      // A reference to text is a pointer to a copy of the text descriptor; the
+      // output reads the descriptor's `ptr` and `bytes` through it
+      // (LDP-0003 §3.1.4).
+      IrType::Reference { target } if matches!(target.as_ref(), IrType::Struct { name } if name == "text") =>
+      {
+        let loaded = self.load_reference_target(value, target.as_ref());
+        let p = self
+          .builder
+          .extract_field(loaded, "text", 0, IrType::raw_ptr());
+        let l = self.builder.extract_field(loaded, "text", 1, IrType::U64);
+        (p, l)
+      }
       IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 => {
         let text_val = self.call_int_to_str(value, &value_type, false);
         let p = self
@@ -5644,6 +5703,10 @@ impl<'a> IrGenerator<'a> {
       // text-typed values: a plain variable reference is owned elsewhere, and
       // so is an element read from a dynamic array — the array's destructor
       // releases it (LDP-0003 §3.1.1).
+      //
+      // A reference is never freed: the bytes belong to the origin
+      // (LDP-0003 §3.1.4).
+      IrType::Reference { .. } => false,
       _ => !matches!(expr, Expr::Identifier(_)) && !self.expr_borrows_dynamic_array_element(expr),
     };
     if needs_free {
@@ -5969,6 +6032,21 @@ impl<'a> IrGenerator<'a> {
         // Generate code for the object expression
         let member_name = &member_access.member.node;
 
+        // An `inline` array field reads as a **reference** over its own bytes
+        // (LDP-0003 §3.2.2): synthesise the view descriptor. Element indexing,
+        // `.elements`, `write`, `size of`, `copy of`, and passing it to a `ref`
+        // parameter all consume that reference.
+        let object_type = self.lookup_expr_type(&member_access.object);
+        if let Some(field_ir) = self.inline_field_ir_type(&object_type, member_name) {
+          let (slot, descriptor_type) =
+            self.inline_field_descriptor_slot(&member_access.object, member_name, &field_ir)?;
+          return Ok(
+            self
+              .builder
+              .bitcast(slot, IrType::reference(descriptor_type)),
+          );
+        }
+
         // Try to determine the type and field index from type layouts
         let mut field_index = 0;
         let mut field_type = IrType::I64;
@@ -5984,25 +6062,38 @@ impl<'a> IrGenerator<'a> {
           }
         }
 
-        // An `inline` array field is the struct's own bytes, so reading it from
-        // stored storage yields the field's **address**; the fixed-array
-        // indexing and rendering paths consume that as a pointer-like array
-        // value. A field read out of an rvalue struct has no address and stays
-        // an in-register fixed-array value (LDP-0003 §3.2.1).
-        if matches!(field_type, IrType::Array { .. })
-          && !type_name.is_empty()
-          && Self::expr_designates_stored_storage(&member_access.object)
+        let object_val = self.try_generate_expr(&member_access.object)?;
+
+        // A reference to `text` / `binary` reads its descriptor members
+        // (`.ptr`, `.bytes`, `.chars`) through the pointer: load the descriptor
+        // copy, then extract the named field (LDP-0003 §3.1.4).
+        if let IrType::Reference { target } = self.get_value_type(object_val)
+          && let IrType::Struct { name } = target.as_ref()
+          && (name == "text" || name == "binary")
         {
-          let base = self.generate_pointer_to(&member_access.object);
-          return Ok(self.builder.get_field_ptr_typed(
-            base,
-            type_name,
-            field_index as u32,
-            field_type,
+          let descriptor_field = self
+            .type_layouts
+            .get(name)
+            .and_then(|layout| {
+              layout
+                .field_names
+                .iter()
+                .position(|field| field == member_name)
+                .map(|index| (index, layout.field_types[index].clone()))
+            })
+            .ok_or_else(|| {
+              CompileError::Generic(format!(
+                "`{name}` has no member '{member_name}' (LDP-0003 §3.1.4)"
+              ))
+            })?;
+          let loaded = self.load_reference_target(object_val, target.as_ref());
+          return Ok(self.builder.extract_field(
+            loaded,
+            name,
+            descriptor_field.0 as u32,
+            descriptor_field.1,
           ));
         }
-
-        let object_val = self.try_generate_expr(&member_access.object)?;
 
         // The constructor returns a pointer to the struct
         // Use ExtractField instruction which handles both struct values and pointers
@@ -6387,6 +6478,11 @@ impl<'a> IrGenerator<'a> {
     op: &BinaryOp,
     location: &SourceLocation,
   ) -> ValueId {
+    // A reference operand is read through: concatenation and comparison consume
+    // the target value, not the 8-byte reference (LDP-0003 §3.1.4).
+    let left = self.binary_operand_value(left, op);
+    let right = self.binary_operand_value(right, op);
+
     // Get the types of both operands
     let left_type = self.get_value_type(left);
     let right_type = self.get_value_type(right);
@@ -6696,8 +6792,15 @@ impl<'a> IrGenerator<'a> {
 
     let type_str = self.lookup_expr_type(operand);
 
-    if type_str == "text" || type_str == "binary" {
-      return Ok(self.generate_memory_content_bytes(operand, &type_str));
+    // A reference is read through: `size of r` measures the target's content,
+    // not the 8-byte reference value (LDP-0003 §3.1.4).
+    let content_type = match TypeInference::strip_reference_prefix(&type_str) {
+      Some((_readonly, inner)) => inner,
+      None => type_str.as_str(),
+    };
+
+    if content_type == "text" || content_type == "binary" {
+      return Ok(self.generate_memory_content_bytes(operand, content_type));
     }
 
     if is_array_type_str(&type_str) {
@@ -6744,6 +6847,13 @@ impl<'a> IrGenerator<'a> {
       other => ice!("size of: unsupported content type '{other}'"),
     };
     let value = self.generate_expr_with_resolved_type(operand, Some(&ir_type));
+    // Read through a reference: the descriptor the query needs is the target's,
+    // not the 8-byte reference value (LDP-0003 §3.1.4).
+    let value = if let IrType::Reference { target } = self.get_value_type(value) {
+      self.load_reference_target(value, target.as_ref())
+    } else {
+      value
+    };
     let value_type = self.get_value_type(value);
     let (data_ptr, bytes) = match &value_type {
       IrType::Ptr(_) => {
@@ -6762,7 +6872,9 @@ impl<'a> IrGenerator<'a> {
       }
       other => ice!("size of: expected a '{type_name}' value, got '{other}'"),
     };
-    let borrows = self.expr_borrows_text_data(operand);
+    // A reference borrows the origin's data, so the query never frees it.
+    let borrows = self.expr_borrows_text_data(operand)
+      || TypeInference::strip_reference_prefix(&self.lookup_expr_type(operand)).is_some();
     if !borrows {
       // An internally-copied temporary is this statement's to release; the free
       // below is that release.
@@ -6832,9 +6944,18 @@ impl<'a> IrGenerator<'a> {
   /// Generate the address of a `ref` parameter argument at a call site.
   ///
   /// Lvalues (identifiers, array elements, struct fields) yield their storage
-  /// address directly. Non-lvalue expressions (literals, calls, arithmetic) are
+  /// address directly. An `inline` array field supplies its bytes through the
+  /// synthesised view descriptor, so the argument is that descriptor's address
+  /// (LDP-0003 §3.2.3). Non-lvalue expressions (literals, calls, arithmetic) are
   /// materialized into a temporary stack slot whose address is passed instead.
-  fn generate_ref_arg_address(&mut self, arg: &Expr) -> ValueId {
+  fn generate_ref_arg_address(&mut self, arg: &Expr, param_type: Option<&IrType>) -> ValueId {
+    if matches!(param_type, Some(IrType::DynamicArray { .. })) && self.is_inline_field_read(arg) {
+      let (slot, _descriptor_type) = Self::unwrap_or_panic(
+        self.inline_field_view_slot(arg),
+        "an inline field reference argument",
+      );
+      return slot;
+    }
     match arg {
       Expr::Identifier(_) | Expr::ArrayIndex(_) | Expr::MemberAccess(_) => {
         self.generate_pointer_to(arg)
@@ -6842,11 +6963,35 @@ impl<'a> IrGenerator<'a> {
       _ => {
         let value = self.generate_expr(arg);
         let ty = self.get_value_type(value);
-        let tmp = self.builder.alloca(ty);
+        let tmp = self.builder.alloca(ty.clone());
         self.builder.store(value, tmp);
+        // A temporary passed to a `ref` parameter remains the caller's: the
+        // callee only aliases it, so the end of the statement releases it
+        // (LDP-0003 §3.1.4). A value that is already registered (a call result)
+        // is released by that registration instead.
+        if matches!(ty, IrType::DynamicArray { .. }) && !self.is_statement_temp(value) {
+          self.register_owned_temp_as(value, ty);
+        }
         tmp
       }
     }
+  }
+
+  /// The view-descriptor slot of an `inline` field read, plus its IR type.
+  fn inline_field_view_slot(&mut self, expr: &Expr) -> CompileResult<(ValueId, IrType)> {
+    let Expr::MemberAccess(access) = expr else {
+      return Err(CompileError::Generic(
+        "an inline field view requires a field access".to_string(),
+      ));
+    };
+    let object_type = self.lookup_expr_type(&access.object);
+    let Some(field_ir) = self.inline_field_ir_type(&object_type, &access.member.node) else {
+      return Err(CompileError::Generic(format!(
+        "'{}' is not an inline array field of '{object_type}'",
+        access.member.node
+      )));
+    };
+    self.inline_field_descriptor_slot(&access.object, &access.member.node, &field_ir)
   }
 
   /// Whether a by-value value of this IR type needs a recursive deep copy.
@@ -6862,13 +7007,68 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// Load the value a reference points at (LDP-0003 §3.1.4).
+  ///
+  /// A reference value is an 8-byte pointer to a copy of the target's
+  /// descriptor. For a dynamic array that descriptor pointer *is* the array
+  /// value (its `ptr` word is read from the descriptor, not from the reference
+  /// slot), so it passes through unchanged. `text` and `binary` are ordinary
+  /// in-register structs, so the descriptor copy is loaded into a value.
+  fn load_reference_target(&mut self, value: ValueId, target: &IrType) -> ValueId {
+    match target {
+      IrType::DynamicArray { .. } => value,
+      IrType::Struct { name } if name == "text" || name == "binary" => {
+        self.builder.load(value, target.clone())
+      }
+      other => ice!(
+        "load_reference_target: unsupported reference target '{other}' — semantic analysis \
+         should have rejected this"
+      ),
+    }
+  }
+
+  /// If `value` is a reference, the value a consumer should read: the target
+  /// descriptor loaded from it, or the array descriptor pointer unchanged
+  /// (LDP-0003 §3.1.4).
+  fn read_through_reference(&mut self, value: ValueId, ty: &IrType) -> ValueId {
+    match ty {
+      IrType::Reference { target } => self.load_reference_target(value, target.as_ref()),
+      _ => value,
+    }
+  }
+
   /// Generate `ref to x`: a reference value pointing at a **copy** of the
   /// origin's descriptor (LDP-0003 §3.1.4). Every descriptor word is copied into
   /// a frame slot; the payload is not copied and the slot owns nothing.
   fn generate_ref_to(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    // `ref to s.values` is the explicit spelling of the reference an `inline`
+    // field read already produces, so return that view rather than copying its
+    // descriptor again (LDP-0003 §3.2.3).
+    if self.is_inline_field_read(operand) {
+      return self.inline_field_reference(operand);
+    }
+
+    // `text` / `binary`: copy the origin's descriptor into a frame slot and yield
+    // that slot's address. The descriptor is taken as a *value* rather than read
+    // back from the origin's address because the interpreter's memory model
+    // stores a nested aggregate as one entry: a `text` field of a struct is not
+    // three words at its offset, while a dedicated slot is. The bytes behind the
+    // descriptor stay the origin's; nothing is copied and nothing is released
+    // (LDP-0003 §3.1.4).
+    let operand_type_str = self.lookup_expr_type(operand);
+    let declared = self.type_string_to_ir_type(&operand_type_str);
+    if let IrType::Struct { name } = &declared
+      && (name == "text" || name == "binary")
+    {
+      let descriptor = self.try_generate_expr(operand)?;
+      let slot = self.builder.alloca(declared.clone());
+      self.builder.store(descriptor, slot);
+      return Ok(self.builder.bitcast(slot, IrType::reference(declared)));
+    }
+
     let Some((origin, target_type)) = self.dynamic_array_storage(operand)? else {
       return Err(CompileError::Generic(
-        "`ref to` requires stored array storage (LDP-0003 §3.1.4)".to_string(),
+        "`ref to` requires stored array, `text`, or `binary` storage (LDP-0003 §3.1.4)".to_string(),
       ));
     };
     let IrType::DynamicArray { rank, .. } = &target_type else {
@@ -6901,8 +7101,9 @@ impl<'a> IrGenerator<'a> {
     Ok(self.builder.bitcast(descriptor_copy, reference_type))
   }
 
-  /// Generate `copy of x`: an owning deep copy from an owning array or a
-  /// reference to one (LDP-0003 §3.1.4). The result is always an owned array.
+  /// Generate `copy of x`: an owning deep copy from an owning value or a
+  /// reference (LDP-0003 §3.1.4). The result is an owned array, `text`, or
+  /// `binary` value.
   fn generate_copy_of(&mut self, operand: &Expr) -> CompileResult<ValueId> {
     let type_str = self.lookup_expr_type(operand);
     if type_str.is_empty() || type_str == "unknown" {
@@ -6915,13 +7116,52 @@ impl<'a> IrGenerator<'a> {
       IrType::Reference { target } => target.as_ref().clone(),
       other => other.clone(),
     };
+    // `text` / `binary`: load the descriptor (through the reference, if any) and
+    // deep-copy its buffer, so the result owns data independent of the origin.
+    if let IrType::Struct { name } = &target
+      && (name == "text" || name == "binary")
+    {
+      let value = self.try_generate_expr_with_resolved_type(operand, Some(&operand_type))?;
+      let value = if let IrType::Reference { target } = &operand_type {
+        self.load_reference_target(value, target.as_ref())
+      } else {
+        value
+      };
+      let copied = self.builder.deep_copy(value, target.clone());
+      // The copy owns its data. A binding claims it (`take_statement_temp`); an
+      // unbound use (an equality, say) is released at the end of its statement.
+      self.register_owned_temp_as(copied, target.clone());
+      return Ok(copied);
+    }
     if !matches!(target, IrType::DynamicArray { .. }) {
       return Err(CompileError::Generic(format!(
-        "`copy of` requires a dynamic array or a reference to one, got '{type_str}'"
+        "`copy of` requires an array, `text`, `binary`, or a reference to one, got '{type_str}'"
       )));
     }
     let value = self.try_generate_expr_with_resolved_type(operand, Some(&operand_type))?;
     Ok(self.emit_dynamic_array_deep_copy(value, &target))
+  }
+
+  /// A binary-operator operand, read through a reference when it is one.
+  ///
+  /// Concatenation consumes — and frees — its inputs, so a `text` reference,
+  /// whose bytes belong to the origin, contributes a **copy** instead of the
+  /// origin's buffer. Comparison and the other operators only read, so they take
+  /// the target value directly (LDP-0003 §3.1.4).
+  fn binary_operand_value(&mut self, value: ValueId, op: &BinaryOp) -> ValueId {
+    let reference_type = self.get_value_type(value);
+    let IrType::Reference { target } = &reference_type else {
+      return value;
+    };
+    let target_type = target.as_ref().clone();
+    let read = self.read_through_reference(value, &reference_type);
+    if matches!(op, BinaryOp::Append)
+      && matches!(&target_type, IrType::Struct { name } if name == "text")
+    {
+      self.builder.copy_text(read)
+    } else {
+      read
+    }
   }
 
   /// Generate code for pointer-to (&x) operation.
@@ -7574,6 +7814,15 @@ impl<'a> IrGenerator<'a> {
           }
 
           let value_type = self.get_value_type(value);
+          // A reference to text is read through, and its bytes belong to the
+          // origin, so the concatenation gets a copy (LDP-0003 §3.1.4).
+          if let IrType::Reference { target } = &value_type
+            && matches!(target.as_ref(), IrType::Struct { name } if name == "text")
+          {
+            let loaded = self.load_reference_target(value, target.as_ref());
+            parts_values.push(self.builder.copy_text(loaded));
+            continue;
+          }
           let text_value = match &value_type {
             IrType::Struct { name } if name == "text" => {
               // A text value copied off a statement temporary is owned by this
@@ -7693,7 +7942,7 @@ impl<'a> IrGenerator<'a> {
         .and_then(|modes| modes.get(i))
         .is_some_and(|mode| mode.is_ref());
       if is_ref {
-        arg_values.push(self.generate_ref_arg_address(arg));
+        arg_values.push(self.generate_ref_arg_address(arg, resolved));
       } else if let Some(dynamic_type @ IrType::DynamicArray { .. }) = resolved {
         // By-value parameter: the callee takes ownership of the descriptor it
         // receives (its frame cleanup releases it). An lvalue argument is
@@ -8361,6 +8610,176 @@ impl<'a> IrGenerator<'a> {
       ty = element;
     }
     dims
+  }
+
+  /// The IR type of an `inline` array field of `object_type`.
+  ///
+  /// Only an `inline` field has a fixed `IrType::Array` in a struct layout —
+  /// every other array-valued field is gated or a descriptor — so the layout is
+  /// the authority here (LDP-0003 §3.2.1).
+  fn inline_field_ir_type(&self, object_type: &str, field: &str) -> Option<IrType> {
+    let layout = self.type_layouts.get(object_type)?;
+    let index = layout.field_names.iter().position(|name| name == field)?;
+    match layout.field_types.get(index) {
+      Some(field_type @ IrType::Array { .. }) => Some(field_type.clone()),
+      _ => None,
+    }
+  }
+
+  /// Render the source spelling of an `inline` field's reference type:
+  /// `ref of array of i32`, or `ref of 2D array of f64` (LDP-0003 §3.2.2).
+  fn fixed_array_reference_spelling(&self, field_ir: &IrType) -> String {
+    let rank = Self::array_dimensions_from_ir_type(field_ir).len();
+    let element = Self::innermost_array_element(field_ir);
+    let prefix = if rank > 1 {
+      format!("{rank}D ")
+    } else {
+      String::new()
+    };
+    format!(
+      "ref of {prefix}array of {}",
+      self.ir_type_to_source_spelling(&element)
+    )
+  }
+
+  /// True when `expr` is a read of an `inline` array field.
+  fn is_inline_field_read(&self, expr: &Expr) -> bool {
+    match expr {
+      Expr::MemberAccess(acc) => {
+        let object_type = self.lookup_expr_type(&acc.object);
+        self
+          .inline_field_ir_type(&object_type, &acc.member.node)
+          .is_some()
+      }
+      Expr::Grouped(inner) => self.is_inline_field_read(inner),
+      _ => false,
+    }
+  }
+
+  /// Materialise a **view descriptor** over an `inline` field's bytes
+  /// (LDP-0003 §3.2.2): `{ ptr = field address, rank = N, count_i = extents }`,
+  /// with `capacity` equal to the count at rank 1.
+  ///
+  /// The descriptor lives in a frame slot and owns nothing — the bytes remain
+  /// the struct's, so it is never destroyed. A stored struct supplies its typed
+  /// field pointer; an rvalue struct's in-register array value is first placed
+  /// in a fixed-array slot so the descriptor has something to address.
+  ///
+  /// Returns the slot (a `ptr<array<…>>`) and the descriptor's IR type.
+  fn inline_field_descriptor_slot(
+    &mut self,
+    object: &Expr,
+    field_name: &str,
+    field_ir: &IrType,
+  ) -> CompileResult<(ValueId, IrType)> {
+    let object_type = self.lookup_expr_type(object);
+    let Some(field_index) = self.type_layouts.get(&object_type).and_then(|layout| {
+      layout
+        .field_names
+        .iter()
+        .position(|name| name == field_name)
+    }) else {
+      return Err(CompileError::Generic(format!(
+        "field '{field_name}' of '{object_type}' has no layout entry; cannot build its view"
+      )));
+    };
+
+    let field_address = if Self::expr_designates_stored_storage(object) {
+      let base = self.generate_pointer_to(object);
+      let typed_ptr =
+        self
+          .builder
+          .get_field_ptr_typed(base, object_type, field_index as u32, field_ir.clone());
+      self.builder.bitcast(typed_ptr, IrType::raw_ptr())
+    } else {
+      // An rvalue struct has no address: materialise the field's value in a
+      // slot and point the descriptor at it, for the statement's lifetime.
+      let object_value = self.try_generate_expr_with_resolved_type(object, None)?;
+      let field_value = self.builder.extract_field(
+        object_value,
+        &object_type,
+        field_index as u32,
+        field_ir.clone(),
+      );
+      let slot = self.builder.alloca(field_ir.clone());
+      self.builder.store(field_value, slot);
+      self.builder.bitcast(slot, IrType::raw_ptr())
+    };
+
+    let dims = Self::array_dimensions_from_ir_type(field_ir);
+    let rank = dims.len() as u64;
+    let element = Self::innermost_array_element(field_ir);
+    let descriptor_type = IrType::dynamic_array(element, rank);
+    let Some(fields) = crate::ir::dynamic_array_descriptor_fields(rank) else {
+      ice!("inline field view: no descriptor layout for rank {rank}");
+    };
+
+    let slot = self.builder.alloca(descriptor_type.clone());
+    for field in fields {
+      let word = match field.name.as_str() {
+        "ptr" => field_address,
+        "rank" => self.builder.const_uint(IrType::U64, rank),
+        "capacity" => match dims.first() {
+          Some(count) => self.builder.const_uint(IrType::U64, *count as u64),
+          None => ice!("inline field view: a rankless array has no capacity"),
+        },
+        name if name.starts_with("count") => {
+          // Rank 1 names its single word `count`; a rectangular rank names
+          // them `count_1` … `count_N` (ABI §3.2).
+          let dimension = if name == "count" {
+            1
+          } else {
+            match name
+              .strip_prefix("count_")
+              .map(|index| index.parse::<usize>())
+            {
+              Some(Ok(dimension)) => dimension,
+              _ => {
+                return Err(CompileError::Generic(format!(
+                  "inline field view: malformed descriptor word '{name}'"
+                )));
+              }
+            }
+          };
+          let extent = match dimension.checked_sub(1).and_then(|index| dims.get(index)) {
+            Some(extent) => *extent,
+            None => ice!("inline field view: no extent {dimension} for rank {rank}"),
+          };
+          self.builder.const_uint(IrType::U64, extent as u64)
+        }
+        other => {
+          return Err(CompileError::Generic(format!(
+            "unexpected descriptor word '{other}' for an inline field view"
+          )));
+        }
+      };
+      let target = self.add_descriptor_offset(slot, field.offset);
+      self.builder.store(word, target);
+    }
+    Ok((slot, descriptor_type))
+  }
+
+  /// The `Reference` value for an `inline` field read (LDP-0003 §3.2.2).
+  fn inline_field_reference(&mut self, expr: &Expr) -> CompileResult<ValueId> {
+    let Expr::MemberAccess(access) = expr else {
+      return Err(CompileError::Generic(
+        "an inline field view requires a field access".to_string(),
+      ));
+    };
+    let object_type = self.lookup_expr_type(&access.object);
+    let Some(field_ir) = self.inline_field_ir_type(&object_type, &access.member.node) else {
+      return Err(CompileError::Generic(format!(
+        "'{}' is not an inline array field of '{object_type}'",
+        access.member.node
+      )));
+    };
+    let (slot, descriptor_type) =
+      self.inline_field_descriptor_slot(&access.object, &access.member.node, &field_ir)?;
+    Ok(
+      self
+        .builder
+        .bitcast(slot, IrType::reference(descriptor_type)),
+    )
   }
 
   /// Compile the 0-based row-major element index of a fixed-array access and
@@ -10806,6 +11225,137 @@ impl<'a> IrGenerator<'a> {
       Some(count) => count,
       None => ice!("dynamic-array descriptor for rank {rank} has no count field"),
     }
+  }
+
+  /// Emit a run-time abort: write `message` to stderr, then exit with code 1.
+  ///
+  /// This is the same two-call shape `assert` uses outside a test case, so the
+  /// failure is real IR and an AOT backend produces it identically — no
+  /// interpreter-only path is involved.
+  fn emit_runtime_abort(&mut self, message: &str) {
+    let text = self.builder.const_string(message.to_string());
+    let ptr = self.builder.text_get_ptr(text);
+    let length = self.builder.text_get_bytes(text);
+    let fd = self.builder.const_int(IrType::I32, 2);
+    self
+      .builder
+      .call_named("write", vec![fd, ptr, length], IrType::I64);
+    let code = self.builder.const_int(IrType::I32, 1);
+    self.builder.call_void_named("__lale_exit", vec![code]);
+  }
+
+  /// Copy an owning array value into an `inline` field's own bytes:
+  /// `s.values = other` (LDP-0003 §3.2.1).
+  ///
+  /// The right side is evaluated once. Its element count is checked against the
+  /// declared extent product **before** any element is written, so a mismatch
+  /// aborts with the field untouched. Inline element types own nothing in 1.0.0
+  /// (§3.2.4), so the copy is element-wise and shallow. A value the statement
+  /// owns — a literal, or an rvalue such as `copy of s2.values` — is released
+  /// after the copy; a borrowed origin is left alone.
+  fn emit_inline_field_whole_assignment(
+    &mut self,
+    field_address: ValueId,
+    field_ir: &IrType,
+    dynamic_type: &IrType,
+    field_name: &str,
+    value: &Expr,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let IrType::DynamicArray { element, rank } = dynamic_type else {
+      return Err(CompileError::Generic(format!(
+        "an inline field copy needs an array type, got '{dynamic_type}'"
+      )));
+    };
+    let dims = Self::array_dimensions_from_ir_type(field_ir);
+    let expected: u64 = dims.iter().map(|extent| *extent as u64).product();
+
+    // The source descriptor's address: a named array, an element, a reference,
+    // a `.dimensions` result (borrowed), or a materialised rvalue.
+    let (source_address, owned_source) = match self.dynamic_array_storage(value)? {
+      Some((address, _storage_type)) => (address, false),
+      None => {
+        let owned = self.generate_owned_dynamic_array_value(value, dynamic_type)?;
+        let slot = self.builder.alloca(dynamic_type.clone());
+        self.builder.store(owned, slot);
+        (slot, true)
+      }
+    };
+
+    let source_count = self.load_dynamic_array_count_i64(source_address, *rank);
+    let expected_value = self.builder.const_int(IrType::I64, expected as i64);
+    let mismatched = self.builder.ne(source_count, expected_value);
+    let fail_block = self.builder.create_block("inline.field.shape.fail");
+    let copy_block = self.builder.create_block("inline.field.shape.ok");
+    self.builder.cond_br(mismatched, fail_block, copy_block);
+
+    self.builder.position_at(fail_block);
+    let description = if dims.len() > 1 {
+      let rendered = dims
+        .iter()
+        .map(|extent| extent.to_string())
+        .collect::<Vec<_>>()
+        .join(" by ");
+      format!("{rendered} elements")
+    } else {
+      format!("{expected} element(s)")
+    };
+    self.emit_runtime_abort(&format!(
+      "ERROR at {}:{}:{}: inline field '{field_name}' declares {description}, but the assigned \
+       array has a different element count",
+      location.source_file, location.line, location.col
+    ));
+
+    self.builder.position_at(copy_block);
+    let fields = match crate::ir::dynamic_array_descriptor_fields(*rank) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank {rank}"),
+    };
+    let ptr_offset = match fields.iter().find(|field| field.name == "ptr") {
+      Some(field) => field.offset,
+      None => ice!("dynamic-array descriptor for rank {rank} has no 'ptr' field"),
+    };
+    let payload_address = self.add_descriptor_offset(source_address, ptr_offset);
+    let payload = self.builder.load(payload_address, IrType::raw_ptr());
+
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot copy elements of '{element}': element size {element_size} is not positive");
+    }
+    let counter = self.builder.alloca(IrType::I64);
+    let zero = self.builder.const_int(IrType::I64, 0);
+    self.builder.store(zero, counter);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+
+    let condition = self.builder.create_block("inline.field.copy.cond");
+    let body = self.builder.create_block("inline.field.copy.body");
+    let exit = self.builder.create_block("inline.field.copy.exit");
+    self.builder.br(condition);
+
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::I64);
+    let more = self.builder.lt(index, expected_value);
+    self.builder.cond_br(more, body, exit);
+
+    self.builder.position_at(body);
+    let index = self.builder.load(counter, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let source_element = self.builder.add(payload, offset, IrType::raw_ptr());
+    let element_value = self.builder.load(source_element, element.as_ref().clone());
+    let destination = self.builder.add(field_address, offset, IrType::raw_ptr());
+    self.builder.store(element_value, destination);
+    let index = self.builder.load(counter, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+
+    self.builder.position_at(exit);
+
+    if owned_source {
+      self.emit_dynamic_array_destroy(source_address, dynamic_type.clone());
+    }
+    Ok(())
   }
 
   /// Whether a value of this type owns heap data of its own.

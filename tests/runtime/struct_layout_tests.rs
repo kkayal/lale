@@ -358,3 +358,336 @@ write "values unit={#unit of p.values}"
     "stderr: {stderr}"
   );
 }
+
+// ==================== Inline array views (LDP-0003 §3.2.2, Phase 4a-ii-3) ====================
+
+/// Reading an `inline` field yields a reference over its own bytes, so `write`
+/// renders the elements exactly as an owning array does (§3.4).
+#[test]
+fn inline_field_view_renders_with_write() {
+  let code = r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+    var s as Sample = Sample(1.0, [1, 2, 3])
+    write s.values
+end fn
+
+probe()
+"#;
+  let (stdout, stderr) = run_interpreter_with_stderr(code);
+  assert_eq!(stdout.trim(), "[1, 2, 3]", "stderr: {stderr}");
+}
+
+/// A rectangular inline field renders nested rows, matching the literal that
+/// constructed it.
+#[test]
+fn inline_rectangular_view_renders_with_write() {
+  let code = r#"
+type Grid
+    tag as i32
+    cells as inline 2D array of i32 of 2 by 2 elements
+end type
+
+fn probe() returns nothing
+    var g as Grid = Grid(4, [[1, 2], [3, 4]])
+    write g.cells
+end fn
+
+probe()
+"#;
+  let (stdout, stderr) = run_interpreter_with_stderr(code);
+  assert_eq!(stdout.trim(), "[[1, 2], [3, 4]]", "stderr: {stderr}");
+}
+
+/// `.elements` and `.dimensions` read the declared extents through the
+/// synthesised descriptor (§4.2.14).
+#[test]
+fn inline_field_view_reports_elements_and_dimensions() {
+  let code = r#"
+type Grid
+    tag as i32
+    cells as inline 2D array of i32 of 2 by 3 elements
+    tags as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+    var g as Grid = Grid(4, [[1, 2, 3], [4, 5, 6]], [7, 8, 9])
+    write g.cells.elements
+    write g.cells.dimensions[1]
+    write g.cells.dimensions[2]
+    write g.tags.elements
+    write g.tags.dimensions[1]
+end fn
+
+probe()
+"#;
+  let (stdout, stderr) = run_interpreter_with_stderr(code);
+  assert_eq!(stdout.trim(), "6\n2\n3\n3\n3", "stderr: {stderr}");
+}
+
+/// `size of` reports the content size of the inline bytes, not a descriptor
+/// (§4.2.14): 3 × 4 bytes and 2 × 3 × 4 bytes.
+#[test]
+fn inline_field_view_size_of_is_the_content_size() {
+  let code = r#"
+type Grid
+    tag as i32
+    cells as inline 2D array of i32 of 2 by 3 elements
+    tags as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+    var g as Grid = Grid(4, [[1, 2, 3], [4, 5, 6]], [7, 8, 9])
+    write size of g.cells
+    write size of g.tags
+end fn
+
+probe()
+"#;
+  let (stdout, stderr) = run_interpreter_with_stderr(code);
+  assert_eq!(stdout.trim(), "24\n12", "stderr: {stderr}");
+}
+
+/// `copy of` an inline field is an independent owning array: mutating the copy
+/// leaves the inline bytes unchanged, and the copy is released at scope exit.
+#[test]
+fn copy_of_an_inline_field_view_is_independent() {
+  let code = r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+    var s as Sample = Sample([1, 2, 3])
+    var owned as array of i32 = copy of s.values
+    owned[2] = 99 as i32
+    write owned
+    write s.values
+end fn
+
+probe()
+"#;
+  let (stdout, stderr) = run_interpreter_with_stderr(code);
+  assert_eq!(stdout.trim(), "[1, 99, 3]\n[1, 2, 3]", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "`copy of` must release its payload, got: {stderr}"
+  );
+}
+
+/// `ref to s.values` addresses the inline bytes: writes through the reference
+/// reach the struct, and reads see later element writes.
+#[test]
+fn ref_to_an_inline_field_view_reads_and_writes_the_bytes() {
+  let code = r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+    var s as Sample = Sample([1, 2, 3])
+    var r as ref of array of i32 = ref to s.values
+    write r[2]
+    r[2] = 42 as i32
+    write s.values[2]
+    s.values[3] = 7 as i32
+    write r[3]
+    write r.elements
+    write size of r
+end fn
+
+probe()
+"#;
+  let (stdout, stderr) = run_interpreter_with_stderr(code);
+  assert_eq!(stdout.trim(), "2\n42\n7\n3\n12", "stderr: {stderr}");
+}
+
+/// A `ref` parameter over an inline field aliases the bytes with no copy: the
+/// callee's element writes are visible in the struct (§3.2.3).
+#[test]
+fn a_ref_parameter_aliases_the_inline_bytes() {
+  let code = r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn bump(ref xs as array of i32) returns nothing
+    xs[1] = xs[1] + 10 as i32
+end fn
+
+fn probe() returns nothing
+    var s as Sample = Sample([1, 2, 3])
+    bump(s.values)
+    write s.values
+end fn
+
+probe()
+"#;
+  let (stdout, stderr) = run_interpreter_with_stderr(code);
+  assert_eq!(stdout.trim(), "[11, 2, 3]", "stderr: {stderr}");
+}
+
+/// `sum(s.values)` passes the descriptor over the bytes; `sum(copy of s.values)`
+/// passes an owned copy, so the callee's write does not reach the struct.
+#[test]
+fn a_ref_parameter_mutates_and_a_copy_parameter_does_not() {
+  let code = r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn zero_first(ref xs as array of i32) returns i32
+    var first as i32 = xs[1]
+    xs[1] = 0 as i32
+    return first
+end fn
+
+fn probe() returns nothing
+    var s as Sample = Sample([4, 5, 6])
+    write zero_first(copy of s.values)
+    write s.values[1]
+    write zero_first(s.values)
+    write s.values[1]
+end fn
+
+probe()
+"#;
+  let (stdout, stderr) = run_interpreter_with_stderr(code);
+  assert_eq!(stdout.trim(), "4\n4\n4\n0", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the borrowed copy must be released, got: {stderr}"
+  );
+}
+
+/// `#type of` reports the reference spelling the field read produces.
+#[test]
+fn type_of_an_inline_field_view_is_a_reference() {
+  let code = r#"
+type Grid
+    cells as inline 2D array of i32 of 2 by 2 elements
+    tags as inline array of i32 of 2 elements
+end type
+
+fn probe() returns nothing
+    var g as Grid = Grid([[1, 2], [3, 4]], [5, 6])
+    write #type of g.cells
+    write #type of g.tags
+end fn
+
+probe()
+"#;
+  let (stdout, stderr) = run_interpreter_with_stderr(code);
+  assert_eq!(
+    stdout.trim(),
+    "ref of 2D array of i32\nref of array of i32",
+    "stderr: {stderr}"
+  );
+}
+
+/// A whole-field assignment copies the value's elements into the field's own
+/// bytes (from a literal and from `copy of`), and releases its temporary.
+#[test]
+fn whole_inline_field_assignment_updates_the_bytes() {
+  let code = r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+    var s as Sample = Sample([1, 2, 3])
+    s.values = [7, 8, 9]
+    write s.values
+    var other as Sample = Sample([10, 11, 12])
+    s.values = copy of other.values
+    write s.values
+    write other.values
+end fn
+
+probe()
+"#;
+  let (stdout, stderr) = run_interpreter_with_stderr(code);
+  assert_eq!(
+    stdout.trim(),
+    "[7, 8, 9]\n[10, 11, 12]\n[10, 11, 12]",
+    "stderr: {stderr}"
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the assigned temporary must be released, got: {stderr}"
+  );
+}
+
+/// A whole-field assignment from an rvalue call result moves it and releases it.
+#[test]
+fn whole_inline_field_assignment_from_a_call_result() {
+  let code = r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn make() returns array of i32
+    var xs as array of i32 = [4, 5, 6]
+    return xs
+end fn
+
+fn probe() returns nothing
+    var s as Sample = Sample([1, 2, 3])
+    s.values = make()
+    write s.values
+end fn
+
+probe()
+"#;
+  let (stdout, stderr) = run_interpreter_with_stderr(code);
+  assert_eq!(stdout.trim(), "[4, 5, 6]", "stderr: {stderr}");
+}
+
+/// A runtime extent mismatch aborts before the field is modified.
+#[test]
+fn whole_inline_field_assignment_rejects_a_runtime_length_mismatch() {
+  let code = r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+    var s as Sample = Sample([1, 2, 3])
+    var short as array of i32 = [7, 8]
+    s.values = short
+    write s.values
+end fn
+
+probe()
+"#;
+  let mut child = Command::new(env!("CARGO_BIN_EXE_lale"))
+    .current_dir(env!("CARGO_MANIFEST_DIR"))
+    .args(["run", "--no-color", "-"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("failed to spawn lale");
+  {
+    let mut stdin = child.stdin.take().expect("failed to open stdin");
+    stdin
+      .write_all(code.as_bytes())
+      .expect("failed to write to stdin");
+  }
+  let output = child.wait_with_output().expect("failed to wait for lale");
+  assert!(!output.status.success(), "a length mismatch must abort");
+  let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+  let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+  assert!(
+    stderr.contains("inline field 'values' declares 3 element(s)"),
+    "expected the shape diagnostic, got: {stderr}"
+  );
+  assert!(
+    !stdout.contains("[7, 8]") && !stdout.contains("[1, 2, 3]"),
+    "the field must not be written or read after the abort, got: {stdout}"
+  );
+}

@@ -1081,15 +1081,171 @@ end fn
 }
 
 #[test]
-fn test_text_reference_is_gated_to_phase_4a_ii() {
+fn test_text_and_binary_references_are_accepted() {
+  // `text` and `binary` are count-carrying types, so `ref of` accepts them
+  // (LDP-0003 §3.1.4, Phase 4a-ii-1).
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var s as text = "abc"
+  var r as ref of text = ref to s
+  var b as binary = binary(0 as pointer, 0 as u64)
+  var rb as ref of binary = ref to b
+  var ro as readonly ref of text = ref to s
+end fn
+"#,
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "text and binary references must be accepted; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_text_reference_and_array_reference_do_not_interconvert() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1]
+  var r as ref of text = ref to xs
+end fn
+"#,
+    "declared type is 'ref of text' but initializer has type 'ref of array of i32'",
+  );
+}
+
+#[test]
+fn test_array_reference_cannot_be_bound_from_a_text_reference() {
+  assert_error(
+    r#"
+fn f() returns text
+  return "x"
+end fn
+
+fn g() returns nothing
+  var s as text = "abc"
+  var r as ref of array of i32 = ref to s
+end fn
+"#,
+    "declared type is 'ref of array of i32' but initializer has type 'ref of text'",
+  );
+}
+
+#[test]
+fn test_text_reference_does_not_convert_implicitly_to_text() {
   assert_error(
     r#"
 fn f() returns nothing
   var s as text = "abc"
   var r as ref of text = ref to s
+  var t as text = r
 end fn
 "#,
-    "`text`/`binary` references are not implemented yet",
+    "declared type is 'text' but initializer has type 'ref of text'",
+  );
+}
+
+#[test]
+fn test_ref_to_a_text_literal_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var r as ref of text = ref to "literal"
+end fn
+"#,
+    "`ref to` requires an addressable stored value",
+  );
+}
+
+#[test]
+fn test_ref_to_a_text_call_result_is_rejected() {
+  assert_error(
+    r#"
+fn make_text() returns text
+  return "abc"
+end fn
+
+fn f() returns nothing
+  var r as ref of text = ref to make_text()
+end fn
+"#,
+    "`ref to` requires an addressable stored value",
+  );
+}
+
+#[test]
+fn test_ref_of_a_scalar_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var r as ref of i32 = 0 as i32
+end fn
+"#,
+    "a reference's source type must be a count-carrying type",
+  );
+}
+
+#[test]
+fn test_ref_of_ref_of_text_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var s as text = "abc"
+  var r as ref of ref of text = ref to s
+end fn
+"#,
+    "`ref of ref of T` is not allowed",
+  );
+}
+
+#[test]
+fn test_readonly_text_reference_accepts_a_writable_one() {
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var s as text = "abc"
+  var r as ref of text = ref to s
+  var ro as readonly ref of text = r
+end fn
+"#,
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "a writable reference is accepted as readonly; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_readonly_text_reference_does_not_convert_to_writable() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var s as text = "abc"
+  var ro as readonly ref of text = ref to s
+  var r as ref of text = ro
+end fn
+"#,
+    "declared type is 'ref of text' but initializer has type 'readonly ref of text'",
+  );
+}
+
+#[test]
+fn test_copy_of_a_text_reference_yields_owned_text() {
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var s as text = "abc"
+  var r as ref of text = ref to s
+  var c as text = copy of r
+end fn
+"#,
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "copy of a text reference is an explicit deep copy; errors: {:?}",
+    analyzer.get_errors()
   );
 }
 
@@ -1313,7 +1469,55 @@ fn f(ref xs as array of i32) returns nothing
   xs = [1, 2]
 end fn
 "#,
-    "a `ref` array parameter cannot be rebound",
+    "a `ref` parameter of an owning type cannot be rebound",
+  );
+}
+
+/// Rebinding a `ref` `text` parameter would replace the caller's descriptor and
+/// invalidate any `ref to` the caller holds (LDP-0003 §8.1.2).
+#[test]
+fn test_ref_text_parameter_cannot_be_rebound() {
+  assert_error(
+    r#"
+fn f(ref s as text) returns nothing
+  s = "new"
+end fn
+"#,
+    "a `ref` parameter of an owning type cannot be rebound",
+  );
+}
+
+/// The same rule applies to a struct that owns a buffer through a field.
+#[test]
+fn test_ref_struct_parameter_cannot_be_rebound() {
+  assert_error(
+    r#"
+type Person
+    name as text
+end type
+
+fn f(ref p as Person) returns nothing
+  p = Person("bob")
+end fn
+"#,
+    "a `ref` parameter of an owning type cannot be rebound",
+  );
+}
+
+/// A scalar `ref` parameter is an inout parameter; rebinding it is its purpose.
+#[test]
+fn test_ref_scalar_parameter_can_be_rebound() {
+  let analyzer = analyze_code(
+    r#"
+fn bump(ref x as i32) returns nothing
+  x = 7 as i32
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "a scalar `ref` parameter is an inout parameter; errors: {:?}",
+    analyzer.get_errors()
   );
 }
 
@@ -1382,59 +1586,11 @@ var s as Sample = Sample(1.0, xs)
   );
 }
 
-/// Using an inline field as an array *value* needs the synthesised descriptor
-/// that Phase 4a-ii adds; only element indexing is implemented here.
+/// Reading an inline field as an array value uses the synthesised descriptor
+/// (LDP-0003 §3.2.2); every array operation applies to it.
 #[test]
-fn test_inline_field_array_view_is_gated_for_elements() {
-  assert_error(
-    r#"
-type Sample
-    t as f64
-    values as inline array of i32 of 3 elements
-end type
-
-var s as Sample = Sample(1.0, [1, 2, 3])
-write s.values.elements
-"#,
-    "its array view",
-  );
-}
-
-#[test]
-fn test_inline_field_array_view_is_gated_for_write() {
-  assert_error(
-    r#"
-type Sample
-    t as f64
-    values as inline array of i32 of 3 elements
-end type
-
-var s as Sample = Sample(1.0, [1, 2, 3])
-write s.values
-"#,
-    "its array view",
-  );
-}
-
-#[test]
-fn test_inline_field_array_view_is_gated_for_size_of() {
-  assert_error(
-    r#"
-type Sample
-    t as f64
-    values as inline array of i32 of 3 elements
-end type
-
-var s as Sample = Sample(1.0, [1, 2, 3])
-write size of s.values
-"#,
-    "its array view",
-  );
-}
-
-#[test]
-fn test_inline_field_array_view_is_gated_for_ref_to() {
-  assert_error(
+fn test_inline_field_array_view_is_accepted() {
+  let analyzer = analyze_code(
     r#"
 type Sample
     t as f64
@@ -1443,15 +1599,76 @@ end type
 
 fn probe() returns nothing
   var s as Sample = Sample(1.0, [1, 2, 3])
+  write s.values.elements
+  write s.values.dimensions[1]
+  write s.values
+  write size of s.values
+  var owned as array of i32 = copy of s.values
   var r as ref of array of i32 = ref to s.values
+  r[1] = 9 as i32
+  write owned
 end fn
 "#,
-    "its array view",
+  );
+  assert!(
+    analyzer.is_valid(),
+    "the inline array view must be accepted; errors: {:?}",
+    analyzer.get_errors()
   );
 }
 
+/// `#type of` reports the reference type the field read produces.
 #[test]
-fn test_inline_field_array_view_is_gated_for_a_by_value_parameter() {
+fn test_inline_field_type_of_reports_a_reference() {
+  let analyzer = analyze_code(
+    r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+  var s as Sample = Sample([1, 2, 3])
+  write #type of s.values
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "`#type of` on an inline field must be accepted; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// Passing the view to a `ref` parameter aliases the inline bytes with no copy
+/// (§3.2.3); an owning parameter needs the explicit `copy of`.
+#[test]
+fn test_inline_field_view_passes_to_a_ref_parameter() {
+  let analyzer = analyze_code(
+    r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn sum(ref xs as array of i32) returns i32
+  return xs[1]
+end fn
+
+fn probe() returns nothing
+  var s as Sample = Sample([1, 2, 3])
+  write sum(s.values)
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "an inline field must be passable to a `ref` parameter; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// A reference is not implicitly converted to an owning array (§3.1.4).
+#[test]
+fn test_inline_field_rejects_an_owning_array_parameter() {
   assert_error(
     r#"
 type Sample
@@ -1468,7 +1685,73 @@ fn probe() returns nothing
   write consume(s.values)
 end fn
 "#,
-    "its array view",
+    "a reference is not implicitly converted to an owning array, use `copy of`",
+  );
+}
+
+/// A bound reference must be materialised explicitly before it becomes an
+/// owning array.
+#[test]
+fn test_inline_field_view_cannot_bind_to_an_owning_array() {
+  assert_error(
+    r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+  var s as Sample = Sample(1.0, [1, 2, 3])
+  var owned as array of i32 = s.values
+end fn
+"#,
+    "a reference is not implicitly converted to an owning array, use `copy of`",
+  );
+}
+
+/// The view addresses the object's own bytes, so the object must be stored: a
+/// temporary struct has no address the reference could name (§3.1.4).
+#[test]
+fn test_ref_to_an_inline_field_of_a_temporary_is_rejected() {
+  assert_error(
+    r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn make() returns Sample
+  var s as Sample = Sample([1, 2, 3])
+  return s
+end fn
+
+fn probe() returns nothing
+  var r as ref of array of i32 = ref to make().values
+end fn
+"#,
+    "`ref to` requires an addressable stored value; a temporary cannot be referenced",
+  );
+}
+
+/// A `ref` parameter aliases the caller's descriptor, so the view's rank must
+/// match the parameter's exactly (§3.1.4).
+#[test]
+fn test_inline_rectangular_view_rejects_a_rank_mismatched_ref_parameter() {
+  assert_error(
+    r#"
+type Grid
+    cells as inline 2D array of i32 of 2 by 3 elements
+end type
+
+fn sum(ref xs as array of i32) returns i32
+  return xs[1]
+end fn
+
+fn probe() returns nothing
+  var g as Grid = Grid([[1, 2, 3], [4, 5, 6]])
+  write sum(g.cells)
+end fn
+"#,
+    "a `ref` parameter aliases the caller's storage, so the array rank and element type must match exactly",
   );
 }
 
@@ -1498,20 +1781,312 @@ end fn
   );
 }
 
-/// Assigning a whole `inline` array field needs the synthesised view (4a-ii);
-/// it is diagnosed instead of miscompiling a descriptor into inline bytes.
+/// Assigning a whole `inline` array field copies the value's elements into the
+/// field's own bytes (4a-ii-3); the literal's shape is checked statically.
 #[test]
-fn test_whole_inline_field_assignment_is_gated() {
-  assert_error(
+fn test_whole_inline_field_assignment_is_accepted() {
+  let analyzer = analyze_code(
     r#"
 type Sample
     t as f64
     values as inline array of i32 of 3 elements
 end type
 
-var s as Sample = Sample(1.0, [1, 2, 3])
-s.values = [4, 5, 6]
+fn probe() returns nothing
+  var s as Sample = Sample(1.0, [1, 2, 3])
+  s.values = [4, 5, 6]
+  var other as Sample = Sample(2.0, [7, 8, 9])
+  s.values = copy of other.values
+end fn
 "#,
-    "assigning a whole `inline` array field is not implemented yet",
+  );
+  assert!(
+    analyzer.is_valid(),
+    "a whole inline field assignment must be accepted; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// A literal of the wrong length cannot fill the declared extents.
+#[test]
+fn test_whole_inline_field_assignment_wrong_length_is_rejected() {
+  assert_error(
+    r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn probe() returns nothing
+  var s as Sample = Sample([1, 2, 3])
+  s.values = [4, 5]
+end fn
+"#,
+    "declares 3 elements, but the initialiser has shape 2",
+  );
+}
+
+// ==================== ELEMENT-LEVEL FREEZE (LDP-0003 Phase 4a-ii-2) ====================
+
+/// A live reference into a struct field freezes that field: reassigning it
+/// would leave the reference's descriptor copy dangling (§3.1.4, §8.1.2).
+#[test]
+fn test_reassigning_a_referenced_text_field_is_rejected() {
+  assert_error(
+    r#"
+type Person
+    name as text
+end type
+
+fn f() returns nothing
+  var p as Person = Person("alice")
+  var r as ref of text = ref to p.name
+  p.name = "bob"
+end fn
+"#,
+    "cannot reassign 'p.name' while a reference to it is live",
+  );
+}
+
+/// A live reference into an array element freezes that element.
+#[test]
+fn test_reassigning_a_referenced_element_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of text = ["one", "two"]
+  var r as ref of text = ref to xs[2]
+  xs[2] = "changed"
+end fn
+"#,
+    "cannot reassign 'xs[2]' while a reference to it is live",
+  );
+}
+
+/// The freeze is one-way: a write before the reference is bound is fine.
+#[test]
+fn test_assignment_before_the_reference_binding_is_allowed() {
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var xs as array of text = ["one", "two"]
+  xs[2] = "changed"
+  var r as ref of text = ref to xs[2]
+  write r
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "an assignment before the binding is not frozen; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// A write to a *different* constant element does not overwrite the referenced
+/// sub-object, so it stays allowed.
+#[test]
+fn test_writing_a_different_constant_element_is_allowed() {
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var xs as array of text = ["one", "two"]
+  var r as ref of text = ref to xs[2]
+  xs[1] = "other"
+  write r
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "a different element is not the referenced one; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// A runtime index could name the referenced element, so it is conservatively
+/// rejected.
+#[test]
+fn test_writing_through_a_runtime_index_is_rejected() {
+  assert_error(
+    r#"
+fn f(i as u64) returns nothing
+  var xs as array of text = ["one", "two"]
+  var r as ref of text = ref to xs[2]
+  xs[i] = "x"
+end fn
+"#,
+    "cannot reassign 'xs[i]' while a reference to it is live",
+  );
+}
+
+/// An inline array field is frozen once a reference points at it: reassigning
+/// the field as a whole would leave the reference dangling (§3.1.4).
+#[test]
+fn test_referenced_inline_field_assignment_is_rejected() {
+  assert_error(
+    r#"
+type Sample
+    values as inline array of i32 of 3 elements
+end type
+
+fn f() returns nothing
+  var s as Sample = Sample([1, 2, 3])
+  var r as ref of array of i32 = ref to s.values
+  s.values = [4, 5, 6]
+end fn
+"#,
+    "cannot reassign 's.values' while a reference to it is live",
+  );
+}
+
+/// A writable reference grants element *mutation* only: replacing an element
+/// that owns a buffer would free a buffer the reference still names
+/// (§3.1.1, §3.1.5).
+#[test]
+fn test_replacing_a_text_element_through_a_reference_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of text = ["one", "two"]
+  var r as ref of array of text = ref to xs
+  r[1] = "new"
+end fn
+"#,
+    "cannot replace an owned-buffer element through a reference",
+  );
+}
+
+/// Scalar element writes through a writable reference stay allowed.
+#[test]
+fn test_writing_a_scalar_element_through_a_reference_is_allowed() {
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  var r as ref of array of i32 = ref to xs
+  r[1] = 9 as i32
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "a scalar element write through a reference is allowed; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// A `ref` array parameter may not replace an owned-buffer element either: the
+/// callee cannot release the caller's buffer (§3.1.1, §8.1.2).
+#[test]
+fn test_ref_parameter_cannot_replace_a_text_element() {
+  assert_error(
+    r#"
+fn f(ref xs as array of text) returns nothing
+  xs[1] = "new"
+end fn
+"#,
+    "cannot replace an owned-buffer element through a reference",
+  );
+}
+
+/// A `ref` parameter over scalars may still mutate elements.
+#[test]
+fn test_ref_parameter_can_write_a_scalar_element() {
+  let analyzer = analyze_code(
+    r#"
+fn f(ref xs as array of i32) returns nothing
+  xs[1] = 9 as i32
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "a scalar element write through a `ref` parameter is allowed; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// A `ref` struct parameter grants field mutation only: replacing an owning
+/// field (`text` / `binary` / nested array) would free a buffer the caller may
+/// still reference (LDP-0003 §3.1.1, §3.1.5).
+#[test]
+fn test_ref_struct_parameter_cannot_replace_an_owned_field() {
+  assert_error(
+    r#"
+type Person
+    name as text
+    age as i32
+end type
+
+fn mutate(ref p as Person) returns nothing
+    p.name = "bob"
+end fn
+"#,
+    "cannot replace an owned-buffer field through a `ref` parameter",
+  );
+}
+
+/// Scalar fields of a `ref` struct parameter stay writable.
+#[test]
+fn test_ref_struct_parameter_can_mutate_a_scalar_field() {
+  let analyzer = analyze_code(
+    r#"
+type Person
+    name as text
+    age as i32
+end type
+
+fn mutate(ref p as Person) returns nothing
+    p.age = 31 as i32
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "a scalar field write through a `ref` parameter is allowed; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// The freeze is per function: a reference in one function does not affect a
+/// same-named variable in another (§3.1.4: the freeze lasts for the rest of the
+/// function that took the reference).
+#[test]
+fn test_freeze_does_not_leak_into_another_function() {
+  let analyzer = analyze_code(
+    r#"
+fn take() returns nothing
+  var xs as array of text = ["one"]
+  var r as ref of text = ref to xs[1]
+  write r
+end fn
+
+fn write_other() returns nothing
+  var xs as array of text = ["a", "b"]
+  xs[1] = "c"
+  write xs[1]
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "a freeze is function-scoped; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// Whole sub-array reassignment keeps its Phase-4 gate, and the freeze is
+/// recorded alongside it so 4b can reuse the mark.
+#[test]
+fn test_whole_subarray_assignment_keeps_the_phase_4_gate() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var rows as array of array of i32 = [[1, 2], [3]]
+  var row as array of i32 = [9]
+  rows[1] = row
+end fn
+"#,
+    "assigning to a whole sub-array is not implemented yet",
   );
 }

@@ -760,6 +760,22 @@ impl MemoryManager {
       self.store(address + payload, inner.as_ref().clone())?;
       return Ok(());
     }
+    // A fixed `[N x T]` value is a sequence of element entries — the same
+    // representation an `inline` field occupies inside its struct — so a slot
+    // holding one stays addressable through a synthesised array descriptor
+    // (LDP-0003 §3.2.1).
+    if matches!(ty, IrType::Array { .. }) {
+      let elements = match value {
+        Value::Array(elements) => elements,
+        other => {
+          return Err(
+            format!("Store: fixed array type '{ty}' needs an array value, got {other:?}").into(),
+          );
+        }
+      };
+      store_fixed_array_value(self, address, elements, ty, ir_module)?;
+      return Ok(());
+    }
     self.store(address, value.clone())
   }
 
@@ -3221,6 +3237,14 @@ fn load_complex_mem(
       *dst,
       Value::Struct(Value::descriptor_name(ty), field_values),
     );
+    return Ok(());
+  }
+
+  // A fixed `[N x T]` value loads element-wise from its own bytes, mirroring
+  // the way an `inline` field is placed inside its struct (LDP-0003 §3.2.1).
+  if matches!(ty, IrType::Array { .. }) {
+    let value = load_fixed_array_value(mem_manager, address, ty, ir_module)?;
+    values.insert(*dst, value);
     return Ok(());
   }
 

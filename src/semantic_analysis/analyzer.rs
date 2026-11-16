@@ -183,6 +183,27 @@ fn lvalue_root_name(expr: &Expr) -> Option<String> {
   }
 }
 
+/// The remediation hint appended to a type-mismatch diagnostic.
+///
+/// Reference types have no explicit cast: the source type must match exactly,
+/// and an owned value is obtained with `copy of` (LDP-0003 §3.1.4). The generic
+/// `x as T` hint would suggest a conversion the language does not have.
+fn mismatch_conversion_hint(value: &Expr, declared_type: &str, value_type: &str) -> String {
+  if TypeInference::type_string_contains_reference(declared_type)
+    || TypeInference::type_string_contains_reference(value_type)
+  {
+    "References do not convert implicitly: use `ref to` an origin of the declared type, \
+     or `copy of` for an owned value (LDP-0003 §3.1.4)"
+      .to_string()
+  } else {
+    format!(
+      "Use explicit conversion: {} as {}",
+      ExpressionAnalyzer::expr_to_string(value),
+      declared_type
+    )
+  }
+}
+
 /// Check whether two expressions are structurally identical (ignoring source
 /// locations). Used to match divisor expressions against guard conditions.
 fn structurally_equal(a: &Expr, b: &Expr) -> bool {
@@ -752,6 +773,11 @@ pub struct SemanticAnalyzer<'a> {
   /// a copy of the descriptor that would go stale (LDP-0003 §3.1.4, §8.1.2).
   /// Element writes stay allowed; `grow` / `shrink` reuse this mark in 4b.
   frozen_roots: std::collections::HashMap<String, SourceLocation>,
+  /// Sub-objects (`p.name`, `xs[2]`, `rows[1]`) that live references point at in
+  /// the current function. Overwriting such a sub-object would leave the
+  /// reference dangling, so it is an element-level freeze (LDP-0003 §3.1.4,
+  /// §8.1.2). The whole-variable case lives in `frozen_roots`.
+  frozen_paths: Vec<FrozenPath>,
   /// Names of `ref` (alias) parameters in the current function. A `ref`
   /// parameter aliases the caller's storage: it may mutate elements but may not
   /// be rebound or returned (LDP-0003 §8.1.2).
@@ -766,16 +792,9 @@ pub struct SemanticAnalyzer<'a> {
   flow_exits_stack: Vec<Vec<FlowState>>,
   /// Fields declared `inline` in a `type` definition, keyed by the enclosing
   /// type's name, with the declared extents (outermost first). An inline field
-  /// is a fixed array with no descriptor, so its array *view* (`.elements`,
-  /// `write`, `size of`, `ref to`, passing it as an array value) is LDP-0003
-  /// Phase 4a-ii; only element indexing and literal initialisation are
-  /// implemented.
+  /// reads as a `ref of ND array of T` over its own bytes (LDP-0003 §3.2.2).
   inline_array_fields:
     std::collections::HashMap<String, std::collections::HashMap<String, Vec<u64>>>,
-  /// Nesting depth of array-operand positions where an inline field is a
-  /// permitted expression: `s.values[i]` and `#type of` / `#unit of`. Every
-  /// other use is diagnosed (see `inline_array_fields`).
-  inline_array_operand_depth: usize,
 }
 
 /// Moved-from and reachability state along one linear path (LDP-0003 §3.1.2).
@@ -789,6 +808,94 @@ pub struct SemanticAnalyzer<'a> {
 struct FlowState {
   moved: std::collections::HashSet<String>,
   terminated: bool,
+}
+
+/// A sub-object a live reference points at: the origin's root variable plus its
+/// field and index chain (LDP-0003 §3.1.4 “Freeze”, §8.1.2).
+///
+/// `fields` and `indices` mirror the split an assignment target already carries
+/// (`assign.target.node` minus the root, and `assign.indices`), so comparing a
+/// write against a frozen path needs no re-parsing. An index is `None` when it
+/// is not a compile-time constant; a `None` conservatively matches any element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrozenPath {
+  root: String,
+  fields: Vec<String>,
+  indices: Vec<Option<u64>>,
+}
+
+impl FrozenPath {
+  /// The path a `ref to <expr>` operand designates, when it is a stored lvalue:
+  /// a variable, a member chain, or an index chain over one.
+  fn of_origin(expr: &Expr) -> Option<Self> {
+    match expr {
+      Expr::Identifier(id) => Some(Self {
+        root: id.name().to_string(),
+        fields: Vec::new(),
+        indices: Vec::new(),
+      }),
+      Expr::Grouped(inner) => Self::of_origin(inner),
+      Expr::MemberAccess(member) => {
+        let mut path = Self::of_origin(&member.object)?;
+        path.fields.push(member.member.node.clone());
+        Some(path)
+      }
+      Expr::ArrayIndex(index) => {
+        let mut path = Self::of_origin(&index.array)?;
+        for index_expr in &index.indices {
+          path.indices.push(constant_index_value(index_expr));
+        }
+        Some(path)
+      }
+      _ => None,
+    }
+  }
+
+  /// True when the path names a sub-object rather than the whole variable.
+  fn is_subobject(&self) -> bool {
+    !self.fields.is_empty() || !self.indices.is_empty()
+  }
+
+  /// True when assigning `target` overwrites this referenced sub-object.
+  ///
+  /// That is the case when `target` is this path or a **prefix** of it. A longer
+  /// `target` writes *inside* the referenced object, which a reference permits
+  /// (`xs[i] = v` through `ref to xs`; a field of a referenced row). An index
+  /// matches when both are the same constant, or when either is unknown — the
+  /// conservative reading (§8.1.2).
+  fn is_overwritten_by(&self, target: &Self) -> bool {
+    self.root == target.root
+      && is_field_prefix(&target.fields, &self.fields)
+      && is_index_prefix(&target.indices, &self.indices)
+  }
+}
+
+/// True when `prefix` is a prefix of `whole` with identical field names.
+fn is_field_prefix(prefix: &[String], whole: &[String]) -> bool {
+  prefix.len() <= whole.len()
+    && prefix
+      .iter()
+      .zip(whole)
+      .all(|(prefix_field, whole_field)| prefix_field == whole_field)
+}
+
+/// True when `prefix` is a prefix of `whole` under the freeze matching rule: a
+/// known constant must match, and an unknown (`None`) index matches anything.
+fn is_index_prefix(prefix: &[Option<u64>], whole: &[Option<u64>]) -> bool {
+  prefix.len() <= whole.len()
+    && prefix.iter().zip(whole).all(|(prefix_index, whole_index)| {
+      prefix_index.is_none() || whole_index.is_none() || prefix_index == whole_index
+    })
+}
+
+/// The compile-time value of an index expression, when it has one.
+fn constant_index_value(expr: &Expr) -> Option<u64> {
+  match expr {
+    Expr::UintLiteral(lit) => Some(lit.value),
+    Expr::IntLiteral(lit) if lit.value >= 0 => Some(lit.value as u64),
+    Expr::Grouped(inner) => constant_index_value(inner),
+    _ => None,
+  }
 }
 
 impl<'a> SemanticAnalyzer<'a> {
@@ -832,12 +939,12 @@ impl<'a> SemanticAnalyzer<'a> {
       current_suite_name: None,
       local_owned_vars: std::collections::HashMap::new(),
       frozen_roots: std::collections::HashMap::new(),
+      frozen_paths: Vec::new(),
       ref_params: std::collections::HashSet::new(),
       flow: FlowState::default(),
       flow_entry_stack: Vec::new(),
       flow_exits_stack: Vec::new(),
       inline_array_fields: std::collections::HashMap::new(),
-      inline_array_operand_depth: 0,
     }
   }
 
@@ -1112,23 +1219,30 @@ impl<'a> SemanticAnalyzer<'a> {
   }
 
   /// True when `expr` names existing storage for a dynamic-array value: a
-  /// variable (or a parenthesised one), or a **partial** index that lands on a
-  /// stored inner descriptor (`rows[1]` of a jagged array, LDP-0003 §2.1.7).
-  /// A full index yields an element, not an array, so it is not storage.
+  /// variable (or a parenthesised one), a field read that yields a reference
+  /// (an `inline` array field or a reference-typed field, LDP-0003 §3.2.2), or a
+  /// **partial** index that lands on a stored inner descriptor (`rows[1]` of a
+  /// jagged array, §2.1.7). A full index yields an element, not an array, so it
+  /// is not storage.
   fn names_dynamic_array_storage(&mut self, expr: &Expr) -> bool {
     match expr {
       Expr::Identifier(_) => true,
       Expr::Grouped(inner) => self.names_dynamic_array_storage(inner),
       Expr::ArrayIndex(_) => TypeInference::dynamic_array_rank(&self.expr_type(expr)).is_some(),
+      // A field read that yields a reference is a non-owning view over the
+      // aggregate's own bytes: no temporary descriptor of its own is built, so
+      // it is as stable as a variable.
+      Expr::MemberAccess(_) => TypeInference::type_string_contains_reference(&self.expr_type(expr)),
       _ => false,
     }
   }
 
-  /// True when `expr` denotes stored, addressable array storage: a variable, a
-  /// stored field, or a **partial** index that lands on an array layer
-  /// (`m[i]` of a rectangular array, `rows[i]` of a jagged one, LDP-0003
-  /// §2.1.7). `ref to` accepts only these origins; a temporary has no stable
-  /// address (LDP-0003 §3.1.4).
+  /// True when `expr` denotes stored, addressable count-carrying storage: a
+  /// variable, a stored field, or an **element or partial index** that lands on
+  /// an array, `text`, or `binary` subobject (`m[i]` of a rectangular array,
+  /// `rows[i]` of a jagged one, `xs[i]` of a `text` array; LDP-0003 §2.1.7,
+  /// §3.1.4). `ref to` accepts only these origins; a temporary has no stable
+  /// address.
   fn is_referenceable_storage(&mut self, expr: &Expr) -> bool {
     match expr {
       Expr::Identifier(_) => true,
@@ -1136,11 +1250,15 @@ impl<'a> SemanticAnalyzer<'a> {
       // itself stored: `make().row` is an rvalue product of a call.
       Expr::MemberAccess(member) => self.is_referenceable_storage(&member.object),
       Expr::Grouped(inner) => self.is_referenceable_storage(inner),
-      // An index chain is storage only when its root is: `m[i]` of a stored
-      // matrix qualifies, `make()[1]` does not (LDP-0003 §2.1.7, §3.1.4).
+      // An index chain is storage only when its root is and the element is
+      // itself count-carrying: `m[i]` of a stored matrix and `xs[i]` of a `text`
+      // array qualify, `make()[1]` and `xs[i]` of an `i32` array do not.
       Expr::ArrayIndex(index) => {
-        TypeInference::dynamic_array_rank(&self.expr_type(expr)).is_some()
-          && self.is_referenceable_storage(&index.array)
+        let element_type = self.expr_type(expr);
+        let count_carrying = TypeInference::dynamic_array_rank(&element_type).is_some()
+          || element_type == "text"
+          || element_type == "binary";
+        count_carrying && self.is_referenceable_storage(&index.array)
       }
       _ => false,
     }
@@ -2404,9 +2522,15 @@ impl<'a> SemanticAnalyzer<'a> {
         UnaryOp::PointerTo => "pointer".to_string(),
         UnaryOp::RefTo => {
           // `ref to x` has type `ref of <x's type>`; the operand must already be
-          // an array (validated in `visit_unary`).
+          // an array (validated in `visit_unary`). An `inline` field already
+          // reads as a reference over its own bytes (LDP-0003 §3.2.3), so
+          // `ref to s.values` is that same reference, not a second wrapper.
           let operand_type = self.expr_type_with_context(&un.operand, context);
-          format!("ref of {operand_type}")
+          if self.is_inline_field_access(&un.operand) {
+            operand_type
+          } else {
+            format!("ref of {operand_type}")
+          }
         }
         UnaryOp::CopyOf => {
           // `copy of x` strips the reference wrapper: the result is the owning
@@ -2621,6 +2745,17 @@ impl<'a> SemanticAnalyzer<'a> {
           return member_type;
         }
         let object_type = self.expr_type_with_context(&acc.object, context);
+        // An `inline` array field reads as a **reference** over its own bytes
+        // (LDP-0003 §3.2.2): `ref of array of T` / `ref of ND array of T`.
+        if let Some(declared) = self.inline_field_type(&object_type, &acc.member.node) {
+          return format!("ref of {declared}");
+        }
+        // A reference is read through for its target's members: `r.bytes` on a
+        // `ref of text` is the text's `bytes` word (LDP-0003 §3.1.4).
+        let object_type = match TypeInference::strip_reference_prefix(&object_type) {
+          Some((_readonly, inner)) => inner.to_string(),
+          None => object_type,
+        };
         // Special case for `text`: its `ptr`/`bytes`/`chars` fields are defined
         // in builtins.lale and may not be resolvable through the type registry
         // in every analysis path, so resolve them directly.
@@ -2857,6 +2992,68 @@ impl<'a> SemanticAnalyzer<'a> {
               param.name.node,
               param_type_str,
               arg_type
+            ),
+            &fn_call.location,
+          );
+        }
+      }
+      // Strict conversions for count-carrying array parameters
+      // (LDP-0003 §3.1.4). A `ref` parameter aliases storage, so an `inline`
+      // field may supply its bytes through a synthesised descriptor (§3.2.3),
+      // while a `ref of` *value* may not be passed. An owning array parameter
+      // needs an owned value: `copy of` is the explicit spelling.
+      if !TypeInference::type_string_contains_reference(&param_type_str)
+        && TypeInference::dynamic_array_rank(&param_type_str).is_some()
+      {
+        let arg_type = self.expr_type(arg);
+        let arg_is_reference = TypeInference::type_string_contains_reference(&arg_type);
+        if param.pass_mode.is_ref() {
+          if arg_is_reference && !self.is_inline_field_access(arg) {
+            self.add_error(
+              format!(
+                "Argument {} for parameter '{}' is a reference; a `ref` parameter aliases the \
+                 origin directly, so pass the array itself (LDP-0003 §3.1.4)",
+                i + 1,
+                param.name.node
+              ),
+              &fn_call.location,
+            );
+          }
+          // A `ref` parameter aliases the caller's descriptor, so the callee
+          // reads its counts through the parameter's own array type. A rank or
+          // element mismatch would make those reads silently wrong, so it is
+          // rejected (LDP-0003 §2.1.7, §3.1.4).
+          let arg_view = match TypeInference::strip_reference_prefix(&arg_type) {
+            Some((_, target)) => target,
+            None => arg_type.as_str(),
+          };
+          if TypeInference::dynamic_array_rank(&param_type_str).is_some()
+            && let Some(arg_rank) = TypeInference::dynamic_array_rank(arg_view)
+            && let Some(param_rank) = TypeInference::dynamic_array_rank(&param_type_str)
+            && (arg_rank != param_rank
+              || TypeInference::dynamic_array_element_type(arg_view)
+                != TypeInference::dynamic_array_element_type(&param_type_str))
+          {
+            self.add_error(
+              format!(
+                "Argument {} type mismatch for parameter '{}': expected '{}' but got '{}'; a \
+                 `ref` parameter aliases the caller's storage, so the array rank and element \
+                 type must match exactly (LDP-0003 §3.1.4)",
+                i + 1,
+                param.name.node,
+                param_type_str,
+                arg_view
+              ),
+              &fn_call.location,
+            );
+          }
+        } else if arg_is_reference {
+          self.add_error(
+            format!(
+              "Argument {} for parameter '{}' is a reference; a reference is not implicitly \
+               converted to an owning array, use `copy of` (LDP-0003 §3.1.4)",
+              i + 1,
+              param.name.node
             ),
             &fn_call.location,
           );
@@ -4246,10 +4443,12 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
     self.symbols.enter_test_case_scope(scope_key);
 
-    // A test case is its own frame: no variable is moved-from yet and no path
-    // has left it (LDP-0003 §3.1.2).
+    // Tracking for a test case's own frame: no variable is moved-from yet, no
+    // path has left it, and no reference freezes an origin (LDP-0003 §3.1.2,
+    // §3.1.4).
     self.local_owned_vars.clear();
     self.frozen_roots.clear();
+    self.frozen_paths.clear();
     self.ref_params.clear();
     self.flow = FlowState::default();
     self.flow_entry_stack.clear();
@@ -4700,17 +4899,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.visit_expr(&def.value);
 
     // Binding a reference freezes the origin's root for the rest of the
-    // function (LDP-0003 §3.1.4). A `ref to` initialiser always produces a
+    // function, and — for a sub-object origin — the referenced path
+    // (LDP-0003 §3.1.4, §8.1.2). A `ref to` initialiser always produces a
     // reference, whether the declaration spells the type or infers it.
-    if let Expr::Unary(un) = &def.value
-      && matches!(un.operator, UnaryOp::RefTo)
-      && let Some(root) = lvalue_root_name(&un.operand)
-    {
-      self
-        .frozen_roots
-        .entry(root)
-        .or_insert_with(|| def.location.clone());
-    }
+    self.freeze_reference_binding(&def.value, &def.location);
 
     // A reference may not be stored in a global: references never escape their
     // function (LDP-0003 §3.1.4, §8.1.2).
@@ -4766,6 +4958,24 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       } else {
         false
       };
+
+      // An owning array never converts implicitly from a reference: the two are
+      // distinct types and `copy of` is the explicit spelling (LDP-0003 §3.1.4).
+      let declared_owns_array = def
+        .type_annotation
+        .as_ref()
+        .is_some_and(|t| t.array_element.is_some() && !t.is_reference());
+      if declared_owns_array && TypeInference::type_string_contains_reference(&rhs_type) {
+        self.add_error(
+          format!(
+            "Type mismatch for '{}': declared type is '{}' (an owning array) but the \
+             initialiser is the reference '{}'; a reference is not implicitly converted to an \
+             owning array, use `copy of` (LDP-0003 §3.1.4)",
+            def.name.node, declared_type_str, rhs_type
+          ),
+          &def.location,
+        );
+      }
 
       // Check for actual type mismatches that require conversion
       // - Allow numeric literals/introspection to assign to any numeric type (inference)
@@ -4826,9 +5036,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       if !types_ok {
         self.add_error(
           format!(
-            "Type mismatch for '{}': declared type is '{}' but initializer has type '{}'. Use explicit conversion: {} as {}",
-            def.name.node, declared_type_str, rhs_type,
-            ExpressionAnalyzer::expr_to_string(&def.value), declared_type_str
+            "Type mismatch for '{}': declared type is '{}' but initializer has type '{}'. {}",
+            def.name.node,
+            declared_type_str,
+            rhs_type,
+            mismatch_conversion_hint(&def.value, &declared_type_str, &rhs_type)
           ),
           &def.location,
         );
@@ -5093,18 +5305,81 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       );
     }
 
-    // Assigning a whole `inline` array field (`s.values = [ ... ]`) is not
-    // implemented yet: the field's symbol type is the dynamic-array spelling, so
-    // the value side would build a descriptor for an inline byte block. Element
-    // assignment (`s.values[i] = v`) is 4a-0; whole-field assignment is 4a-ii.
+    // A writable reference — or a `ref` array parameter — grants element
+    // **mutation** only. Replacing an element that owns its own buffer would
+    // release a buffer the reference's copied descriptor still names, which is
+    // the element-level freeze (LDP-0003 §3.1.1, §3.1.5, §8.1.2). A `readonly`
+    // holder is already rejected above, so only writable sources are checked.
+    if !assign.indices.is_empty() {
+      let reference_source: Option<&str> = match target_declared_type
+        .as_deref()
+        .and_then(TypeInference::strip_reference_prefix)
+      {
+        Some((false, inner)) => Some(inner),
+        Some((true, _)) => None,
+        None if self.ref_params.contains(target_name) => target_declared_type.as_deref(),
+        None => None,
+      };
+      if let Some(source) = reference_source {
+        let element_type = Self::element_type_after_indices(source, assign.indices.len());
+        if self.type_owns_heap_data(&element_type) {
+          self.add_error(
+            "cannot replace an owned-buffer element through a reference; a reference grants \
+             element mutation only (LDP-0003 §3.1.1, §3.1.5)",
+            &assign.location,
+          );
+        }
+      }
+    }
+
+    // A whole `inline` array field assignment (`s.values = other`) copies the
+    // value's elements into the field's own bytes, shape-checked against the
+    // declared extents; a statically known mismatch is rejected here and a
+    // runtime extent mismatch is checked in code generation before the field is
+    // touched (LDP-0003 §3.2.1, §3.2.3).
     if assign.indices.is_empty()
-      && self
-        .inline_field_path_extents(&assign.target.node)
-        .is_some()
+      && let Some(extents) = self.inline_field_path_extents(&assign.target.node)
+      && let Some(field_name) = assign.target.node.last()
+      && let Expr::ArrayLiteral(literal) = &assign.value
+      && literal.fill.is_none()
+    {
+      let rendered = Self::render_extents(&extents);
+      match Self::array_literal_shape(literal) {
+        Some(shape) if shape == extents => {}
+        Some(shape) => {
+          let actual = Self::render_extents(&shape);
+          self.add_error(
+            format!(
+              "inline field '{field_name}' declares {rendered} elements, but the initialiser \
+               has shape {actual}"
+            ),
+            &assign.location,
+          );
+        }
+        None => {
+          self.add_error(
+            format!(
+              "inline field '{field_name}' declares {rendered} elements, but the initialiser \
+               is not a rectangular literal of that shape"
+            ),
+            &assign.location,
+          );
+        }
+      }
+    }
+
+    // A `ref` struct parameter grants field mutation only: replacing a field
+    // that owns its own buffer would release a buffer the caller's reference
+    // still names (LDP-0003 §3.1.1, §3.1.5). Scalar fields stay writable.
+    if assign.indices.is_empty()
+      && assign.target.node.len() >= 2
+      && self.ref_params.contains(target_name)
+      && let Some(field_type) = self.field_path_type(&assign.target.node)
+      && self.type_owns_heap_data(&field_type)
     {
       self.add_error(
-        "assigning a whole `inline` array field is not implemented yet; assign elements \
-         individually (design: LDP-0003 Phase 4a-ii)"
+        "cannot replace an owned-buffer field through a `ref` parameter; a `ref` parameter \
+         grants field mutation only (LDP-0003 §3.1.1, §3.1.5)"
           .to_string(),
         &assign.location,
       );
@@ -5126,37 +5401,35 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       );
     }
 
-    // A `ref` array parameter aliases the caller's array; rebinding it would
-    // change the caller's descriptor (LDP-0003 §8.1.2). Element writes stay
-    // allowed, and scalar/struct `ref` parameters keep their existing mutation
-    // semantics (this increment covers arrays).
+    // A `ref` parameter of an owning type aliases the caller's storage, so
+    // rebinding it would replace a descriptor the caller may still reference
+    // (LDP-0003 §8.1.2). Field/element writes stay allowed subject to the
+    // owned-buffer rules below; a scalar `ref` parameter keeps its inout
+    // semantics and may be rebound.
     if assign.indices.is_empty()
       && assign.target.node.len() == 1
       && self.ref_params.contains(target_name)
       && target_declared_type
         .as_deref()
-        .is_some_and(|ty| TypeInference::dynamic_array_rank(ty).is_some())
+        .is_some_and(|ty| self.type_owns_heap_data(ty))
     {
       self.add_error(
-        "a `ref` array parameter cannot be rebound; it aliases the caller's array \
-         (LDP-0003 §8.1.2)"
+        "a `ref` parameter of an owning type cannot be rebound; it aliases the caller's \
+         storage (LDP-0003 §8.1.2)"
           .to_string(),
         &assign.location,
       );
     }
 
-    // Binding a reference to an origin freezes that origin's root. A transient
-    // `ref to` (an argument or a `copy of` operand) is not a binding and does
-    // not freeze.
-    if let Expr::Unary(un) = &assign.value
-      && matches!(un.operator, UnaryOp::RefTo)
-      && let Some(root) = lvalue_root_name(&un.operand)
-    {
-      self
-        .frozen_roots
-        .entry(root)
-        .or_insert_with(|| assign.location.clone());
-    }
+    // Element-level freeze: a live reference into a sub-object forbids
+    // overwriting that sub-object, while writes *through* the reference (a
+    // longer target path) stay allowed (LDP-0003 §3.1.4, §8.1.2).
+    self.check_frozen_path_write(&assign.target.node, &assign.indices, &assign.location);
+
+    // Binding a reference to an origin freezes that origin's root and, for a
+    // sub-object, the referenced path. A transient `ref to` (an argument or a
+    // `copy of` operand) is not a binding and does not freeze.
+    self.freeze_reference_binding(&assign.value, &assign.location);
 
     // Update constant tracking: reassignment sets the variable's constant value
     // to the new RHS (if that is a constant expression), or clears it otherwise.
@@ -5363,9 +5636,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     if !types_ok && !array_shape_invalid && !is_array_literal_into_array {
       self.add_error(
         format!(
-          "Type mismatch in assignment to '{}': variable has type '{}' but value has type '{}'. Use explicit conversion: {} as {}",
-          target_name, target_type, value_type,
-          ExpressionAnalyzer::expr_to_string(&assign.value), target_type
+          "Type mismatch in assignment to '{}': variable has type '{}' but value has type '{}'. {}",
+          target_name,
+          target_type,
+          value_type,
+          mismatch_conversion_hint(&assign.value, &target_type, &value_type)
         ),
         &assign.location,
       );
@@ -5416,6 +5691,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         &compound.location,
       );
     }
+
+    // Element-level freeze: a compound write that overwrites a sub-object a live
+    // reference points at would dangle it (LDP-0003 §3.1.4, §8.1.2). Writes
+    // *inside* the referenced object (a longer target path) stay allowed.
+    self.check_frozen_path_write(&compound.target.node, &compound.indices, &compound.location);
 
     // Compound assignment through an indexed reference *field*
     // (`obj.r[i] += 1`) is not lowered yet; reject it rather than silently
@@ -5734,9 +6014,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.checked_optional_vars.clear();
 
     // Clear ownership tracking for the new function scope: no variable is
-    // moved-from yet, and no path has left the function (LDP-0003 §3.1.2).
+    // moved-from yet, no path has left the function, and no reference freezes an
+    // origin (LDP-0003 §3.1.2, §3.1.4).
     self.local_owned_vars.clear();
     self.frozen_roots.clear();
+    self.frozen_paths.clear();
     self.ref_params.clear();
     self.flow = FlowState::default();
     self.flow_entry_stack.clear();
@@ -6788,49 +7070,69 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
       self.visit_expr(&un.operand);
     } else if matches!(un.operator, UnaryOp::RefTo) {
-      // `ref to x`: the operand must be addressable, stored array storage
-      // (LDP-0003 §3.1.4). A temporary is rejected because it is released at
-      // the end of the expression and the reference would dangle.
+      // `ref to x`: the operand must be addressable, stored count-carrying
+      // storage (LDP-0003 §3.1.4). A temporary is rejected because it is
+      // released at the end of the expression and the reference would dangle.
       self.visit_expr(&un.operand);
-      let operand_type = self.expr_type(&un.operand);
-      if TypeInference::type_string_contains_reference(&operand_type) {
-        self.add_error(
-          "a reference cannot point at another reference (`ref of ref of T` is not \
-           allowed in Lale 1.0.0, LDP-0003 §3.1.4)",
-          &un.location,
-        );
-      } else if operand_type == "text" || operand_type == "binary" {
-        self.add_error(
-          "`text`/`binary` references are not implemented yet (design: LDP-0003 Phase 4a-ii)",
-          &un.location,
-        );
-      } else if TypeInference::dynamic_array_rank(&operand_type).is_none() {
-        self.add_error(
-          format!(
-            "`ref to` requires a count-carrying array value, got '{operand_type}' \
-             (LDP-0003 §3.1.4)"
-          ),
-          &un.location,
-        );
-      } else if !self.is_referenceable_storage(&un.operand) {
-        self.add_error(
-          "`ref to` requires an addressable stored value; a temporary cannot be \
-           referenced (LDP-0003 §3.1.4)",
-          &un.location,
-        );
+      // An `inline` field already reads as a reference over its own bytes, so
+      // `ref to s.values` is the explicit spelling of that same reference — it
+      // is not `ref of ref` (LDP-0003 §3.2.3). The view addresses the object's
+      // bytes, so the object itself must be stored: a temporary struct would
+      // leave the reference pointing at storage nobody owns.
+      if self.is_inline_field_access(&un.operand) {
+        let stored = match un.operand.as_ref() {
+          Expr::MemberAccess(access) => Self::is_stored_place(&access.object),
+          Expr::Grouped(inner) => match inner.as_ref() {
+            Expr::MemberAccess(access) => Self::is_stored_place(&access.object),
+            _ => false,
+          },
+          _ => false,
+        };
+        if !stored {
+          self.add_error(
+            "`ref to` requires an addressable stored value; a temporary cannot be \
+             referenced (LDP-0003 §3.1.4)",
+            &un.location,
+          );
+        }
+      } else {
+        let operand_type = self.expr_type(&un.operand);
+        let is_content = operand_type == "text" || operand_type == "binary";
+        if TypeInference::type_string_contains_reference(&operand_type) {
+          self.add_error(
+            "a reference cannot point at another reference (`ref of ref of T` is not \
+             allowed in Lale 1.0.0, LDP-0003 §3.1.4)",
+            &un.location,
+          );
+        } else if TypeInference::dynamic_array_rank(&operand_type).is_none() && !is_content {
+          self.add_error(
+            format!(
+              "`ref to` requires a count-carrying value (an array, `text`, or `binary`), got \
+               '{operand_type}' (LDP-0003 §3.1.4)"
+            ),
+            &un.location,
+          );
+        } else if !self.is_referenceable_storage(&un.operand) {
+          self.add_error(
+            "`ref to` requires an addressable stored value; a temporary cannot be \
+             referenced (LDP-0003 §3.1.4)",
+            &un.location,
+          );
+        }
       }
     } else if matches!(un.operator, UnaryOp::CopyOf) {
-      // `copy of x`: an owning deep copy from an owning array or a reference.
+      // `copy of x`: an owning deep copy from an owning value or a reference.
       self.visit_expr(&un.operand);
       let operand_type = self.expr_type(&un.operand);
       let target = match TypeInference::strip_reference_prefix(&operand_type) {
         Some((_, inner)) => inner,
         None => &operand_type,
       };
-      if TypeInference::dynamic_array_rank(target).is_none() {
+      let is_content = target == "text" || target == "binary";
+      if TypeInference::dynamic_array_rank(target).is_none() && !is_content {
         self.add_error(
           format!(
-            "`copy of` requires a dynamic array or a reference to one, got \
+            "`copy of` requires an array, `text`, `binary`, or a reference to one, got \
              '{operand_type}' (LDP-0003 §3.1.4)"
           ),
           &un.location,
@@ -6860,17 +7162,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // Query operators: valid on any expression. A dynamic-array operand may
       // be an rvalue now: code generation materialises its descriptor and
       // releases it at the end of the statement (LDP-0003 §3.1.2).
-      //
-      // `#type of` / `#unit of` are compile-time questions, so an `inline` field
-      // may answer them. `size of` needs the runtime element count through a
-      // descriptor, which is Phase 4a-ii for an inline field (§3.2.1).
-      if matches!(un.operator, UnaryOp::TypeOf | UnaryOp::UnitOf) {
-        self.inline_array_operand_depth += 1;
-        self.visit_expr(&un.operand);
-        self.inline_array_operand_depth -= 1;
-      } else {
-        self.visit_expr(&un.operand);
-      }
+      self.visit_expr(&un.operand);
     } else {
       // Other unary operators (Neg, Not, Invert, etc.)
       self.visit_expr(&un.operand);
@@ -7290,33 +7582,6 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Check private field access for reads
     let object_type = self.expr_type(&acc.object);
 
-    // An `inline` field is a fixed array stored in the struct's own bytes, not a
-    // descriptor. Element indexing (`s.values[i]`) works; using the field as an
-    // array *value* needs a synthesised descriptor, which is LDP-0003 Phase
-    // 4a-ii (LDP-0003 §3.2.1).
-    let is_inline_field = self
-      .inline_array_fields
-      .get(&object_type)
-      .or_else(|| {
-        object_type
-          .rsplit('.')
-          .next()
-          .and_then(|simple| self.inline_array_fields.get(simple))
-      })
-      .is_some_and(|fields| fields.contains_key(&acc.member.node));
-    if is_inline_field && self.inline_array_operand_depth == 0 {
-      self.add_error(
-        format!(
-          "`inline` field '{}' is a fixed array: element indexing (`...{}[i]`) is implemented, but \
-           its array view (`.elements`, `.dimensions`, `write`, `size of`, `ref to`, or passing it \
-           as an array value) is not implemented yet (design: LDP-0003 Phase 4a-ii)",
-          acc.member.node, acc.member.node
-        ),
-        &acc.location,
-      );
-      return;
-    }
-
     // Array introspection (LDP-0003 §4.2.14). A dynamic array's descriptor is
     // runtime storage, so reading its shape follows the same rule as indexing:
     // the operand must name a variable today (rvalue array ownership is Phase 3).
@@ -7369,12 +7634,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
   /// Analyze array and all index expressions.
   fn visit_array_index(&mut self, idx: &ArrayIndex) {
-    // The array operand may be an `inline` field: indexing its compile-time
-    // extents is exactly what 4a-0 implements (LDP-0003 §3.2.1), so the operand
-    // position permits the field access that every other position diagnoses.
-    self.inline_array_operand_depth += 1;
     self.visit_expr(&idx.array);
-    self.inline_array_operand_depth -= 1;
 
     // Try to get the array type to check bounds
     let array_type = self.expr_type(&idx.array);
@@ -7863,6 +8123,29 @@ impl<'a> SemanticAnalyzer<'a> {
     None
   }
 
+  /// The declared type of the field path `path` (root variable plus field names),
+  /// when every segment resolves through a `type` definition.
+  fn field_path_type(&self, path: &[String]) -> Option<String> {
+    let (root, rest) = path.split_first()?;
+    if rest.is_empty() {
+      return None;
+    }
+    let mut current_type = self.symbols.lookup_var_type(root)?;
+    for segment in rest {
+      let type_name = match current_type.rsplit_once('.') {
+        Some((_, simple)) => simple.to_string(),
+        None => current_type.clone(),
+      };
+      let type_info = self.symbols.lookup_type(&type_name)?;
+      current_type = type_info
+        .fields
+        .iter()
+        .find(|(name, ..)| name == segment)
+        .map(|(_, ty, ..)| ty.clone())?;
+    }
+    Some(current_type)
+  }
+
   /// Validate the arguments of a type-constructor call against the type's
   /// `inline` fields.
   ///
@@ -7999,11 +8282,136 @@ impl<'a> SemanticAnalyzer<'a> {
     })
   }
 
+  /// The declared type string of an `inline` array field of `object_type`.
+  ///
+  /// `None` when the field is not declared `inline` (or does not exist). An
+  /// inline field reads as a **reference** over its own bytes, so its type in
+  /// expression position is `ref of <declared>` (LDP-0003 §3.2.2).
+  fn inline_field_type(&self, object_type: &str, field: &str) -> Option<String> {
+    let inline_fields = self.inline_array_fields.get(object_type).or_else(|| {
+      object_type
+        .rsplit('.')
+        .next()
+        .and_then(|simple| self.inline_array_fields.get(simple))
+    })?;
+    if !inline_fields.contains_key(field) {
+      return None;
+    }
+    self.field_type_of(object_type, field)
+  }
+
+  /// True when `expr` is a place rooted at stored storage: an identifier, or a
+  /// field/member/index chain over one. Rooting at a call result or a literal
+  /// makes it a temporary, which no reference may name (LDP-0003 §3.1.4).
+  fn is_stored_place(expr: &Expr) -> bool {
+    match expr {
+      Expr::Identifier(_) => true,
+      Expr::Grouped(inner) => Self::is_stored_place(inner),
+      Expr::MemberAccess(access) => Self::is_stored_place(&access.object),
+      Expr::ArrayIndex(index) => Self::is_stored_place(&index.array),
+      _ => false,
+    }
+  }
+
+  /// True when `expr` is a read of an `inline` array field.
+  fn is_inline_field_access(&mut self, expr: &Expr) -> bool {
+    match expr {
+      Expr::MemberAccess(acc) => {
+        let object_type = self.expr_type(&acc.object);
+        self
+          .inline_field_type(&object_type, &acc.member.node)
+          .is_some()
+      }
+      Expr::Grouped(inner) => self.is_inline_field_access(inner),
+      _ => false,
+    }
+  }
+
+  /// Freeze the origin of a **bound** `ref to` (LDP-0003 §3.1.4, §8.1.2).
+  ///
+  /// Two marks are recorded: the root, which may not be reassigned as a whole,
+  /// and — when the origin is a sub-object — its field/index path, whose
+  /// overwrite would leave the reference dangling. A transient `ref to` (an
+  /// argument or a `copy of` operand) is not a binding and records nothing.
+  fn freeze_reference_binding(&mut self, value: &Expr, location: &SourceLocation) {
+    let Expr::Unary(unary) = value else {
+      return;
+    };
+    if !matches!(unary.operator, UnaryOp::RefTo) {
+      return;
+    }
+    if let Some(root) = lvalue_root_name(&unary.operand) {
+      self
+        .frozen_roots
+        .entry(root)
+        .or_insert_with(|| location.clone());
+    }
+    if let Some(path) = FrozenPath::of_origin(&unary.operand)
+      && path.is_subobject()
+      && !self.frozen_paths.contains(&path)
+    {
+      self.frozen_paths.push(path);
+    }
+  }
+
+  /// Reject a write that overwrites a sub-object a live reference points at.
+  ///
+  /// The check is conservative and one-way: any binding earlier in the function
+  /// freezes the rest of it, and an unknown (runtime) index matches every
+  /// element of its root. A **longer** target path writes inside the referenced
+  /// object, which the reference permits (LDP-0003 §3.1.4, §8.1.2).
+  fn check_frozen_path_write(
+    &mut self,
+    target_node: &[String],
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) {
+    let Some(root) = target_node.first() else {
+      return;
+    };
+    let target = FrozenPath {
+      root: root.clone(),
+      fields: target_node[1..].to_vec(),
+      indices: indices.iter().map(constant_index_value).collect(),
+    };
+    // Whole-variable reassignment is the root freeze; it reports on its own.
+    if !target.is_subobject() {
+      return;
+    }
+    if !self
+      .frozen_paths
+      .iter()
+      .any(|frozen| frozen.is_overwritten_by(&target))
+    {
+      return;
+    }
+    self.add_error(
+      format!(
+        "cannot reassign '{}' while a reference to it is live; the reference would dangle \
+         (LDP-0003 §3.1.4)",
+        Self::render_assignment_path(target_node, indices)
+      ),
+      location,
+    );
+  }
+
+  /// Render an assignment target the way the source wrote it: `p.name`,
+  /// `xs[2]`, `rows[i][2]`.
+  fn render_assignment_path(target_node: &[String], indices: &[Expr]) -> String {
+    let mut text = target_node.join(".");
+    for index in indices {
+      text.push('[');
+      text.push_str(&ExpressionAnalyzer::expr_to_string(index));
+      text.push(']');
+    }
+    text
+  }
+
   /// Validate the source type of a `ref of T` wrapper (LDP-0003 §3.1.4).
   ///
-  /// 1.0.0 accepts a reference to a dynamic array only. `ref of ref of T`,
-  /// non-count-carrying sources, and `text` / `binary` (Phase 4a-ii) are
-  /// rejected with a specific diagnostic.
+  /// 1.0.0 accepts a reference to a dynamic array, `text`, or `binary`.
+  /// `ref of ref of T` and non-count-carrying sources are rejected with a
+  /// specific diagnostic.
   fn validate_reference_source(&mut self, type_name: &TypeName) {
     if type_name.reference_nesting > 0 {
       self.add_error(
@@ -8015,14 +8423,7 @@ impl<'a> SemanticAnalyzer<'a> {
     }
     let is_text = matches!(type_name.base_type, BaseType::Text);
     let is_binary = matches!(&type_name.base_type, BaseType::Custom(name) if name == "binary");
-    if is_text || is_binary {
-      self.add_error(
-        "`text`/`binary` references are not implemented yet (design: LDP-0003 Phase 4a-ii)",
-        &type_name.location,
-      );
-      return;
-    }
-    if type_name.array_element.is_none() {
+    if type_name.array_element.is_none() && !is_text && !is_binary {
       self.add_error(
         "a reference's source type must be a count-carrying type: an array, `text`, or \
          `binary` (LDP-0003 §3.1.4)",
