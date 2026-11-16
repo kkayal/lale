@@ -525,6 +525,8 @@ impl Module {
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
+      // A reference is an 8-byte pointer to a descriptor copy (LDP-0003 §3.1.4).
+      IrType::Reference { .. } => 8,
       // `{ is_present: bool, value: T }` with AAPCS64 packing (§2): `bool` is
       // 1 byte, `value` is aligned to `T`, and the whole optional is rounded
       // up to `T`'s alignment.
@@ -549,6 +551,7 @@ impl Module {
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
+      IrType::Reference { .. } => 8,
       IrType::Optional(inner) => self.type_align_inner(inner, stack)?,
       IrType::DynamicArray { .. } => 8,
       IrType::Array { element, .. } => self.type_align_inner(element, stack)?,

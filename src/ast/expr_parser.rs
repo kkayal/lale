@@ -313,6 +313,8 @@ fn build_unary_op(pair: Pair<Rule>) -> Result<UnaryOp, String> {
       Rule::size_op => return Ok(UnaryOp::SizeOf),
       Rule::unit_op => return Ok(UnaryOp::UnitOf),
       Rule::ptr_op => return Ok(UnaryOp::PointerTo),
+      Rule::ref_to_op => return Ok(UnaryOp::RefTo),
+      Rule::copy_of_op => return Ok(UnaryOp::CopyOf),
       Rule::val_at_op => return Ok(UnaryOp::ValueAt),
       Rule::unsafe_bitcast_op => return Ok(UnaryOp::UnsafeBitcast),
       Rule::value_of_op => return Ok(UnaryOp::ValueOf),
@@ -736,6 +738,7 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
     rank,
     is_optional,
     ownership: TypeOwnership::Owned,
+    reference_nesting: 0,
     location,
   })
 }
@@ -755,6 +758,12 @@ fn build_ownership_type(pair: Pair<Rule>, location: SourceLocation) -> Result<Ty
     }
   }
   let mut type_name = inner.ok_or("ownership type requires an inner type (expected `ref of T`)")?;
+  // An ownership wrapper may not be applied to another one: `ref of ref of T`
+  // is a Lale 1.0.0 restriction (LDP-0003 §3.1.4). Record the nesting so
+  // semantic analysis can report it instead of the wrappers flattening away.
+  if type_name.is_reference() {
+    type_name.reference_nesting += 1;
+  }
   type_name.ownership = if is_view {
     TypeOwnership::View { readonly }
   } else {

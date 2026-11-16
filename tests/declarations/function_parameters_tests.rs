@@ -235,10 +235,10 @@ write a[1]
     assert_eq!(stdout.trim(), "1");
   }
 
-  /// `ref` dynamic-array parameters are a Phase 4 feature, so the declaration is
-  /// rejected with the gate diagnostic rather than silently copying the array.
+  /// A `ref` dynamic-array parameter aliases the caller's array: element writes
+  /// inside the callee are visible to the caller (LDP-0003 §3.1.4).
   #[test]
-  fn test_array_ref_parameter_is_gated() {
+  fn test_array_ref_parameter_aliases_the_caller() {
     let code = r#"
 fn mutate(ref arr as array of i32) returns nothing
     arr[1] = 99
@@ -248,14 +248,15 @@ var a as array of i32 = [1, 2, 3]
 mutate(a)
 write a[1]
 "#;
-    let (_stdout, stderr, success) = run_lale(code);
+    let (stdout, stderr, success) = run_lale(code);
     assert!(
-      !success,
-      "a `ref` array parameter must be gated; stderr: {stderr}"
+      success,
+      "a `ref` array parameter must be accepted: {stderr}"
     );
-    assert!(
-      stderr.contains("`ref` / `copy` dynamic array parameters are not implemented yet"),
-      "expected the ref-parameter gate diagnostic, got: {stderr}"
+    assert_eq!(
+      stdout.trim(),
+      "99",
+      "a `ref` parameter must write the caller's element; stderr: {stderr}"
     );
   }
 

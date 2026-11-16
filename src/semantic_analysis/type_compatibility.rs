@@ -22,6 +22,29 @@ pub fn is_array_type_str(type_str: &str) -> bool {
 pub struct TypeInference;
 
 impl TypeInference {
+  /// Split a rendered type string into its reference capability and target.
+  ///
+  /// `readonly ref of T` yields `(true, "T")`; `ref of T` yields
+  /// `(false, "T")`. Any other spelling returns `None`. Only the direct prefix
+  /// is recognised; a reference nested in an array element is rejected in
+  /// semantic analysis, so no caller needs to search deeper (LDP-0003 §3.1.4,
+  /// §8.1.2).
+  pub fn strip_reference_prefix(type_str: &str) -> Option<(bool, &str)> {
+    if let Some(inner) = type_str.strip_prefix("readonly ref of ") {
+      return Some((true, inner));
+    }
+    type_str.strip_prefix("ref of ").map(|inner| (false, inner))
+  }
+
+  /// True when the rendered type string itself is a reference type.
+  ///
+  /// The check is a direct prefix test: a reference may not appear as an array
+  /// element, so a nested occurrence is a rejected type rather than one that
+  /// needs to be detected here.
+  pub fn type_string_contains_reference(type_str: &str) -> bool {
+    Self::strip_reference_prefix(type_str).is_some()
+  }
+
   /// Rank of a rendered dynamic-array type string.
   ///
   /// `array of i32` is rank 1 and `2D array of f64` is rank 2. Returns `None`
@@ -39,11 +62,55 @@ impl TypeInference {
     Self::split_dynamic_array(type_str).map(|(_, element)| element)
   }
 
+  /// The type a chain of indices reaches, as a rendered type string.
+  ///
+  /// Each dynamic-array layer has a rank `r`. Consuming `i` indices from a
+  /// rank-`r` layer yields a rank-`r - i` array when `i < r` (a rectangular
+  /// partial index, LDP-0003 §2.1.7) and descends to the element when `i >= r`,
+  /// continuing with any remaining indices. A scalar stops the walk. A leading
+  /// reference is read through: indexing a reference yields the target's
+  /// element or sub-array, not another reference.
+  pub fn index_result_type(type_str: &str, index_count: usize) -> String {
+    let mut current = match Self::strip_reference_prefix(type_str) {
+      Some((_, inner)) => inner,
+      None => type_str,
+    };
+    let mut remaining = index_count;
+    while remaining > 0 {
+      let Some((rank, element)) = Self::split_dynamic_array(current) else {
+        break;
+      };
+      let rank = rank as usize;
+      if remaining < rank {
+        return Self::render_array_type(rank - remaining, element);
+      }
+      remaining -= rank;
+      current = element;
+    }
+    current.to_string()
+  }
+
+  /// Render a dynamic-array type with the given rank and element spelling.
+  pub fn render_array_type(rank: usize, element: &str) -> String {
+    if rank <= 1 {
+      format!("array of {element}")
+    } else {
+      format!("{rank}D array of {element}")
+    }
+  }
+
   /// Split a rendered dynamic-array type into its rank and its element spelling.
   ///
   /// Both spellings are handled: `array of T` is rank 1 and `ND array of T` is
-  /// rank N. Anything that is not a dynamic-array type returns `None`.
+  /// rank N. A reference to an array is split through its wrapper, so reads
+  /// (`m[1]`, `.elements`, `size of`) treat a reference like its target
+  /// (LDP-0003 §3.1.4). Anything that is not a dynamic-array type returns
+  /// `None`.
   fn split_dynamic_array(type_str: &str) -> Option<(u64, &str)> {
+    let type_str = match Self::strip_reference_prefix(type_str) {
+      Some((_, inner)) => inner,
+      None => type_str,
+    };
     if let Some(inner) = type_str.strip_prefix("array of ") {
       return Some((1, inner));
     }
@@ -177,20 +244,26 @@ impl TypeInference {
       result
     };
 
-    // Render the ownership wrapper, if any (LDP-0003 §4.2.11).
-    match type_name.ownership {
-      TypeOwnership::Owned => body,
-      TypeOwnership::Ref { readonly } => {
-        format!("{}ref of {}", if readonly { "readonly " } else { "" }, body)
-      }
-      TypeOwnership::View { readonly } => {
-        format!(
-          "{}view of {}",
-          if readonly { "readonly " } else { "" },
-          body
-        )
-      }
+    // Render the ownership wrapper(s), if any (LDP-0003 §4.2.11).
+    // `reference_nesting` records wrappers applied to another wrapper
+    // (`ref of ref of T`), which 1.0.0 rejects; rendering every wrapper keeps
+    // the declaration's spelling consistent with the initialiser's inferred
+    // type, so only the restriction itself is reported.
+    let (keyword, readonly) = match type_name.ownership {
+      TypeOwnership::Owned => return body,
+      TypeOwnership::Ref { readonly } => ("ref", readonly),
+      TypeOwnership::View { readonly } => ("view", readonly),
+    };
+    let mut rendered = body;
+    for depth in 0..=type_name.reference_nesting {
+      let prefix = if depth == type_name.reference_nesting && readonly {
+        format!("readonly {keyword} of ")
+      } else {
+        format!("{keyword} of ")
+      };
+      rendered = format!("{prefix}{rendered}");
     }
+    rendered
   }
 
   /// Check if a type string represents an optional type (ends with `?`).
@@ -204,6 +277,12 @@ impl TypeInference {
   /// aggregate. Optionals classify by their inner type (`text?` is aggregate,
   /// `i32?` is not).
   pub fn is_aggregate(type_name: &TypeName) -> bool {
+    // A reference is an 8-byte pointer to a descriptor copy (LDP-0003 §3.1.4),
+    // so passing one by value copies nothing bulky and the aggregate warning
+    // does not apply.
+    if type_name.is_reference() {
+      return false;
+    }
     // Every array spelling carries its element in `array_element`.
     if type_name.is_array() {
       return true;
@@ -233,6 +312,15 @@ impl TypeInference {
     // Exact match always compatible (case-insensitive)
     if lhs_type.to_lowercase() == rhs_type.to_lowercase() {
       return true;
+    }
+    // Reference variance (LDP-0003 §3.1.4): a writable reference may be used
+    // where a `readonly` one is expected, never the other way round. An owning
+    // array and a reference never convert implicitly.
+    if let (Some((lhs_readonly, lhs_inner)), Some((rhs_readonly, rhs_inner))) = (
+      Self::strip_reference_prefix(lhs_type),
+      Self::strip_reference_prefix(rhs_type),
+    ) {
+      return (!rhs_readonly || lhs_readonly) && lhs_inner == rhs_inner;
     }
     // Optional type coercion: T? and T are compatible
     if Self::is_optional_type(lhs_type) {

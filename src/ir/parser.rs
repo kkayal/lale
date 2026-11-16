@@ -460,6 +460,14 @@ fn parse_base_type(cursor: &mut Cursor) -> Result<IrType, String> {
       cursor.expect_punct('>')?;
       Ok(IrType::dynamic_array(inner, 1))
     }
+    "ref" => {
+      // Non-owning reference value (LDP-0003 §3.1.4): `ref<T>` is an 8-byte
+      // pointer to a descriptor copy.
+      cursor.expect_punct('<')?;
+      let target = parse_type(cursor)?;
+      cursor.expect_punct('>')?;
+      Ok(IrType::reference(target))
+    }
     "vec2" | "vec3" | "vec4" => {
       cursor.expect_punct('<')?;
       let inner = parse_type(cursor)?;

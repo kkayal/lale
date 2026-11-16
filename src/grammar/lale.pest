@@ -283,7 +283,7 @@ superscript_power = { ("⁺" | "⁻")? ~ superscript+ }
 // ==================== OPERATORS ====================
 
 // Unary operators
-unary = { type_op | size_op | not_op | invert_op | ptr_op | val_at_op | unsafe_bitcast_op | unit_op | value_of_op | neg_op }
+unary = { type_op | size_op | not_op | invert_op | ptr_op | ref_to_op | copy_of_op | val_at_op | unsafe_bitcast_op | unit_op | value_of_op | neg_op }
 type_op = { "#type of" ~ ms_ln }
 unit_op = { "#unit of" ~ ms_ln }
 size_op = { "size of" ~ ms_ln }
@@ -292,6 +292,11 @@ not_op = { kw_not ~ ms_ln }
 val_at_op = { kw_unsafe ~ ms_ln ~ kw_value_at ~ ms_ln }
 unsafe_bitcast_op = { kw_unsafe ~ ms_ln ~ kw_bitcast ~ ms_ln }
 ptr_op = { "pointer to" ~ ms_ln }
+// Reference creation and explicit copy (LDP-0003 §3.1.4). `ref to x` is the
+// non-owning form; `copy of x` is its owning mirror. Both are prefix operators,
+// distinct from the `ref`/`copy` parameter modifiers and the `ref of T` type.
+ref_to_op = { "ref" ~ ms_ln ~ "to" ~ ms_ln }
+copy_of_op = { "copy" ~ ms_ln ~ "of" ~ ms_ln }
 value_of_op = { "value of" ~ ms_ln }
 // Unary minus: a `-` followed by a digit is a negative numeric literal
 // (absorbed by `int`/`float` via their `sign?` prefix), not a prefix operator.

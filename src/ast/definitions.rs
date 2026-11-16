@@ -1245,6 +1245,11 @@ pub struct TypeName {
   /// Ownership wrapper: `Owned` for an ordinary type, `ref of T` / `view of T` otherwise
   /// (LDP-0003 §4.2.11).
   pub ownership: TypeOwnership,
+  /// How many times a `ref of` / `view of` wrapper was applied on top of another
+  /// ownership wrapper (`ref of ref of T` records 1). Lale 1.0.0 rejects nesting
+  /// (LDP-0003 §3.1.4), but the parser records it so semantic analysis can report
+  /// the restriction instead of silently flattening the wrapper.
+  pub reference_nesting: u32,
   /// Location of the type name.
   pub location: SourceLocation,
 }
@@ -1691,6 +1696,10 @@ pub enum UnaryOp {
   UnitOf,
   /// Pointer creation: `pointer to x`
   PointerTo,
+  /// Reference creation: `ref to x` (LDP-0003 §3.1.4)
+  RefTo,
+  /// Owning copy: `copy of x` (LDP-0003 §3.1.4)
+  CopyOf,
   /// Dereference: `value at x`
   ValueAt,
   /// Unsafe bit reinterpretation: `unsafe bitcast value at x`

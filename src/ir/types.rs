@@ -60,6 +60,10 @@ pub enum IrType {
   Vec4(Box<IrType>),
   /// Optional type (T?)
   Optional(Box<IrType>),
+  /// Non-owning reference value (LDP-0003 §3.1.4): an 8-byte pointer to a
+  /// materialised copy of the target's descriptor. It owns nothing, so a
+  /// destructor is a no-op and a shallow copy is the whole copy.
+  Reference { target: Box<IrType> },
 }
 
 /// Size in bytes of a dynamic-array descriptor for the given rank (LDP-0003
@@ -214,6 +218,7 @@ impl IrType {
       IrType::I16 | IrType::U16 | IrType::F16 => Some(16),
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => Some(32),
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => Some(64),
+      IrType::Reference { .. } => Some(64),
       IrType::Void => Some(0),
       IrType::Array { .. }
       | IrType::DynamicArray { .. }
@@ -235,6 +240,7 @@ impl IrType {
       IrType::I16 | IrType::U16 | IrType::F16 => Some(2),
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => Some(4),
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => Some(8),
+      IrType::Reference { .. } => Some(8),
       IrType::Array { element, size } => element.size_bytes().map(|s| s * (*size as u32)),
       IrType::DynamicArray { rank, .. } => dynamic_array_descriptor_size(*rank),
       IrType::Struct { .. } => None, // requires struct layout from Module
@@ -283,6 +289,28 @@ impl IrType {
   /// Create an optional type wrapping the given inner type.
   pub fn optional(inner: IrType) -> Self {
     IrType::Optional(Box::new(inner))
+  }
+
+  /// Create a non-owning reference to the given target type.
+  pub fn reference(target: IrType) -> Self {
+    IrType::Reference {
+      target: Box::new(target),
+    }
+  }
+
+  /// The dynamic-array element and rank a value of this type reads as.
+  ///
+  /// A reference to a dynamic array reads through to its target, because the
+  /// reference value is a pointer to a descriptor copy (LDP-0003 §3.1.4).
+  pub fn dynamic_array_element_and_rank(&self) -> Option<(&IrType, u64)> {
+    match self {
+      IrType::DynamicArray { element, rank } => Some((element, *rank)),
+      IrType::Reference { target } => match target.as_ref() {
+        IrType::DynamicArray { element, rank } => Some((element, *rank)),
+        _ => None,
+      },
+      _ => None,
+    }
   }
 
   /// Create a 2-component vector type.
@@ -339,6 +367,7 @@ impl fmt::Display for IrType {
       IrType::Vec2(inner) => write!(f, "vec2<{}>", inner),
       IrType::Vec3(inner) => write!(f, "vec3<{}>", inner),
       IrType::Vec4(inner) => write!(f, "vec4<{}>", inner),
+      IrType::Reference { target } => write!(f, "ref<{}>", target),
     }
   }
 }

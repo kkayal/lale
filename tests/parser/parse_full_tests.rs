@@ -5,10 +5,7 @@
 //! match, so a bare `assert!(parse(...).is_err())` can pass for the wrong
 //! reason. `common::parse_fully` requires the rule to consume the entire input.
 
-#[path = "../common/mod.rs"]
-mod common;
-
-use common::parse_fully;
+use crate::common::parse_fully;
 use lale::Rule;
 
 #[test]
@@ -29,4 +26,48 @@ fn type_name_accepts_a_full_match() {
   assert!(parse_fully(Rule::type_name, "i32").is_ok());
   assert!(parse_fully(Rule::type_name, "array of i32").is_ok());
   assert!(parse_fully(Rule::type_name, "vec3 of f64").is_ok());
+}
+
+// ==================== REFERENCES (LDP-0003 Phase 4a-i) ====================
+
+#[test]
+fn reference_type_spellings_parse_fully() {
+  assert!(parse_fully(Rule::type_name, "ref of array of i32").is_ok());
+  assert!(parse_fully(Rule::type_name, "readonly ref of 2D array of f64").is_ok());
+  assert!(parse_fully(Rule::type_name, "ref of array of array of i32").is_ok());
+}
+
+#[test]
+fn ref_to_and_copy_of_expressions_parse_fully() {
+  assert!(parse_fully(Rule::expression, "ref to xs").is_ok());
+  assert!(parse_fully(Rule::expression, "copy of xs").is_ok());
+  assert!(parse_fully(Rule::expression, "ref to m[1]").is_ok());
+  assert!(parse_fully(Rule::expression, "copy of rows[1]").is_ok());
+}
+
+#[test]
+fn reference_parameter_modifier_still_parses() {
+  let code = r#"
+fn mutate(ref xs as array of i32) returns nothing
+  move on
+end fn
+"#;
+  assert!(
+    parse_fully(Rule::program, code).is_ok(),
+    "a `ref` parameter must keep parsing"
+  );
+}
+
+#[test]
+fn reference_declarations_and_uses_parse_fully() {
+  let code = r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2, 3]
+  var r as ref of array of i32 = ref to xs
+  var c as array of i32 = copy of r
+  write r[2]
+  write c[2]
+end fn
+"#;
+  assert!(parse_fully(Rule::program, code).is_ok());
 }

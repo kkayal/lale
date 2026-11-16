@@ -361,6 +361,7 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
           array_dimensions: vec![],
           is_optional: false,
           ownership: TypeOwnership::Owned,
+          reference_nesting: 0,
           location: stdin.location.clone(),
         }),
         unit: None,

@@ -1910,3 +1910,342 @@ check()
     "the old payload must be released when a literal replaces it, got: {stderr}"
   );
 }
+
+// ============ ARRAY REFERENCES AND RECTANGULAR PARTIAL INDICES (4a-i) ========
+
+/// `ref to xs` points at a copy of the descriptor without copying the payload;
+/// indexing, `.elements`, `size of`, and rendering all read the origin.
+#[test]
+fn reference_reads_the_origin_without_copying() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [10, 20, 30]
+    var r as ref of array of i32 = ref to xs
+    write r[2]
+    write r.elements
+    write size of r
+    write r
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "20\n3\n12\n[10, 20, 30]", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "a reference owns nothing and frees nothing, got: {stderr}"
+  );
+}
+
+/// An element write through a writable reference mutates the origin; an origin
+/// write is visible through the reference.
+#[test]
+fn reference_and_origin_share_element_writes() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var r as ref of array of i32 = ref to xs
+    r[2] = 99 as i32
+    write xs[2]
+    xs[3] = 7 as i32
+    write r[3]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "99\n7", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "writes through a reference do not allocate, got: {stderr}"
+  );
+}
+
+/// `copy of r` materialises an independent owning array.
+#[test]
+fn copy_of_a_reference_is_independent() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var r as ref of array of i32 = ref to xs
+    var c as array of i32 = copy of r
+    c[1] = 42 as i32
+    write c[1]
+    write xs[1]
+    write c.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "42\n1\n3", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the copy owns its payload and releases it, got: {stderr}"
+  );
+}
+
+/// `copy of xs` on an owning array is an explicit deep copy.
+#[test]
+fn copy_of_an_owning_array_is_independent() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var c as array of i32 = copy of xs
+    c[2] = 55 as i32
+    write c[2]
+    write xs[2]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "55\n2", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "an explicit copy owns its payload, got: {stderr}"
+  );
+}
+
+/// Assigning a reference copies the 8-byte pointer (rebinding), and rebinding
+/// one reference does not change another.
+#[test]
+fn rebinding_a_reference_changes_only_the_reference() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var ys as array of i32 = [4, 5, 6]
+    var r1 as ref of array of i32 = ref to xs
+    var r2 as ref of array of i32 = r1
+    write r2[1]
+    r2 = ref to ys
+    write r2[1]
+    write r1[1]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "1\n4\n1", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "reference rebinding copies no payload, got: {stderr}"
+  );
+}
+
+/// A by-value `ref of array of T` parameter writes through the copied pointer.
+#[test]
+fn by_value_reference_parameter_writes_through_the_pointer() {
+  let code = r#"
+fn take(r as ref of array of i32) returns nothing
+    r[2] = 42 as i32
+end fn
+
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var r as ref of array of i32 = ref to xs
+    take(r)
+    write xs[2]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "42", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "a reference parameter owns nothing, got: {stderr}"
+  );
+}
+
+/// A `readonly ref` may be passed to another `readonly ref` parameter and read.
+#[test]
+fn readonly_reference_parameter_reads_the_origin() {
+  let code = r#"
+fn total(r as readonly ref of array of i32) returns i32
+    return r[1] + r[2] as i32
+end fn
+
+fn check() returns nothing
+    var xs as array of i32 = [3, 4]
+    var rw as ref of array of i32 = ref to xs
+    var ro as readonly ref of array of i32 = rw
+    write total(ro)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "7", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "readonly reference reads do not allocate, got: {stderr}"
+  );
+}
+
+/// `m[i]` on a rectangular array is an lvalue of the row type: its remaining
+/// shape is readable and a full index still reaches the element.
+#[test]
+fn rectangular_partial_index_reads_shape_and_element() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+    write m[1].elements
+    write m[1].dimensions[1]
+    write m[1][2]
+    write m[2][3]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "3\n3\n2\n6", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "reading a partial index allocates nothing, got: {stderr}"
+  );
+}
+
+/// Binding a rectangular row deep-copies it: mutating the row leaves the matrix
+/// untouched, and the row's payload is released with its frame.
+#[test]
+fn binding_a_rectangular_row_deep_copies() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+    var row as array of i32 = m[1]
+    row[1] = 100 as i32
+    write m[1][1]
+    write row[1]
+    write row.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "1\n100\n3", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the row copy owns its payload, got: {stderr}"
+  );
+}
+
+/// `ref to m[i]` points into the matrix's payload: writes through the reference
+/// are visible through `m`, and the matrix's own shape stays readable.
+#[test]
+fn ref_to_a_rectangular_row_writes_into_the_matrix() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+    var r as ref of array of i32 = ref to m[2]
+    write r[1]
+    r[2] = 55 as i32
+    write m[2][2]
+    write m[2].elements
+    write m[1].elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "4\n55\n3\n3", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the reference points into the origin's payload, got: {stderr}"
+  );
+}
+
+/// Partial indices generalise to rank 3: a partial index leaves a lower-rank
+/// rectangular array, and `ref to` that plane writes into the cube.
+#[test]
+fn partial_indices_on_a_three_dimensional_array() {
+  let code = r#"
+fn check() returns nothing
+    var v as 3D array of f64 = [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]
+    write v[1].dimensions[1]
+    write v[1].dimensions[2]
+    write v[2][1][2]
+    var plane as 2D array of f64 = v[1]
+    write plane[2][2]
+    var r as ref of 2D array of f64 = ref to v[2]
+    r[2][1] = 9.5
+    write v[2][2][1]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "2\n2\n6\n4\n9.5", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "planes, copies, and references must not leak, got: {stderr}"
+  );
+}
+
+/// Returning a rectangular row copies it (the matrix keeps its payload), and
+/// the returned row outlives the callee.
+#[test]
+fn returning_a_rectangular_row_copies_it() {
+  let code = r#"
+fn second_row() returns array of i32
+    var m as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+    return m[2]
+end fn
+
+fn check() returns nothing
+    var row as array of i32 = second_row()
+    write row.elements
+    write row[2]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "3\n5", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the returned copy is owned by the caller, got: {stderr}"
+  );
+}
+
+/// An unannotated `var r = ref to xs` infers the reference type, not a raw
+/// pointer, so every read path works and the binding freezes its origin
+/// (LDP-0003 §3.1.4).
+#[test]
+fn inferred_reference_binds_and_reads() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var r = ref to xs
+    r[1] = 9 as i32
+    write xs[1]
+    write r[2]
+    write r.elements
+    var c = copy of r
+    c[2] = 8 as i32
+    write xs[2]
+    write c[2]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "9\n2\n3\n2\n8", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "an inferred reference and its copy own only the copy's payload, got: {stderr}"
+  );
+}

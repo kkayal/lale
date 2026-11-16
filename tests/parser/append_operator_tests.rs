@@ -1,7 +1,4 @@
-#[path = "../common/mod.rs"]
-mod common;
-
-use common::parse_fully;
+use crate::common::parse_fully;
 use lale::Rule;
 
 /// Tests for the append operator (~) in the Lale grammar.

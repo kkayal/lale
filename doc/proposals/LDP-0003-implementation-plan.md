@@ -884,64 +884,179 @@ elements` where the declared count is load-bearing.
 **Goal.** Land `grow`/`shrink` and the complete reference model together, so the
 freeze and escape rules are sound from the start.
 
-**Constraint.** This phase is atomic: `grow` / `shrink` cannot precede freeze
-tracking (§4.1).
+**Constraint.** `grow` / `shrink` cannot precede freeze tracking (§4.1), so the
+reference and freeze work lands first and the resizing statements follow.
+
+**Why it is split.** The phase covers three independently verifiable layers:
+(4a) the reference value model and the static freeze rules, (4b) the resizing
+statements, and (4c) the specification updates. Within 4a, array references land
+first (4a-i), then `text` / `binary` references and the element-level freeze
+(4a-ii), then the escape and global-eligibility analyses (4a-iii). Each
+increment is independently green; no increment leaves a dangling-reference hole
+that a later one closes.
+
+### Phase 4a-i — Array references and rectangular partial indices
+
+**Goal.** Land `ref of array of T`, `ref to`, `copy of`, and reads through a
+reference, with root freeze, for dynamic arrays of every rank.
 
 **Work items.**
 
-- Add the **grammar and AST** this phase turns on (Phase 1 deliberately left them
-  unparsed): the `ref to x` and `copy of x` expression forms (distinguished from
-  the `ref`/`copy` parameter modifiers and the `X of T` type family), and the
-  `grow` / `shrink` statements — `grow xs by n = init`, `shrink xs by n`, and the
-  rectangular `grow dimension d of m by k` / `shrink dimension d of m by k`.
-- Implement root-freeze and element-level freeze tracking (a `taken` mark per
-  owning element or field), rejecting `grow`, `shrink`, and reassignment while a
-  reference is live (§4.1, §8.1.2). Cover the distinct cases with tests:
-  1. a reference to the array itself;
-  2. a reference to a rectangular row or plane (into the original buffer);
-  3. a reference to a jagged row;
-  4. a reference to a nested array-valued element;
-  5. a reference to a `text` / `binary` field;
-  6. a reference to an `inline` field.
-- Implement `grow` / `shrink` / `by` for rank-1 and rectangular arrays, with
-  survivor moves, dropped-element destruction, and the zero-extent rules
-  (§2.1.8). Rank-1 keeps amortised-append capacity; rectangular arrays have no
-  spare capacity and always rebuild a compact buffer.
-- Transition a static- or stack-backed buffer to heap ownership when a resize
-  requires a new buffer; recursive destruction frees only heap-owned buffers
-  (moved from Phase 3).
-- Implement references for **arrays, `text`, and `binary`**: `ref of T`,
-  `ref to x`, `readonly`, and the `copy` acknowledgement (§3.1.4). Reassigning a
-  `text` / `binary` origin while a reference to it is live is rejected, exactly
-  as for an array.
-- Add reference-origin validation (reject `ref to` on rvalues, temporaries, and
-  literals) and the `readonly` variance after `ref of T` is recognised.
-- Implement the complete **escape checks** (§3.1.4, §8.1.2), not just document
-  them. Reject all four: returning a reference to local storage; storing a
-  reference to local storage in a global; returning a reference received as a
-  parameter; storing a reference received as a parameter in a global. Apply the
-  same checks when the referenced object is reached through fields or nested
-  array elements.
-- Implement global-reference eligibility as a separate whole-module analysis: a
-  reference to a global is permitted only when the global is module-private and
-  provably constant-shape, including nested sub-objects (§4.1, §8.1.2). This
-  cannot be replaced by the per-function freeze checks.
-- Land the `readonly` capability as declared, not inferred (§4.2.1): `readonly`
-  denies writes **through the holder** and is not an immutability guarantee. Land
-  the read-only-reference note (§4.2.2), keeping compiler-inferred read-only as
-  an optimisation only.
-- Document the escape rule in `lale.md` (§4.2.7), together with the remaining
-  §4.2.7 material moved from Phase 3: `grow` / `shrink` and parameter passing
-  (`copy` / `ref` / `readonly ref`).
+- Add the **grammar and AST** for the `ref to x` and `copy of x` expression forms
+  (distinguished from the `ref`/`copy` parameter modifiers and the `X of T` type
+  family). `grow` / `shrink` are 4b.
+- Add `IrType::Reference { target }`: a reference value is an 8-byte pointer to a
+  materialised **copy** of the target's descriptor (LDP-0003 §3.1.4, "not a
+  pointer to the descriptor"). It owns nothing: `Destroy` is a no-op, a shallow
+  copy is the whole copy, and `size_bytes` is 8.
+- Accept `ref of array of T` / `readonly ref of array of T` in type positions;
+  reject `ref of ref of T`, a non-count-carrying source type, a reference return
+  type, a reference global, and a reference as an array element type.
+- Implement `ref to <lvalue>` (whole arrays), `copy of <ref-or-owning array>`,
+  reads through a reference (indexing, `.elements`, `.dimensions`, `.rank`,
+  `size of`, rendering, `pointer to`, by-value reference parameters), rebinding
+  (`r2 = r1`), and the `readonly` write rejection with its variance rule.
+- Implement **rectangular partial indices** as lvalues (LDP-0003 §2.1.7):
+  `m[i]` designates the stored row (type `array of T`), `m[i].elements` and
+  `m[i].dimensions` read its remaining shape, binding it deep-copies the row, and
+  `ref to m[i]` synthesises a rank-1 descriptor over the frozen payload.
+- Remove the `ref` / `copy` dynamic-array parameter gate. A by-value `ref of T`
+  parameter copies the reference value; a `ref xs as array of T` parameter
+  aliases the caller's descriptor (element mutation only, no rebinding or
+  resizing); `copy` stays an explicit by-value deep copy.
+- Land **root freeze**: while a reference to an array is bound in the function,
+  `grow`, `shrink`, and whole-array reassignment of that array (or of its root
+  through a subobject) are compile errors. 4b consumes the same mark.
 
 **Exit criteria.**
 
-- A `grow`/`shrink`/reassignment of an array or `text`/`binary` with a live
-  reference is a compile error, across all six freeze cases.
+- `var xs as array of i32 = [1, 2, 3]; var r as ref of array of i32 = ref to xs`
+  reads `r[2]`, `r.elements`, and `size of r` without copying; `write r`
+  renders the origin.
+- `ref to` rejects a literal, a call result, and any rvalue.
+- `r[i] = v` writes through a writable reference; the same write through a
+  `readonly ref` is a compile error.
+- `var row as array of i32 = m[1]` deep-copies a rectangular row; `m[1][2] = v`
+  mutates in place; `ref to m[1]` points into `m`'s buffer.
+- Reassigning a frozen origin is a compile error.
+- `copy of r` produces an independent owned array; `copy of xs` is an explicit
+  deep copy.
+
+**Done (4a-i).** `IrType::Reference` (8-byte pointer to a descriptor copy),
+`ref to` / `copy of`, reads through a reference, `readonly`, reference
+parameters, root freeze, and rectangular partial indices are implemented. Two
+defects found in review and fixed:
+
+- An unannotated `var r = ref to xs` inferred a raw `Ptr` type and did not
+  freeze `xs`, leaving a dangling reference after `xs = ...`. `ref to` now
+  produces a `Reference`-typed value (a pointer reinterpretation) and the freeze
+  hook no longer depends on an explicit annotation. Regression tests cover both.
+- `ref of ref of T` flattened to one wrapper when rendered, producing a bogus
+  type-mismatch diagnostic on top of the restriction. The renderer now keeps
+  every wrapper; a test asserts the declared type is spelled in full.
+
+Known limits of this increment: `copy of ref to xs` does not parse because
+prefix unary operators are not recursive (bind the reference first, then
+`copy of r`); a partial index of an rvalue (`make()[1]`) is materialised and
+deep-copied rather than rejected, while `ref to` on it is rejected; `text` /
+`binary` references stay gated for 4a-ii, and escape / global-origin eligibility
+for 4a-iii.
+
+**Verification (4a-i).** 3592 nextest tests pass (3555 baseline + 37 new);
+build, fmt, and clippy are clean; `examples/complex.lale` is byte-identical plain
+and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is unchanged at
+`0 HIGH / 11 MEDIUM / 151 LOW (162)`.
+
+### Phase 4a-ii — Text / binary references and the element-level freeze
+
+**Goal.** Complete the reference model for `text` / `binary` and freeze the
+sub-objects whose buffers a reference can reach.
+
+**Work items.**
+
+- Accept `ref of text` / `ref of binary` and `readonly` on them; reads, `write`,
+  `size of`, `copy of`, and reference parameters work through the copied
+  descriptor.
+- Implement `ref to` for a stored `text` / `binary` variable, field, or array
+  element.
+- Implement `ref to` for a jagged row / nested array-valued element, for an
+  `inline` field (a synthesised rank-1 descriptor over the inline bytes), and for
+  a rectangular row or plane (already 4a-i's partial-index work).
+- Implement the **element-level freeze** (§8.1.2): reassigning an element or
+  field that owns a buffer while a reference into it is live is a compile error;
+  element writes through the reference stay allowed.
+
+**Exit criteria.**
+
+- `ref to s`, `ref to xs[i]`, `ref to rows[1]`, `ref to s.name`, and
+  `ref to s.values` (inline) all read and render correctly; none frees the
+  origin.
+- Reassigning a frozen `text` / `binary` origin or an owning element/field is a
+  compile error.
+
+### Phase 4a-iii — Escape checks and global-origin eligibility
+
+**Goal.** Enforce the 1.0.0 invariant that a reference never escapes the
+function that creates or receives it.
+
+**Work items.**
+
+- Reject returning a reference or a type containing one (transitively through
+  struct fields and enum variants), including a reference received as a
+  parameter and an FFI-origin reference.
+- Reject storing a reference, or a type containing one, in a global.
+- Implement global-reference eligibility as a separate **whole-module**
+  analysis: a reference to a global is permitted only when the global is
+  module-private (not exported or imported) and provably never resized or
+  replaced, including nested sub-objects (§8.1.2). The analysis scans every
+  mutation site in the module; per-function freeze cannot replace it.
+
+**Exit criteria.**
+
 - All four escape cases are rejected, including references reached through
   fields or nested elements.
-- `ref to` rejects rvalues; a borrowable global and a non-borrowable global are
-  distinguished correctly; Z3.18 (survivor-move) passes under a leak detector.
+- A module-private constant-shape global may be borrowed; an exported,
+  imported, or mutated global may not.
+
+### Phase 4b — `grow` / `shrink`
+
+**Goal.** Land the resizing statements against the now-sound freeze model.
+
+**Work items.**
+
+- Grammar and AST: `grow xs by n = init`, `shrink xs by n`, and the rectangular
+  `grow dimension d of m by k = init` / `shrink dimension d of m by k`.
+- Implement `grow` / `shrink` / `by` for rank-1 and rectangular arrays, with
+  survivor moves, dropped-element destruction, the zero-extent rules, and the
+  normative evaluation order (§2.1.8). Rank-1 keeps amortised-append capacity;
+  rectangular arrays have no spare capacity and always rebuild a compact buffer.
+- Transition a static- or stack-backed buffer to heap ownership when a resize
+  requires a new buffer; recursive destruction frees only heap-owned buffers.
+- Reject `grow` / `shrink` through a reference, a `ref` parameter, or a
+  `readonly ref`.
+
+**Exit criteria.**
+
+- A `grow`/`shrink`/reassignment of an array with a live reference is a compile
+  error, across all six freeze cases.
+- `grow xs by 2 = [7, 8]` appends, `shrink xs by 3` drops and destructs, and the
+  evaluation-order and zero-extent rules hold.
+- Z3.18 (survivor-move) passes under a leak detector.
+
+### Phase 4c — Documentation
+
+**Goal.** Apply the §4.2.7 remainder: `grow` / `shrink`, the reference forms,
+parameter passing (`copy` / `ref` / `readonly ref`), and the escape rule.
+
+**Exit criteria.**
+
+- `doc/lale.md` documents the reference model, resizing, and parameter passing.
+- The documentation matches the implemented diagnostics.
+
+### Deferred to later versions
+
+Ranged views (2.0.0), recoverable allocation failure (`may fail`), and flexible
+inline fields stay out of Phase 4 (§6.2).
 
 ## Phase 5 — The FFI boundary (imported signatures)
 

@@ -1052,3 +1052,279 @@ end fn
     analyzer.get_errors()
   );
 }
+
+// ==================== REFERENCES (LDP-0003 Phase 4a-i) ====================
+
+#[test]
+fn test_reference_source_must_be_count_carrying() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var r as ref of i32 = 0 as i32
+end fn
+"#,
+    "a reference's source type must be a count-carrying type",
+  );
+}
+
+#[test]
+fn test_nested_reference_type_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1]
+  var r as ref of ref of array of i32 = ref to xs
+end fn
+"#,
+    "`ref of ref of T` is not allowed",
+  );
+}
+
+#[test]
+fn test_text_reference_is_gated_to_phase_4a_ii() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var s as text = "abc"
+  var r as ref of text = ref to s
+end fn
+"#,
+    "`text`/`binary` references are not implemented yet",
+  );
+}
+
+#[test]
+fn test_reference_return_type_is_rejected() {
+  assert_error(
+    r#"
+fn f(xs as array of i32) returns ref of array of i32
+  return ref to xs
+end fn
+"#,
+    "a reference cannot be returned; references never escape their function",
+  );
+}
+
+#[test]
+fn test_reference_global_is_rejected() {
+  assert_error(
+    r#"
+var xs as array of i32 = [1, 2]
+var r as ref of array of i32 = ref to xs
+"#,
+    "a reference cannot be stored in a global",
+  );
+}
+
+#[test]
+fn test_array_of_references_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1]
+  var rows as array of ref of array of i32 = [ref to xs]
+end fn
+"#,
+    "an array element type cannot be a reference",
+  );
+}
+
+#[test]
+fn test_ref_to_a_temporary_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var r as ref of array of i32 = ref to [1, 2, 3]
+end fn
+"#,
+    "`ref to` requires an addressable stored value",
+  );
+}
+
+#[test]
+fn test_ref_to_a_call_result_is_rejected() {
+  assert_error(
+    r#"
+fn make() returns array of i32
+  var xs as array of i32 = [1]
+  return xs
+end fn
+
+fn f() returns nothing
+  var r as ref of array of i32 = ref to make()
+end fn
+"#,
+    "`ref to` requires an addressable stored value",
+  );
+}
+
+#[test]
+fn test_ref_to_a_partial_index_of_a_call_result_is_rejected() {
+  // A partial index is an lvalue only when its root is stored; `make()[1]` is a
+  // temporary row produced by a call (LDP-0003 §2.1.7, §3.1.4).
+  assert_error(
+    r#"
+fn make() returns 2D array of i32
+  var m as 2D array of i32 = [[1, 2], [3, 4]]
+  return m
+end fn
+
+fn f() returns nothing
+  var r as ref of array of i32 = ref to make()[1]
+end fn
+"#,
+    "`ref to` requires an addressable stored value",
+  );
+}
+
+#[test]
+fn test_write_through_readonly_reference_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  var ro as readonly ref of array of i32 = ref to xs
+  ro[1] = 9 as i32
+end fn
+"#,
+    "cannot write through a `readonly` reference",
+  );
+}
+
+#[test]
+fn test_reassigning_a_frozen_root_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  var r as ref of array of i32 = ref to xs
+  xs = [3, 4]
+end fn
+"#,
+    "cannot reassign 'xs' while a reference to it is live",
+  );
+}
+
+/// An inferred reference binds exactly like an annotated one, so it must
+/// freeze its origin too (LDP-0003 §3.1.4).
+#[test]
+fn test_inferred_reference_freezes_its_origin() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  var r = ref to xs
+  xs = [3, 4]
+end fn
+"#,
+    "cannot reassign 'xs' while a reference to it is live",
+  );
+}
+
+/// The nested-wrapper restriction is reported, and rendering the declaration
+/// must keep every wrapper rather than silently flattening one.
+#[test]
+fn test_nested_reference_reports_only_the_nesting_restriction() {
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1]
+  var r as ref of ref of array of i32 = ref to xs
+end fn
+"#,
+  );
+  assert!(
+    has_error(&analyzer, "`ref of ref of T` is not allowed"),
+    "expected the nesting restriction, got: {:?}",
+    analyzer.get_errors()
+  );
+  assert!(
+    has_error(&analyzer, "declared type is 'ref of ref of array of i32'"),
+    "the rendered declaration keeps the nesting: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_ref_on_a_reference_parameter_is_rejected() {
+  assert_error(
+    r#"
+fn f(ref r as ref of array of i32) returns nothing
+  move on
+end fn
+"#,
+    "`ref` on a reference value is not meaningful",
+  );
+}
+
+#[test]
+fn test_readonly_reference_binding_accepts_a_writable_reference() {
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  var rw as ref of array of i32 = ref to xs
+  var ro as readonly ref of array of i32 = rw
+  write ro[1]
+end fn
+"#,
+  );
+  assert!(
+    !has_error(&analyzer, "Type mismatch"),
+    "a writable reference may narrow to readonly: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_writable_reference_binding_rejects_a_readonly_reference() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  var ro as readonly ref of array of i32 = ref to xs
+  var rw as ref of array of i32 = ro
+end fn
+"#,
+    "Type mismatch",
+  );
+}
+
+#[test]
+fn test_indexing_a_reference_yields_the_element_type() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  var r as ref of array of i32 = ref to xs
+  var y as i64 = r[1]
+  write y
+end fn
+"#,
+    "initializer has type 'i32'",
+  );
+}
+
+#[test]
+fn test_ref_array_parameter_cannot_be_rebound() {
+  assert_error(
+    r#"
+fn f(ref xs as array of i32) returns nothing
+  xs = [1, 2]
+end fn
+"#,
+    "a `ref` array parameter cannot be rebound",
+  );
+}
+
+#[test]
+fn test_ref_array_parameter_cannot_be_returned() {
+  assert_error(
+    r#"
+fn f(ref xs as array of i32) returns array of i32
+  return xs
+end fn
+"#,
+    "a `ref` array parameter cannot be returned",
+  );
+}

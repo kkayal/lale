@@ -355,6 +355,11 @@ impl MemoryManager {
           None => ice!("invalid dynamic-array rank {rank} in compute_type_size"),
         }
       }
+      IrType::Reference { .. } => {
+        // A reference value is an 8-byte pointer to a descriptor copy
+        // (LDP-0003 §3.1.4); it owns no buffer.
+        8
+      }
     }
   }
 
@@ -1272,20 +1277,41 @@ fn deep_copy_descriptor(
   if count == 0 {
     return Ok(Value::Struct(name.to_string(), fields.to_vec()));
   }
-  let source = match mem.regions.get(&base) {
-    Some(region) => region.clone(),
+  // A partial-index descriptor (`m[i]` of a rectangular array) points into the
+  // middle of the origin's payload, so the payload need not start a region. Find
+  // the containing region and copy its suffix from the descriptor's `ptr` on: the
+  // descriptor's live elements are the first `product(count_i)` slots of that
+  // suffix. Copying the whole suffix is harmless for a compact origin and keeps
+  // this path element-type-agnostic.
+  let (region_base, region) = match mem
+    .regions
+    .iter()
+    .find(|(region_base, region)| {
+      let offset = base - **region_base;
+      offset >= 0 && offset < region.size
+    })
+    .map(|(region_base, region)| (*region_base, region.clone()))
+  {
+    Some(found) => found,
     None => {
       return Err(
         format!("dynamic-array deep-copy: payload at {base:#x} is not a tracked allocation").into(),
       );
     }
   };
-  let new_base = mem.alloc_raw(source.size.max(0) as usize);
+  let start_offset = base - region_base;
+  let copied_size = region.size - start_offset;
+  let new_base = mem.alloc_raw(copied_size.max(0) as usize);
   // The element values are richer than a byte image (an `i32` is stored as an
   // integer, not four bytes), so copy the region's typed contents rather than
   // writing a byte image.
-  if let Some(region) = mem.regions.get_mut(&new_base) {
-    region.fields = source.fields.clone();
+  if let Some(new_region) = mem.regions.get_mut(&new_base) {
+    new_region.fields = region
+      .fields
+      .iter()
+      .filter(|(offset, _)| **offset >= start_offset)
+      .map(|(offset, value)| (offset - start_offset, value.clone()))
+      .collect();
   }
   let mut copied = fields.to_vec();
   copied[0] = Value::Pointer(new_base as u64);
@@ -3379,6 +3405,11 @@ fn execute_instruction_with_memory(
         .cloned()
         .ok_or("Destroy: value not found")?;
       match ty {
+        IrType::Reference { .. } => {
+          // A reference owns nothing: its descriptor copy lives in a frame slot
+          // and the target payload belongs to the origin (LDP-0003 §3.1.4).
+          return Ok(());
+        }
         IrType::DynamicArray { .. } => {
           // The value is a pointer to a descriptor in memory. The buffer the
           // descriptor owns is its `ptr` field at offset 0; releasing it must
@@ -5343,6 +5374,10 @@ fn execute_instruction_with_memory(
         (Value::Pointer(addr), IrType::I64 | IrType::U64) => Value::Uint(*addr),
         (Value::Uint(u), IrType::Ptr(_)) => Value::Pointer(*u),
         (Value::Int(i), IrType::Ptr(_)) => Value::Pointer(*i as u64),
+        // Pointer to a same-width pointer-shaped type (a reference value or a
+        // typed pointer): the address is the value, so this is an identity
+        // reinterpretation (LDP-0003 §3.1.4).
+        (Value::Pointer(addr), IrType::Ptr(_) | IrType::Reference { .. }) => Value::Pointer(*addr),
         // Same type - just copy
         _ => {
           return Err(
@@ -5562,7 +5597,7 @@ mod tests {
     destroy_value(&nested, &mut mem);
 
     assert!(
-      !mem.regions.contains_key(&(heap as i64)),
+      !mem.regions.contains_key(&heap),
       "a heap-owned payload must be released"
     );
     assert!(
@@ -5592,10 +5627,7 @@ mod tests {
 
     let heap_descriptor = 0x1000_i64;
     let static_descriptor = 0x2000_i64;
-    for (descriptor, payload) in [
-      (heap_descriptor, heap as i64),
-      (static_descriptor, static_base),
-    ] {
+    for (descriptor, payload) in [(heap_descriptor, heap), (static_descriptor, static_base)] {
       mem.regions.insert(
         descriptor,
         MemoryRegion {
@@ -5609,7 +5641,7 @@ mod tests {
 
     destroy_descriptor(&mut mem, heap_descriptor).expect("destroy heap descriptor");
     assert!(
-      !mem.regions.contains_key(&(heap as i64)),
+      !mem.regions.contains_key(&heap),
       "a heap payload must be released"
     );
     assert!(matches!(mem.load(heap_descriptor), Value::Pointer(0)));

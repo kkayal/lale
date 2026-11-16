@@ -1,3 +1,26 @@
+//! Grammar tests for the array type notation proposed in
+//! `doc/proposals/LDP-0003-dynamic-arrays-and-views.md`.
+//!
+//! Two properties are the point of this file:
+//!
+//! 1. The nested spelling `array of array of T` **parses** and is the explicit **jagged** form
+//!    (LDP-0003 §4.2.12). `array of T` (rank 1) and `ND array of T` (rectangular) are the other
+//!    two spellings. All three are implemented: rank 1 and rectangular in 2b-i, and the jagged
+//!    lifecycle in Phase 3c.
+//! 2. `2D` / `3D` / `4D` are read as a **rank token**, not as the literal `2` followed by
+//!    the identifier `D` (§6, and the lexical note in §8.2).
+//!
+//! The bracketed forms (`T[N]` and the `[T]` prefix) were removed with the array
+//! implementation (LDP-0003 §4.2.15); the tests below pin their rejection.
+//!
+//! ## Why `parses_fully` and not `is_ok()`
+//!
+//! `LaleParser::parse` succeeds when the rule matches a **prefix** of the input — trailing
+//! text is not rejected. So `assert!(parse(...).is_ok())` can pass on a partial match, and
+//! `assert!(parse(...).is_err())` would not notice that `array of i32 of 5 elementsX` matched just
+//! `array of i32`. Every assertion below therefore compares the matched span with the
+//! input, which is what makes "accepted" and "rejected" mean something.
+
 use lale::ast::TypeName;
 use lale::ast::builder::build_program;
 use lale::ast::expr_parser::build_type_name;
@@ -6,29 +29,6 @@ use lale::semantic_analysis::{AnalyzerResults, OwnedAnalyzer, SemanticError, ana
 use lale::{LaleParser, Rule};
 use pest::Parser;
 use pest::iterators::Pair;
-
-/// Grammar tests for the array type notation proposed in
-/// `doc/proposals/LDP-0003-dynamic-arrays-and-views.md`.
-///
-/// Two properties are the point of this file:
-///
-/// 1. The nested spelling `array of array of T` **parses** and is the explicit **jagged** form
-///    (LDP-0003 §4.2.12). `array of T` (rank 1) and `ND array of T` (rectangular) are the other
-///    two spellings. All three are implemented: rank 1 and rectangular in 2b-i, and the jagged
-///    lifecycle in Phase 3c.
-/// 2. `2D` / `3D` / `4D` are read as a **rank token**, not as the literal `2` followed by
-///    the identifier `D` (§6, and the lexical note in §8.2).
-///
-/// The bracketed forms (`T[N]` and the `[T]` prefix) were removed with the array
-/// implementation (LDP-0003 §4.2.15); the tests below pin their rejection.
-///
-/// ## Why `parses_fully` and not `is_ok()`
-///
-/// `LaleParser::parse` succeeds when the rule matches a **prefix** of the input — trailing
-/// text is not rejected. So `assert!(parse(...).is_ok())` can pass on a partial match, and
-/// `assert!(parse(...).is_err())` would not notice that `array of i32 of 5 elementsX` matched just
-/// `array of i32`. Every assertion below therefore compares the matched span with the
-/// input, which is what makes "accepted" and "rejected" mean something.
 
 // ==================== HELPERS ====================
 
@@ -561,11 +561,25 @@ fn test_type_string_renders_ownership_wrapper() {
 }
 
 #[test]
-fn test_reference_type_is_gated_in_semantic_analysis() {
+fn test_reference_type_source_must_be_count_carrying() {
+  // LDP-0003 4a-i: `ref of array of T` is implemented; a non-count-carrying
+  // source is rejected by the reference rule.
   let analyzer = analyze("var r as ref of i32 = 0\n");
   assert!(
-    has_error(analyzer.get_errors(), "reference types"),
+    has_error(analyzer.get_errors(), "count-carrying type"),
     "errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_reference_to_array_local_is_accepted() {
+  let analyzer = analyze(
+    "fn f() returns nothing\n  var xs as array of i32 = [1, 2]\n  var r as ref of array of i32 = ref to xs\n  write r[1]\nend fn\n",
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "a reference to a local array must be accepted; errors: {:?}",
     analyzer.get_errors()
   );
 }
@@ -666,11 +680,11 @@ fn test_array_in_enum_variant_field_is_gated() {
 }
 
 #[test]
-fn test_reference_in_enum_variant_field_is_gated() {
+fn test_reference_to_non_count_carrying_variant_field_is_rejected() {
   let analyzer = analyze("enum E\n  A(ref of i32)\nend enum\n");
   assert!(
-    has_error(analyzer.get_errors(), "reference types"),
-    "a reference variant field must be gated; errors: {:?}",
+    has_error(analyzer.get_errors(), "count-carrying type"),
+    "a reference variant field needs a count-carrying source; errors: {:?}",
     analyzer.get_errors()
   );
 }
@@ -726,15 +740,17 @@ fn test_by_value_dynamic_array_parameter_is_accepted() {
 }
 
 #[test]
-fn test_ref_and_copy_dynamic_array_parameters_are_gated() {
+fn test_ref_and_copy_dynamic_array_parameters_are_accepted() {
+  // LDP-0003 4a-i: a `ref` parameter aliases the caller's array and `copy` is
+  // an explicit by-value acknowledgement.
   for decl in [
     "fn f(ref xs as array of i32) returns nothing\n  move on\nend fn\n",
     "fn f(copy xs as array of i32) returns nothing\n  move on\nend fn\n",
   ] {
     let analyzer = analyze(decl);
     assert!(
-      has_error(analyzer.get_errors(), "Phase 4"),
-      "ref/copy array parameters need Phase 4; errors: {:?}",
+      !has_error(analyzer.get_errors(), "not implemented yet"),
+      "ref/copy array parameters are implemented; errors: {:?}",
       analyzer.get_errors()
     );
   }
@@ -778,13 +794,14 @@ fn test_dynamic_array_index_yields_the_element_type() {
 }
 
 #[test]
-fn test_rank_two_dynamic_array_partial_index_is_reported() {
+fn test_rank_two_dynamic_array_partial_index_is_accepted() {
+  // LDP-0003 §2.1.7: a partial index is an lvalue of the row type.
   let analyzer = analyze(
-    "fn f() returns nothing\n  var grid as 2D array of i32 = [[1, 2], [3, 4]]\n  write grid[1]\nend fn\n",
+    "fn f() returns nothing\n  var grid as 2D array of i32 = [[1, 2], [3, 4]]\n  write grid[1].elements\nend fn\n",
   );
   assert!(
-    has_error(analyzer.get_errors(), "takes exactly 2 indices"),
-    "a 2D array needs one index per dimension; errors: {:?}",
+    analyzer.get_errors().is_empty(),
+    "a partial index designates a stored row; errors: {:?}",
     analyzer.get_errors()
   );
 }

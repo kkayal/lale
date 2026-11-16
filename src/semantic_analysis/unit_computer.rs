@@ -373,6 +373,10 @@ impl<'a> UnitComputer<'a> {
       }
 
       UnaryOp::ValueOf => u.clone(),
+
+      // A reference and a copy both carry the origin array's unit
+      // (LDP-0003 §3.1.4).
+      UnaryOp::RefTo | UnaryOp::CopyOf => u.clone(),
     }
   }
 

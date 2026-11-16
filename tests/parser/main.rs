@@ -1,5 +1,8 @@
 //! Parser and grammar tests (tokens, literals, expressions, type notation).
 
+#[path = "../common/mod.rs"]
+mod common;
+
 mod append_operator_tests;
 mod array_prefix_type_tests;
 mod array_type_notation_tests;

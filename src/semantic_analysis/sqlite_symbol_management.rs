@@ -1818,6 +1818,7 @@ CREATE TABLE IF NOT EXISTS metadata (
         array_dimensions: Vec::new(),
         is_optional: false,
         ownership: TypeOwnership::Owned,
+        reference_nesting: 0,
         location,
       };
     }
@@ -1849,6 +1850,7 @@ CREATE TABLE IF NOT EXISTS metadata (
       array_dimensions: Vec::new(),
       is_optional: false,
       ownership: TypeOwnership::Owned,
+      reference_nesting: 0,
       location,
     }
   }
@@ -2949,6 +2951,7 @@ mod tests {
         array_dimensions: vec![],
         is_optional: false,
         ownership: TypeOwnership::Owned,
+        reference_nesting: 0,
         location: location.clone(),
       },
       unit: param_unit,
