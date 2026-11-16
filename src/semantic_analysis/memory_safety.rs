@@ -46,7 +46,10 @@ impl<'a> MemorySafetyChecker<'a> {
     }
   }
 
-  /// Check if assigning to a global variable with a pointer to local.
+  /// Check if assigning a pointer to a local variable into long-lived storage:
+  /// a module global or a test-suite variable. A test suite substitutes its
+  /// scope for the global scope (`ARCHITECTURE.md §4.5.7c`), so the escape rule
+  /// applies to both.
   pub fn check_escaping_pointer_to_global(
     &mut self,
     expr: &Expr,
@@ -56,23 +59,20 @@ impl<'a> MemorySafetyChecker<'a> {
     if *self.symbols.current_scope() == VarScope::Global {
       return;
     }
-    if let Some(global_table) = self
-      .symbols
-      .get_all_symbol_tables()
-      .unwrap_or_default()
-      .get(&VarScope::Global)
-      && global_table.contains_key(target_name)
-    {
-      let is_local = |name: &str| self.symbols.is_local_variable(name);
-      if let Some(var_name) = ExpressionAnalyzer::find_pointer_to_local(expr, &is_local) {
-        self.add_error(
-            format!(
-              "Cannot assign pointer to local variable '{}' to global '{}': reference would escape function scope",
-              var_name, target_name
-            ),
-            location,
-          );
-      }
+    let Some(storage) = self.symbols.shared_storage_of(target_name) else {
+      return;
+    };
+    let is_local = |name: &str| self.symbols.is_local_variable(name);
+    if let Some(var_name) = ExpressionAnalyzer::find_pointer_to_local(expr, &is_local) {
+      self.add_error(
+        format!(
+          "Cannot assign pointer to local variable '{}' to {} '{}': reference would escape function scope",
+          var_name,
+          storage.noun(),
+          target_name
+        ),
+        location,
+      );
     }
   }
 

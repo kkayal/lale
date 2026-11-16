@@ -734,7 +734,9 @@ No other non-C handler may be added without a record.
 
 ## Known Constraints
 
-- Two scopes only: global and function-local (intentional design)
+- Two runtime scopes only: global and function-local. A test suite substitutes
+  suite scope for global scope and keeps each suite isolated
+  (ARCHITECTURE.md §4.5.7c)
 - No implicit type coercion. All conversions explicit (intentional design)
 - 1-based array indexing (mathematical convention)
 

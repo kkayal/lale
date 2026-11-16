@@ -1305,6 +1305,15 @@ contains such a reference is itself marked, so returning that struct or
 storing it in a global is a compile error. §3.5.5 applies the same
 boundary to ranged views.
 
+**Suite storage.** A test suite reuses Lale's two-scope model: inside a
+suite, the suite scope plays the role of the global scope, and each test
+case is a function (`lale.md` § Testing, `ARCHITECTURE.md §4.5.7c`).
+“Stored in a global” therefore covers a **suite-level variable**: returning
+or storing a reference-carrying value there is rejected by the same rule,
+for the same reason — the value would outlive the case that produced its
+origin. Suite storage is also isolated: a suite cannot see another suite's
+variables or functions, so no other suite can reach such a value either.
+
 These four prohibitions are deliberate restrictions, not the final
 word. A later version may relax them with **provenance / lifetime
 analysis** --- tracking a global's outstanding references across

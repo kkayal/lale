@@ -1140,6 +1140,61 @@ Not registered — basic indentation and spacing rules
 
     Relates to [T-040] (the `text` ownership model).
 
+14. **[T-043] `value at` on a pointer in test code reaches a symbol-lookup ICE**
+
+    #### Status
+
+    🟢 Not started — pre-existing; surfaced while verifying the suite-scope escape
+    rule
+
+    #### Source
+
+    `src/ir_gen.rs` `IrGenerator::resolve_value_at_type`, and the IR-generation
+    scope for `test case` / `test suite` code
+
+    #### Problem
+
+    `unsafe value at p` reaches an internal compiler error (ICE) when `p` is
+    declared in test code. A case-local pointer reports
+    `value at: variable 'p' not found in symbol manager`; a suite-level pointer
+    reports the same for its own name (`'slot'`). The identical function-local
+    program runs and prints the expected value.
+
+    ```lale
+    test suite S
+        var origin as i32 = 7
+        test case read
+            var p as pointer = pointer to origin
+            assert unsafe value at p == 7
+        end test case
+    end test suite
+    ```
+
+    `resolve_value_at_type` calls `symbols.lookup_var_symbol`, and during IR
+    generation the manager resolves names in module scope: a case local is not a
+    module global, and a suite variable is keyed by its suite name with
+    `is_global = 0`. Neither is found, so the compiler aborts instead of
+    producing code or a diagnostic.
+
+    #### Fix
+    - Resolve the pointer's target type from the IR generator's own scope map,
+      which already tracks case locals and the pushed suite scope, before falling
+      back to the symbol database.
+    - Alternatively, pass the target type from semantic analysis into
+      `generate_value_at` so the lookup is unnecessary.
+    - Keep the ICE only for a genuinely impossible state; a resolvable pointer in
+      test code is a compiler gap, not an internal inconsistency.
+    - Add tests for `value at` on a case-local pointer and on a suite-level
+      pointer.
+
+    #### Effort
+
+    Small–Medium.
+
+    #### Depends on
+
+    None directly. Test-mode code generation only; unrelated to LDP-0003.
+
 ---
 
 ## Design Proposals and Decisions

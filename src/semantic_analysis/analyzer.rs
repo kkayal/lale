@@ -3153,18 +3153,19 @@ impl<'a> SemanticAnalyzer<'a> {
     }
 
     // Extend to pointer variables that hold a literal `pointer to <local>`.
+    // Long-lived storage means a module global or a test-suite variable: a
+    // suite substitutes its scope for the global scope (`ARCHITECTURE.md
+    // §4.5.7c`).
     if let Expr::Identifier(id) = expr
       && let Some(source) = self.local_pointer_vars.get(id.name()).cloned()
-      && self
-        .symbols
-        .get_symbol_table(VarScope::Global)
-        .contains_key(target_name)
+      && let Some(storage) = self.symbols.shared_storage_of(target_name)
     {
       self.add_error(
         format!(
-          "Cannot assign pointer to local variable '{}' (via pointer '{}') to global '{}': reference would escape function scope",
+          "Cannot assign pointer to local variable '{}' (via pointer '{}') to {} '{}': reference would escape function scope",
           source,
           id.name(),
+          storage.noun(),
           target_name
         ),
         location,

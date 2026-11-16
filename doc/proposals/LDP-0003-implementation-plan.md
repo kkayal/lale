@@ -972,7 +972,7 @@ recorded here so they are not mistaken for defects.
 | #   | Open point                                                              | State                                  | Closed by |
 | --- | ----------------------------------------------------------------------- | -------------------------------------- | --------- |
 | O1  | Returning / globally storing a struct or enum that contains a reference | **Closed — 4a-iii**                    | 4a-iii    |
-| O1b | Storing a reference-carrying value in a shared test-suite variable      | **Closed — 4a-iii (restriction)**      | 4a-iii    |
+| O1b | Storing a reference-carrying value in a shared test-suite variable      | **Closed — 4a-iii**                    | 4a-iii    |
 | O2  | Borrowing a global that is mutated elsewhere or is exported / imported  | **Open — safety hole**                 | 4a-iii    |
 | O3  | `ref of text` / `ref of binary`, and the element-level freeze           | **Closed — 4a-ii-1**                   | 4a-ii     |
 | N1  | Unparenthesised `copy of ref to xs` does not parse                      | Not an open point — parser ergonomics  | n/a       |
@@ -1017,13 +1017,14 @@ the same predicate, so `array of Holder` and an `inline` array of a
 rule is transitive. Sixteen regression tests cover the struct, nested-struct,
 optional, recursive, enum-variant, parameter-origin, global-declaration,
 `unsafe decl`, assignment, suite-variable, array-element, global-shadowing, and
-accepted-local cases.
+accepted-local cases; three more cover the pointer escape rule in suite
+storage.
 
 **O1b — storing a reference-carrying value in a test-suite variable (closed by
-4a-iii; implementation restriction).** A `test suite` may declare `var` and
-`fn` before its first `test case`; suite variables are shared by every case and
-outlive each case, so a value stored in one escapes exactly like a global. This
-was accepted before 4a-iii:
+4a-iii).** A `test suite` may declare `var` and `fn` before its first
+`test case`; suite variables are shared by every case and outlive each case, so
+a value stored in one escapes exactly like a global. This was accepted before
+4a-iii:
 
 ```lale
 type Holder
@@ -1041,16 +1042,18 @@ test suite S
 end test suite
 ```
 
-The proposal's escape rule names only globals, so extending it to suite storage
-is an **implementation restriction**: `SqliteSymbolManager::shared_storage_of`
-reports a name as `SharedStorage::Global` or `SharedStorage::Suite` (resolving
-the nearest scope through the database), and the four boundaries reject a
-reference-carrying value in either. The decision was taken deliberately — suite
-code is not shipped, but a dangling read is equally wrong there, and the check is
-the same code path as the global rule. A suite variable of an ordinary type
-(`var counter as i32 = 0`) is unaffected, and a local inside a case shadows the
-suite variable as before. If the proposal is later amended, this restriction is
-the wording to add; nothing else in the design depends on it.
+The rule is the proposal's, not an addition to it. LDP-0003 §3.1.4 now states
+that inside a suite the suite scope plays the role of the global scope
+(`lale.md` § Testing), so “stored in a global” covers suite-level storage;
+each suite is also an isolated namespace, so no other suite can reach such a
+value. `SqliteSymbolManager::shared_storage_of` reports a name as
+`SharedStorage::Global` or `SharedStorage::Suite` (resolving the nearest scope
+through the database), and the four boundaries reject a reference-carrying
+value in either. The same resolver now backs the raw-pointer escape rule
+(`Cannot assign pointer to local variable …`), which previously consulted only
+the module-global table and therefore missed suite variables. A suite variable
+of an ordinary type (`var counter as i32 = 0`) is unaffected, and a local
+inside a case shadows the suite variable as before.
 
 **O2 — borrowing a mutable or shared global (safety hole).** `ref to g` for a
 global is accepted unconditionally today. The proposal permits a global origin
@@ -1360,8 +1363,8 @@ function that creates or receives it.
   struct fields and enum variants), including a reference received as a
   parameter and an FFI-origin reference.
 - Reject storing a reference, or a type containing one, in long-lived storage:
-  a global, or a `test suite` variable shared by every case (O1b — an
-  implementation restriction beyond the proposal's wording).
+  a global, or a `test suite` variable shared by every case (O1b — a suite
+  substitutes its scope for the global scope, so the same rule covers it).
 - Implement global-reference eligibility as a separate **whole-module**
   analysis: a reference to a global is permitted only when the global is
   module-private (not exported or imported) and provably never resized or
@@ -1377,10 +1380,11 @@ function that creates or receives it.
 
 **Done (4a-iii O1).** Reference escape through a `type` is closed. The transitive
 predicate and the four boundaries are described under “O1” above, and suite
-storage is covered as an implementation restriction under “O1b”. The
+storage is covered by the same rule under “O1b”, now that LDP-0003 §3.1.4
+defines the suite scope as the suite's global scope. The
 array-element rule (§2.1.9) was corrected at the same time: it now rejects a
 `ref`-carrying element type transitively and says so in the diagnostic.
-Verification: 3682 nextest tests pass (3666 baseline + 16 new); build, fmt, and
+Verification: 3685 nextest tests pass (3666 baseline + 19 new); build, fmt, and
 clippy are clean; `examples/complex.lale` is byte-identical plain and
 `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is unchanged at
 `0 HIGH / 11 MEDIUM / 151 LOW (162)`. Remaining in 4a-iii: **O2**

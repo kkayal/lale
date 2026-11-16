@@ -2395,19 +2395,25 @@ multiplication` (no quotes). Underscores are allowed.
   suite is a parser error.
 - **Duplicate names** — duplicate suite names, and duplicate case names within a
   suite, are compile errors.
-- **Scope** — a test case behaves like a function: variables declared in a case
-  are case-local (invisible to other cases, other suites, and non-test code).
-  A test suite may declare `var` and `fn` **before its first `test case`**:
-  suite variables are shared by every case (and reachable from suite functions)
-  but invisible to non-test code and other suites; suite functions are callable
-  from cases and each other. `fn`, `type`, `enum`, and `use` definitions are not
-  allowed inside a case body.
-- **Invisible module globals** — module-level (global) variables are **not**
-  visible from a suite or its cases: reading or writing one is an
+- **Scope** — Lale has two scopes, **global** and **function-local**. A test
+  suite reuses that model instead of adding a third one: while `lale test` runs
+  a suite, its suite-level `var` and `fn` declarations are that suite's _global_
+  scope, and each `test case` is a _function_. Variables declared in a case are
+  case-local: they are invisible to other cases and to the rest of the file.
+  A suite may declare `var` and `fn` **before its first `test case`**; those
+  declarations are visible to every case of that suite and to the suite's own
+  functions. `fn`, `type`, `enum`, and `use` definitions are not allowed inside
+  a case body.
+- **Suite isolation** — each test suite is a separate namespace. Its suite-level
+  variables and functions are invisible to other suites and to non-test code, so
+  two suites may declare the same variable or function names without colliding,
+  and a suite cannot call another suite's function. Module-level **variables**
+  are invisible inside a suite too: reading or writing one is an
   `Undefined variable` / `Assignment to undefined variable` error. Module-level
   **functions** remain callable. Shared mutable state belongs in suite-level
-  variables, which a case may read and write (so execution order is an explicit
-  suite-author choice, exactly as global state is for regular functions).
+  variables, which a case may read and write — execution order is then an
+  explicit suite-author choice, exactly as global state is for regular
+  functions.
 - **No auto-run fixtures** — `setup`/`teardown` are just a naming convention, not
   keywords: there are no automatically invoked hooks. Each case calls its
   fixtures explicitly, matching Lale's "everything is explicit" spirit.

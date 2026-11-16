@@ -871,7 +871,7 @@ fn outer() returns nothing
 end fn
 ```
 
-These restrictions simplify analysis and avoid lifetime tracking. Inside a test suite, module-level (global) variables are invisible; a case/suite-function falls back to the suite scope rather than the global scope, keeping the runtime two‑level model intact.
+These restrictions simplify analysis and avoid lifetime tracking. Inside a test suite, module-level (global) variables are invisible; a case/suite-function falls back to the suite scope rather than the global scope, keeping the runtime two-level model intact. For a suite, the two levels are therefore **suite scope + case-local**: the suite scope plays the role of the global scope. Each suite is a separate namespace, so suite-level variables and functions never resolve from another suite.
 
 #### 4.5.5 Memory Safety
 
@@ -1201,9 +1201,10 @@ Test suites are validated at module scope (`visit_test_suite` / `visit_test_case
   `variables.function_qualified_name` column (`VarScope::Suite { suite_name }`),
   so it is shared by every case and reachable from suite functions but invisible
   to non-test code and other suites. A suite-level `fn` is registered under the
-  mangled name `suite::fn` and analyzed with the suite scope as its fallback.
-  Both are entered/analyzed by `enter_suite_scope`/`visit_suite_fn_def` before the
-  cases.
+  mangled name `<suite>::<fn>` and analyzed with the suite scope as its fallback,
+  so suite functions are isolated in the same way: two suites may define the same
+  function name, and neither can resolve the other's. Both are entered/analyzed
+  by `enter_suite_scope`/`visit_suite_fn_def` before the cases.
 - **Invisible module globals** — module-level (global) variables are **not**
   visible from a suite or its cases: `is_variable_defined`/`lookup_var_symbol` for
   a suite/case scope never fall back to the global scope. Referencing a global is

@@ -76,6 +76,14 @@ impl SharedStorage {
       Self::Suite => "a test-suite variable",
     }
   }
+
+  /// The noun without an article, for phrases such as “to global 'slot'”.
+  pub fn noun(self) -> &'static str {
+    match self {
+      Self::Global => "global",
+      Self::Suite => "test-suite variable",
+    }
+  }
 }
 
 /// Information about a function for unit propagation.
