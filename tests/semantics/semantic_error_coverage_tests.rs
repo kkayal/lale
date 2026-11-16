@@ -1286,6 +1286,254 @@ end fn
 }
 
 #[test]
+fn test_struct_with_reference_field_cannot_be_returned() {
+  assert_error(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+fn make(xs as array of i32) returns Holder
+  return Holder(ref to xs)
+end fn
+"#,
+    "a value of type 'Holder' that carries a reference (at 'Holder.r') cannot be returned",
+  );
+}
+
+#[test]
+fn test_nested_struct_with_reference_field_cannot_be_returned() {
+  assert_error(
+    r#"
+type Inner
+  r as ref of array of i32
+end type
+
+type Outer
+  inner as Inner
+end type
+
+fn make(xs as array of i32) returns Outer
+  return Outer(Inner(ref to xs))
+end fn
+"#,
+    "that carries a reference (at 'Outer.inner.Inner.r') cannot be returned",
+  );
+}
+
+#[test]
+fn test_ref_parameter_carried_in_a_struct_cannot_be_returned() {
+  assert_error(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+fn make(r as ref of array of i32) returns Holder
+  return Holder(r)
+end fn
+"#,
+    "that carries a reference (at 'Holder.r') cannot be returned",
+  );
+}
+
+#[test]
+fn test_struct_with_reference_field_cannot_be_stored_in_a_global() {
+  assert_error(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+var xs as array of i32 = [1, 2, 3]
+var g as Holder = Holder(ref to xs)
+"#,
+    "a value of type 'Holder' that carries a reference (at 'Holder.r') cannot be stored in a global",
+  );
+}
+
+#[test]
+fn test_inferred_global_struct_with_reference_field_is_rejected() {
+  assert_error(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+var xs as array of i32 = [1, 2, 3]
+var g = Holder(ref to xs)
+"#,
+    "cannot be stored in a global; references never escape their function",
+  );
+}
+
+#[test]
+fn test_unsafe_global_struct_with_reference_field_is_rejected() {
+  assert_error(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+unsafe decl g as Holder
+"#,
+    "a value of type 'Holder' that carries a reference (at 'Holder.r') cannot be stored in a global",
+  );
+}
+
+#[test]
+fn test_struct_with_reference_field_cannot_be_assigned_to_a_global() {
+  // Two escapes: the declaration and the later assignment from a function.
+  // The assignment check is the one that catches a write from a function body.
+  let analyzer = analyze_code(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+var xs as array of i32 = [1, 2, 3]
+var g as Holder = Holder(ref to xs)
+
+fn mutate() returns nothing
+  g = Holder(ref to xs)
+end fn
+"#,
+  );
+  let lines: Vec<usize> = analyzer
+    .get_errors()
+    .iter()
+    .filter(|e| e.message.contains("cannot be stored in a global"))
+    .map(|e| e.location.line)
+    .collect();
+  assert_eq!(
+    lines,
+    vec![7, 10],
+    "the declaration (line 7) and the assignment (line 10) are both rejected; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_array_of_struct_with_reference_field_is_rejected() {
+  // The array-element restriction is transitive: copying the array would copy
+  // the non-owning handles shallowly (LDP-0003 §2.1.9).
+  assert_error(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+fn f() returns nothing
+  var xs as array of i32 = [1]
+  var hs as array of Holder = [Holder(ref to xs)]
+end fn
+"#,
+    "an array element type cannot be a reference or contain one",
+  );
+}
+
+#[test]
+fn test_optional_struct_with_reference_field_cannot_be_returned() {
+  assert_error(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+fn make(xs as array of i32) returns Holder?
+  return Holder(ref to xs)
+end fn
+"#,
+    "a value of type 'Holder?' that carries a reference (at 'Holder.r') cannot be returned",
+  );
+}
+
+#[test]
+fn test_enum_variant_with_reference_field_cannot_be_returned() {
+  assert_error(
+    r#"
+enum Label
+  Tagged(ref of text)
+  Plain
+end enum
+
+fn make(t as text) returns Label
+  return Tagged(ref to t)
+end fn
+"#,
+    "a value of type 'Label' that carries a reference (at 'Label.Tagged.field0') cannot be returned",
+  );
+}
+
+#[test]
+fn test_recursive_type_containing_a_reference_terminates() {
+  // The walk over type fields is cycle-guarded: a self-referential `type` must
+  // not loop forever, and the reference field is still found.
+  assert_error(
+    r#"
+type Node
+  r as ref of array of i32
+  next as Node?
+end type
+
+fn make(xs as array of i32) returns Node?
+  return Node(ref to xs, nothing)
+end fn
+"#,
+    "that carries a reference (at 'Node.r') cannot be returned",
+  );
+}
+
+#[test]
+fn test_a_local_shadowing_a_global_is_not_a_global_store() {
+  // The global check resolves the name through the symbol database, nearest
+  // scope first, so a local `Holder` that shadows an unrelated global of the
+  // same name is not reported.
+  let analyzer = analyze_code(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+var h as i32 = 0
+
+fn f() returns i32
+  var xs as array of i32 = [1, 2, 3]
+  var h as Holder = Holder(ref to xs)
+  h = Holder(ref to xs)
+  return h.r[2]
+end fn
+"#,
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "a local shadowing a global stores into the local; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_local_struct_with_reference_field_is_accepted() {
+  let analyzer = analyze_code(
+    r#"
+type Holder
+  r as ref of array of i32
+end type
+
+fn show(xs as array of i32) returns i32
+  var h as Holder = Holder(ref to xs)
+  return h.r[2]
+end fn
+"#,
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "a local struct with a `ref` field that never escapes is allowed; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
 fn test_ref_to_a_temporary_is_rejected() {
   assert_error(
     r#"

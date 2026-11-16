@@ -204,6 +204,17 @@ fn mismatch_conversion_hint(value: &Expr, declared_type: &str, value_type: &str)
   }
 }
 
+/// Join a named-type field onto a reference path: `Holder` + `r` → `Holder.r`,
+/// and `Outer` + `inner` + `Inner.r` → `Outer.inner.Inner.r`. Field paths appear
+/// only in reference-escape diagnostics, never in control flow.
+fn join_field_path(owner: &str, field: &str, rest: &str) -> String {
+  if rest.is_empty() {
+    format!("{owner}.{field}")
+  } else {
+    format!("{owner}.{field}.{rest}")
+  }
+}
+
 /// Check whether two expressions are structurally identical (ignoring source
 /// locations). Used to match divisor expressions against guard conditions.
 fn structurally_equal(a: &Expr, b: &Expr) -> bool {
@@ -4905,18 +4916,35 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.freeze_reference_binding(&def.value, &def.location);
 
     // A reference may not be stored in a global: references never escape their
-    // function (LDP-0003 §3.1.4, §8.1.2).
-    if self.symbols.current_scope() == &VarScope::Global
-      && matches!(
+    // function (LDP-0003 §3.1.4, §8.1.2). A `type` or enum value can carry the
+    // reference in a field, so the rule is transitive; a global without a type
+    // annotation is checked through the initialiser's inferred type.
+    if self.symbols.current_scope() == &VarScope::Global {
+      if matches!(
         def.type_annotation.as_ref().map(|t| &t.ownership),
         Some(TypeOwnership::Ref { .. })
-      )
-    {
-      self.add_error(
-        "a reference cannot be stored in a global; references never escape their \
-         function (LDP-0003 §3.1.4)",
-        &def.location,
-      );
+      ) {
+        self.add_error(
+          "a reference cannot be stored in a global; references never escape their \
+           function (LDP-0003 §3.1.4)",
+          &def.location,
+        );
+      } else {
+        let type_str = match &def.type_annotation {
+          Some(annotation) => TypeInference::type_name_to_string(annotation),
+          None => self.expr_type(&def.value),
+        };
+        if let Some(path) = self.reference_path_in_type(&type_str) {
+          self.add_error(
+            format!(
+              "{} cannot be stored in a global; references never escape their function \
+               (LDP-0003 §3.1.4)",
+              Self::reference_escape_subject(&type_str, &path)
+            ),
+            &def.location,
+          );
+        }
+      }
     }
 
     // Restore the old context
@@ -5224,14 +5252,24 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Check type for backend restrictions
     if let Some(declared_type) = &decl.type_annotation {
       self.visit_type_name(declared_type);
-      if self.symbols.current_scope() == &VarScope::Global
-        && matches!(declared_type.ownership, TypeOwnership::Ref { .. })
-      {
-        self.add_error(
-          "a reference cannot be stored in a global; references never escape their \
-           function (LDP-0003 §3.1.4)",
-          &decl.location,
-        );
+      if self.symbols.current_scope() == &VarScope::Global {
+        let declared_str = TypeInference::type_name_to_string(declared_type);
+        if matches!(declared_type.ownership, TypeOwnership::Ref { .. }) {
+          self.add_error(
+            "a reference cannot be stored in a global; references never escape their \
+             function (LDP-0003 §3.1.4)",
+            &decl.location,
+          );
+        } else if let Some(path) = self.reference_path_in_type(&declared_str) {
+          self.add_error(
+            format!(
+              "{} cannot be stored in a global; references never escape their function \
+               (LDP-0003 §3.1.4)",
+              Self::reference_escape_subject(&declared_str, &path)
+            ),
+            &decl.location,
+          );
+        }
       }
     }
 
@@ -5601,6 +5639,27 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     let value_type = self.expr_type(&assign.value);
 
+    // Writing into a module-level global must not introduce a reference: the
+    // global outlives the frame that produced it (LDP-0003 §3.1.4). The target
+    // type is checked as well, because the storage decides what the next read
+    // would interpret; a local of the same name shadows the global and is not
+    // affected.
+    if self.symbols.is_variable_global(target_name) {
+      for candidate in [&value_type, &target_type] {
+        if let Some(path) = self.reference_path_in_type(candidate) {
+          self.add_error(
+            format!(
+              "{} cannot be stored in a global; references never escape their function \
+               (LDP-0003 §3.1.4)",
+              Self::reference_escape_subject(candidate, &path)
+            ),
+            &assign.location,
+          );
+          break;
+        }
+      }
+    }
+
     let is_numeric_literal = TypeChecker::is_numeric_literal_expr(&assign.value);
     let is_float_literal = TypeChecker::is_float_literal(&assign.value);
     let is_binary_arithmetic = TypeChecker::is_binary_arithmetic(&assign.value);
@@ -5907,11 +5966,22 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Check return type for backend restrictions
     if let ReturnTypeKind::Type(return_type_name) = &fn_def.return_type.kind {
       // A reference never escapes the function that creates or receives it
-      // (LDP-0003 §3.1.4, §8.1.2).
+      // (LDP-0003 §3.1.4, §8.1.2). A `type` or enum value can carry the
+      // reference in a field, so the rule is transitive.
+      let return_type_str = TypeInference::type_name_to_string(return_type_name);
       if matches!(return_type_name.ownership, TypeOwnership::Ref { .. }) {
         self.add_error(
           "a reference cannot be returned; references never escape their function \
            (LDP-0003 §3.1.4)",
+          &return_type_name.location,
+        );
+      } else if let Some(path) = self.reference_path_in_type(&return_type_str) {
+        self.add_error(
+          format!(
+            "{} cannot be returned; references never escape their function \
+             (LDP-0003 §3.1.4)",
+            Self::reference_escape_subject(&return_type_str, &path)
+          ),
           &return_type_name.location,
         );
       }
@@ -7755,15 +7825,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       return;
     }
 
-    // A reference may not be an array element (LDP-0003 §3.1.4): the element of
-    // a `ref of` is count-carrying, and an array of references would make the
-    // element a pointer whose origin has no lifetime rule.
+    // A reference may not appear in an array element, directly or through a
+    // struct field (LDP-0003 §2.1.9): copying the array would copy non-owning
+    // handles shallowly and alias the referenced data.
     if let Some(element) = &type_name.array_element
-      && Self::type_name_contains_reference(element)
+      && self.type_contains_reference(&TypeInference::type_name_to_string(element))
     {
       self.add_error(
-        "an array element type cannot be a reference (`array of ref of T`) \
-         (LDP-0003 §3.1.4)",
+        "an array element type cannot be a reference or contain one (`array of ref of T`, \
+         or a struct with a `ref` field; LDP-0003 §2.1.9, §3.1.4)",
         &type_name.location,
       );
     }
@@ -8432,17 +8502,102 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// True when an ownership wrapper occurs anywhere in this type's array-element
-  /// chain (`array of ref of T` records the wrapper on the element).
-  fn type_name_contains_reference(type_name: &TypeName) -> bool {
-    if type_name.is_reference() {
-      return true;
+  /// Where a type can carry a reference, spelled as a field path; the empty
+  /// string means the type itself is a reference. Returns `None` when no
+  /// reference can be reached.
+  ///
+  /// The walk is transitive through optional payloads, array elements, vector
+  /// elements, and named `type` / enum fields (LDP-0003 §3.1.4: “The check is
+  /// transitive through `type` values”).
+  fn reference_path_in_type(&self, type_str: &str) -> Option<String> {
+    self.reference_path_in(type_str, &mut Vec::new())
+  }
+
+  /// True when a value of the rendered type can carry a reference anywhere.
+  fn type_contains_reference(&self, type_str: &str) -> bool {
+    self.reference_path_in_type(type_str).is_some()
+  }
+
+  fn reference_path_in(&self, type_str: &str, stack: &mut Vec<String>) -> Option<String> {
+    let ty = type_str.trim();
+    if ty.is_empty() || ty == "unknown" || ty == "nothing" {
+      return None;
     }
-    match &type_name.array_element {
-      Some(element) => Self::type_name_contains_reference(element),
-      None => false,
+    if TypeInference::type_string_contains_reference(ty) {
+      return Some(String::new());
+    }
+    if let Some(inner) = ty.strip_suffix('?') {
+      return self.reference_path_in(inner, stack);
+    }
+    if let Some(element) = TypeInference::dynamic_array_element_type(ty) {
+      return self.reference_path_in(element, stack);
+    }
+    // Fixed-array spelling `T[N]` / `T[N][M]` (inline fields and legacy strings).
+    if ty.ends_with(']')
+      && let Some(open) = ty.find('[')
+    {
+      return self.reference_path_in(&ty[..open], stack);
+    }
+    for prefix in ["vec2<", "vec3<", "vec4<"] {
+      if let Some(rest) = ty.strip_prefix(prefix)
+        && let Some(inner) = rest.strip_suffix('>')
+      {
+        return self.reference_path_in(inner, stack);
+      }
+    }
+    // A named `type` or enum: any field of any variant may carry a reference.
+    let simple = match ty.rsplit_once('.') {
+      Some((_, simple)) => simple,
+      None => ty,
+    };
+    if stack.iter().any(|name| name == ty || name == simple) {
+      // A by-value recursive type is rejected elsewhere; do not loop here.
+      return None;
+    }
+    stack.push(simple.to_string());
+    let mut path = None;
+    for name in [ty, simple] {
+      if let Some(def) = self.symbols.lookup_type(name) {
+        for (field, field_ty, _, _) in &def.fields {
+          if let Some(rest) = self.reference_path_in(field_ty, stack) {
+            path = Some(join_field_path(name, field, &rest));
+            break;
+          }
+        }
+      }
+      if path.is_none() {
+        'variants: for (variant_type, variant_name) in self.symbols.get_enum_variants(name) {
+          if let Some(def) = self.symbols.lookup_type(&variant_type) {
+            for (field, field_ty, _, _) in &def.fields {
+              if let Some(rest) = self.reference_path_in(field_ty, stack) {
+                // Variant types are stored as `Enum__Variant`; the diagnostic
+                // names the variant the way source code does: `Enum.Variant`.
+                let owner = format!("{name}.{variant_name}");
+                path = Some(join_field_path(&owner, field, &rest));
+                break 'variants;
+              }
+            }
+          }
+        }
+      }
+      if path.is_some() {
+        break;
+      }
+    }
+    stack.pop();
+    path
+  }
+
+  /// Subject of a reference-escape diagnostic: plain wording for a direct
+  /// reference, or the field path that carries one inside an aggregate.
+  fn reference_escape_subject(type_str: &str, path: &str) -> String {
+    if path.is_empty() {
+      "a reference".to_string()
+    } else {
+      format!("a value of type '{type_str}' that carries a reference (at '{path}')")
     }
   }
+
   /// Reject a dynamic-array type in a position that LDP-0003 2b-i does not implement.
   ///
   /// Rank-1 dynamic arrays are constructible from a literal as locals and as globals.

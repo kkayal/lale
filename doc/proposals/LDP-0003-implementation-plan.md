@@ -896,11 +896,11 @@ global-eligibility analyses (4a-iii). Each increment is independently green; the
 are **not** each independently safe, and the open points below say exactly which
 guarantee a later increment supplies.
 
-> **Do not release between increments.** 4a-i ends with three explicitly tracked
-> open points (O1–O3): O1 (escape through a `type`) and O2 (borrowing a mutable
-> or exported global) are **safety holes**, and O3 (`text` / `binary`
-> references) is a gated feature. 4a-iii must close O1 and O2, and 4a-ii must
-> deliver O3, before Phase 4a is complete or `v0.2.0` is tagged. The full
+> **Do not release between increments.** 4a-i ended with three explicitly
+> tracked open points (O1–O3). O1 (escape through a `type`) is **closed** by
+> 4a-iii; O3 (`text` / `binary` references) was delivered by 4a-ii; O2
+> (borrowing a mutable or exported global) is a **safety hole** and 4a-iii must
+> close it before Phase 4a is complete or `v0.2.0` is tagged. The full
 > statements are under “Open points (4a-i)”.
 
 ### Phase 4a-i — Array references and rectangular partial indices
@@ -964,23 +964,25 @@ defects found in review and fixed:
   every wrapper; a test asserts the declared type is spelled in full.
 
 **Open points (4a-i).** These are tracked open items, not acceptable
-limitations. Two are **safety holes** that 4a-iii must close before the
-reference model is sound; one is a **gated feature** that 4a-ii delivers; two are
-documented behaviours that are **not** open points, recorded here so they are
-not mistaken for defects.
+limitations. O1 was a **safety hole** now closed by 4a-iii; O3 was a **gated
+feature** delivered by 4a-ii; O2 is a **safety hole** that 4a-iii must still
+close; O1b is a scope question awaiting a decision; N1 and N2 are documented
+behaviours that are **not** open points, recorded here so they are not mistaken
+for defects.
 
 | #   | Open point                                                              | State                                  | Closed by |
 | --- | ----------------------------------------------------------------------- | -------------------------------------- | --------- |
-| O1  | Returning / globally storing a struct or enum that contains a reference | **Open — safety hole**                 | 4a-iii    |
+| O1  | Returning / globally storing a struct or enum that contains a reference | **Closed — 4a-iii**                    | 4a-iii    |
+| O1b | Storing a reference-carrying value in a shared test-suite variable      | **Open — scope question**              | decision  |
 | O2  | Borrowing a global that is mutated elsewhere or is exported / imported  | **Open — safety hole**                 | 4a-iii    |
-| O3  | `ref of text` / `ref of binary`, and the element-level freeze           | **Open — gated feature**               | 4a-ii     |
+| O3  | `ref of text` / `ref of binary`, and the element-level freeze           | **Closed — 4a-ii-1**                   | 4a-ii     |
 | N1  | Unparenthesised `copy of ref to xs` does not parse                      | Not an open point — parser ergonomics  | n/a       |
 | N2  | A partial index of an rvalue is materialised and read as a value copy   | Not an open point — intended semantics | n/a       |
 
-**O1 — reference escape through a `type` (safety hole).** The escape check is
-currently per-function and only rejects a reference _type_ in a return or global
-position. It is **not transitive through `type` fields**, so a value that
-contains a reference can escape. This is accepted today:
+**O1 — reference escape through a `type` (closed by 4a-iii).** The escape check
+was per-function and only rejected a reference _type_ in a return or global
+position. It was **not transitive through `type` fields**, so a value that
+contains a reference could escape. This was accepted before 4a-iii:
 
 ```lale
 type Holder
@@ -999,6 +1001,54 @@ use-after-free hazard. The proposal requires the check to be transitive (§3.1.4
 `type contains a reference` predicate over struct fields and enum variants and
 rejects returning or globally storing any value of such a type. This also covers
 “a reference received as a parameter” through a wrapper type.
+
+**Closed (4a-iii).** `SemanticAnalyzer::reference_path_in_type` walks a rendered
+type through optional payloads, dynamic-array elements, fixed-array and vector
+spellings, and named `type` / enum-variant fields (cycle-guarded), returning the
+field path that carries the reference. The predicate is applied at four
+boundaries: the return type of every function, a global `var`, a global
+`unsafe decl`, and a write into a global. The write check asks the symbol
+database whether the target resolves to a global
+(`SqliteSymbolManager::is_variable_global`), so a local that shadows a global is
+unaffected. The direct `ref of T` messages are unchanged; the transitive form
+names the path, for example “a value of type 'Holder' that carries a reference
+(at 'Holder.r') cannot be returned”. The array-element restriction (§2.1.9) uses
+the same predicate, so `array of Holder` and an `inline` array of a
+`ref`-carrying type are rejected too, and its diagnostic now states that the
+rule is transitive. Thirteen regression tests cover the struct, nested-struct,
+optional, recursive, enum-variant, parameter-origin, global-declaration,
+`unsafe decl`, assignment, array-element, global-shadowing, and accepted-local
+cases.
+
+**O1b — storing a reference-carrying value in a test-suite variable (open).**
+A `test suite` may declare `var` and `fn` before its first `test case`; suite
+variables are shared by every case and outlive each case, so a value stored in
+one escapes exactly like a global. This is accepted today:
+
+```lale
+type Holder
+    r as ref of array of i32
+end type
+
+test suite S
+    var holder as Holder? = nothing
+
+    test case escape
+        var xs as array of i32 = [1, 2, 3]
+        holder = Holder(ref to xs)
+        assert true
+    end test case
+end test suite
+```
+
+The proposal's escape rule names only globals, and this plan's O1 says
+“globally storing”, so 4a-iii deliberately did not extend the check to
+`VarScope::Suite`. Extending it is a small change at the same four boundaries
+(treat `VarScope::Suite` like `VarScope::Global` for reference storage), but it
+is a scope question rather than an implementation obstacle: suite code is
+test-only, and the proposal does not mention it. Options: (1) extend the rule now
+and record it as an implementation restriction; (2) leave it and record it as a
+known limit; (3) raise it in the proposal's open points. **Decision pending.**
 
 **O2 — borrowing a mutable or shared global (safety hole).** `ref to g` for a
 global is accepted unconditionally today. The proposal permits a global origin
@@ -1026,14 +1076,13 @@ cross-function case the proposal says the per-function freeze cannot handle.
 target (including nested sub-objects) and the exported / imported exclusion.
 
 **O3 — `text` / `binary` references and element-level freeze (gated feature).**
-`ref of text` and `ref of binary` are rejected today with an explicit
-“not implemented yet (Phase 4a-ii)” diagnostic, so no program can create such a
-reference yet; `ref to` a `text` / `binary` origin is likewise gated. 4a-ii lifts
-the gate, implements reads / `write` / `size of` / `copy of` / parameters through
-the copied descriptor, and adds the **element-level freeze**: reassigning an
-owning element or field (a `text`, `binary`, nested array, or `inline` field)
-while a reference into it is live is a compile error. This is a planned delivery,
-not a hole, because the type gate keeps the unsafe form unrepresentable.
+`ref of text` and `ref of binary` were rejected during 4a-i with an explicit
+“not implemented yet (Phase 4a-ii)” diagnostic, so no program could create such
+a reference. 4a-ii-1 lifted the gate and implemented reads / `write` /
+`size of` / `copy of` / parameters through the copied descriptor; 4a-ii-2 added
+the **element-level freeze**: reassigning an owning element or field (a `text`,
+`binary`, nested array, or `inline` field) while a reference into it is live is
+a compile error. **Closed by 4a-ii.**
 
 **N1 — unparenthesised `copy of ref to xs` (not an open point).** The expression
 parser treats `copy of` and `ref to` as prefix operators, and a prefix operator
@@ -1064,10 +1113,11 @@ leaks nothing. The forms that need a stable location are rejected:
 paths plus indices), and `ref to make()[1]` is a **semantic error**
 (“`ref to` requires an addressable stored value”). No action is pending here.
 
-**Release impact.** 4a-i is **not a release boundary**. O1 and O2 are real
-dangling-reference holes and must be closed by 4a-iii before the reference model
-can be called sound; O3 must land in 4a-ii. Do not mark Phase 4a complete, and do
-not cut the `v0.2.0` release, while any of O1–O3 is open.
+**Release impact.** 4a-i is **not** a release boundary. O2 is a real
+dangling-reference hole and must be closed by 4a-iii before the reference model
+can be called sound. O1 is closed (see above). O1b is a test-only scope question
+and does not block a release by itself. O3 has landed in 4a-ii. Do not mark
+Phase 4a complete, and do not cut the `v0.2.0` release, while O2 is open.
 
 **Verification (4a-i).** 3593 nextest tests pass (3555 baseline + 38 new);
 build, fmt, and clippy are clean; `examples/complex.lale` is byte-identical plain
@@ -1320,6 +1370,16 @@ function that creates or receives it.
   fields or nested elements.
 - A module-private constant-shape global may be borrowed; an exported,
   imported, or mutated global may not.
+
+**Done (4a-iii O1).** Reference escape through a `type` is closed. The transitive
+predicate and the four boundaries are described under “O1” above. The
+array-element rule (§2.1.9) was corrected at the same time: it now rejects a
+`ref`-carrying element type transitively and says so in the diagnostic.
+Verification: 3679 nextest tests pass (3666 baseline + 13 new); build, fmt, and
+clippy are clean; `examples/complex.lale` is byte-identical plain and
+`--roundtrip` (`76dfd17c…a30b`); `lale-validate` is unchanged at
+`0 HIGH / 11 MEDIUM / 151 LOW (162)`. Remaining in 4a-iii: **O2**
+(global-origin eligibility), then 4b.
 
 ### Phase 4b — `grow` / `shrink`
 

@@ -2071,6 +2071,18 @@ CREATE TABLE IF NOT EXISTS metadata (
     }
   }
 
+  /// True when `name` resolves to a module-level global rather than a local
+  /// variable, parameter, or test-suite binding. Resolution order matches
+  /// `lookup_var_symbol`: the nearest scope wins, so a local shadowing a global
+  /// name is not reported as global.
+  pub fn is_variable_global(&self, name: &str) -> bool {
+    match self.resolve_variable_key(name) {
+      Ok(Some((_, is_global))) => is_global,
+      Ok(None) => false,
+      Err(e) => ice!("is_variable_global: {}", e),
+    }
+  }
+
   /// Map a `variables` table row to a `Symbol` (columns are the standard
   /// `SELECT var_type, physical_unit, linkage, visibility, storage_class,
   /// is_definition, is_initialized, pointer_to_type, line_number, col_number,
