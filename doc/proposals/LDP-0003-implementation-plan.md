@@ -897,11 +897,12 @@ are **not** each independently safe, and the open points below say exactly which
 guarantee a later increment supplies.
 
 > **Do not release between increments.** 4a-i ended with three explicitly
-> tracked open points (O1–O3). O1 (escape through a `type`) is **closed** by
-> 4a-iii; O3 (`text` / `binary` references) was delivered by 4a-ii; O2
-> (borrowing a mutable or exported global) is a **safety hole** and 4a-iii must
-> close it before Phase 4a is complete or `v0.2.0` is tagged. The full
-> statements are under “Open points (4a-i)”.
+> tracked open points (O1–O3). O1 (escape through a `type`) and O2 (borrowing a
+> mutable or exported global) are **closed** by 4a-iii, and O3 (`text` /
+> `binary` references) was delivered by 4a-ii. **Phase 4a is complete**; the
+> reference model has no known dangling-reference hole. `v0.2.0` still waits for
+> the whole proposal (through Phase 7). The full statements are under “Open
+> points (4a-i)”.
 
 ### Phase 4a-i — Array references and rectangular partial indices
 
@@ -964,16 +965,15 @@ defects found in review and fixed:
   every wrapper; a test asserts the declared type is spelled in full.
 
 **Open points (4a-i).** These are tracked open items, not acceptable
-limitations. O1 and O1b were **safety holes** now closed by 4a-iii; O3 was a
-**gated feature** delivered by 4a-ii; O2 is a **safety hole** that 4a-iii must
-still close; N1 and N2 are documented behaviours that are **not** open points,
-recorded here so they are not mistaken for defects.
+limitations. O1, O1b, and O2 were **safety holes** now closed by 4a-iii; O3 was a
+**gated feature** delivered by 4a-ii; N1 and N2 are documented behaviours that are
+**not** open points, recorded here so they are not mistaken for defects.
 
 | #   | Open point                                                              | State                                  | Closed by |
 | --- | ----------------------------------------------------------------------- | -------------------------------------- | --------- |
 | O1  | Returning / globally storing a struct or enum that contains a reference | **Closed — 4a-iii**                    | 4a-iii    |
 | O1b | Storing a reference-carrying value in a shared test-suite variable      | **Closed — 4a-iii**                    | 4a-iii    |
-| O2  | Borrowing a global that is mutated elsewhere or is exported / imported  | **Open — safety hole**                 | 4a-iii    |
+| O2  | Borrowing a global that is mutated elsewhere or is exported / imported  | **Closed — 4a-iii**                    | 4a-iii    |
 | O3  | `ref of text` / `ref of binary`, and the element-level freeze           | **Closed — 4a-ii-1**                   | 4a-ii     |
 | N1  | Unparenthesised `copy of ref to xs` does not parse                      | Not an open point — parser ergonomics  | n/a       |
 | N2  | A partial index of an rvalue is materialised and read as a value copy   | Not an open point — intended semantics | n/a       |
@@ -1055,12 +1055,12 @@ the module-global table and therefore missed suite variables. A suite variable
 of an ordinary type (`var counter as i32 = 0`) is unaffected, and a local
 inside a case shadows the suite variable as before.
 
-**O2 — borrowing a mutable or shared global (safety hole).** `ref to g` for a
-global is accepted unconditionally today. The proposal permits a global origin
-only when the global is **module-private** (not exported or imported) and
-**provably never resized or replaced**, including nested sub-objects; the proof
-is a **whole-module mutation analysis** (§8.1.2). Both an exported global and a
-module-private global reassigned in another function are accepted today:
+**O2 — borrowing a mutable or shared global (closed by 4a-iii).** `ref to g` for
+a global was accepted unconditionally. The proposal permits a global origin only
+when the global is **module-private** (not exported or imported) and **provably
+never resized or replaced**, including nested sub-objects; the proof is a
+**whole-module mutation analysis** (§8.1.2). Both an exported global and a
+module-private global reassigned in another function were accepted before 4a-iii:
 
 ```lale
 var g as array of i32 = [1, 2, 3]
@@ -1077,8 +1077,18 @@ end fn
 The per-function root freeze in `check` sees `ref to g`, but it cannot see
 `mutate`'s assignment, so no error is reported. This is exactly the
 cross-function case the proposal says the per-function freeze cannot handle.
-4a-iii adds the whole-module scan over every assignment and `grow` / `shrink`
-target (including nested sub-objects) and the exported / imported exclusion.
+4a-iii closes it with a whole-module scan: every write into long-lived storage is
+recorded as a path (`SharedMutation`), every `ref to` into it is recorded as a
+pending borrow (`SharedBorrow`), and `check_shared_storage_borrows` runs at the
+end of the module's visit. Three conditions must hold: internal linkage, no
+exposure (`is_shared`), and no recorded write at or above the borrowed path. The
+path rule is documented with its table in `ARCHITECTURE.md §4.5.5`, “Borrowing
+Long-Lived Storage”. Suite storage is covered with the same machinery, keyed by
+`SharedStorageId::Suite(name)`.
+
+**Hook for 4b.** `grow` / `shrink` are invalidating writes too. When 4b lands,
+each of them must call `SemanticAnalyzer::record_shared_mutation` with its target
+path; otherwise a borrow can survive a resize performed in another function.
 
 **O3 — `text` / `binary` references and element-level freeze (gated feature).**
 `ref of text` and `ref of binary` were rejected during 4a-i with an explicit
@@ -1118,11 +1128,11 @@ leaks nothing. The forms that need a stable location are rejected:
 paths plus indices), and `ref to make()[1]` is a **semantic error**
 (“`ref to` requires an addressable stored value”). No action is pending here.
 
-**Release impact.** 4a-i is **not** a release boundary. O2 is a real
-dangling-reference hole and must be closed by 4a-iii before the reference model
-can be called sound. O1 and O1b are closed (see above). O3 has landed in 4a-ii.
-Do not mark Phase 4a complete, and do not cut the `v0.2.0` release, while O2 is
-open.
+**Release impact.** 4a-i is **not** a release boundary. O1, O1b, and O2 are
+closed (see above), and O3 landed in 4a-ii, so **Phase 4a is complete**: the
+reference model has no known dangling-reference hole. Do not cut the `v0.2.0`
+release until the whole proposal (through Phase 7) is implemented; 4b and later
+phases remain.
 
 **Verification (4a-i).** 3593 nextest tests pass (3555 baseline + 38 new);
 build, fmt, and clippy are clean; `examples/complex.lale` is byte-identical plain
@@ -1378,17 +1388,20 @@ function that creates or receives it.
 - A module-private constant-shape global may be borrowed; an exported,
   imported, or mutated global may not.
 
-**Done (4a-iii O1).** Reference escape through a `type` is closed. The transitive
-predicate and the four boundaries are described under “O1” above, and suite
-storage is covered by the same rule under “O1b”, now that LDP-0003 §3.1.4
-defines the suite scope as the suite's global scope. The
-array-element rule (§2.1.9) was corrected at the same time: it now rejects a
-`ref`-carrying element type transitively and says so in the diagnostic.
-Verification: 3685 nextest tests pass (3666 baseline + 19 new); build, fmt, and
+**Done (4a-iii).** Reference escape through a `type` is closed (O1, O1b) and so
+is the whole-module borrow rule for long-lived storage (O2). The transitive
+predicate and the four boundaries are described under “O1” above, suite storage
+is covered by the same rule under “O1b” (LDP-0003 §3.1.4 defines the suite scope
+as the suite's global scope), and the three-condition borrow check is described
+under “O2”. The array-element rule (§2.1.9) was corrected at the same time: it
+now rejects a `ref`-carrying element type transitively and says so in the
+diagnostic. The same pass also closes the `Holder(ref to xs)` freeze gap: the
+freeze walk now descends into constructor arguments, so a reference carried
+inside a `type` value freezes its origin exactly like a direct binding.
+Verification: 3706 nextest tests pass (3666 baseline + 40 new); build, fmt, and
 clippy are clean; `examples/complex.lale` is byte-identical plain and
 `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is unchanged at
-`0 HIGH / 11 MEDIUM / 151 LOW (162)`. Remaining in 4a-iii: **O2**
-(global-origin eligibility), then 4b.
+`0 HIGH / 11 MEDIUM / 151 LOW (162)`. Phase 4a is complete; next is 4b.
 
 ### Phase 4b — `grow` / `shrink`
 
@@ -1404,6 +1417,10 @@ clippy are clean; `examples/complex.lale` is byte-identical plain and
   rectangular arrays have no spare capacity and always rebuild a compact buffer.
 - Transition a static- or stack-backed buffer to heap ownership when a resize
   requires a new buffer; recursive destruction frees only heap-owned buffers.
+- Call `SemanticAnalyzer::record_shared_mutation` for every `grow` / `shrink`
+  target (including indexed elements and struct fields), so the whole-module
+  borrow check (O2) sees the resize. Without it, a borrow could survive a resize
+  performed in another function.
 - Reject `grow` / `shrink` through a reference, a `ref` parameter, or a
   `readonly ref`.
 

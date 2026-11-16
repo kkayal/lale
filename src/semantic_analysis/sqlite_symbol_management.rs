@@ -86,6 +86,30 @@ impl SharedStorage {
   }
 }
 
+/// A concrete long-lived storage location: the module scope, or one named test
+/// suite's scope.
+///
+/// `SharedStorage` names the *kind* of storage; this type also carries the suite
+/// name, so two suites' variables never collide (each suite is an isolated
+/// namespace, `ARCHITECTURE.md §4.5.7c`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SharedStorageId {
+  /// The module-level global scope.
+  Global,
+  /// The scope of the named test suite.
+  Suite(String),
+}
+
+impl SharedStorageId {
+  /// The noun used in diagnostics: “global”, “suite variable”.
+  pub fn noun(&self) -> &'static str {
+    match self {
+      Self::Global => "global",
+      Self::Suite(_) => "suite variable",
+    }
+  }
+}
+
 /// Information about a function for unit propagation.
 /// This is stored separately from Symbol to hold AST references needed during analysis.
 #[derive(Clone)]
@@ -2100,6 +2124,38 @@ CREATE TABLE IF NOT EXISTS metadata (
           }
         }
       }
+    }
+  }
+
+  /// True when a module global or suite variable has been exposed to code the
+  /// compiler cannot see through: its address taken, passed as a `ref`
+  /// argument, or exported / imported. The `is_shared` flag is the single source
+  /// of truth for that exposure (see the `variables` schema), so the
+  /// whole-module borrow check asks it rather than re-scanning calls.
+  pub fn shared_storage_is_shared(&self, storage: &SharedStorageId, name: &str) -> bool {
+    let sql = match storage {
+      SharedStorageId::Global => {
+        "SELECT is_shared FROM variables WHERE simple_name = ?1 AND is_global = 1 LIMIT 1"
+      }
+      SharedStorageId::Suite(_) => {
+        "SELECT is_shared FROM variables WHERE simple_name = ?1 \
+         AND function_qualified_name = ?2 AND is_global = 0 LIMIT 1"
+      }
+    };
+    let mut stmt = match self.conn.prepare_cached(sql) {
+      Ok(stmt) => stmt,
+      Err(e) => ice!("shared_storage_is_shared prepare: {}", e),
+    };
+    let row = match storage {
+      SharedStorageId::Global => stmt.query_row(params![name], |row| row.get::<_, bool>(0)),
+      SharedStorageId::Suite(suite) => {
+        stmt.query_row(params![name, suite], |row| row.get::<_, bool>(0))
+      }
+    };
+    match row {
+      Ok(is_shared) => is_shared,
+      Err(rusqlite::Error::QueryReturnedNoRows) => false,
+      Err(e) => ice!("shared_storage_is_shared query: {}", e),
     }
   }
 

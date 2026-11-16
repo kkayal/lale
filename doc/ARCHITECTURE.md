@@ -898,6 +898,71 @@ The semantic analyzer detects escaping pointers and reports errors; raw `allocat
 
 Lale uses a single `pointer` primitive rather than typed pointers. The full design rationale is given in Section 5.14 (Raw Pointers Only). In brief: the semantic analyzer tracks the pointed‑to type via the `pointer_to_type` field, but the programmer works with an opaque pointer type that carries no type annotation, keeping the language simple while still allowing compile‑time validation of bit widths and semantics at dereference.
 
+##### Borrowing Long-Lived Storage (References)
+
+A **reference** (`ref of T`, LDP-0003 §3.1.4) is a non-owning handle that carries a
+copy of its origin's descriptor. Like a raw pointer, it never escapes the function
+that creates or receives it. Taking a reference to **long-lived storage** — a
+module global, or a test-suite variable, which plays the global role inside its
+suite (§4.5.7c) — needs a stronger proof: a write in _another_ function can replace
+the storage after the borrowing function's per-function freeze pass has finished.
+
+`ref to <origin>` is accepted only when all three conditions hold:
+
+1. **Internal linkage.** Exported and imported globals are never borrowable,
+   because no single module can prove their stability.
+2. **Never exposed.** The storage is never address-taken (`pointer to x`), never
+   passed as a `ref` argument, and never exported or imported. The symbol table's
+   `is_shared` flag records exactly this exposure: a callee reached through `ref`
+   may replace the storage, and the compiler does not analyse callee bodies
+   inter-procedurally.
+3. **Never replaced at or above the borrowed path.** A whole-module pass
+   collects every write into long-lived storage as it analyses the module; the
+   borrow is rejected when a recorded write path is the borrowed path or an
+   **ancestor** of it. A write to a _descendant_ is permitted.
+
+The path rule is deliberately **structural**, matching the reference freeze rule:
+writing an element neither moves the buffer nor changes the count, so it does not
+invalidate a reference to the enclosing array. Descendant writes matter only to a
+reference that names the written sub-object itself.
+
+| Borrow                      | Write         | Result                                              |
+| --------------------------- | ------------- | --------------------------------------------------- |
+| `ref to g`                  | `g = …`       | **rejected** (the empty path is an ancestor)        |
+| `ref to g`                  | `g[1] = v`    | allowed (descendant write)                          |
+| `ref to g[1]`               | `g[1] = v`    | **rejected** (same path)                            |
+| `ref to g[1]`               | `g[2] = v`    | allowed (sibling)                                   |
+| `ref to s.name`             | `s = …`       | **rejected** (ancestor)                             |
+| `ref to s.name`             | `s.other = …` | allowed (sibling field)                             |
+| `ref to s.name`             | `s.name = …`  | **rejected** (same path)                            |
+| `ref to g[i]` (runtime `i`) | `g[2] = …`    | **rejected** (an unknown index matches any element) |
+
+The analysis is **conservative** in ways that are documented rather than silent:
+
+- It is **order-free**: a write that happens before the borrow still disqualifies
+  the global, because the rule is “provably never replaced or resized”, not “not
+  replaced after this point” (LDP-0003 §8.1.2).
+- **Exposure disqualifies absolutely**: a global whose address is ever taken, or
+  that is ever passed by `ref`, is un-borrowable even when no write is visible.
+- **Unknown indices match anything**: `g[i]` and `g[2]` may denote the same
+  element, so the borrow is rejected.
+- The scan is **per module** and needs no cross-module pass: exported and
+  imported globals are rejected categorically, so no other module can invalidate
+  a borrow that survives the check.
+
+A reference carried inside a `type` value (`Holder(ref to xs)`) is a **binding**
+too. The freeze walk descends into constructor arguments and member/index chains,
+so the origin is frozen exactly as for a direct `ref to` binding. A **transient**
+reference — an ordinary call argument, or the operand of `copy of` — is consumed by
+the expression and does not freeze its origin.
+
+Implementation: `SemanticAnalyzer::record_shared_borrow` records each `ref to`,
+`record_shared_mutation` records each write into `SharedStorageId` storage, and
+`check_shared_storage_borrows` runs at the end of the module's visit (after all
+functions, so the write set is complete). `SharedStorageId` distinguishes the
+module scope from each named suite scope, keeping suites isolated
+(`§4.5.7c`).
+
 #### 4.5.6 Unit Analysis
 
 Every expression has an associated unit:

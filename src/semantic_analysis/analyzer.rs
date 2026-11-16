@@ -114,7 +114,7 @@ use super::expression_analysis::ExpressionAnalyzer;
 use super::memory_safety::MemorySafetyChecker;
 use super::module_resolver::{ModuleId, ModuleResolver};
 use super::sqlite_symbol_management::{
-  FnInfo, FnScopeKey, SharedStorage, SqliteSymbolManager, TypeFieldInfo, VarScope,
+  FnInfo, FnScopeKey, SharedStorage, SharedStorageId, SqliteSymbolManager, TypeFieldInfo, VarScope,
 };
 use super::type_compatibility::{TypeChecker, TypeInference, is_array_type_str};
 use super::type_conversion::{TypeCategory, TypeValidator};
@@ -789,6 +789,15 @@ pub struct SemanticAnalyzer<'a> {
   /// reference dangling, so it is an element-level freeze (LDP-0003 §3.1.4,
   /// §8.1.2). The whole-variable case lives in `frozen_roots`.
   frozen_paths: Vec<FrozenPath>,
+  /// Writes into long-lived storage (module globals and suite variables) seen so
+  /// far in this module. They are checked after the module is fully visited,
+  /// because a write may sit in a function visited after the borrow
+  /// (LDP-0003 §3.1.4, §8.1.2 — open point O2).
+  shared_mutations: Vec<SharedMutation>,
+  /// `ref to` origins that name long-lived storage. Each is checked once the
+  /// module's mutation set is complete; a borrow of a mutable global is a
+  /// compile error.
+  shared_borrows: Vec<SharedBorrow>,
   /// Names of `ref` (alias) parameters in the current function. A `ref`
   /// parameter aliases the caller's storage: it may mutate elements but may not
   /// be rebound or returned (LDP-0003 §8.1.2).
@@ -909,6 +918,36 @@ fn constant_index_value(expr: &Expr) -> Option<u64> {
   }
 }
 
+/// A write into long-lived storage: a module global or a suite variable
+/// (LDP-0003 §3.1.4, §8.1.2 — open point O2).
+#[derive(Debug, Clone)]
+struct SharedMutation {
+  /// Which long-lived storage the write targets.
+  storage: SharedStorageId,
+  /// The written path; an empty path is a whole-variable write.
+  path: FrozenPath,
+  /// Where the write is, so the diagnostic can point at it.
+  location: SourceLocation,
+}
+
+/// A `ref to` whose root is long-lived storage. Checked after the module is
+/// fully visited, when every write in it is known.
+#[derive(Debug, Clone)]
+struct SharedBorrow {
+  /// Which long-lived storage the reference points into.
+  storage: SharedStorageId,
+  /// The referenced path; an empty path is the whole variable.
+  path: FrozenPath,
+  /// The origin as the source wrote it (`g`, `g[2]`, `math.values`), for the
+  /// diagnostic.
+  display: String,
+  /// The origin's linkage, captured where the name resolves in the right scope.
+  /// A `ref to` an exported or imported global is rejected outright.
+  linkage: Linkage,
+  /// Where the borrow is, so the diagnostic is reported there.
+  location: SourceLocation,
+}
+
 impl<'a> SemanticAnalyzer<'a> {
   /// Initialize analyzer with shared symbol manager and specific compiler options.
   pub fn with_mut_manager(symbols: &'a mut SqliteSymbolManager, options: CompilerOptions) -> Self {
@@ -951,6 +990,8 @@ impl<'a> SemanticAnalyzer<'a> {
       local_owned_vars: std::collections::HashMap::new(),
       frozen_roots: std::collections::HashMap::new(),
       frozen_paths: Vec::new(),
+      shared_mutations: Vec::new(),
+      shared_borrows: Vec::new(),
       ref_params: std::collections::HashSet::new(),
       flow: FlowState::default(),
       flow_entry_stack: Vec::new(),
@@ -4267,6 +4308,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_stmt(stmt);
     }
 
+    // Check borrows of long-lived storage now that every write in this module
+    // has been visited (LDP-0003 §3.1.4, §8.1.2; open point O2).
+    self.check_shared_storage_borrows();
+
     // Emit warnings for unused symbols
     self.emit_unused_warnings();
 
@@ -5468,6 +5513,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       );
     }
 
+    // Record the write for the whole-module borrow check (O2). A write into
+    // long-lived storage can invalidate a reference taken elsewhere in the
+    // module, which the per-function freeze below cannot see.
+    self.record_shared_mutation(&assign.target.node, &assign.indices, &assign.location);
+
     // Element-level freeze: a live reference into a sub-object forbids
     // overwriting that sub-object, while writes *through* the reference (a
     // longer target path) stay allowed (LDP-0003 §3.1.4, §8.1.2).
@@ -5765,6 +5815,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Element-level freeze: a compound write that overwrites a sub-object a live
     // reference points at would dangle it (LDP-0003 §3.1.4, §8.1.2). Writes
     // *inside* the referenced object (a longer target path) stay allowed.
+    self.record_shared_mutation(&compound.target.node, &compound.indices, &compound.location);
     self.check_frozen_path_write(&compound.target.node, &compound.indices, &compound.location);
 
     // Compound assignment through an indexed reference *field*
@@ -7155,6 +7206,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // storage (LDP-0003 §3.1.4). A temporary is rejected because it is
       // released at the end of the expression and the reference would dangle.
       self.visit_expr(&un.operand);
+      // A reference to long-lived storage must be provably stable across the
+      // whole module (O2); the obligation is checked after the module is
+      // visited, because a write may sit in a later function.
+      self.record_shared_borrow(&un.operand, &un.location);
       // An `inline` field already reads as a reference over its own bytes, so
       // `ref to s.values` is the explicit spelling of that same reference — it
       // is not `ref of ref` (LDP-0003 §3.2.3). The view addresses the object's
@@ -8410,24 +8465,86 @@ impl<'a> SemanticAnalyzer<'a> {
 
   /// Freeze the origin of a **bound** `ref to` (LDP-0003 §3.1.4, §8.1.2).
   ///
-  /// Two marks are recorded: the root, which may not be reassigned as a whole,
-  /// and — when the origin is a sub-object — its field/index path, whose
-  /// overwrite would leave the reference dangling. A transient `ref to` (an
-  /// argument or a `copy of` operand) is not a binding and records nothing.
+  /// The value being bound may carry the reference inside a `type` value —
+  /// `Holder(ref to xs)` — so the walk descends into constructor arguments,
+  /// member/index chains, and array literals. Two marks are recorded per origin:
+  /// the root, which may not be reassigned as a whole, and — when the origin is a
+  /// sub-object — its field/index path, whose overwrite would leave the reference
+  /// dangling.
+  ///
+  /// A **transient** reference does not set the mark (§3.1.4): the operand of
+  /// `copy of` is consumed to build an owned copy, and an ordinary call argument
+  /// is consumed by the call, so the walk stops at both.
   fn freeze_reference_binding(&mut self, value: &Expr, location: &SourceLocation) {
-    let Expr::Unary(unary) = value else {
-      return;
-    };
-    if !matches!(unary.operator, UnaryOp::RefTo) {
-      return;
+    self.freeze_stored_references(value, location);
+  }
+
+  /// Recursive worker for [`Self::freeze_reference_binding`].
+  fn freeze_stored_references(&mut self, value: &Expr, location: &SourceLocation) {
+    match value {
+      Expr::Unary(unary) => match unary.operator {
+        UnaryOp::RefTo => self.freeze_reference_origin(&unary.operand, location),
+        UnaryOp::CopyOf => {}
+        _ => {}
+      },
+      Expr::Grouped(inner) => self.freeze_stored_references(inner, location),
+      Expr::FnCallExpr(call) => {
+        // A constructor stores its arguments in the value it builds; an ordinary
+        // call consumes a transient reference for the duration of the call.
+        if self.is_value_constructor(call) {
+          for argument in &call.arguments {
+            self.freeze_stored_references(argument, location);
+          }
+        }
+      }
+      Expr::MemberAccess(access) => self.freeze_stored_references(&access.object, location),
+      Expr::ArrayIndex(index) => self.freeze_stored_references(&index.array, location),
+      Expr::ArrayLiteral(array) => {
+        for element in &array.elements {
+          self.freeze_stored_references(element, location);
+        }
+        if let Some(fill) = &array.fill {
+          self.freeze_stored_references(fill, location);
+        }
+      }
+      _ => {}
     }
-    if let Some(root) = lvalue_root_name(&unary.operand) {
+  }
+
+  /// True when a call builds a value from its arguments — a `type` constructor or
+  /// an enum variant constructor. A reference argument to such a call is stored
+  /// in the result, so it is a binding subject to the freeze (LDP-0003 §3.1.4).
+  fn is_value_constructor(&self, call: &FnCall) -> bool {
+    let name = match call.target.node.last() {
+      Some(name) => name.as_str(),
+      None => return false,
+    };
+    if self.symbols.lookup_type(name).is_some() {
+      return true;
+    }
+    // Enum variant constructors are registered as functions whose result is the
+    // enum; the result carries a reference when a variant does.
+    let resolved = self.resolve_fn_name(name);
+    match self.symbols.lookup_function_return_type(&resolved) {
+      Ok(Some(return_type)) => self.type_contains_reference(&return_type),
+      Ok(None) => false,
+      Err(e) => ice!(
+        "constructor check: return-type lookup failed for '{}': {}",
+        name,
+        e
+      ),
+    }
+  }
+
+  /// Record the two freeze marks for one `ref to` origin.
+  fn freeze_reference_origin(&mut self, origin: &Expr, location: &SourceLocation) {
+    if let Some(root) = lvalue_root_name(origin) {
       self
         .frozen_roots
         .entry(root)
         .or_insert_with(|| location.clone());
     }
-    if let Some(path) = FrozenPath::of_origin(&unary.operand)
+    if let Some(path) = FrozenPath::of_origin(origin)
       && path.is_subobject()
       && !self.frozen_paths.contains(&path)
     {
@@ -8486,6 +8603,174 @@ impl<'a> SemanticAnalyzer<'a> {
       text.push(']');
     }
     text
+  }
+
+  /// The concrete storage identity of a resolved [`SharedStorage`]. A suite's
+  /// identity carries its name, so two suites never share a mutation set
+  /// (`ARCHITECTURE.md §4.5.7c`).
+  fn shared_storage_id(&self, storage: SharedStorage) -> SharedStorageId {
+    match storage {
+      SharedStorage::Global => SharedStorageId::Global,
+      SharedStorage::Suite => {
+        let suite = match &self.current_suite_name {
+          Some(name) => name.clone(),
+          None => ice!("suite storage resolved outside a test suite"),
+        };
+        SharedStorageId::Suite(suite)
+      }
+    }
+  }
+
+  /// Record a write into long-lived storage (LDP-0003 §3.1.4, §8.1.2).
+  ///
+  /// The write is checked only at the end of the module, because the borrow it
+  /// might invalidate may appear in a function visited earlier. Element writes
+  /// are recorded too: a borrow of the element itself must see them, while a
+  /// borrow of an ancestor ignores a descendant path under the prefix rule.
+  fn record_shared_mutation(
+    &mut self,
+    target_node: &[String],
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) {
+    let Some(root) = target_node.first() else {
+      return;
+    };
+    let Some(storage) = self.symbols.shared_storage_of(root) else {
+      return;
+    };
+    let path = FrozenPath {
+      root: root.clone(),
+      fields: target_node[1..].to_vec(),
+      indices: indices.iter().map(constant_index_value).collect(),
+    };
+    let storage = self.shared_storage_id(storage);
+    self.shared_mutations.push(SharedMutation {
+      storage,
+      path,
+      location: location.clone(),
+    });
+  }
+
+  /// Record a `ref to` whose root is long-lived storage (O2).
+  fn record_shared_borrow(&mut self, origin: &Expr, location: &SourceLocation) {
+    let Some(path) = FrozenPath::of_origin(origin) else {
+      return;
+    };
+    let display = ExpressionAnalyzer::expr_to_string(origin);
+    // A module-qualified origin (`ref to math.values`) names an imported global.
+    // The module alias is not a variable, so the shared-storage resolver cannot
+    // see it; reject it here, because an imported global is never borrowable.
+    if let Some(member) = path.fields.first()
+      && self.is_module_imported_variable(&path.root, member)
+    {
+      self.shared_borrows.push(SharedBorrow {
+        storage: SharedStorageId::Global,
+        path,
+        display,
+        linkage: Linkage::Import,
+        location: location.clone(),
+      });
+      return;
+    }
+    let Some(storage) = self.symbols.shared_storage_of(&path.root) else {
+      return;
+    };
+    let linkage = match self.symbols.lookup_var_symbol(&path.root) {
+      Ok(Some(symbol)) => symbol.linkage,
+      Ok(None) => {
+        ice!(
+          "shared borrow: '{}' resolved as shared storage but has no symbol",
+          path.root
+        )
+      }
+      Err(e) => ice!(
+        "shared borrow: symbol lookup failed for '{}': {}",
+        path.root,
+        e
+      ),
+    };
+    let storage = self.shared_storage_id(storage);
+    self.shared_borrows.push(SharedBorrow {
+      storage,
+      path,
+      display,
+      linkage,
+      location: location.clone(),
+    });
+  }
+
+  /// True when `root.member` names a variable exported by another module — that
+  /// is, an imported global reached through a module-qualified path.
+  ///
+  /// The module alias is not a variable, so neither the shared-storage resolver
+  /// nor the ordinary field path sees this case. Exported and imported globals
+  /// are categorically un-borrowable (LDP-0003 §3.1.4, §8.1.2).
+  fn is_module_imported_variable(&self, root: &str, member: &str) -> bool {
+    // A type or a value of that name means this is ordinary member access.
+    if self.symbols.lookup_type(root).is_some() || self.symbols.is_variable_defined(root) {
+      return false;
+    }
+    let module_filename = format!("{root}.lale");
+    match self.symbols.get_exports(&module_filename) {
+      Ok(exports) => exports
+        .get(member)
+        .is_some_and(|symbol| matches!(symbol.kind, SymbolKind::Variable)),
+      Err(_) => false,
+    }
+  }
+
+  /// Check every `ref to` into long-lived storage once the module's writes are
+  /// known (LDP-0003 §3.1.4, §8.1.2; implementation-plan open point O2).
+  ///
+  /// Three conditions make a long-lived origin borrowable: internal linkage, no
+  /// exposure the compiler cannot see through (`is_shared`), and no write that
+  /// replaces the borrowed path or an ancestor of it anywhere in the module.
+  /// Exported and imported globals are categorically un-borrowable, so no other
+  /// module can invalidate a borrow that passes this check.
+  fn check_shared_storage_borrows(&mut self) {
+    let borrows = std::mem::take(&mut self.shared_borrows);
+    for borrow in borrows {
+      let name = &borrow.display;
+      let noun = borrow.storage.noun();
+      if borrow.linkage != Linkage::Internal {
+        self.add_error(
+          format!(
+            "a reference cannot be taken to '{name}': the {noun} is exported or imported, so no \
+             module can prove its storage stable (LDP-0003 §3.1.4, §8.1.2)"
+          ),
+          &borrow.location,
+        );
+        continue;
+      }
+      if self
+        .symbols
+        .shared_storage_is_shared(&borrow.storage, &borrow.path.root)
+      {
+        self.add_error(
+          format!(
+            "a reference cannot be taken to '{name}': its address is taken or it is passed by \
+             reference, so a callee may replace its storage (LDP-0003 §3.1.4, §8.1.2)"
+          ),
+          &borrow.location,
+        );
+        continue;
+      }
+      if let Some(mutation) = self
+        .shared_mutations
+        .iter()
+        .find(|m| m.storage == borrow.storage && borrow.path.is_overwritten_by(&m.path))
+      {
+        self.add_error(
+          format!(
+            "a reference cannot be taken to '{name}': it is written at {}:{}, so the reference \
+             would dangle (LDP-0003 §3.1.4, §8.1.2)",
+            mutation.location.source_file, mutation.location.line
+          ),
+          &borrow.location,
+        );
+      }
+    }
   }
 
   /// Validate the source type of a `ref of T` wrapper (LDP-0003 §3.1.4).
