@@ -86,7 +86,7 @@
 //!   line 3097 — check_binary_type_compatibility (free function)
 //!   line 3168 — impl SemanticAnalyzer: binary ops & underflow
 //!   line 3176 —   check_unsigned_underflow
-//!   line 3235 —   extract_literal_value / extract_dimension_from_type (L3258) / extract_element_type (L3294)
+//!   line 3235 —   extract_literal_value
 //!   line 3307 — Compile-time evaluation (eval_const_condition, eval_const_expr, eval_compiler_const)
 //!   line 3532 — Stdlib loading (load_stdlib_signatures, load_stdlib_signatures_recursive)
 //!   line 3642 — is_non_boolean_condition / is_non_boolean_expr (free functions)
@@ -908,7 +908,7 @@ impl<'a> SemanticAnalyzer<'a> {
   }
 
   /// Look up the type of a variable from the symbol table.
-  /// Returns the type string (e.g., "i32", "i32[5]", "f64[3][3]").
+  /// Returns the rendered type string (e.g., "i32", "array of f64").
   pub fn lookup_var_type(&self, name: &str) -> Option<String> {
     self.symbols.lookup_var_type(name)
   }
@@ -1086,12 +1086,15 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// True when `expr` names existing storage (a variable, or a parenthesised
-  /// one). Only that form of dynamic-array operand is implemented today.
-  fn names_dynamic_array_storage(expr: &Expr) -> bool {
+  /// True when `expr` names existing storage for a dynamic-array value: a
+  /// variable (or a parenthesised one), or a **partial** index that lands on a
+  /// stored inner descriptor (`rows[1]` of a jagged array, LDP-0003 §2.1.7).
+  /// A full index yields an element, not an array, so it is not storage.
+  fn names_dynamic_array_storage(&mut self, expr: &Expr) -> bool {
     match expr {
       Expr::Identifier(_) => true,
-      Expr::Grouped(inner) => Self::names_dynamic_array_storage(inner),
+      Expr::Grouped(inner) => self.names_dynamic_array_storage(inner),
+      Expr::ArrayIndex(_) => TypeInference::dynamic_array_rank(&self.expr_type(expr)).is_some(),
       _ => false,
     }
   }
@@ -1105,8 +1108,7 @@ impl<'a> SemanticAnalyzer<'a> {
   /// generating an internal error or leaking the temporary.
   fn reject_rvalue_dynamic_array_operand(&mut self, expr: &Expr, context: &str) {
     let ty = self.expr_type(expr);
-    if TypeInference::dynamic_array_rank(&ty).is_some() && !Self::names_dynamic_array_storage(expr)
-    {
+    if TypeInference::dynamic_array_rank(&ty).is_some() && !self.names_dynamic_array_storage(expr) {
       let location = self.expr_location(expr);
       self.add_error(
         format!(
@@ -2496,31 +2498,16 @@ impl<'a> SemanticAnalyzer<'a> {
           // Type must come from the annotation
           "[]".to_string()
         } else if let Some(first) = arr.elements.first() {
-          // Extract base type from context if provided (remove any array dimensions)
-          let base_context = context.map(|ctx| {
-            // If context has array dimensions (e.g., "u32[5]"), extract just the base ("u32")
-            if let Some(bracket_pos) = ctx.find('[') {
-              &ctx[..bracket_pos]
-            } else {
-              ctx
-            }
-          });
-
-          let element_type = self.expr_type_with_context(first, base_context);
-          let count = arr.elements.len();
-          // For nested arrays, dimensions should be outermost first
-          // E.g., [[a,b,c,d], [...], [...]] with 3 elements of type f64[4]
-          // should be f64[3][4], not f64[4][3]
-          if is_array_type_str(&element_type) {
-            // Element type already has dimensions (nested array)
-            // Insert the count as the outermost dimension
-            let base = element_type.split('[').next().unwrap_or("");
-            let remaining_dims = &element_type[base.len()..];
-            format!("{}[{}]{}", base, count, remaining_dims)
-          } else {
-            // Simple type, just append the dimension
-            format!("{}[{}]", element_type, count)
-          }
+          // A literal is one array layer, so its rendering is the `array of T`
+          // spelling. A nested literal consumes one layer of the declared
+          // context, which lets element literals infer the declared width
+          // (`2D array of i32 = [[1, 2], …]` infers `i32` for each element).
+          let element_context = context
+            .and_then(TypeInference::dynamic_array_element_type)
+            .map(str::to_string);
+          let element_type =
+            self.expr_type_with_context(first, element_context.as_deref().or(context));
+          format!("array of {element_type}")
         } else {
           "[]".to_string()
         }
@@ -2628,16 +2615,13 @@ impl<'a> SemanticAnalyzer<'a> {
       }
       Expr::ArrayIndex(idx) => {
         let mut arr_type = self.expr_type_with_context(&idx.array, context);
-        // Remove N dimensions where N = number of indices
-        // E.g., f64[3][4] with 1 index → f64[4], with 2 indices → f64;
-        // `array of i32` with 1 index → i32 (extents are values, not type).
+        // One index removes one array layer: `array of i32` with 1 index →
+        // `i32`; a jagged `array of array of i32` with 2 indices → `i32`.
+        // Extents are values, not part of the type (LDP-0003 §2.1.1).
         for _ in 0..idx.indices.len() {
-          if let Some(last_bracket) = arr_type.rfind('[') {
-            arr_type = arr_type[..last_bracket].to_string();
-          } else if let Some(element) = TypeInference::dynamic_array_element_type(&arr_type) {
-            arr_type = element.to_string();
-          } else {
-            break;
+          match TypeInference::dynamic_array_element_type(&arr_type) {
+            Some(element) => arr_type = element.to_string(),
+            None => break,
           }
         }
         arr_type
@@ -3108,35 +3092,31 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// Validate array initialization.
+  /// Validate an array initialiser against its declared element type when the
+  /// declaration also carries an extent clause (`array of T of N elements`).
   ///
-  /// Rules:
-  /// 1. Partial initialization is not allowed: [1, 2, 3] for i32[10] is an error
-  /// 2. Fill syntax requires exact dimension match: [fill with 5] for i32[10]
-  /// 3. Element type of fill value must be compatible with array element type
+  /// Extents are values, not part of the type (LDP-0003 §2.1.10), so the count
+  /// itself is not checked here: an initialiser may contain any number of
+  /// elements. What remains is the fill count's kind and the element type, with
+  /// numeric literals allowed to infer the declared element width.
   fn validate_array_initialization(
     &mut self,
     declared_type: &TypeName,
     value: &Expr,
     location: &SourceLocation,
   ) {
-    // Only validate if this is an array type
+    // Without an extent clause the declared type has no extents to validate
+    // against; the element type is checked during construction.
     if declared_type.array_dimensions.is_empty() {
       return;
     }
 
     // Check if value is an array literal
     if let Expr::ArrayLiteral(arr) = value {
-      let declared_type_str = TypeInference::type_name_to_string(declared_type);
       let declared_base = TypeInference::base_type_to_string(&declared_type.base_type);
-
-      // Use context-aware type inference with the declared base type
-      let value_type_str = self.expr_type_with_context(value, Some(&declared_base));
 
       // Handle fill syntax
       if let Some(value_expr) = &arr.fill {
-        // For the new [fill with value] syntax, the dimension comes from the type annotation
-
         // Validate that element type matches with base type context
         let element_type = self.expr_type_with_context(value_expr, Some(&declared_base));
 
@@ -3163,57 +3143,40 @@ impl<'a> SemanticAnalyzer<'a> {
           }
         }
       } else if !arr.elements.is_empty() {
-        // Regular array literal - dimensions must match exactly
-        // But elements can have numeric flexibility (e.g., u32 literals in i32[10])
-        let declared_dims = TypeInference::extract_array_dimensions(&declared_type_str);
-        let value_dims = TypeInference::extract_array_dimensions(&value_type_str);
+        // Check element types with numeric flexibility (e.g. u32 literals in an
+        // `array of i32 of N elements`). The literal's first element is one
+        // level in (a nested literal) or the scalar itself (a flat one), so the
+        // comparison uses the innermost element type.
+        let inferred_full_type = match arr.elements.first() {
+          Some(first) => self.expr_type_with_context(first, Some(&declared_base)),
+          None => declared_base.clone(),
+        };
+        let mut inferred_base = inferred_full_type.clone();
+        while let Some(element) = TypeInference::dynamic_array_element_type(&inferred_base) {
+          inferred_base = element.to_string();
+        }
 
-        // First check dimensions match
-        if declared_dims != value_dims {
-          self.add_error(
-            format!(
-              "Array initialization dimensions mismatch: declared type is '{}' but initializer has type '{}'",
-              declared_type_str, value_type_str
-            ),
-            location,
+        if !TypeInference::types_compatible(&declared_base, &inferred_base) {
+          // Allow numeric flexibility for literals
+          let is_base_numeric = matches!(
+            declared_base.as_str(),
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
           );
-        } else {
-          // Dimensions match, check element types with numeric flexibility
-          let inferred_full_type = if let Some(first) = arr.elements.first() {
-            self.expr_type_with_context(first, Some(&declared_base))
-          } else {
-            declared_base.clone() // use declared base type if empty
-          };
+          let is_inferred_numeric = matches!(
+            inferred_base.as_str(),
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
+          );
 
-          // Extract base type from inferred type (strip array dimensions)
-          let inferred_base = if let Some(bracket_pos) = inferred_full_type.find('[') {
-            inferred_full_type[..bracket_pos].to_string()
-          } else {
-            inferred_full_type.clone()
-          };
-
-          if !TypeInference::types_compatible(&declared_base, &inferred_base) {
-            // Allow numeric flexibility for literals
-            let is_base_numeric = matches!(
-              declared_base.as_str(),
-              "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
-            );
-            let is_inferred_numeric = matches!(
-              inferred_base.as_str(),
-              "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
-            );
-
-            if let Some(first) = arr.elements.first() {
-              let is_numeric_valued = TypeChecker::is_numeric_valued(first);
-              if !(is_base_numeric && is_inferred_numeric && is_numeric_valued) {
-                self.add_error(
-                  format!(
-                    "Array element type mismatch: expected element type '{}' but got '{}'",
-                    declared_base, inferred_base
-                  ),
-                  location,
-                );
-              }
+          if let Some(first) = arr.elements.first() {
+            let is_numeric_valued = TypeChecker::is_numeric_valued(first);
+            if !(is_base_numeric && is_inferred_numeric && is_numeric_valued) {
+              self.add_error(
+                format!(
+                  "Array element type mismatch: expected element type '{}' but got '{}'",
+                  declared_base, inferred_base
+                ),
+                location,
+              );
             }
           }
         }
@@ -3225,10 +3188,10 @@ impl<'a> SemanticAnalyzer<'a> {
   ///
   /// A rectangular rank `r` promises one contiguous block, so the literal must
   /// nest `r` levels deep (`[[1, 2], [3, 4]]` for rank 2) and every list at a
-  /// given depth must have the same length. A rank-1 array takes a flat list;
-  /// a nested literal there is the jagged shape. The jagged spelling
-  /// (`array of array of T`) is rejected elsewhere and is not checked here
-  /// (LDP-0003 §4.2.12).
+  /// given depth must have the same length. A rank-1 array takes a flat list; a
+  /// nested literal there is only valid when the element type is itself an array
+  /// (the jagged form, checked by [`Self::validate_nested_array_literals`]).
+  /// Rectangular shapes are checked here (LDP-0003 §4.2.12).
   fn validate_rectangular_initializer_shape(
     &mut self,
     declared_type: &TypeName,
@@ -3318,6 +3281,85 @@ impl<'a> SemanticAnalyzer<'a> {
         ),
         location,
       );
+      return;
+    }
+
+    // A literal nested deeper than the rank describes one array per element,
+    // which is the jagged shape, not extra dimensions of this value.
+    let depth = Self::literal_nesting_depth(&arr.elements);
+    if depth > rank as usize {
+      self.add_error(
+        format!(
+          "{type_str} initialiser nests {depth} levels deep, but the type has only {rank} dimensions"
+        ),
+        location,
+      );
+    }
+  }
+
+  /// Depth of the deepest array-literal nesting below `values`, counting the
+  /// list `values` itself as one level.
+  fn literal_nesting_depth(values: &[Expr]) -> usize {
+    let children = values
+      .iter()
+      .map(|value| match value {
+        Expr::ArrayLiteral(arr) if arr.fill.is_none() => Self::literal_nesting_depth(&arr.elements),
+        _ => 0,
+      })
+      .fold(0usize, usize::max);
+    1 + children
+  }
+
+  /// Validate a dynamic-array initialiser's nesting, including the jagged form.
+  ///
+  /// Each declared array layer is checked with the rectangular rules, then —
+  /// when the element type is itself an array — every nested literal is checked
+  /// against that element type in turn, so ragged rows are accepted exactly
+  /// where the element type is a jagged array (LDP-0003 §2.1.7).
+  fn validate_nested_array_literals(
+    &mut self,
+    declared_type: &TypeName,
+    value: &Expr,
+    location: &SourceLocation,
+  ) {
+    self.validate_rectangular_initializer_shape(declared_type, value, location);
+
+    // Only a rank-1 outer layer can nest a jagged element; a rank-prefixed
+    // (rectangular) type's element is a scalar, so this recurrence ends there.
+    let Some(element) = &declared_type.array_element else {
+      return;
+    };
+    if declared_type.rank != 1 || !element.is_array() {
+      return;
+    }
+    let Expr::ArrayLiteral(arr) = value else {
+      return;
+    };
+    if arr.fill.is_some() {
+      return;
+    }
+    let element = element.clone();
+    let type_str = TypeInference::type_name_to_string(declared_type);
+    let element_type = TypeInference::type_name_to_string(&element);
+    for item in &arr.elements {
+      if matches!(item, Expr::ArrayLiteral(_)) {
+        self.validate_nested_array_literals(&element, item, location);
+        continue;
+      }
+      // A non-literal element is fine when it already names an array value
+      // (an existing row is deep-copied); anything else is a flat element in a
+      // position that needs a row.
+      let item_type = self.expr_type(item);
+      if !TypeInference::types_compatible(&element_type, &item_type) {
+        let item_location = self.expr_location(item);
+        self.add_error(
+          format!(
+            "{type_str} initialiser must be a nested list of rows; \
+             got an element of type '{item_type}' where '{element_type}' is expected"
+          ),
+          &item_location,
+        );
+      }
     }
   }
 
@@ -4590,10 +4632,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         .as_ref()
         .is_some_and(|t| t.array_element.is_some())
       {
-        // The declared type is a dynamic array whose rendered spelling (`array of i32`)
-        // cannot be compared with a literal's bracketed type (`i32[3]`): the extents are
-        // values, not part of the type. The initializer's element types are checked when
-        // the descriptor is constructed, so no second error is reported here.
+        // The declared type is a dynamic array. A literal's inferred spelling
+        // and the declared spelling may differ in shape notation even when the
+        // initialiser is valid (extents are values, not part of the type). The
+        // initialiser's shape and element types are checked separately, so no
+        // type-mismatch error is reported here.
         true
       } else if def
         .type_annotation
@@ -4630,8 +4673,8 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
       // Validate array initialization
       self.validate_array_initialization(declared_type, &def.value, &def.location);
-      // Reject ragged rows for the rectangular form (the jagged form allows them).
-      self.validate_rectangular_initializer_shape(declared_type, &def.value, &def.location);
+      // Check the literal's nesting, including the jagged element layers.
+      self.validate_nested_array_literals(declared_type, &def.value, &def.location);
     } else {
       // No type annotation: check that the RHS is not a bare numeric literal.
       // Bare literals have no type to infer from — the programmer must provide
@@ -4990,9 +5033,20 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // If there are indices, extract the element type instead of the whole array type
     let target_type = if !assign.indices.is_empty() {
-      // Array element assignment: extract element type from array type
-      // e.g., "i32[3]" -> "i32", "f64[2][3]" -> "f64"
-      Self::extract_element_type(&var_type)
+      // Array element assignment: extract the type reached by the indices.
+      // e.g., the jagged `array of array of i32` reaches `i32` for two indices
+      // (LDP-0003 §2.1.7).
+      let reached = Self::element_type_after_indices(&var_type, assign.indices.len());
+      // A partial index designates a stored inner array, not an element. Copying
+      // a whole sub-array into the outer payload is the whole-array reassignment
+      // deferred to Phase 4, so reject it here rather than aliasing descriptors.
+      if TypeInference::dynamic_array_rank(&reached).is_some() {
+        self.add_error(
+          "assigning to a whole sub-array is not implemented yet; assign elements individually (design: LDP-0003 Phase 4)",
+          &assign.location,
+        );
+      }
+      reached
     } else {
       // Simple assignment: use the variable's type as-is
       var_type
@@ -5136,6 +5190,21 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self
       .symbols
       .update_variable_const_value(target_name, new_const);
+
+    // A compound assignment needs a scalar element. A partial index reaches a
+    // stored inner array, which the deferred whole-array reassignment covers.
+    if !compound.indices.is_empty()
+      && let Some(declared_type) = self.symbols.lookup_var_type(target_name)
+      && TypeInference::dynamic_array_rank(&declared_type).is_some()
+    {
+      let reached = Self::element_type_after_indices(&declared_type, compound.indices.len());
+      if TypeInference::dynamic_array_rank(&reached).is_some() {
+        self.add_error(
+          "compound assignment to a whole sub-array is not implemented yet; assign elements individually (design: LDP-0003 Phase 4)",
+          &compound.location,
+        );
+      }
+    }
 
     let target_unit = self.symbols.lookup_var_unit(target_name);
     let value_unit = self.expr_unit(&compound.value);
@@ -6837,7 +6906,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     if is_array_type_str(&object_type) {
       if matches!(acc.member.node.as_str(), "elements" | "dimensions")
         && TypeInference::dynamic_array_rank(&object_type).is_some()
-        && !Self::names_dynamic_array_storage(&acc.object)
+        && !self.names_dynamic_array_storage(&acc.object)
       {
         self.add_error(
           format!(
@@ -6887,29 +6956,47 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let array_type = self.expr_type(&idx.array);
 
     // A dynamic array takes exactly one index per dimension. Fewer would yield a
-    // sub-array (a row), which needs its own descriptor and is Phase 3 work;
-    // more would index a scalar. Both are reported here so code generation never
-    // sees an arity it cannot honour.
-    if let Some(rank) = TypeInference::dynamic_array_rank(&array_type) {
+    // sub-array (a row), which is supported only where the element type is itself
+    // an array (the jagged form); more would index a scalar. Both are reported
+    // here so code generation never sees an arity it cannot honour.
+    if TypeInference::dynamic_array_rank(&array_type).is_some() {
       let given = idx.indices.len() as u64;
-      if given != rank {
-        let message = if rank == 1 {
-          match TypeInference::dynamic_array_element_type(&array_type) {
-            Some(element) => format!(
-              "`[...]` was applied {given} times to a rank-1 dynamic array: one index yields '{element}', which is not an array"
-            ),
-            None => format!("`[...]` was applied {given} times to a rank-1 dynamic array"),
-          }
+      let layers = Self::dynamic_array_layer_ranks(&array_type);
+      let depth: u64 = layers.iter().sum();
+      // Each layer takes its own rank of indices together, and a jagged element
+      // type adds another layer, so only the layer boundaries are valid counts.
+      let mut boundaries = Vec::with_capacity(layers.len());
+      let mut boundary = 0u64;
+      for layer in &layers {
+        boundary += *layer;
+        boundaries.push(boundary);
+      }
+      if !boundaries.contains(&given) {
+        let message = if given > depth {
+          let innermost = Self::innermost_element_type(&array_type);
+          let noun = if depth == 1 { "index" } else { "indices" };
+          format!(
+            "`[...]` was applied {given} times to '{array_type}': {depth} {noun} reach '{innermost}', which is not an array"
+          )
+        } else if layers.len() > 1 {
+          let allowed = boundaries
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(" or ");
+          format!(
+            "indexing '{array_type}' with {given} indices splits an inner dimension; use {allowed} indices"
+          )
         } else {
-          format!("a {rank}D dynamic array takes exactly {rank} indices, got {given}")
+          format!("a {depth}D dynamic array takes exactly {depth} indices, got {given}")
         };
         self.add_error(message, &idx.location);
       }
     }
     // Indexing a temporary array would need a descriptor constructed at the
-    // expression's position; only a variable is implemented today.
+    // expression's position; only existing storage is implemented today.
     if TypeInference::dynamic_array_rank(&array_type).is_some()
-      && !Self::names_dynamic_array_storage(&idx.array)
+      && !self.names_dynamic_array_storage(&idx.array)
     {
       self.add_error(
         "indexing a dynamic-array value is not implemented yet; bind it to a variable first (design: LDP-0003 Phase 3)",
@@ -6917,8 +7004,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       );
     }
 
-    for (dim_idx, index) in idx.indices.iter().enumerate() {
-      // Check for 1-based indexing violations: literal 0 or negative indices
+    for index in &idx.indices {
+      // A literal 0 (or a negative literal) violates the 1-based indexing rule,
+      // which is statically known. Bounds against a live extent are a runtime
+      // check: an array type carries no extent (LDP-0003 §2.1.4).
       match index {
         Expr::IntLiteral(int_lit) => {
           if int_lit.value <= 0 {
@@ -6930,19 +7019,6 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
               &idx.location,
             );
           }
-
-          // Check upper bounds if we can extract dimension size from the array type
-          if let Some(dimension_size) = self.extract_dimension_from_type(&array_type, dim_idx)
-            && int_lit.value > dimension_size as i64
-          {
-            self.add_error(
-                format!(
-                  "Array index out of bounds: dimension {} has {} elements but got literal {}. Valid range is 1..{}.",
-                  dim_idx + 1, dimension_size, int_lit.value, dimension_size
-                ),
-                &idx.location,
-              );
-          }
         }
         Expr::UintLiteral(uint_lit) if uint_lit.value == 0 => {
           // Unsigned literals: 0 is invalid (must be >= 1)
@@ -6950,20 +7026,6 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             "Array index must be >= 1 (1-based indexing): got literal 0. Use arr[1] for the first element, not arr[0].".to_string(),
             &idx.location,
           );
-        }
-        Expr::UintLiteral(uint_lit) => {
-          // Check upper bounds if we can extract dimension size from the array type
-          if let Some(dimension_size) = self.extract_dimension_from_type(&array_type, dim_idx)
-            && uint_lit.value > dimension_size as u64
-          {
-            self.add_error(
-                format!(
-                  "Array index out of bounds: dimension {} has {} elements but got literal {}. Valid range is 1..{}.",
-                  dim_idx + 1, dimension_size, uint_lit.value, dimension_size
-                ),
-                &idx.location,
-              );
-          }
         }
         _ => {}
       }
@@ -7010,8 +7072,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   ///
   /// A dynamic array (`array of T` or `ND array of T`) is implemented as of LDP-0003
   /// 2b-i: it is a `2 + rank`-word descriptor whose payload is constructed from a
-  /// literal and indexed per dimension. The jagged form (`array of array of T`)
-  /// still stops here rather than reaching code generation.
+  /// literal and indexed per dimension. The jagged form (`array of array of T`) is a
+  /// rank-1 array whose element carries its own descriptor and buffer, so it is
+  /// accepted as well (LDP-0003 Phase 3c).
   fn visit_type_name(&mut self, type_name: &TypeName) {
     if type_name.is_reference() {
       self.add_error(
@@ -7020,9 +7083,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       );
     }
 
-    let Some(element) = &type_name.array_element else {
+    if type_name.array_element.is_none() {
       return;
-    };
+    }
 
     if type_name.is_optional {
       self.add_error(
@@ -7055,13 +7118,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
 
     // The jagged form nests a descriptor inside a descriptor; each inner array owns
-    // its own buffer, which is the jagged lifecycle of LDP-0003 Phase 3.
-    if element.is_array() {
-      self.add_error(
-        "jagged dynamic array types (`array of array of T`) are not implemented yet (design: LDP-0003 Phase 3)",
-        &type_name.location,
-      );
-    }
+    // its own buffer, so construction, copying, and destruction recurse one level
+    // per nested descriptor (LDP-0003 §2.1.7, Phase 3c). `ref` / `view` wrappers and
+    // optionals were already rejected above, before this point.
   }
 
   /// Parameter (analyzed via enter_function).
@@ -7498,57 +7557,48 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// Extract the size of a specific dimension from a type string.
-  /// For example, from "i32[5]" or "f64[3][3]", extract the dimension size at position `dimension_index`.
-  /// Returns None if the dimension size cannot be determined (e.g., non-literal dimensions).
-  fn extract_dimension_from_type(&self, type_str: &str, dimension_index: usize) -> Option<usize> {
-    // Parse type strings like "i32[5]" or "f64[3][3]"
-    // Extract all [N] groups and return the one at dimension_index
-
-    let mut dimensions = Vec::new();
-    let chars = type_str.chars().peekable();
-    let mut in_bracket = false;
-    let mut current_num = String::new();
-
-    for ch in chars {
-      match ch {
-        '[' => {
-          in_bracket = true;
-          current_num.clear();
-        }
-        ']' => {
-          if in_bracket && !current_num.is_empty() {
-            if let Ok(size) = current_num.parse::<usize>() {
-              dimensions.push(size);
-            }
-            current_num.clear();
-          }
-          in_bracket = false;
-        }
-        _ if in_bracket && ch.is_ascii_digit() => {
-          current_num.push(ch);
-        }
-        _ => {} // Skip other characters
+  /// The array-layer ranks a dynamic-array type nests, outermost first.
+  ///
+  /// A rectangular type is one layer of its rank (`2D array of i32` → `[2]`),
+  /// while a jagged type adds one layer per nested element
+  /// (`array of array of i32` → `[1, 1]`, LDP-0003 §2.1.7). An empty result means
+  /// the spelling is not a dynamic array.
+  fn dynamic_array_layer_ranks(type_str: &str) -> Vec<u64> {
+    let mut ranks = Vec::new();
+    let mut current = type_str;
+    while let Some(rank) = TypeInference::dynamic_array_rank(current) {
+      ranks.push(rank);
+      match TypeInference::dynamic_array_element_type(current) {
+        Some(element) => current = element,
+        None => break,
       }
     }
-
-    dimensions.get(dimension_index).copied()
+    ranks
   }
 
-  /// Extract the element type from an array type string.
-  /// Examples: "i32[5]" -> "i32", "f64[3][4]" -> "f64"
-  fn extract_element_type(type_str: &str) -> String {
-    // Find the first '[' and return everything before it
-    if let Some(bracket_pos) = type_str.find('[') {
-      return type_str[..bracket_pos].to_string();
+  /// The non-array type a fully indexed dynamic array yields.
+  fn innermost_element_type(type_str: &str) -> String {
+    let mut current = type_str.to_string();
+    while let Some(element) = TypeInference::dynamic_array_element_type(&current) {
+      current = element.to_string();
     }
-    // The dynamic spelling carries its element type after `array of `; extents
-    // are values, so one index yields the element type (LDP-0003 §4.2.1).
-    if let Some(element) = TypeInference::dynamic_array_element_type(type_str) {
-      return element.to_string();
+    current
+  }
+
+  /// Element type reached by `indices` indices into `type_str`.
+  ///
+  /// Each index drops one `array of` layer, so a jagged `array of array of i32`
+  /// indexed twice yields `i32` (LDP-0003 §2.1.7). Extents are values, so a
+  /// partially indexed array yields the remaining array type.
+  fn element_type_after_indices(type_str: &str, indices: usize) -> String {
+    let mut current = type_str.to_string();
+    for _ in 0..indices {
+      match TypeInference::dynamic_array_element_type(&current) {
+        Some(element) => current = element.to_string(),
+        None => break,
+      }
     }
-    // Not an array type, return as-is
-    type_str.to_string()
+    current
   }
 
   /// Evaluate a compile-time condition expression.

@@ -36,7 +36,7 @@ fn test_def_symbol_with_type_and_unit() {
 
 #[test]
 fn test_def_symbol_complex_type() {
-  let result = LaleParser::parse(Rule::var_symbol, "var data as text[100]");
+  let result = LaleParser::parse(Rule::var_symbol, "var data as array of text");
   assert!(result.is_ok());
 }
 
@@ -152,7 +152,7 @@ fn test_def_with_array_access() {
 
 #[test]
 fn test_def_compound_type() {
-  let result = LaleParser::parse(Rule::r#var, "var buffer as u8[256] = []");
+  let result = LaleParser::parse(Rule::r#var, "var buffer as array of u8 = []");
   assert!(result.is_ok());
 }
 
@@ -196,7 +196,7 @@ fn test_unsafe_decl_unicode_name() {
 
 #[test]
 fn test_unsafe_decl_complex_type() {
-  let result = LaleParser::parse(Rule::unsafe_decl, "unsafe decl mem as u8[1024]");
+  let result = LaleParser::parse(Rule::unsafe_decl, "unsafe decl mem as array of u8");
   assert!(result.is_ok());
 }
 
@@ -280,8 +280,11 @@ fn test_def_with_member_access() {
 }
 
 #[test]
-fn test_def_array_variable_size() {
-  let result = LaleParser::parse(Rule::r#var, "var data as u32[size] = []");
+fn test_def_array_variable_extent() {
+  let result = LaleParser::parse(
+    Rule::r#var,
+    "var data as array of u32 of size elements = []",
+  );
   assert!(result.is_ok());
 }
 
@@ -336,7 +339,10 @@ fn test_def_extra_whitespace() {
 
 #[test]
 fn test_def_symbol_extra_whitespace() {
-  let result = LaleParser::parse(Rule::var_symbol, "var   myVar   as   str[50]   in   <m>");
+  let result = LaleParser::parse(
+    Rule::var_symbol,
+    "var   myVar   as   array of str   in   <m>",
+  );
   assert!(result.is_ok());
 }
 
@@ -353,7 +359,7 @@ fn test_unsafe_decl_extra_whitespace() {
 
 #[test]
 fn test_def_symbol_multi_dimensional_array() {
-  let result = LaleParser::parse(Rule::var_symbol, "var matrix as u32[10][20]");
+  let result = LaleParser::parse(Rule::var_symbol, "var matrix as 2D array of u32");
   assert!(result.is_ok());
 }
 

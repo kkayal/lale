@@ -187,7 +187,7 @@ fn test_ast_compound_assign_member_access() {
 
 #[test]
 fn test_ast_compound_assign_array_index() {
-  let source = "var arr as i32[3] = [1, 2, 3]\narr[0] += 42";
+  let source = "var arr as array of i32 = [1, 2, 3]\narr[0] += 42";
   let program = parse_and_build(source).expect("Should parse");
 
   match &program.statements[1] {

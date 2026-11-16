@@ -49,7 +49,8 @@ const RESET: &str = "\x1b[0m";
 
 #[test]
 fn bounds_check_always_colors() {
-  let code = "var arr as i32[3] = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
+  let code =
+    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
   let expected =
     format!("{RED}ERROR at -:3:19: array index out of bounds (index=5, elements=3){RESET}\n");
   assert_abort_stderr(code, &["--color", "always"], &expected);
@@ -57,7 +58,8 @@ fn bounds_check_always_colors() {
 
 #[test]
 fn bounds_check_never_is_plain() {
-  let code = "var arr as i32[3] = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
+  let code =
+    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
   let expected = "ERROR at -:3:19: array index out of bounds (index=5, elements=3)\n";
   assert_abort_stderr(code, &["--color", "never"], expected);
 }
@@ -65,7 +67,8 @@ fn bounds_check_never_is_plain() {
 #[test]
 fn bounds_check_auto_is_plain_when_piped() {
   // The child's stderr is a pipe (not a TTY), so `auto` resolves to no color.
-  let code = "var arr as i32[3] = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
+  let code =
+    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
   let expected = "ERROR at -:3:19: array index out of bounds (index=5, elements=3)\n";
   assert_abort_stderr(code, &["--color", "auto"], expected);
 }

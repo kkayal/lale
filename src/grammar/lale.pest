@@ -202,14 +202,12 @@ char = { "char" }
 pointer = { "pointer" ~ !(ms_ln ~ "to") }
 
 // Composite types
-// Supports: i32, text, pointer, i32[5], i32[n], etc.
-// The bracket-prefix form `[i32]` is parsed here but rejected in
-// `build_type_name` (Lale arrays require an explicit size).
+// Scalars and user type names: i32, text, pointer, MyType, ...
 // Vector types: vec2 of T, vec3 of T, vec4 of T
-// Array type (new notation): array of T, 2D array of T, array of i32 of 5 elements
-//   See doc/proposals/LDP-0003-dynamic-arrays-and-views.md §2.1.9–§2.1.13. The bracketed
-//   forms above are retained on this branch; they are removed with the array
-//   implementation (LDP-0003 §4.2.15).
+// Array types: array of T, 2D array of T, array of i32 of 5 elements
+//   See doc/proposals/LDP-0003-dynamic-arrays-and-views.md §2.1.9–§2.1.13.
+//   The legacy bracketed array spellings were removed with the array
+//   implementation (LDP-0003 §4.2.15), so `type_name` has no bracket form.
 //   `of` = what it's made of (storage), `in` = what it represents (physics)
 optional_marker = _{ "?" }
 vector_kind = { "vec2" | "vec3" | "vec4" }
@@ -256,14 +254,17 @@ ownership_type = { (readonly_word ~ ms_ln)? ~ (ref_word | view_word) ~ ms_ln ~ "
 extent_clause = { ms_ln ~ "of" ~ ms_ln ~ expression ~ (ms_ln ~ "by" ~ ms_ln ~ expression)* ~ ms_ln ~ element_word }
 element_word = _{ "elements" ~ !identifier_continue }
 
+// A type name. Array types are written `array of T` / `ND array of T` only
+// (LDP-0003 §4.2.11, §4.2.15); the legacy bracketed array spellings were removed
+// with the implementation. `arr_index` remains an expression rule (indexing and
+// array literals), so `[]` is still the empty literal and `[0]` a one-element zero
+// array.
 type_name = {
   ownership_type |
   array_type |
   vector_type |
-  ("[" ~ os ~ (u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
-    f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier) ~ os ~ "]" ~ optional_marker?) |
   ((u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
-    f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier) ~ arr_index? ~ optional_marker?)
+    f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier) ~ optional_marker?)
 }
 arr_index = { ("[" ~ os ~ expression ~ os ~ "]")+ }
 

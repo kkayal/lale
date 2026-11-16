@@ -1040,7 +1040,7 @@ write "2^8 = {p}"
 ```lale
 use abs from std.full
 
-var values as i32[5] = [-3, 7, -2, 5, -1]
+var values as array of i32 = [-3, 7, -2, 5, -1]
 var sum as i32 = 0 as i32
 
 loop i from 1 to 5

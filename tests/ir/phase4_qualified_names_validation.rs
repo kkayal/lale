@@ -468,8 +468,8 @@ end fn
 #[test]
 fn test_regression_array_definition() {
   let source = r#"
-fn create_array() returns i32[5]
-    var arr as i32[5] = arr
+fn create_array() returns array of i32
+    var arr as array of i32 = arr
     return arr
 end fn
 "#;

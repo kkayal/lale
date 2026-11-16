@@ -116,7 +116,7 @@ fn test_fn_def_returns_char() {
 fn test_fn_def_returns_array() {
   let result = LaleParser::parse(
     Rule::fn_def,
-    "fn getArray() returns u32[10]\n  return []\nend fn",
+    "fn getArray() returns array of u32\n  return []\nend fn",
   );
   assert!(result.is_ok());
 }
@@ -238,7 +238,7 @@ fn test_fn_def_pointer_param() {
 fn test_fn_def_array_param() {
   let result = LaleParser::parse(
     Rule::fn_def,
-    "fn sum(arr as u32[10]) returns u32\n  return arr[0]\nend fn",
+    "fn sum(arr as array of u32) returns u32\n  return arr[0]\nend fn",
   );
   assert!(result.is_ok());
 }
@@ -247,7 +247,7 @@ fn test_fn_def_array_param() {
 fn test_fn_def_2d_array_param() {
   let result = LaleParser::parse(
     Rule::fn_def,
-    "fn process(matrix as u32[10][10]) returns u32\n  return matrix[0][0]\nend fn",
+    "fn process(matrix as 2D array of u32) returns u32\n  return matrix[0][0]\nend fn",
   );
   assert!(result.is_ok());
 }
@@ -376,7 +376,10 @@ fn test_fn_sig_nothing_param() {
 
 #[test]
 fn test_fn_sig_array_return() {
-  let result = LaleParser::parse(Rule::fn_signature, "fn signature getData() returns u8[256]");
+  let result = LaleParser::parse(
+    Rule::fn_signature,
+    "fn signature getData() returns array of u8",
+  );
   assert!(result.is_ok());
 }
 
@@ -388,7 +391,8 @@ fn test_fn_sig_custom_type_return() {
 
 #[test]
 fn test_fn_sig_complex_params() {
-  let code = "fn signature transform(input as u32[100], copy scale as f64 in <m>) returns u32[100]";
+  let code =
+    "fn signature transform(input as array of u32, copy scale as f64 in <m>) returns array of u32";
   let result = LaleParser::parse(Rule::fn_signature, code);
   assert!(result.is_ok());
 }
@@ -440,7 +444,7 @@ fn test_fn_def_physics_calculation() {
 
 #[test]
 fn test_fn_def_with_loop() {
-  let code = "fn sumArray(arr as u32[10]) returns u32\n  var sum as u32 = 0\n  loop var i as u32 from 0 to 10\n    var sum = sum + arr[i]\n  end loop\n  return sum\nend fn";
+  let code = "fn sumArray(arr as array of u32) returns u32\n  var sum as u32 = 0\n  loop var i as u32 from 0 to 10\n    var sum = sum + arr[i]\n  end loop\n  return sum\nend fn";
   let result = LaleParser::parse(Rule::fn_def, code);
   assert!(result.is_ok());
 }

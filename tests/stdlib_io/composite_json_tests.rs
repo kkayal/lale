@@ -39,7 +39,7 @@ fn test_struct_embedding_has_type_name() {
 
 #[test]
 fn test_array_embedding_shows_elements() {
-  let code = "var arr as i32[3] = [1, 2, 3]\nwrite \"{arr}\"\n";
+  let code = "var arr as array of i32 = [1, 2, 3]\nwrite \"{arr}\"\n";
   let out = run_lale(code);
   let stdout = String::from_utf8_lossy(&out.stdout);
   assert!(
@@ -52,7 +52,7 @@ fn test_array_embedding_shows_elements() {
 
 #[test]
 fn test_array_debug_shows_elements() {
-  let code = "var arr as i32[4] = [10, 20, 30, 40]\ndebug arr\n";
+  let code = "var arr as array of i32 = [10, 20, 30, 40]\ndebug arr\n";
   let out = run_lale(code);
   let stderr = String::from_utf8_lossy(&out.stderr);
   assert!(

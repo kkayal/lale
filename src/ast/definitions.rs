@@ -431,7 +431,7 @@ pub struct VarDefStmt {
 /// # Example
 ///
 /// ```lale
-/// unsafe decl buffer as u8[1024]
+/// unsafe decl buffer as array of u8
 /// ```
 #[derive(Debug, Clone)]
 pub struct UnsafeDeclStmt {
@@ -1210,20 +1210,20 @@ pub enum TypeOwnership {
 /// A fully-qualified type in the Lale type system.
 ///
 /// Represents a type annotation as written in source code, including the base
-/// primitive or user-defined type, optional inner type for vectors (`vec3 of f64`
-/// stores `f64` in `inner_type`), array dimensions (`i32[5][3]` stores `[5, 3]`),
-/// and the optional marker (`T?` sets `is_optional`).
+/// primitive or user-defined type, the optional inner type for vectors
+/// (`vec3 of f64` stores `f64` in `inner_type`), the array element and rank
+/// (`2D array of i32` stores `i32` plus rank 2), and the optional marker (`T?`
+/// sets `is_optional`).
 ///
 /// # Examples
 ///
 /// ```text
-/// i32              -> base_type = I32, no inner, no dims, not optional
-/// vec3 of f64      -> base_type = Vec3, inner_type = F64, no dims, not optional
-/// i32[5]           -> base_type = I32, no inner, dims = [5], not optional
-/// f64?             -> base_type = F64, no inner, no dims, is_optional = true
-/// vec2 of i32[3]?  -> base_type = Vec2, inner_type = I32, dims = [3], optional
-/// array of i32     -> base_type = I32, array_element = Some(<`i32`>)
-/// 2D array of i32  -> base_type = I32, array_element = Some(<`array of i32`>)
+/// i32                 -> base_type = I32, no inner, no array element, not optional
+/// vec3 of f64         -> base_type = Vec3, inner_type = F64, not optional
+/// array of i32        -> base_type = I32, array_element = Some(<`i32`>), rank 1
+/// 2D array of i32     -> base_type = I32, array_element = Some(<`array of i32`>), rank 2
+/// array of array of i32 -> array_element = Some(<`array of i32`>), rank 1 (jagged)
+/// f64?                -> base_type = F64, is_optional = true
 /// ```
 pub struct TypeName {
   /// The base type.

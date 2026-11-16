@@ -41,13 +41,13 @@ fn test_conversion_grammar_pointer() {
 
 #[test]
 fn test_conversion_grammar_array() {
-  let result = LaleParser::parse(Rule::conversion, "as u32[10]");
+  let result = LaleParser::parse(Rule::conversion, "as array of u32");
   assert!(result.is_ok());
 }
 
 #[test]
 fn test_conversion_grammar_multidimensional_array() {
-  let result = LaleParser::parse(Rule::conversion, "as f64[3][4]");
+  let result = LaleParser::parse(Rule::conversion, "as 2D array of f64");
   assert!(result.is_ok());
 }
 
@@ -770,7 +770,7 @@ var result as f64 = (42 as f64) + 3.14
   #[test]
   fn test_semantic_cast_array_element() {
     let code = r#"
-var arr as i32[5] = [1, 2, 3, 4, 5]
+var arr as array of i32 = [1, 2, 3, 4, 5]
 var result as f64 = arr[1] as f64
 "#;
     let analyzer = analyze_code(code);
@@ -784,7 +784,7 @@ var result as f64 = arr[1] as f64
   fn test_semantic_cast_in_array_literal() {
     let code = r#"
 var x as i32 = 42
-var arr as f64[3] = [x as f64, 1.0, 2.0]
+var arr as array of f64 = [x as f64, 1.0, 2.0]
 "#;
     let analyzer = analyze_code(code);
     assert!(analyzer.is_valid(), "Should allow cast in array literal");

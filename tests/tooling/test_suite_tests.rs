@@ -539,27 +539,6 @@ check()
   assert_eq!(output.trim(), "30", "got: {output}");
 }
 
-/// The legacy fixed-size spelling (`i32[3]`) embeds brackets in the qualified
-/// name; it must be sanitized too.
-#[test]
-fn test_roundtrip_with_fixed_array_parameter() {
-  let code = r#"
-fn show(xs as i32[3]) returns i32
-    return xs[1] + xs[3] as i32
-end fn
-
-fn check() returns nothing
-    var a as i32[3] = [1, 2, 3]
-    write show(a)
-end fn
-
-check()
-"#;
-  let output =
-    run_lale(code, &["--roundtrip"]).expect("roundtrip with a fixed-array parameter must succeed");
-  assert_eq!(output.trim(), "4", "got: {output}");
-}
-
 /// An array of an owning element type carries its descriptor as a struct value
 /// whose name is the type rendering (`array<%text>`). The name reaches
 /// `alloca`, `load`, `store`, `destroy`, `buildstruct`, and `extractfield`, so

@@ -375,26 +375,6 @@ check()
   assert_eq!(stdout.trim(), "20\n30\n10", "stderr: {stderr}");
 }
 
-/// The legacy fixed-size spelling keeps its compile-time bounds behaviour and its
-/// memory layout.
-#[test]
-fn legacy_fixed_array_indexing_is_unchanged() {
-  let code = r#"
-fn check() returns nothing
-    var xs as i32[3] = [10, 20, 30]
-    xs[2] = 99 as i32
-    write xs[1]
-    write xs[2]
-    write xs[3]
-end fn
-
-check()
-"#;
-  let (stdout, stderr, success) = run_lale(code);
-  assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "10\n99\n30", "stderr: {stderr}");
-}
-
 /// Compound assignment (`xs[i] += v`) reads and writes through the same address.
 #[test]
 fn compound_assignment_updates_an_element() {
@@ -830,25 +810,6 @@ check()
     stderr.contains("differing lengths") && !stderr.contains("internal compiler error"),
     "expected the ragged-row diagnostic, got: {stderr}"
   );
-}
-
-/// The legacy bracketed two-dimensional spelling and its indexing are unchanged.
-/// `.elements` is exercised on the dynamic rectangular spelling in the tests
-/// above; fixed arrays are the Phase 3b regression baseline.
-#[test]
-fn legacy_fixed_2d_array_indexing_is_unchanged() {
-  let code = r#"
-fn check() returns nothing
-    var grid as i32[2][3] = [[1, 2, 3], [4, 5, 6]]
-    write grid[1][1]
-    write grid[2][3]
-end fn
-
-check()
-"#;
-  let (stdout, stderr, success) = run_lale(code);
-  assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "1\n6", "stderr: {stderr}");
 }
 
 /// A rectangular global is constructed once and its payload is released by the

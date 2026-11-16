@@ -7,15 +7,15 @@ use crate::ast::*;
 
 /// True when a rendered type string denotes an array.
 ///
-/// Two spellings reach this predicate: the legacy bracketed form (`f64[5]`,
-/// `i32[3][4]`, and the empty literal `[]`) and the `array of T` form
-/// (`array of i32`, `2D array of i32`, and the jagged `array of array of i32`).
+/// The only array spelling is `array of T` / `ND array of T` (including the
+/// nested jagged form), so one predicate covers it. `[]` is the inferred type of
+/// the empty array literal, which needs a declared array type for its element
+/// type.
 ///
-/// Every array-recognition site routes through this one predicate so the two
-/// spellings cannot diverge. A bracket-only test silently treats `array of T` as a
-/// non-array, which is the failure mode LDP-0003 Phase 1 exists to remove.
+/// Every array-recognition site routes through this one predicate so the forms
+/// cannot diverge.
 pub fn is_array_type_str(type_str: &str) -> bool {
-  type_str.contains('[') || type_str.contains("array of")
+  type_str.contains("array of") || type_str == "[]"
 }
 
 /// Type inference for expressions
@@ -25,8 +25,7 @@ impl TypeInference {
   /// Rank of a rendered dynamic-array type string.
   ///
   /// `array of i32` is rank 1 and `2D array of f64` is rank 2. Returns `None`
-  /// for every other spelling, including the bracketed forms (`i32[3]`,
-  /// `i32[3][4]`) whose extents are part of the type.
+  /// for every other spelling.
   pub fn dynamic_array_rank(type_str: &str) -> Option<u64> {
     Self::split_dynamic_array(type_str).map(|(rank, _)| rank)
   }
@@ -43,8 +42,7 @@ impl TypeInference {
   /// Split a rendered dynamic-array type into its rank and its element spelling.
   ///
   /// Both spellings are handled: `array of T` is rank 1 and `ND array of T` is
-  /// rank N. Anything that is not a dynamic-array type — including the bracketed
-  /// forms — returns `None`.
+  /// rank N. Anything that is not a dynamic-array type returns `None`.
   fn split_dynamic_array(type_str: &str) -> Option<(u64, &str)> {
     if let Some(inner) = type_str.strip_prefix("array of ") {
       return Some((1, inner));
@@ -129,9 +127,10 @@ impl TypeInference {
     }
   }
 
-  /// Convert a TypeName to its string representation with dimension information.
-  /// For example: `i32[5]` or `f64[3][3]` instead of `[i32]`.
-  /// This is used for storing array dimension metadata for compile-time bounds checking.
+  /// Convert a TypeName to its string representation with array information.
+  /// For the dynamic spellings this is `array of T` / `ND array of T`; a nested
+  /// jagged element keeps its own spelling, so `array of array of i32` renders
+  /// as itself (LDP-0003 §2.1.12).
   pub fn type_name_to_string_with_dimensions(type_name: &TypeName) -> String {
     let body = if let Some(element) = &type_name.array_element {
       let elem = Self::type_name_to_string(element);
@@ -146,6 +145,8 @@ impl TypeInference {
       }
       s
     } else {
+      // Extents are values, not part of the type, so the rendering carries the
+      // element and the rank only (LDP-0003 §2.1.10, §2.1.12).
       let base = match &type_name.base_type {
         BaseType::U8 => "u8".to_string(),
         BaseType::I8 => "i8".to_string(),
@@ -169,23 +170,7 @@ impl TypeInference {
         BaseType::Custom(name) => name.clone(),
       };
 
-      // Extract dimension sizes if present and append as [N][M]... format
       let mut result = base;
-      for dim_expr in &type_name.array_dimensions {
-        // Try to extract literal integer from dimension expression
-        if let Expr::IntLiteral(int_lit) = dim_expr {
-          result.push('[');
-          result.push_str(&int_lit.value.to_string());
-          result.push(']');
-        } else if let Expr::UintLiteral(uint_lit) = dim_expr {
-          result.push('[');
-          result.push_str(&uint_lit.value.to_string());
-          result.push(']');
-        } else {
-          // Non-literal dimension: just append empty brackets as placeholder
-          result.push_str("[]");
-        }
-      }
       if type_name.is_optional {
         result.push('?');
       }
@@ -219,9 +204,8 @@ impl TypeInference {
   /// aggregate. Optionals classify by their inner type (`text?` is aggregate,
   /// `i32?` is not).
   pub fn is_aggregate(type_name: &TypeName) -> bool {
-    // Arrays are aggregates in both spellings: the bracketed extents are
-    // dimensions, and `array of T` carries its element instead.
-    if type_name.is_array() || !type_name.array_dimensions.is_empty() {
+    // Every array spelling carries its element in `array_element`.
+    if type_name.is_array() {
       return true;
     }
     match &type_name.base_type {
@@ -270,64 +254,14 @@ impl TypeInference {
       return true;
     }
 
-    // Handle array type format: type[dim1][dim2]... vs type[dim1][dim2]...
-    if is_array_type_str(lhs_type) && is_array_type_str(rhs_type) {
-      // Extract base types and dimensions
-      if let (Some(lhs_base), Some(rhs_base)) = (
-        Self::extract_array_base(lhs_type),
-        Self::extract_array_base(rhs_type),
-      ) {
-        // Base types must be compatible (either exact match or both numeric)
-        let base_compatible = lhs_base == rhs_base
-          || (Self::is_numeric_base_type(&lhs_base) && Self::is_numeric_base_type(&rhs_base));
-
-        if !base_compatible {
-          return false;
-        }
-
-        // For dimensions: must be identical
-        // No partial initialization allowed - arrays must be completely initialized
-        let lhs_dims = Self::extract_array_dimensions(lhs_type);
-        let rhs_dims = Self::extract_array_dimensions(rhs_type);
-
-        // Dimensions must match exactly
-        return lhs_dims == rhs_dims;
-      }
-    }
     false
   }
 
-  /// Extract the base type from an array type string (e.g., "i32" from "i32[5][3]")
-  fn extract_array_base(type_str: &str) -> Option<String> {
-    type_str
-      .find('[')
-      .map(|bracket_pos| type_str[..bracket_pos].to_string())
-  }
-
-  /// Extract the dimension part from an array type string (e.g., "[5][3]" from "i32[5][3]")
-  pub fn extract_array_dimensions(type_str: &str) -> String {
-    if let Some(bracket_pos) = type_str.find('[') {
-      type_str[bracket_pos..].to_string()
-    } else {
-      String::new()
-    }
-  }
-
-  /// Check if a type is a numeric base type (not including arrays)
-  fn is_numeric_base_type(base_type: &str) -> bool {
-    matches!(
-      base_type.to_lowercase().as_str(),
-      "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
-    )
-  }
-
-  /// Check if a type string is a numeric type (case-insensitive, supports array notation).
+  /// Check if a type string is a numeric type (case-insensitive).
   pub fn is_numeric_type(type_str: &str) -> bool {
     let normalized = type_str.to_lowercase();
-    // Remove array brackets if present
-    let base = normalized.trim_matches(|c: char| c == '[' || c == ']');
     matches!(
-      base,
+      normalized.as_str(),
       "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
     )
   }

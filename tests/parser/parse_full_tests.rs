@@ -27,6 +27,6 @@ fn type_name_rejects_a_partial_match() {
 #[test]
 fn type_name_accepts_a_full_match() {
   assert!(parse_fully(Rule::type_name, "i32").is_ok());
-  assert!(parse_fully(Rule::type_name, "i32[5]").is_ok());
+  assert!(parse_fully(Rule::type_name, "array of i32").is_ok());
   assert!(parse_fully(Rule::type_name, "vec3 of f64").is_ok());
 }

@@ -547,7 +547,7 @@ type is implied by the statement. These work like `var` but with no declaration 
 Use `unsafe decl` to declare a variable without initialization (unsafe):
 
 ```lale
-unsafe decl buffer as u8[1024]
+unsafe decl buffer as array of u8
 ```
 
 ### Data Types
@@ -648,19 +648,26 @@ terminator.
 
 #### Arrays
 
-Arrays in Lale use **1-based indexing**, following mathematical convention:
+Arrays in Lale use **1-based indexing**, following mathematical convention. Every
+array is a **dynamic array**: the type states the element type (and the rank for
+the multidimensional form), while the element count is a runtime value.
 
 ```lale
-var numbers as i32[10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+var numbers as array of i32 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
 // First element is at index 1 (not 0)
-write numbers[1]  // outputs 1
-write numbers[5]  // outputs 5
+write numbers[1]       // outputs 1
+write numbers[5]       // outputs 5
+write numbers.elements // outputs 10
 
-// Uniform initialization
-var filled as i32[5] = [fill with 42]
-write filled[3]   // outputs 42
+// Uniform initialization: [fill N elements with value]
+var filled as array of i32 = [fill 5 elements with 42]
+write filled[3]        // outputs 42
 ```
+
+An **extent clause** may also be written (`array of i32 of 5 elements`). Extents
+are values, not part of the type, so `array of i32 of 5 elements` and
+`array of i32` are the same type; the initialiser determines the live count.
 
 ##### Why 1-Based?
 
@@ -668,69 +675,84 @@ Lale aligns with how scientists and mathematicians think. Sequences in math are 
 
 ##### Array Initialization
 
-Arrays must be **completely initialized**. Lale provides two ways to initialize arrays:
-
-##### 1. Complete Initialization with Explicit Elements
+An array literal is a comma-separated list in square brackets; the declaration
+supplies the element type.
 
 ```lale
-var arr as i32[5] = [10, 20, 30, 40, 50]      // All 5 elements specified
-var matrix as f64[2][3] = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+var arr as array of i32 = [10, 20, 30, 40, 50]
+var matrix as 2D array of f64 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
 ```
 
 A trailing comma after the last element is allowed, as in Rust or Python:
 
 ```lale
-var arr as i32[3] = [10, 20, 30,]
+var arr as array of i32 = [10, 20, 30,]
 ```
 
-##### 2. Uniform Fill with the `fill` Keyword
+##### Uniform Fill with the `fill` Keyword
 
-For initializing all elements with the same value, use the `[fill with value]` syntax:
+To build an array whose elements all start with the same value, state the count
+and the value: `[fill N elements with value]`. The value is evaluated once and
+copied into every slot.
 
 ```lale
-var zeros as i32[1000] = [fill with 0]        // 1000 zeros
-var ones as f64[100] = [fill with 1.0]        // 100 ones
-var buffer as u8[256] = [fill with 255]       // 256 max values
+var zeros as array of i32 = [fill 1000 elements with 0]   // 1000 zeros
+var ones as array of f64 = [fill 100 elements with 1.0]   // 100 ones
+write zeros[777]
 ```
+
+A zero count builds an empty array and does not evaluate the value.
 
 ##### Arrays with Physical Units
 
 Add `in <unit>` to the type annotation to give every element a physical dimension:
 
 ```lale
-var temps as f64[3] in <K> = [273.15, 300.0, 310.5]
-var positions as f64[10] in <m> = [fill with 0.0]
+var temps as array of f64 in <K> = [273.15, 300.0, 310.5]
+var positions as array of f64 in <m> = [fill 10 elements with 0.0]
 ```
 
 Individual elements carry the array's unit through reads and writes — `temps[1]` has type `f64` in `<K>`.
 
-##### Partial Initialization Is Not Allowed
+##### Empty Arrays and Zero Extents
+
+An empty literal is a valid array of any element type:
 
 ```lale
-var arr as i32[10] = [1, 2, 3]    // ❌ ERROR: Only 3 elements, 10 expected
+var empty as array of i32 = []
+write empty.elements       // 0
+write size of empty        // 0
+
+// A rectangular array with a zero extent has no elements, but keeps its shape.
+var no_rows as 2D array of i32 = []
+write no_rows.elements     // 0
 ```
 
-This restriction exists for **safety**: uninitialized array elements would contain garbage values. If you need an uninitialized array, use the `unsafe` keyword:
+##### Rectangular and Jagged Arrays
+
+`2D array of T` (and `3D`, …) is one **contiguous** block in row-major order: every
+row has the same length, and the value can be passed to C as a plain block.
+
+`array of array of T` is the **jagged** form: a rank-1 array whose elements are
+themselves arrays, each with its own count. Use it when rows genuinely differ in
+length.
 
 ```lale
-unsafe decl buffer as i32[1000]    // Uninitialized - programmer responsible for filling before use
+var grid as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]   // 2 × 3, contiguous
+var rows as array of array of i32 = [[1, 2], [3]]       // two rows, ragged
+write grid[2][3]    // 6
+write rows[2][1]    // 3
 ```
 
-##### Fill Syntax Validation
-
-The element type must be compatible with the declared array element type:
-
-```lale
-var arr as i32[10] = [fill with 5]       // ✅ Element type matches
-var bad as i32[10] = [fill with "x"]     // ❌ ERROR: incompatible type
-```
+The two forms are different types, not two spellings of one: the rectangular form
+has one buffer and one set of extents; the jagged form has a descriptor per row.
 
 ##### Array Bounds Checking
 
 All array accesses are **automatically checked at runtime** to prevent out-of-bounds access. If you attempt to access an invalid index, the program terminates with a clear error message:
 
 ```lale
-var arr as i32[5] = [10, 20, 30, 40, 50]
+var arr as array of i32 = [10, 20, 30, 40, 50]
 
 write arr[3]       // ✅ OK (valid index in range [1, 5])
 write arr[6]       // ❌ Runtime error: index out of bounds
@@ -739,28 +761,87 @@ write arr[6]       // ❌ Runtime error: index out of bounds
 ##### Error Message Format
 
 ```text
-ERROR at program.lale:3:10: array index out of bounds (index=6, length=5)
+ERROR at program.lale:3:10: array index out of bounds (index=6, elements=5)
 ```
 
 The error shows:
 
 - **File and location** where the invalid access occurred
 - **Index value** that was attempted
-- **Array length** that was exceeded
+- **Live element count** that was exceeded
 
 ##### Multiple Dimensions
 
-Arrays with multiple dimensions are checked per-dimension:
+Each dimension is checked against its own live count:
 
 ```lale
-var matrix as i32[3][4] = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]
+var matrix as 2D array of i32 = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]
 
 write matrix[2][3]     // ✅ OK (2 ∈ [1,3], 3 ∈ [1,4])
-write matrix[4][1]     // ❌ ERROR: first dimension out of bounds (4 > 3)
-write matrix[1][5]     // ❌ ERROR: second dimension out of bounds (5 > 4)
+write matrix[4][1]     // ❌ runtime error: first dimension out of bounds (4 > 3)
+write matrix[1][5]     // ❌ runtime error: second dimension out of bounds (5 > 4)
 ```
 
-**Note**: Compile-time bounds checking for literal indices is also performed by the compiler. The runtime bounds check is a safety net for dynamic indices.
+**Note**: a literal index below 1 is rejected at compile time because it violates
+the 1-based rule. An index against a live extent is checked at runtime, since the
+extent is a value known only while the program runs.
+
+##### Value Semantics: Copy and Move
+
+An array is a _value_: assigning, passing, or binding it follows ordinary value
+rules, but Lale distinguishes **copy** from **move** so ownership is explicit and
+the number of allocations stays predictable.
+
+- **Copy — a full independent duplicate.** Binding or assigning from a _named
+  place_ (a variable, an element, or a field) makes a **deep copy**: a new buffer
+  with the same elements. The source keeps its own buffer, so later changes to
+  one never affect the other.
+
+  ```lale
+  var a as array of i32 = [1, 2, 3]
+  var b as array of i32 = a    // deep copy
+  b[1] = 99
+  write a[1]                  // 1 — a is untouched
+  ```
+
+- **Move — ownership transfers, with no copy.** Binding a _temporary_ (a call
+  result, or another expression with no name) **moves** it: the value is handed
+  over directly, one allocation, no duplicate.
+
+  ```lale
+  fn make() returns array of i32
+    var xs as array of i32 = [1, 2, 3]
+    return xs
+  end fn
+
+  var c as array of i32 = make()   // move, no copy
+  write c[3]                       // 3
+  ```
+
+  Returning a local also moves it: the caller receives the buffer and the callee
+  no longer frees it. Returning a global (or anything stored in static memory)
+  instead hands back a heap copy, because that storage must never be freed.
+
+- **Moved-from.** After a value is moved (`return xs`), the source is
+  _moved-from_: reading it is a **compile error**. Assigning a fresh value to the
+  variable makes it usable again.
+
+  ```lale
+  fn pick(flag as bool) returns array of i32
+    var xs as array of i32 = [1, 2, 3]
+    if flag
+      return xs          // moves xs on this path
+    end if
+    return xs            // moves xs on the other path
+  end fn
+  ```
+
+  Only when _every_ path that can reach a point has moved a variable is it
+  moved-from there; a `return` in one branch never poisons a sibling branch or
+  the code after a one-sided `if`.
+
+A literal is constructed directly in the variable it initialises, with no
+intermediate temporary.
 
 #### Pointers
 
@@ -2782,7 +2863,7 @@ write #type of x      // "i32"
 write size of x       // 4
 write #unit of speed  // "m/s"
 
-var xs as i32[3] = [10, 20, 30]
+var xs as array of i32 = [10, 20, 30]
 write xs.elements     // 3
 write xs.dimensions   // [3]
 write size of xs      // 12

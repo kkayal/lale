@@ -707,11 +707,67 @@ _Progress and handover._
 
 **Goal.** Make `array of array of T` a first-class value.
 
+_Progress and handover._
+
+- **Done: the type is accepted.** `visit_type_name` no longer rejects the jagged
+  spelling. The type maps to a rank-1 `DynamicArray` whose element is itself a
+  `DynamicArray`, so it is a different type from the rectangular `2D array of T`
+  (one contiguous row-major block) and keeps its own descriptor-per-row layout
+  (§2.1.12). Any nesting depth is accepted (`array of array of array of T`, and a
+  jagged outer array of rectangular blocks such as `array of 2D array of T`);
+  `ref` / `view` wrappers and optional arrays remain gated as before.
+- **Done: construction.** A nested literal builds the outer payload as one block
+  of inner descriptors. Each nested literal is constructed into a scratch
+  descriptor slot by the same `initialize_dynamic_array_from_literal` routine and
+  stored into its payload slot, so ownership of the row buffer transfers to the
+  outer array. Rows may differ in length; a shape that does not nest at all is a
+  semantic error (`… initialiser must be a nested list of rows`), and a
+  rectangular literal nested deeper than its rank is now reported at the
+  declaration too (it used to surface as a bare IR-generation error).
+- **Done: indexing.** `m[i][j]` is one checked address calculation per level:
+  `dynamic_array_index_walk` consumes each layer's own rank of indices, emits the
+  same 1-based bounds check per dimension (the `index out of bounds` message
+  reports `elements=M`), and follows the element address into the next inner
+  descriptor. Reads, writes, compound assignment, `pointer to m[i][j]`, and a
+  partial index used as an inner-array value (`rows[1]`, `rows[1].elements`,
+  `rows[1].dimensions`) all work. An index chain that stops inside a layer, or
+  runs past the innermost element, is a semantic error rather than an ICE.
+  Assigning a whole sub-array (`rows[1] = other`) stays rejected until Phase 4.
+- **Done: copy, move, destroy.** Because `type_owns_heap_data` is true for a
+  `DynamicArray` element, the Phase 3a machinery recurses: the destroy loop
+  destroys an inner descriptor through its address (not a copied value) and the
+  deep-copy loop recurses into the inner array, so no row buffer or nested `text`
+  payload is ever aliased. An outer move (`return rows`) clears only the outer
+  descriptor, so its inner rows travel with it and the frame cleanup is a no-op.
+  The program-exit sweep releases a jagged global recursively.
+- **Done: rendering.** `write` / `"{m}"` nest one bracket pair per level,
+  exactly as the source literal (`[[1, 2], [3]]`). `debug` states the row type
+  once (`"type": "array of i32"`), reports the outer extent in `dimensions`, and
+  nests one JSON array per row, quoting ownable element text. §3.4 does not
+  describe a jagged shape, so the nesting follows the literal — the same reading
+  the rectangular form already uses.
+- **Not folded:** a jagged global initialiser stays on the runtime construction
+  path (3b folds only non-jagged elements). §2.1.6's no-allocation goal for
+  globals therefore holds for rank-1 and rectangular globals but not yet for a
+  jagged one.
+- **Still open after 3c:** whole-sub-array assignment, growth (`grow` /
+  `shrink`), `ref` / `copy` parameter modes, and the jagged static fold belong to
+  later phases. The rectangular rank limits and the fill grammar are unchanged.
+- **Tests:** `tests/runtime/jagged_array_tests.rs` covers the ragged literal,
+  reads and writes, deep-copy isolation through a binding and a by-value
+  parameter, an outer move, empty and mixed-empty shapes, three-level nesting,
+  `array of 2D array of i32` blocks, nested `text` elements (recursive copy and
+  destroy with no `HEAP LEAK`), `write` / `debug` rendering, bounds traps at both
+  levels, a released top-level jagged global, and the rectangular/legacy
+  regression. The semantic suite asserts the flat-list and over-nesting
+  diagnostics and that ragged rows are accepted for the jagged type.
+
 **Work items.**
 
 - Un-gate the jagged type in `visit_type_name`.
 - Implement construction from a ragged nested literal, indexing, copying, moving,
-  resizing the outer array, and recursive destruction of nested arrays.
+  and recursive destruction of nested arrays. (Resizing the outer array is
+  `grow` / `shrink`, deferred to Phase 4.)
 - An outer-array move must preserve the ownership metadata of its inner arrays.
 - Implement jagged rendering (`write` + JSON `debug`).
 
@@ -734,6 +790,44 @@ _Progress and handover._
 **Goal.** Remove the bracketed type spellings (`i32[5]`, `[i32]`) and the
 semantic gate, so that `array of T` / `ND array of T` are the only array type
 spellings and reach IR as descriptors.
+
+_Progress and handover._
+
+- **Done: the grammar has one array spelling.** `type_name` no longer accepts a
+  bracketed prefix or postfix; `arr_index` remains an expression rule, so `[]` is
+  still the empty literal and `[0]` a one-element zero array. `array of T`,
+  `ND array of T`, the nested jagged form, and the optional extent clause are the
+  array type grammar.
+- **Done: every in-repo declaration migrated.** The ~110 bracketed declarations
+  in the test suites, `examples/complex.lale`, and the user documentation now use
+  `array of T` / `ND array of T`; struct fields use `inline array of T of N`
+  where a fixed C layout is wanted. `examples/complex.lale` uses
+  `[fill 41 elements with Sample(0, 0, 0)]` (count 41, unchanged), and its stdout
+  is byte-identical plain and with `--roundtrip`.
+- **Done: the bounds suite follows §2.1.4.** A literal index below 1 is still a
+  semantic error (it violates the 1-based rule); a limit against a live extent is
+  a runtime abort naming the live count (`index=N, elements=M`), for rank 1 and
+  rectangular arrays alike.
+- **Done: `ref` array parameters.** `test_array_ref_mutation_visible` became an
+  expected-diagnostic test: `ref` / `copy` dynamic-array parameters stay gated
+  until Phase 4, so the declaration is rejected rather than silently copied.
+- **Done: dead machinery removed.** The bracket fold in
+  `type_name_to_ir_type_free`, `TypeInference::extract_array_base` /
+  `extract_array_dimensions` and the array-string comparison branch, the
+  bracket-string IR constructor (`array_type_string_to_ir_type`), the fixed-array
+  parameter and argument copy paths, the fixed-array element assignment and
+  compound-assignment branches, `compute_array_offset`, and the semantic
+  `extract_dimension_from_type` are gone. `inline array of T of N elements` still
+  maps to the fixed `[N x T]` IR type for struct fields, which is the only
+  remaining producer of `IrType::Array`.
+- **IR spelling.** Confirmed `IR_SPECIFICATION.md`'s `array<T>` (and
+  `ND array<T>`) for the dynamic form; a jagged element nests as
+  `array<array<i32>>`. The fixed `[N x T]` spelling remains only for an `inline`
+  field's byte layout.
+- **Remaining:** `ref` / `copy` array parameters, whole-array reassignment, and
+  `grow` / `shrink` are Phase 4. `doc/array_type.md` and the LDP-0003 proposal
+  keep the historic bracketed spellings by design (§4.2.15 calls that document
+  the historic record).
 
 **Preconditions.** Phases 3a–3c are complete: the fill grammar (§4.2.13),
 element destruction, and the jagged lifecycle exist, so every construct the

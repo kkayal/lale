@@ -1969,7 +1969,7 @@ The interpreter is the **primary and currently the only actively developed backe
 The interpreter uses a **split representation** to balance performance and fidelity:
 
 - **SSA registers** (`HashMap<ValueId, Value>`): tagged `Value` enums for zero‑cost arithmetic, comparisons, and logic. No serialisation overhead for the 95%+ of instructions that don't touch memory.
-- **The heap**: raw `[u8]` bytes allocated via `libc::malloc`, matching the AOT memory layout bit‑for‑bit. A `Value::Pointer(usize)` holds a real host address.
+- **The heap**: raw byte buffers allocated via `libc::malloc`, matching the AOT memory layout bit‑for‑bit. A `Value::Pointer(usize)` holds a real host address.
 - **The bridge**: `MemoryManager` serves as a typed‑value cache with regions at every real address. `Store` and `Load` write and read `Value` enums in those regions, addressing struct fields by the offsets in `Module::struct_layout`. String data is stored to both the real heap (raw bytes for zero‑copy FFI) and `MemoryManager` (`Value::Uint` per byte for internal readers). No dual‑mode reads, no `unsafe` fallbacks.
 
 #### Memory Layout: The Lale ABI
@@ -2497,7 +2497,7 @@ Lale uses 1‑based array indexing. The first element of an array is accessed vi
 
 ```lale
 // Natural Lale: 1-based indexing
-var measurements as f64[10] = [1.5, 2.3, 3.1, ...]
+var measurements as array of f64 = [1.5, 2.3, 3.1, 4.7, 5.9, 6.2, 7.8, 8.4, 9.6, 10.5]
 write measurements[1]  // First measurement (not "zeroth")
 
 // For loops follow natural counting
@@ -2510,67 +2510,73 @@ end loop
 
 Requires FFI wrapper functions for C library bindings, but eliminates off‑by‑one errors in mathematical code and aligns Lale with the scientific computing ecosystem.
 
-### 5.10 Complete Array Initialization (No Partial Init)
+### 5.10 Array Initialisation and the Extent Clause
 
 #### Decision
 
-Arrays must be completely initialized. Partial initialization is not allowed. Only two safe patterns are supported:
+An array's live element count comes from its initialiser. Extents are values,
+not part of the type: `array of T` and `array of T of N elements` are the same
+type (LDP-0003 §2.1.1, §2.1.10). The bracketed fixed-size spellings were removed
+with the array implementation (§4.2.15).
 
-1. **Complete initialization with explicit elements:** All elements must be provided.
-2. **Uniform fill with `fill` keyword:** All elements filled with the same value.
+Two initialiser forms build the payload:
+
+1. an explicit element list: `[10, 20, 30]` builds a three-element array;
+2. a counted fill: `[fill N elements with value]` builds an N-element array and
+   evaluates `value` once.
+
+`[]` builds a zero-element array: a null `ptr` and no allocation.
 
 #### Rationale
 
-1. **Safety:** Partial initialization (e.g., `i32[10] = [1, 2, 3]`) leaves elements uninitialized with garbage values, creating subtle bugs.
-2. **Consistency with Unsafe Declaration:** Lale requires `unsafe` keyword for uninitialized primitives (`unsafe decl x as i32`). Array partial init would violate this safety principle.
-3. **Ergonomic Alternative:** The `[fill with value]` syntax provides clean syntax for the common case of uniform initialization without compromising safety.
-
-#### Grammar
-
-```pest
-a_literal = {
-    "[" ~ os_ln ~ "]" |
-    "[" ~ os_ln ~ "fill" ~ ms_ln ~ "with" ~ ms_ln ~ expression ~ os_ln ~ "]" |
-    "[" ~ os_ln ~ expression ~ (os_ln ~ "," ~ os_ln ~ expression)* ~ os_ln ~ "]"
-}
-```
+1. **Safety:** there is no partially initialised array. Every element slot is
+   written by construction, so no element can observe a garbage value.
+2. **Consistency with `unsafe decl`:** an uninitialised value still requires the
+   `unsafe` keyword (`unsafe decl x as i32`).
+3. **Capabilities follow the data:** an array whose buffer can be reallocated
+   cannot carry its live size in the type; the descriptor records the count.
 
 #### Examples
 
 ```lale
-// ✅ Complete initialization - all 5 elements specified
-var arr as i32[5] = [10, 20, 30, 40, 50]
+// Explicit elements: three elements.
+var arr as array of i32 = [10, 20, 30]
 
-// ✅ Uniform fill - all 1000 elements initialized to 0
-var buffer as i32[1000] = [fill with 0]
+// Counted fill: 1000 elements, each initialised to 0.
+var buffer as array of i32 = [fill 1000 elements with 0]
 
-// ✅ Unsafe declaration - programmer responsible for initialization
-unsafe decl temp as i32[256]
+// Empty: zero elements, no payload allocation.
+var empty as array of i32 = []
 
-// ❌ Partial initialization - ERROR
-var bad as i32[10] = [1, 2, 3]
+// An extent clause is optional and does not change the type.
+var bounded as array of i32 of 5 elements = [1, 2, 3, 4, 5]
 
 // ❌ Incompatible element type
-var bad2 as i32[10] = [fill with "x"]
+var bad as array of i32 = [fill 10 elements with "x"]
 ```
 
-#### Type Checking for Fill Syntax
+#### Type Checking for the Fill Form
 
 The validation enforces:
 
-1. Element type must be compatible with array base type.
-2. Numeric literal flexibility applies: `u32` literals can initialize `i32[n]`.
-3. Array dimensions come from the type annotation, not the literal.
+1. The element value must be compatible with the declared element type.
+2. Numeric literal flexibility applies: a `u32` literal can initialise an
+   `array of i32` element.
+3. The count must be an integer; a zero count does not evaluate the value.
 
 #### Implementation
 
-- Parser detects fill pattern: "fill with" keyword followed by single expression.
-- Type cannot be inferred from fill literal alone; must use type annotation.
-- Semantic validation in `validate_array_initialization()` enforces type compatibility.
+- The parser records the literal's elements and the optional count.
+- `initialize_dynamic_array_from_literal` in `src/ir_gen.rs` allocates
+  `count × sizeof(T)` bytes, stores each element, and writes the descriptor words
+  (`ptr`, `rank`, the count word(s), and a rank-1 `capacity`).
+- Semantic analysis reports a flat/nested shape mismatch and an over-nested
+  rectangular literal before code generation.
 
 #### Impact
 
-No arbitrary uninitialized array elements; programs either fully initialize or explicitly use `unsafe`.
+No uninitialised array elements exist, and an initialiser can be copied back as
+source unambiguously.
 
 ### 5.11 No Exception Handling
 
@@ -2604,7 +2610,7 @@ Lale intentionally does not include exception handling (`try`/`catch` or similar
 
 ```lale
 // Array bounds check: writes a message to stderr and aborts if index is out of bounds
-var arr as i32[10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+var arr as array of i32 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 write arr[5]    // OK: in bounds
 // write arr[11]  // ERROR: writes a message to stderr and aborts
 
@@ -2635,28 +2641,31 @@ Bounds checking follows the same model as all memory safety checks: **debug mode
 
 #### Bounds Check Logic
 
-Since Lale uses 1‑based indexing, valid indices are in the range `[1, length]` (inclusive). The runtime verifies: `if !(index >= 1 && index <= length) { call write a message to stderr and abort }`.
+Since Lale uses 1‑based indexing, valid indices are in the range `[1, elements]` (inclusive). The runtime verifies: `if !(index >= 1 && index <= count) { call write a message to stderr and abort }`.
 
 #### Checked Dimensions
 
-Multi‑dimensional arrays are checked per‑dimension. For `matrix as i32[5][5]`, accessing `matrix[i][j]` checks both `i ∈ [1, 5]` and `j ∈ [1, 5]`.
+Multi‑dimensional arrays are checked per‑dimension against the descriptor's own
+count word. For `matrix as 2D array of i32`, accessing `matrix[i][j]` checks
+`i` against `count_1` and `j` against `count_2`. A jagged
+`array of array of i32` checks each row's own count at its level.
 
 #### Error Message Format
 
 ```text
-ERROR at <filename>:<line>:<column>: array index out of bounds (index=<value>, length=<size>)
+ERROR at <filename>:<line>:<column>: array index out of bounds (index=<value>, elements=<count>)
 ```
 
 The error includes:
 
 - **Filename:** Source filename (basename only, e.g., `program.lale`).
 - **Location:** Line and column (1‑based).
-- **Details:** The attempted index value and array size.
+- **Details:** The attempted index value and the live element count.
 
 #### Implementation
 
-- Array indexing emits a dedicated `BoundsCheck(index, length)` IR instruction (see §4.7); the interpreter writes a message to stderr and aborts when `index >= length`.
-- Compile‑time bounds checking for literal indices remains unchanged (static analysis).
+- Array indexing emits a dedicated `BoundsCheck(index, length)` IR instruction (see §4.7); the interpreter renders the message and aborts when the index is outside `1..=count`.
+- A literal index below 1 is rejected at compile time (it violates the 1-based rule). A limit against a live extent is a runtime check, because the extent is a value.
 - Release builds skip all checks — performance is identical to AOT-produced code.
 
 #### Customization

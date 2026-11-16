@@ -913,7 +913,7 @@ var c as i64 = b + 5<s>
 
 #[test]
 fn test_array_literal_unit() {
-  let code = r#"var arr as i64[3] = [1<m>, 2<m>, 3<m>]"#;
+  let code = r#"var arr as array of i64 = [1<m>, 2<m>, 3<m>]"#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
 }

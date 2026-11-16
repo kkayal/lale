@@ -716,6 +716,44 @@ var xs as array of i32 = [[1], [2]]
   );
 }
 
+/// A literal nested deeper than the rank describes one array per element —
+/// the jagged shape — rather than extra dimensions of this value.
+#[test]
+fn test_rank_two_dynamic_array_over_nested_initializer_is_rejected() {
+  assert_error(
+    r#"
+var g as 2D array of i32 = [[[1]]]
+"#,
+    "2D array of i32 initialiser nests 3 levels deep, but the type has only 2 dimensions",
+  );
+}
+
+/// A jagged type accepts ragged rows; the rectangular rows rule must not fire.
+#[test]
+fn test_jagged_ragged_initializer_is_accepted_semantically() {
+  let code = r#"
+var rows as array of array of i32 = [[1, 2], [3]]
+"#;
+  let analyzer = analyze_code(code);
+  let errors = analyzer.get_errors();
+  assert!(
+    !errors.iter().any(|e| e.contains("differing lengths")),
+    "jagged rows may differ in length, got: {:?}",
+    errors
+  );
+}
+
+/// A flattened literal cannot describe rows, so it needs its own diagnostic.
+#[test]
+fn test_jagged_flat_initializer_is_rejected_semantically() {
+  assert_error(
+    r#"
+var rows as array of array of i32 = [1, 2]
+"#,
+    "array of array of i32 initialiser must be a nested list of rows",
+  );
+}
+
 /// The shape rule generalises: a rank-3 literal must be three lists deep.
 #[test]
 fn test_rank_three_dynamic_array_shallow_initializer_is_rejected() {

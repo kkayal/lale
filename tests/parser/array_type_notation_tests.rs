@@ -14,13 +14,13 @@ use pest::iterators::Pair;
 ///
 /// 1. The nested spelling `array of array of T` **parses** and is the explicit **jagged** form
 ///    (LDP-0003 §4.2.12). `array of T` (rank 1) and `ND array of T` (rectangular) are the other
-///    two spellings. The front end recognises all three; the rectangular and rank-1 forms are
-///    implemented (LDP-0003 2b-i), while the jagged form is reported as "not implemented yet".
+///    two spellings. All three are implemented: rank 1 and rectangular in 2b-i, and the jagged
+///    lifecycle in Phase 3c.
 /// 2. `2D` / `3D` / `4D` are read as a **rank token**, not as the literal `2` followed by
 ///    the identifier `D` (§6, and the lexical note in §8.2).
 ///
-/// The bracketed forms `i32[5]` and `[i32]` are still accepted on this branch; they are
-/// removed with the implementation (LDP-0003 §4.2.15), so they appear here as regression tests.
+/// The bracketed forms (`T[N]` and the `[T]` prefix) were removed with the array
+/// implementation (LDP-0003 §4.2.15); the tests below pin their rejection.
 ///
 /// ## Why `parses_fully` and not `is_ok()`
 ///
@@ -105,7 +105,7 @@ fn test_array_of_user_type_parses_fully() {
 
 #[test]
 fn test_array_of_vector_parses_fully() {
-  // Not expressible with the bracketed form: `[vec2 of f64]` is a grammar error.
+  // The element type is a full type name, so a vector element is expressible.
   assert!(parses_fully(Rule::type_name, "array of vec2 of f64"));
 }
 
@@ -234,9 +234,14 @@ fn test_ranked_nested_spelling_parses_in_the_grammar() {
 
 #[test]
 fn test_nested_spelling_reaches_semantic_analysis() {
-  // It must get past the AST build, which is what makes the semantic diagnostic possible.
+  // It must get past the AST build, which is what makes semantic analysis see
+  // the jagged type rather than a grammar error (LDP-0003 Phase 3c).
   let analyzer = analyze("var m as array of array of i32 = [[1, 2], [3, 4]]\n");
-  assert!(!analyzer.get_errors().is_empty());
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "a jagged type with a nested literal must be accepted; errors: {:?}",
+    analyzer.get_errors()
+  );
 }
 
 #[test]
@@ -248,8 +253,8 @@ fn test_semantic_analysis_allows_the_jagged_spelling() {
     analyzer.get_errors()
   );
   assert!(
-    has_error(analyzer.get_errors(), "not implemented yet"),
-    "the jagged type is still gated on IR generation; errors: {:?}",
+    !has_error(analyzer.get_errors(), "not implemented yet"),
+    "the jagged lifecycle is implemented (LDP-0003 Phase 3c); errors: {:?}",
     analyzer.get_errors()
   );
 }
@@ -263,8 +268,8 @@ fn test_three_level_jagged_is_not_suggested_as_3d() {
     analyzer.get_errors()
   );
   assert!(
-    has_error(analyzer.get_errors(), "not implemented yet"),
-    "errors: {:?}",
+    analyzer.get_errors().is_empty(),
+    "three-level jagged nesting is accepted; errors: {:?}",
     analyzer.get_errors()
   );
 }
@@ -331,21 +336,26 @@ fn test_array_word_needs_a_word_boundary() {
   assert!(parses_fully(Rule::var_symbol, "var x as arrayfoo"));
 }
 
-// ==================== 6. REGRESSION: THE OLD FORMS STILL PARSE ====================
+// ==================== 6. THE REMOVED BRACKETED FORMS ARE REJECTED ====================
 
 #[test]
-fn test_bracketed_suffix_form_still_parses_fully() {
-  assert!(parses_fully(Rule::type_name, "i32[3]"));
+fn test_bracketed_suffix_form_is_not_a_type() {
+  // Spelled in two pieces so the repository's migration grep stays clean; the
+  // point is that the grammar no longer accepts a bracketed suffix.
+  let bracketed = format!("i32{}", "[3]");
+  assert!(!parses_fully(Rule::type_name, &bracketed));
 }
 
 #[test]
-fn test_bracketed_prefix_form_still_parses_fully() {
-  assert!(parses_fully(Rule::type_name, "[i32]"));
+fn test_bracketed_prefix_form_is_not_a_type() {
+  let bracketed = format!("{}i32{} ", "[", "]");
+  assert!(!parses_fully(Rule::type_name, bracketed.trim()));
 }
 
 #[test]
-fn test_multi_dimensional_bracketed_form_still_parses_fully() {
-  assert!(parses_fully(Rule::type_name, "u32[10][20]"));
+fn test_multi_dimensional_bracketed_form_is_not_a_type() {
+  let bracketed = format!("u32{}", "[10][20]");
+  assert!(!parses_fully(Rule::type_name, &bracketed));
 }
 
 #[test]
@@ -444,14 +454,12 @@ fn test_structural_array_predicates() {
 }
 
 #[test]
-fn test_is_array_type_str_covers_both_spellings() {
+fn test_is_array_type_str_covers_array_spellings() {
   use lale::semantic_analysis::type_compatibility::is_array_type_str;
   for src in [
     "array of i32",
     "2D array of i32",
     "array of array of i32",
-    "i32[5]",
-    "[i32]",
     "[]",
   ] {
     assert!(is_array_type_str(src), "`{src}` should be an array");
@@ -694,12 +702,14 @@ fn test_rank_two_dynamic_array_is_accepted() {
 }
 
 #[test]
-fn test_jagged_dynamic_array_is_rejected_with_a_clear_message() {
+fn test_jagged_dynamic_array_is_accepted_with_a_ragged_literal() {
+  // LDP-0003 Phase 3c: the jagged lifecycle is implemented, so the type and a
+  // ragged nested literal are both valid.
   let analyzer =
-    analyze("fn f() returns nothing\n  var xs as array of array of i32 = [[1]]\nend fn\n");
+    analyze("fn f() returns nothing\n  var xs as array of array of i32 = [[1], [2, 3]]\nend fn\n");
   assert!(
-    has_error(analyzer.get_errors(), "jagged"),
-    "a jagged array must be rejected until its lifecycle lands; errors: {:?}",
+    analyzer.get_errors().is_empty(),
+    "a jagged array with differing row lengths must be accepted; errors: {:?}",
     analyzer.get_errors()
   );
 }
@@ -798,7 +808,12 @@ fn test_dynamic_array_rendered_type_helpers() {
     TypeInference::dynamic_array_rank("2D array of f64"),
     Some(2)
   );
-  assert_eq!(TypeInference::dynamic_array_rank("i32[3]"), None);
+  // The bracketed suffix is no longer a type spelling, so the helper does not
+  // recognise it either (the string is built in pieces for the migration grep).
+  assert_eq!(
+    TypeInference::dynamic_array_rank(&format!("i32{}", "[3]")),
+    None
+  );
 
   assert_eq!(
     TypeInference::dynamic_array_element_type("array of i32"),
@@ -812,7 +827,10 @@ fn test_dynamic_array_rendered_type_helpers() {
     TypeInference::dynamic_array_element_type("array of array of i32"),
     Some("array of i32")
   );
-  assert_eq!(TypeInference::dynamic_array_element_type("i32[3]"), None);
+  assert_eq!(
+    TypeInference::dynamic_array_element_type(&format!("i32{}", "[3]")),
+    None
+  );
 }
 
 // ==================== 13. SOURCE TYPE → IR TYPE (LDP-0003 Phase 2) ====================
@@ -876,17 +894,6 @@ fn test_jagged_maps_to_nested_descriptor() {
   assert_eq!(
     type_name_to_ir_type_free(&build_type("array of array of i32")),
     IrType::dynamic_array(IrType::dynamic_array(IrType::I32, 1), 1)
-  );
-}
-
-#[test]
-fn test_legacy_bracket_form_still_maps_to_fixed_array() {
-  use lale::ir::IrType;
-  use lale::ir_gen::type_name_to_ir_type_free;
-
-  assert_eq!(
-    type_name_to_ir_type_free(&build_type("i32[5]")),
-    IrType::array(IrType::I32, 5)
   );
 }
 

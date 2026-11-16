@@ -728,15 +728,15 @@ mod tests {
   fn test_append_array_operations() {
     // Array + matching array
     assert!(UnitAnalyzer::check_binary_operand_types_ok(
-      "[i32]",
-      "[i32]",
+      "array of i32",
+      "array of i32",
       &BinaryOp::Append
     ));
     // Array + different array should fail (without full type info)
     // In practice, this check is limited without semantic analyzer
     assert!(!UnitAnalyzer::check_binary_operand_types_ok(
-      "[i32]",
-      "[f64]",
+      "array of i32",
+      "array of f64",
       &BinaryOp::Append
     ));
   }

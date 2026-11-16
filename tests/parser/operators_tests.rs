@@ -318,7 +318,7 @@ fn test_unary_operator_without_operand() {
 
 #[test]
 fn test_conversion_with_array_type() {
-  let result = LaleParser::parse(Rule::conversion, "as u32[10]");
+  let result = LaleParser::parse(Rule::conversion, "as array of u32");
   assert!(result.is_ok());
 }
 

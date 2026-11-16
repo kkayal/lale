@@ -1793,42 +1793,36 @@ CREATE TABLE IF NOT EXISTS metadata (
   }
 
   /// Reconstruct a TypeName from a type string.
-  /// This is used when loading parameters from the database.
+  /// This is used when loading parameters from the database. The array
+  /// spellings (`array of T` / `ND array of T`, including nested jagged forms)
+  /// are reconstructed recursively; extents are values and are not part of the
+  /// stored type.
   fn reconstruct_type_name(type_str: &str) -> TypeName {
-    let mut array_dimensions = Vec::new();
-
-    // Parse base type
-    let type_part = if let Some(bracket_pos) = type_str.find('[') {
-      let base = &type_str[..bracket_pos];
-      let array_part = &type_str[bracket_pos..];
-
-      // Parse array dimensions: e.g., "[3][4]" -> convert to Expr literals
-      for dim_str in array_part.split('[').skip(1) {
-        if let Some(end) = dim_str.find(']')
-          && let Ok(dim) = dim_str[..end].parse::<i64>()
-        {
-          // Create an Expr::IntLiteral for the dimension
-          let expr = Expr::IntLiteral(IntLiteral {
-            value: dim,
-            unit: None,
-            location: SourceLocation {
-              line: 0,
-              col: 0,
-              start_pos: 0,
-              end_pos: 0,
-              source_file: String::new(),
-            },
-          });
-          array_dimensions.push(expr);
-        }
-      }
-
-      base
-    } else {
-      type_str
+    let location = SourceLocation {
+      line: 0,
+      col: 0,
+      start_pos: 0,
+      end_pos: 0,
+      source_file: String::new(),
     };
 
-    let base_type = match type_part {
+    if let Some(rank) = TypeInference::dynamic_array_rank(type_str)
+      && let Some(element) = TypeInference::dynamic_array_element_type(type_str)
+    {
+      let element = Box::new(Self::reconstruct_type_name(element));
+      return TypeName {
+        base_type: element.base_type.clone(),
+        inner_type: element.inner_type.clone(),
+        array_element: Some(element),
+        rank,
+        array_dimensions: Vec::new(),
+        is_optional: false,
+        ownership: TypeOwnership::Owned,
+        location,
+      };
+    }
+
+    let base_type = match type_str {
       "pointer" => BaseType::Pointer,
       "i8" => BaseType::I8,
       "i16" => BaseType::I16,
@@ -1852,16 +1846,10 @@ CREATE TABLE IF NOT EXISTS metadata (
       inner_type: None,
       array_element: None,
       rank: 0,
-      array_dimensions,
+      array_dimensions: Vec::new(),
       is_optional: false,
       ownership: TypeOwnership::Owned,
-      location: SourceLocation {
-        line: 0,
-        col: 0,
-        start_pos: 0,
-        end_pos: 0,
-        source_file: String::new(),
-      },
+      location,
     }
   }
 

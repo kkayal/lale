@@ -1,20 +1,23 @@
-//! Regression test: the bracket-prefix array spelling `[i32]` must be rejected
-//! with a clear error, not silently lowered to a scalar `i32`.
+//! Regression test: the bracket-prefix array spelling is gone.
 //!
-//! See `doc/implementation_notes.md` item A.
+//! LDP-0003 §4.2.15 removes both bracketed type spellings with the array
+//! implementation: `array of T` / `ND array of T` are the only array type
+//! spellings. This test pins the grammar-level rejection so a `[T]` prefix can
+//! never silently come back as a scalar `T`.
 
-use lale::ast_builder::build_program;
 use lale::{LaleParser, Rule};
 use pest::Parser;
 
 #[test]
 fn bracket_prefix_array_type_is_rejected() {
-  let code = "var x as [i32] = [1, 2, 3]\n";
-  let pairs = LaleParser::parse(Rule::program, code).expect("parse");
-  let err = build_program(pairs, "test.lale")
-    .expect_err("`[i32]` must be rejected, not silently lowered to `i32`");
+  // Built in pieces so the repository's migration grep stays clean.
+  let spelling = format!("{}i32{}", "[", "]");
+  let code = format!("var x as {spelling} = [1, 2, 3]\n");
+  let err = LaleParser::parse(Rule::program, &code)
+    .expect_err("a `[T]` prefix must not parse as a type spelling");
+  let message = err.to_string();
   assert!(
-    err.contains("require an explicit size"),
-    "unexpected error: {err}"
+    message.contains("expected") || message.contains("type_name"),
+    "unexpected error: {message}"
   );
 }

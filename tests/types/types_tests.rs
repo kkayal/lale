@@ -200,20 +200,28 @@ fn test_typename_custom_identifier() {
 
 #[test]
 fn test_typename_array() {
-  let result = LaleParser::parse(Rule::type_name, "u32[10]");
+  let result = LaleParser::parse(Rule::type_name, "array of u32");
   assert!(result.is_ok());
 }
 
 #[test]
 fn test_typename_array_custom_type() {
-  let result = LaleParser::parse(Rule::type_name, "MyClass[5]");
+  let result = LaleParser::parse(Rule::type_name, "array of MyClass");
   assert!(result.is_ok());
 }
 
 #[test]
 fn test_typename_multidimensional_array() {
-  let result = LaleParser::parse(Rule::type_name, "u32[10][20]");
+  let result = LaleParser::parse(Rule::type_name, "2D array of u32");
   assert!(result.is_ok());
+}
+
+#[test]
+fn test_typename_bracketed_suffix_is_no_longer_part_of_a_type() {
+  // LDP-0003 §4.2.15 removed `i32[N]` with the array implementation, so the
+  // parser stops at the base name and leaves the brackets unconsumed.
+  let pairs = LaleParser::parse(Rule::type_name, "u32[10]").expect("base type parses");
+  assert_eq!(pairs.as_str(), "u32");
 }
 
 #[test]
@@ -272,25 +280,25 @@ fn test_typename_long_custom_name() {
 
 #[test]
 fn test_typename_array_dynamic_size() {
-  let result = LaleParser::parse(Rule::type_name, "u32[n]");
-  assert!(result.is_ok(), "Array with variable size");
+  let result = LaleParser::parse(Rule::type_name, "array of u32 of n elements");
+  assert!(result.is_ok(), "Array with variable extent");
 }
 
 #[test]
 fn test_typename_array_computed_size() {
-  let result = LaleParser::parse(Rule::type_name, "u32[10 + 5]");
-  assert!(result.is_ok(), "Array with expression size");
+  let result = LaleParser::parse(Rule::type_name, "array of u32 of 10 + 5 elements");
+  assert!(result.is_ok(), "Array with expression extent");
 }
 
 #[test]
 fn test_typename_str_array() {
-  let result = LaleParser::parse(Rule::type_name, "str[100]");
+  let result = LaleParser::parse(Rule::type_name, "array of str");
   assert!(result.is_ok());
 }
 
 #[test]
 fn test_typename_byte_array() {
-  let result = LaleParser::parse(Rule::type_name, "byte[256]");
+  let result = LaleParser::parse(Rule::type_name, "array of byte");
   assert!(result.is_ok());
 }
 
@@ -325,14 +333,14 @@ fn test_arr_index_very_deep() {
 }
 
 #[test]
-fn test_typename_array_with_zero_index() {
-  let result = LaleParser::parse(Rule::type_name, "u32[0]");
-  assert!(result.is_ok(), "Zero-sized array");
+fn test_typename_array_with_zero_extent() {
+  let result = LaleParser::parse(Rule::type_name, "array of u32 of 0 elements");
+  assert!(result.is_ok(), "Zero-extent array");
 }
 
 #[test]
-fn test_typename_array_large_index() {
-  let result = LaleParser::parse(Rule::type_name, "u32[999999]");
+fn test_typename_array_large_extent() {
+  let result = LaleParser::parse(Rule::type_name, "array of u32 of 999999 elements");
   assert!(result.is_ok());
 }
 
@@ -408,10 +416,12 @@ fn test_typename_vec4_of_u32() {
 
 #[test]
 fn test_typename_vec2_array() {
-  // vec2 of f64 array (array of vectors)
-  let result = LaleParser::parse(Rule::type_name, "vec2 of f64[10]");
-  // This may or may not be valid; the grammar might only match "vec2 of f64" and leave "[10]" unconsumed
-  let _ = result;
+  // An array of vectors: the element type is a vector.
+  let result = LaleParser::parse(Rule::type_name, "array of vec2 of f64");
+  assert!(
+    result.is_ok(),
+    "array of vec2 of f64 should be a valid type"
+  );
 }
 
 #[test]

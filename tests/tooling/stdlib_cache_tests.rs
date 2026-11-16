@@ -63,7 +63,7 @@ fn cache_entries(dir: &Path) -> Vec<PathBuf> {
 fn cold_and_warm_runs_produce_identical_output() {
   let cache = tempfile::tempdir().expect("tempdir");
   let args = ["--print-ast", "--print-ir", "--print-symbols"];
-  let code = "var arr as i64[3] = [1, 2, 3]\narr[1] = 100\nwrite arr[1]\n";
+  let code = "var arr as array of i64 = [1, 2, 3]\narr[1] = 100\nwrite arr[1]\n";
 
   let cold = run_with_cache(cache.path(), &args, code);
   assert!(cold.2, "cold run failed: {}", cold.1);

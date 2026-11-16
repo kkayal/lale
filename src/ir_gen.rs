@@ -170,38 +170,23 @@ fn vec_inner(kind: &str, type_name: &TypeName) -> IrType {
 
 /// Pure mapping from a source `TypeName` to an `IrType` (LDP-0003 Phase 2).
 ///
-/// The dynamic-array form maps to `IrType::DynamicArray` with the element and
-/// **rank only**. Extents are values, not part of the type, so they are never
-/// folded in — `array of i32 of 5 elements` and `array of i32` are the same type
-/// (§2.1.1, §2.1.10, §2.1.12). The legacy bracket form still folds its
-/// compile-time `[N]` dimensions into `IrType::Array`.
+/// The array form maps to `IrType::DynamicArray` with the element and **rank
+/// only**. Extents are values, not part of the type, so they are never folded in
+/// — `array of i32 of 5 elements` and `array of i32` are the same type (§2.1.1,
+/// §2.1.10, §2.1.12). The fixed `[N x T]` IR type survives only for `inline`
+/// struct fields, which `inline_field_ir_type` builds.
 pub fn type_name_to_ir_type_free(type_name: &TypeName) -> IrType {
   let mut ty = if let Some(element) = &type_name.array_element {
     // Rank is part of the type; the count is not.
     let element_ir = type_name_to_ir_type_free(element);
     IrType::dynamic_array(element_ir, type_name.rank.max(1))
   } else {
-    let mut base = match &type_name.base_type {
+    match &type_name.base_type {
       BaseType::Vec2 => IrType::vec2(vec_inner("vec2", type_name)),
       BaseType::Vec3 => IrType::vec3(vec_inner("vec3", type_name)),
       BaseType::Vec4 => IrType::vec4(vec_inner("vec4", type_name)),
       other => base_type_to_ir_type_free(other),
-    };
-
-    // Legacy fixed form: fold compile-time `[N]` dimensions.
-    for dim_expr in type_name.array_dimensions.iter().rev() {
-      let size = match dim_expr {
-        Expr::UintLiteral(lit) => lit.value,
-        Expr::IntLiteral(lit) => lit.value as u64,
-        _ => {
-          ice!(
-            "Array dimension is not a compile-time constant — semantic analysis should have validated array dimensions"
-          );
-        }
-      };
-      base = IrType::array(base, size);
     }
-    base
   };
 
   if type_name.is_optional {
@@ -1286,43 +1271,60 @@ impl<'a> IrGenerator<'a> {
 
   /// Load the live element count of a dynamic array from its descriptor.
   ///
-  /// Returns `(count, element size in bytes)` when `expr` is a variable or global
-  /// bound to a dynamic array, so the compile-time `size of` paths stay untouched
-  /// for fixed arrays. The count is the product of the per-dimension `count_i`
-  /// words, so a rectangular array with a zero extent reports 0 and a rank-1
-  /// array keeps its single `count` word (LDP-0003 §4.2.4). `None` means "not a
-  /// dynamic array variable"; any other producer of a dynamic-array value is
-  /// rejected in semantic analysis.
-  fn try_load_dynamic_array_count(&mut self, expr: &Expr) -> Option<(ValueId, u64)> {
-    let name = match expr {
-      Expr::Identifier(id) => id.name(),
-      Expr::Grouped(inner) => return self.try_load_dynamic_array_count(inner),
-      _ => return None,
+  /// Returns `(count, element size in bytes)` when `expr` denotes dynamic-array
+  /// storage, so the compile-time `size of` paths stay untouched for fixed arrays.
+  /// The count is the product of the per-dimension `count_i` words, so a
+  /// rectangular array with a zero extent reports 0 and a rank-1 array keeps its
+  /// single `count` word (LDP-0003 §4.2.4). `None` means "not dynamic-array
+  /// storage"; any other producer of a dynamic-array value is rejected in
+  /// semantic analysis.
+  fn try_load_dynamic_array_count(&mut self, expr: &Expr) -> CompileResult<Option<(ValueId, u64)>> {
+    let Some((_, storage_type)) = self.dynamic_array_storage(expr)? else {
+      return Ok(None);
     };
-    let (_, storage_type) = self.dynamic_array_storage(expr)?;
     let IrType::DynamicArray { element, .. } = &storage_type else {
-      return None;
+      return Ok(None);
     };
     let element_size = self.ir_type_size(element);
     if element_size <= 0 {
       ice!(
-        "dynamic array '{name}' has non-positive element size {element_size} for type '{element}'"
+        "dynamic-array storage has non-positive element size {element_size} for type '{element}'"
       );
     }
-    let (count_words, _rank) = self.dynamic_array_count_words(expr)?;
-    let mut count = *count_words.first()?;
+    let Some((count_words, _rank)) = self.dynamic_array_count_words(expr)? else {
+      return Ok(None);
+    };
+    let Some(first) = count_words.first() else {
+      return Ok(None);
+    };
+    let mut count = *first;
     for word in &count_words[1..] {
       count = self.builder.mul(count, *word, IrType::U64);
     }
-    Some((count, element_size as u64))
+    Ok(Some((count, element_size as u64)))
   }
 
-  /// The descriptor address and declared type of a dynamic-array variable,
+  /// The descriptor address and declared type of a dynamic-array value.
+  ///
+  /// Storage is a variable, a global, an imported global, or a **partial** index
+  /// of a jagged array whose stored element is itself an array (`rows[1]`,
+  /// LDP-0003 §2.1.7). `None` for any other expression. Resolving a partial
+  /// index can fail (an index chain that does not land on an array layer), so
+  /// the failure is propagated rather than folded into "not storage".
+  fn dynamic_array_storage(&mut self, expr: &Expr) -> CompileResult<Option<(ValueId, IrType)>> {
+    if let Some(storage) = self.dynamic_array_name_storage(expr) {
+      return Ok(Some(storage));
+    }
+    // A partial index reaches an inner descriptor stored in the outer payload.
+    self.dynamic_array_operand_storage(expr)
+  }
+
+  /// The descriptor address and declared type of a named dynamic-array variable,
   /// global, or imported global. `None` for any other expression.
-  fn dynamic_array_storage(&mut self, expr: &Expr) -> Option<(ValueId, IrType)> {
+  fn dynamic_array_name_storage(&mut self, expr: &Expr) -> Option<(ValueId, IrType)> {
     let name = match expr {
       Expr::Identifier(id) => id.name(),
-      Expr::Grouped(inner) => return self.dynamic_array_storage(inner),
+      Expr::Grouped(inner) => return self.dynamic_array_name_storage(inner),
       _ => return None,
     };
     if let Some(var_info) = self.lookup_var(name) {
@@ -1336,18 +1338,56 @@ impl<'a> IrGenerator<'a> {
     None
   }
 
-  /// Load the per-dimension count words (`u64`) of a dynamic-array variable,
-  /// global, or imported global.
+  /// Resolve a dynamic-array operand — a variable/global or a (possibly partial)
+  /// index of a jagged array — to its descriptor address and array type.
+  fn dynamic_array_operand_storage(
+    &mut self,
+    expr: &Expr,
+  ) -> CompileResult<Option<(ValueId, IrType)>> {
+    match expr {
+      Expr::Grouped(inner) => self.dynamic_array_operand_storage(inner),
+      Expr::ArrayIndex(index) => {
+        let Some((descriptor, array_type)) = self.dynamic_array_operand_storage(&index.array)?
+        else {
+          return Ok(None);
+        };
+        let (address, value_type) = self.dynamic_array_index_walk(
+          descriptor,
+          &array_type,
+          &index.indices,
+          &index.location,
+        )?;
+        // Only a stopping layer that is itself an array denotes storage: a full
+        // index yields an element, not a descriptor.
+        Ok(matches!(value_type, IrType::DynamicArray { .. }).then_some((address, value_type)))
+      }
+      _ => match self.dynamic_array_name_storage(expr) {
+        Some((ptr, ty)) if matches!(ty, IrType::DynamicArray { .. }) => Ok(Some((ptr, ty))),
+        // A fixed array (or any other value) is not dynamic-array storage;
+        // its indexing is the compile-time-extent path.
+        _ => Ok(None),
+      },
+    }
+  }
+
+  /// Load the per-dimension count words (`u64`) of dynamic-array storage.
   ///
   /// Returns `None` when the expression is not dynamic-array storage. The
-  /// identifier-only restriction is enforced in semantic analysis, because an
-  /// rvalue descriptor has no owning-storage rule yet.
-  fn dynamic_array_count_words(&mut self, expr: &Expr) -> Option<(Vec<ValueId>, u64)> {
-    let (descriptor, storage_type) = self.dynamic_array_storage(expr)?;
-    let IrType::DynamicArray { rank, .. } = &storage_type else {
-      return None;
+  /// storage forms are enforced in semantic analysis, because an rvalue
+  /// descriptor has no owning-storage rule yet.
+  fn dynamic_array_count_words(
+    &mut self,
+    expr: &Expr,
+  ) -> CompileResult<Option<(Vec<ValueId>, u64)>> {
+    let Some((descriptor, storage_type)) = self.dynamic_array_storage(expr)? else {
+      return Ok(None);
     };
-    let fields = crate::ir::dynamic_array_descriptor_fields(*rank)?;
+    let IrType::DynamicArray { rank, .. } = &storage_type else {
+      return Ok(None);
+    };
+    let Some(fields) = crate::ir::dynamic_array_descriptor_fields(*rank) else {
+      return Ok(None);
+    };
     let mut words = Vec::with_capacity(*rank as usize);
     for dimension in 1..=*rank {
       let field_name = if *rank == 1 {
@@ -1355,38 +1395,29 @@ impl<'a> IrGenerator<'a> {
       } else {
         format!("count_{dimension}")
       };
-      let offset = fields
-        .iter()
-        .find(|field| field.name == field_name)
-        .map(|field| field.offset)?;
-      let address = self.add_descriptor_offset(descriptor, offset);
+      let Some(field) = fields.iter().find(|field| field.name == field_name) else {
+        return Ok(None);
+      };
+      let address = self.add_descriptor_offset(descriptor, field.offset);
       words.push(self.builder.load(address, IrType::U64));
     }
-    Some((words, *rank))
+    Ok(Some((words, *rank)))
   }
 
   /// Generate `.elements` (LDP-0003 §4.2.14): the total element count.
   ///
-  /// A dynamic array reads the product of its count words at run time; a fixed
-  /// array folds its compile-time extents. Semantic analysis rejects any other
-  /// operand type.
+  /// A dynamic array reads its count word(s) at run time. Semantic analysis
+  /// rejects any operand type that is not array storage.
   fn generate_array_elements(&mut self, operand: &Expr) -> CompileResult<ValueId> {
-    if let Some((count, _element_size)) = self.try_load_dynamic_array_count(operand) {
+    if let Some((count, _element_size)) = self.try_load_dynamic_array_count(operand)? {
       return Ok(count);
     }
     let type_str = self.lookup_expr_type(operand);
-    if type_str.contains("array of") && !type_str.contains('[') {
-      return Err(CompileError::Generic(format!(
-        "`.elements` on a dynamic-array value with type '{type_str}' has no descriptor to read — bind it to a variable first (LDP-0003 Phase 3)"
-      )));
-    }
     if is_array_type_str(&type_str) {
-      let count: u64 = self
-        .extract_array_dimensions(&type_str)
-        .iter()
-        .map(|dimension| *dimension as u64)
-        .product();
-      return Ok(self.builder.const_uint(IrType::U64, count));
+      return Err(CompileError::Generic(format!(
+        "`.elements` on an array value with type '{type_str}' has no descriptor to read — \
+         bind it to a variable first (LDP-0003 Phase 3)"
+      )));
     }
     Err(CompileError::Generic(format!(
       "`.elements` requires an array, got '{type_str}'"
@@ -1402,20 +1433,13 @@ impl<'a> IrGenerator<'a> {
   /// `write`, and a by-value argument (through the existing temporary-release
   /// path). A returned `.dimensions` transfers its payload to the caller.
   fn generate_dimensions_array(&mut self, operand: &Expr) -> CompileResult<ValueId> {
-    let extents = match self.dynamic_array_count_words(operand) {
+    let extents = match self.dynamic_array_count_words(operand)? {
       Some((words, _rank)) => words,
       None => {
         let type_str = self.lookup_expr_type(operand);
-        if !is_array_type_str(&type_str) {
-          return Err(CompileError::Generic(format!(
-            "`.dimensions` requires an array, got '{type_str}'"
-          )));
-        }
-        self
-          .extract_array_dimensions(&type_str)
-          .iter()
-          .map(|dimension| self.builder.const_uint(IrType::U64, *dimension as u64))
-          .collect()
+        return Err(CompileError::Generic(format!(
+          "`.dimensions` requires array storage with a descriptor, got '{type_str}'"
+        )));
       }
     };
     if extents.is_empty() {
@@ -1636,19 +1660,15 @@ impl<'a> IrGenerator<'a> {
     {
       return symbol.data_type;
     }
-    // Handle indexing: each index removes one dimension from the array's type, in
-    // either spelling (`i32[3]` → `i32`, `array of i32` → `i32`). Without this,
-    // the identifier fallback below would report the array's own type for an
-    // element expression.
+    // Handle indexing: each index removes one array layer (`array of i32` →
+    // `i32`). Without this, the identifier fallback below would report the
+    // array's own type for an element expression.
     if let Expr::ArrayIndex(idx_expr) = expr {
       let mut array_type = self.lookup_expr_type(&idx_expr.array);
       for _ in 0..idx_expr.indices.len() {
-        if let Some(last_bracket) = array_type.rfind('[') {
-          array_type.truncate(last_bracket);
-        } else if let Some(element) = TypeInference::dynamic_array_element_type(&array_type) {
-          array_type = element.to_string();
-        } else {
-          break;
+        match TypeInference::dynamic_array_element_type(&array_type) {
+          Some(element) => array_type = element.to_string(),
+          None => break,
         }
       }
       return array_type;
@@ -2969,19 +2989,8 @@ impl<'a> IrGenerator<'a> {
       (alloc, None)
     };
 
-    // Handle array initialization first: arrays bypass the normal store path and
-    // are initialized element-by-element directly into their destination slot.
-    // No pre-generated value is needed here (the annotated branch above skipped it).
-    if let IrType::Array { .. } = &ir_type
-      && let Expr::ArrayLiteral(arr_lit) = &var_def.value
-    {
-      self.initialize_array_from_literal(allocation, &ir_type, arr_lit)?;
-      self.define_var(var_name, allocation, ir_type, global_id);
-      return Ok(());
-    }
-
-    // A rank-1 dynamic array is a descriptor in the variable's slot; its payload
-    // lives in a separate buffer the descriptor owns (LDP-0003 §4.2.4).
+    // A dynamic array is a descriptor in the variable's slot; its payload lives
+    // in a separate buffer the descriptor owns (LDP-0003 §4.2.4).
     if let IrType::DynamicArray { element, rank } = &ir_type
       && let Expr::ArrayLiteral(arr_lit) = &var_def.value
     {
@@ -3038,10 +3047,13 @@ impl<'a> IrGenerator<'a> {
     };
     // An initialiser that reads another dynamic array's element only borrows
     // that array's payload, so the new variable gets its own copy
-    // (LDP-0003 §3.1.1).
+    // (LDP-0003 §3.1.1). A dynamic-array target was already copied above —
+    // including the partial-index case, whose value is an inner descriptor
+    // address — so a second copy here would leak the first.
     let pre_generated_value = match pre_generated_value {
       Some(value)
-        if Self::needs_deep_copy(&ir_type)
+        if !matches!(ir_type, IrType::DynamicArray { .. })
+          && Self::needs_deep_copy(&ir_type)
           && self.expr_borrows_dynamic_array_element(&var_def.value) =>
       {
         Some(self.builder.deep_copy(value, ir_type.clone()))
@@ -3139,46 +3151,29 @@ impl<'a> IrGenerator<'a> {
           self.builder.store(value, ptr);
         } else {
           // Array element assignment: arr[i] = value
-          // Check if this is an array assignment
           if let Some(array_info) = self.lookup_var(var_name) {
-            if matches!(array_info.var_type, IrType::Array { .. }) {
-              let element_type = self.get_array_element_type(var_name);
-              let value =
-                self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
-              let dimensions = self.get_array_dimensions(var_name);
-
-              // For array types, var_ptr returns the array pointer directly
-              let array_ptr = ptr;
-
-              // Compute offset for the array element
-              let offset =
-                self.compute_array_offset(&assign.indices, &dimensions, &assign.location);
-
-              // Compute element size
-              let element_size = self.ir_type_size(&element_type);
-
-              // Multiply offset by element size
-              let size_const = self.builder.const_int(IrType::I64, element_size);
-              let byte_offset = self.builder.mul(offset, size_const, IrType::I64);
-
-              // Compute target address: array_ptr + byte_offset
-              let target_addr = self.builder.add(array_ptr, byte_offset, IrType::raw_ptr());
-
-              // Store the value at the computed address
-              self.builder.store(value, target_addr);
-            } else if let IrType::DynamicArray { element, rank } = &array_info.var_type {
+            if let IrType::DynamicArray { .. } = &array_info.var_type {
               // A dynamic array writes through the descriptor: `ptr` at 0 and one
-              // `count_i` word per dimension (LDP-0003 §4.2.4).
-              let element_type = (**element).clone();
-              let value =
-                self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
-              let target_addr = self.dynamic_array_element_address(
+              // `count_i` word per dimension (LDP-0003 §4.2.4). A jagged element
+              // recurses into the inner descriptor stored in the outer payload.
+              let array_type = array_info.var_type.clone();
+              let (target_addr, element_type) = self.dynamic_array_index_walk(
                 ptr,
-                &element_type,
-                *rank,
+                &array_type,
                 &assign.indices,
                 &assign.location,
               )?;
+              // Semantic analysis rejects a partial-index target; a descriptor
+              // here is an invariant violation rather than a storable element.
+              if matches!(element_type, IrType::DynamicArray { .. }) {
+                return Err(CompileError::Generic(
+                  "assigning to a whole sub-array is not implemented yet; assign elements \
+                   individually (design: LDP-0003 Phase 4)"
+                    .to_string(),
+                ));
+              }
+              let value =
+                self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
               // An owning element follows value semantics: the stored value is
               // moved in when it is an rvalue this frame owns and copied when
               // it only borrows another array's payload; the element being
@@ -3324,44 +3319,34 @@ impl<'a> IrGenerator<'a> {
 
           self.builder.store(new_value, ptr);
         } else {
-          // Array element compound assignment: arr[i] += value
-          // A dynamic array computes the element address through its descriptor;
-          // a fixed array uses its compile-time dimensions.
-          let (element_type, target_addr) =
-            if let IrType::DynamicArray { element, rank } = &var_info.var_type {
-              let element_type = (**element).clone();
-              let addr = self.dynamic_array_element_address(
-                ptr,
-                &element_type,
-                *rank,
-                &compound.indices,
-                &compound.location,
-              )?;
-              (element_type, addr)
-            } else {
-              let element_type = self.get_array_element_type(var_name);
-              let dimensions = self.get_array_dimensions(var_name);
-
-              // For array types, var_ptr returns the array pointer directly
-              let array_ptr = ptr;
-
-              // Compute offset for the array element
-              let offset =
-                self.compute_array_offset(&compound.indices, &dimensions, &compound.location);
-
-              // Compute element size
-              let element_size = self.ir_type_size(&element_type);
-
-              // Multiply offset by element size
-              let size_const = self.builder.const_int(IrType::I64, element_size);
-              let byte_offset = self.builder.mul(offset, size_const, IrType::I64);
-
-              // Compute target address
-              (
-                element_type.clone(),
-                self.builder.add(array_ptr, byte_offset, IrType::raw_ptr()),
-              )
-            };
+          // Array element compound assignment: `arr[i] += value`. A dynamic
+          // array computes the element address through its descriptor.
+          let (element_type, target_addr) = if let IrType::DynamicArray { .. } = &var_info.var_type
+          {
+            let array_type = var_info.var_type.clone();
+            let (addr, element_type) = self.dynamic_array_index_walk(
+              ptr,
+              &array_type,
+              &compound.indices,
+              &compound.location,
+            )?;
+            if matches!(element_type, IrType::DynamicArray { .. }) {
+              return Err(CompileError::Generic(
+                "compound assignment to a whole sub-array is not implemented yet; assign \
+                   elements individually (design: LDP-0003 Phase 4)"
+                  .to_string(),
+              ));
+            }
+            (element_type, addr)
+          } else {
+            // A non-array variable cannot be indexed; semantic analysis reports
+            // this and IR generation never receives it.
+            return Err(CompileError::Generic(format!(
+              "compound assignment with indices requires an array variable, but '{var_name}' \
+               has type '{}'",
+              var_info.var_type
+            )));
+          };
 
           // Load current value, apply compound op, store back
           let current_value = self.builder.load(target_addr, element_type.clone());
@@ -3587,13 +3572,6 @@ impl<'a> IrGenerator<'a> {
         let param_value_id = self.builder.add_param(&param.name.node, ptr_type, None);
         self.define_var(param.name.node.clone(), param_value_id, param_type, None);
         self.param_names.insert(param.name.node.clone());
-      } else if matches!(&param_type, IrType::Array { .. }) {
-        // By-value array: arrays are pointer-like in the IR, so the caller passes
-        // a pointer to a fresh copy it allocated (see `generate_array_by_value_copy`).
-        // Bind it exactly like `ref` — reads/writes go through the pointer to the copy.
-        let ptr_type = IrType::ptr(param_type.clone());
-        let param_value_id = self.builder.add_param(&param.name.node, ptr_type, None);
-        self.define_var(param.name.node.clone(), param_value_id, param_type, None);
       } else {
         // By-value parameter. SSA parameter value from function signature.
         let param_value_id = self
@@ -5578,38 +5556,41 @@ impl<'a> IrGenerator<'a> {
           .extract_field(object_val, &type_name, field_index as u32, field_type)
       }
       Expr::ArrayIndex(arr_idx) => {
-        // Generate code for the array expression. Arrays are pointer-like: for a
-        // dynamic array this is the descriptor's address.
-        let array_val = self.try_generate_expr(&arr_idx.array)?;
-
         // Check if there are any indices
         if arr_idx.indices.is_empty() {
-          return Ok(array_val); // Return array itself if no index
+          return self.try_generate_expr(&arr_idx.array); // Return array itself if no index
         }
 
         // A dynamic array reads its element through the descriptor's `ptr` and
-        // per-dimension `count_i` fields instead of compile-time extents.
-        if let Some(IrType::DynamicArray { element, rank }) =
-          self.dynamic_array_operand_type(&arr_idx.array)
+        // per-dimension `count_i` fields instead of compile-time extents. The
+        // walk recurses through a jagged element type, and a partial index yields
+        // the stored inner descriptor's address (LDP-0003 §2.1.7).
+        if let Some((descriptor, array_type)) =
+          self.dynamic_array_operand_storage(&arr_idx.array)?
         {
-          let addr = self.dynamic_array_element_address(
-            array_val,
-            &element,
-            rank,
+          let (address, value_type) = self.dynamic_array_index_walk(
+            descriptor,
+            &array_type,
             &arr_idx.indices,
             &arr_idx.location,
           )?;
-          return Ok(self.builder.load(addr, (*element).clone()));
+          if matches!(value_type, IrType::DynamicArray { .. }) {
+            return Ok(address);
+          }
+          return Ok(self.builder.load(address, value_type));
         }
 
-        // Get array name to look up type information
-        let array_name = match &*arr_idx.array {
-          Expr::Identifier(id) => id.name(),
-          _ => "",
-        };
-
-        // Get the element type from the semantic analyzer
-        let element_type = self.get_array_element_type(array_name);
+        // Generate code for the array expression. A fixed array (an `inline`
+        // struct field) is pointer-like, and its element type and extents come
+        // from the value's IR type.
+        let array_val = self.try_generate_expr(&arr_idx.array)?;
+        let array_ty = self.get_value_type(array_val);
+        if !matches!(array_ty, IrType::Array { .. }) {
+          return Err(CompileError::Generic(format!(
+            "indexing requires an array, but the operand has type '{array_ty}'"
+          )));
+        }
+        let element_type = Self::innermost_array_element(&array_ty);
 
         // Array is represented as a pointer; compute offset and load
         // Lale uses 1-based indexing like Julia/MATLAB/Fortran
@@ -5618,8 +5599,8 @@ impl<'a> IrGenerator<'a> {
 
         let element_size = self.ir_type_size(&element_type);
 
-        // Get array dimensions for multi-dimensional array support
-        let dimensions = self.get_array_dimensions(array_name);
+        // Extents (outermost first) for multi-dimensional offset computation.
+        let dimensions = Self::array_dimensions_from_ir_type(&array_ty);
 
         // Compute total offset for multi-dimensional arrays
         let mut total_offset = self.builder.const_int(IrType::I64, 0);
@@ -6093,7 +6074,7 @@ impl<'a> IrGenerator<'a> {
         // `size of` reports the shallow content size in bytes (LDP-0003
         // §4.2.14): `.elements × sizeof(T)` for an array, `.bytes` for `text`
         // and `binary`. Other types keep the compile-time storage size.
-        self.generate_size_of(&unary.operand)
+        Self::unwrap_or_panic(self.generate_size_of(&unary.operand), "`size of`")
       }
       UnaryOp::UnitOf => {
         // Unit query: unit of x
@@ -6247,35 +6228,34 @@ impl<'a> IrGenerator<'a> {
   /// Array → `.elements × sizeof(T)`; `text` → `.bytes` (encoded byte length,
   /// not `.chars`); `binary` → `.bytes`. Other types keep the compile-time
   /// storage size. A pure text literal is folded.
-  fn generate_size_of(&mut self, operand: &Expr) -> ValueId {
+  fn generate_size_of(&mut self, operand: &Expr) -> CompileResult<ValueId> {
     // A pure text literal has a compile-time byte length.
     if let Some(bytes) = Self::text_literal_byte_len(operand) {
-      return self.builder.const_uint(IrType::U64, bytes);
+      return Ok(self.builder.const_uint(IrType::U64, bytes));
     }
 
     // A dynamic array's content size is a runtime fact: count × element size.
-    if let Some((count, element_size)) = self.try_load_dynamic_array_count(operand) {
+    if let Some((count, element_size)) = self.try_load_dynamic_array_count(operand)? {
       let element_size = self.builder.const_uint(IrType::U64, element_size);
-      return self.builder.mul(count, element_size, IrType::U64);
+      return Ok(self.builder.mul(count, element_size, IrType::U64));
     }
 
     let type_str = self.lookup_expr_type(operand);
 
     if type_str == "text" || type_str == "binary" {
-      return self.generate_memory_content_bytes(operand, &type_str);
+      return Ok(self.generate_memory_content_bytes(operand, &type_str));
     }
 
-    if type_str.contains("array of") && !type_str.contains('[') {
+    if is_array_type_str(&type_str) {
       ice!(
-        "`size of` on dynamic array expression with type '{}' has no descriptor to read — LDP-0003 2b-ii",
+        "`size of` on array expression with type '{}' has no descriptor to read — LDP-0003 2b-ii",
         type_str
       );
     }
 
-    // Fixed arrays fold `extent product × element size`, which is exactly their
-    // content size; scalars and structs keep their storage size.
+    // Scalars and structs keep their storage size.
     let size = self.compute_type_size(&type_str);
-    self.builder.const_uint(IrType::U64, size)
+    Ok(self.builder.const_uint(IrType::U64, size))
   }
 
   /// The encoded byte length of a pure text literal, when it has no embedded
@@ -6363,10 +6343,10 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
-  /// Compute the size of a type given its type string representation.
+  /// Compute the storage size of a scalar type from its type string.
   fn compute_type_size(&self, type_str: &str) -> u64 {
     let base_type = self.extract_base_type(type_str);
-    let base_size = match base_type {
+    match base_type {
       // Signed integers
       "i8" => 1,
       "i16" => 2,
@@ -6387,24 +6367,6 @@ impl<'a> IrGenerator<'a> {
       "text" => 24, // Text descriptor ({ptr, bytes, chars}: 8 + 8 + 8)
       "pointer" => 8,
       _ => 8, // Default for unknown types
-    };
-
-    // Arrays report their full storage size in bytes (element size × count).
-    if type_str.contains("array of") && !type_str.contains('[') {
-      ice!(
-        "`compute_type_size` on dynamic array type '{}' is not implemented until LDP-0003 Phase 2",
-        type_str
-      );
-    }
-    if is_array_type_str(type_str) {
-      let count: u64 = self
-        .extract_array_dimensions(type_str)
-        .iter()
-        .map(|d| *d as u64)
-        .product();
-      base_size * count
-    } else {
-      base_size
     }
   }
 
@@ -6441,45 +6403,6 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
-  /// Copy the elements of `array_type` from `src_ptr` to `dst_ptr` (both in the
-  /// caller's frame). Primitive elements are copied bitwise; nested arrays recurse;
-  /// struct/`str`/optional/vector elements are recursively deep-copied.
-  fn copy_array_from_pointer(&mut self, src_ptr: ValueId, dst_ptr: ValueId, array_type: &IrType) {
-    let IrType::Array { element, size } = array_type else {
-      return;
-    };
-    let elem_size = self.ir_type_size(element);
-    for i in 0..*size {
-      let offset = self.builder.const_int(IrType::I64, (i as i64) * elem_size);
-      let src_elem = self.builder.add(src_ptr, offset, IrType::raw_ptr());
-      let dst_elem = self.builder.add(dst_ptr, offset, IrType::raw_ptr());
-      if matches!(element.as_ref(), IrType::Array { .. }) {
-        self.copy_array_from_pointer(src_elem, dst_elem, element);
-      } else {
-        let elem_val = self.builder.load(src_elem, (**element).clone());
-        let copied = if Self::needs_deep_copy(element) {
-          self.builder.deep_copy(elem_val, (**element).clone())
-        } else {
-          elem_val
-        };
-        self.builder.store(copied, dst_elem);
-      }
-    }
-  }
-
-  /// Generate a by-value copy of an array argument at a call site.
-  ///
-  /// The caller allocates a fresh array on its stack, copies the elements from
-  /// the source, and returns a pointer to the copy. The callee therefore mutates
-  /// an isolated copy rather than the caller's original — by-value semantics
-  /// while arrays stay pointer-like in the IR.
-  fn generate_array_by_value_copy(&mut self, arg_expr: &Expr, array_type: &IrType) -> ValueId {
-    let src_ptr = self.generate_expr_with_resolved_type(arg_expr, Some(array_type));
-    let dst_ptr = self.builder.alloca(array_type.clone());
-    self.copy_array_from_pointer(src_ptr, dst_ptr, array_type);
-    dst_ptr
-  }
-
   /// Generate code for pointer-to (&x) operation.
   fn generate_pointer_to(&mut self, operand_expr: &Expr) -> ValueId {
     match operand_expr {
@@ -6494,38 +6417,38 @@ impl<'a> IrGenerator<'a> {
         }
       }
       Expr::ArrayIndex(arr_idx) => {
-        // Array element: compute and return address
-        let array_val = self.generate_expr(&arr_idx.array);
-
         // A dynamic array takes the element address from its descriptor, with
-        // the same per-dimension bounds checks a read or write performs.
-        if let Some(IrType::DynamicArray { element, rank }) =
-          self.dynamic_array_operand_type(&arr_idx.array)
-        {
-          let element = (*element).clone();
-          return Self::unwrap_or_panic(
-            self.dynamic_array_element_address(
-              array_val,
-              &element,
-              rank,
+        // the same per-dimension bounds checks a read or write performs. A
+        // jagged chain recurses into the inner descriptors.
+        if let Some((descriptor, array_type)) = Self::unwrap_or_panic(
+          self.dynamic_array_operand_storage(&arr_idx.array),
+          "resolving a dynamic-array operand",
+        ) {
+          let (address, _value_type) = Self::unwrap_or_panic(
+            self.dynamic_array_index_walk(
+              descriptor,
+              &array_type,
               &arr_idx.indices,
               &arr_idx.location,
             ),
             "pointer to a dynamic-array element",
           );
+          return address;
         }
 
-        // Get array name for type information
-        let array_name = match &*arr_idx.array {
-          Expr::Identifier(id) => id.name(),
-          _ => "",
-        };
+        // Fixed-array element (an `inline` struct field): compute and return the
+        // address from the value's IR type.
+        let array_val = self.generate_expr(&arr_idx.array);
+        let array_ty = self.get_value_type(array_val);
+        if !matches!(array_ty, IrType::Array { .. }) {
+          ice!("pointer to an indexed value requires an array, got '{array_ty}'");
+        }
 
         // Get element type
-        let element_type = self.get_array_element_type(array_name);
+        let element_type = Self::innermost_array_element(&array_ty);
 
-        // Get dimensions
-        let dimensions = self.get_array_dimensions(array_name);
+        // Get dimensions (outermost first)
+        let dimensions = Self::array_dimensions_from_ir_type(&array_ty);
 
         // Element size
         let element_size = self.ir_type_size(&element_type);
@@ -7243,10 +7166,6 @@ impl<'a> IrGenerator<'a> {
         .is_some_and(|mode| mode.is_ref());
       if is_ref {
         arg_values.push(self.generate_ref_arg_address(arg));
-      } else if let Some(array_type) = resolved
-        && matches!(array_type, IrType::Array { .. })
-      {
-        arg_values.push(self.generate_array_by_value_copy(arg, array_type));
       } else if let Some(dynamic_type @ IrType::DynamicArray { .. }) = resolved {
         // By-value parameter: the callee receives the descriptor itself and
         // makes its own copy. An argument that is a variable yields the
@@ -7613,9 +7532,9 @@ impl<'a> IrGenerator<'a> {
   fn ir_type_to_source_spelling(&self, ir_type: &IrType) -> String {
     match ir_type {
       IrType::Array { .. } => {
-        // The IR nests arrays innermost-size-last; the source spelling lists
-        // extents outermost first (`i32[2][3]`), so collect sizes while
-        // descending and append them after the base type.
+        // The IR nests arrays innermost-size-last; the rendered source spelling
+        // lists extents outermost first, so collect sizes while descending and
+        // append them after the base type.
         let mut sizes = Vec::new();
         let mut current = ir_type;
         while let IrType::Array { element, size } = current {
@@ -7776,11 +7695,13 @@ impl<'a> IrGenerator<'a> {
     self.builder.start_function(name, return_type, linkage);
   }
 
-  /// Extract the base type from a type string.
-  /// Examples: "i32" -> "i32", "i32[5]" -> "i32", "f64[3][3]" -> "f64"
+  /// The scalar spelling used for the storage-size lookup.
+  ///
+  /// Array types are handled before this helper is reached, so the result is the
+  /// input itself (trimmed): examples `i32` → `i32`, `array of i32` → the whole
+  /// spelling.
   fn extract_base_type<'b>(&self, type_str: &'b str) -> &'b str {
-    // Find the position of the first bracket
-    type_str.split('[').next().unwrap_or(type_str).trim()
+    type_str.trim()
   }
 
   /// Public version of extract_base_type for testing
@@ -7857,9 +7778,8 @@ impl<'a> IrGenerator<'a> {
             "Bare 'vec4' type string without inner type — semantic analysis should have resolved this"
           );
         }
-        // Handle array types: the dynamic spellings `array of T` / `ND array of T`
-        // (LDP-0003 §4.2), the nested jagged `array of array of T`, and the legacy
-        // bracketed "f64[5]" / "i32[3][4]".
+        // Handle array types: `array of T` / `ND array of T`, including the
+        // nested jagged `array of array of T` (LDP-0003 §4.2).
         if let Some(inner) = other.strip_prefix("array of ") {
           return IrType::dynamic_array(self.type_string_to_ir_type(inner), 1);
         }
@@ -7868,9 +7788,6 @@ impl<'a> IrGenerator<'a> {
         {
           let inner = &other[space + "D array of ".len()..];
           return IrType::dynamic_array(self.type_string_to_ir_type(inner), rank);
-        }
-        if is_array_type_str(other) && other.contains('[') && other.ends_with(']') {
-          return self.array_type_string_to_ir_type(other);
         }
         // "unknown" is a sentinel from lookup_expr_type — callers should guard before here
         if other == "unknown" {
@@ -7884,52 +7801,6 @@ impl<'a> IrGenerator<'a> {
         );
       }
     }
-  }
-
-  /// Extract array dimensions from a type string.
-  /// Examples: "i32[5]" -> vec![5], "f64[3][4]" -> vec![3, 4]
-  pub fn extract_array_dimensions_pub(&self, type_str: &str) -> Vec<i64> {
-    self.extract_array_dimensions(type_str)
-  }
-
-  /// Convert an array type string like "f64[5]" or "i32[3][4]" to IrType.
-  fn array_type_string_to_ir_type(&self, type_str: &str) -> IrType {
-    let base_end = type_str.find('[').unwrap_or(type_str.len());
-    let base = &type_str[..base_end];
-    let base_type = self.type_string_to_ir_type(base);
-    let dims = self.extract_array_dimensions(type_str);
-    let mut result = base_type;
-    for dim in dims.iter().rev() {
-      result = IrType::array(result, *dim as u64);
-    }
-    result
-  }
-
-  /// Extract array dimensions from a type string.
-  /// Examples: "i32[5]" -> vec![5], "f64[3][4]" -> vec![3, 4]
-  fn extract_array_dimensions(&self, type_str: &str) -> Vec<i64> {
-    let mut dimensions = Vec::new();
-    let mut current = String::new();
-    let mut in_bracket = false;
-
-    for ch in type_str.chars() {
-      match ch {
-        '[' => in_bracket = true,
-        ']' => {
-          if in_bracket && !current.is_empty() {
-            if let Ok(dim) = current.parse::<i64>() {
-              dimensions.push(dim);
-            }
-            current.clear();
-          }
-          in_bracket = false;
-        }
-        _ if in_bracket => current.push(ch),
-        _ => {}
-      }
-    }
-
-    dimensions
   }
 
   /// Recursively unwrap an array type to its innermost (non-array) element type.
@@ -7948,130 +7819,6 @@ impl<'a> IrGenerator<'a> {
       ty = element;
     }
     dims
-  }
-
-  /// Get the innermost element type from an array variable name.
-  ///
-  /// Prefers the IR scope, which carries the accurate `IrType` for parameters,
-  /// locals, and globals. The symbol table's `lookup_var_type` only resolves the
-  /// current scope (Global during IR generation), so it misses function parameters.
-  fn get_array_element_type(&self, array_name: &str) -> IrType {
-    if let Some(var_info) = self.lookup_var(array_name)
-      && let IrType::Array { .. } = &var_info.var_type
-    {
-      return Self::innermost_array_element(&var_info.var_type);
-    }
-    if let Some(manager) = &self.symbol_manager
-      && let Some(type_str) = manager.lookup_var_type(array_name)
-    {
-      let base_type = self.extract_base_type(&type_str);
-      return self.type_string_to_ir_type(base_type);
-    }
-    IrType::I64
-  }
-
-  /// Get array dimensions (outermost first) from an array variable name.
-  fn get_array_dimensions(&self, array_name: &str) -> Vec<i64> {
-    if let Some(var_info) = self.lookup_var(array_name)
-      && let IrType::Array { .. } = &var_info.var_type
-    {
-      return Self::array_dimensions_from_ir_type(&var_info.var_type);
-    }
-    if let Some(manager) = &self.symbol_manager
-      && let Some(type_str) = manager.lookup_var_type(array_name)
-    {
-      return self.extract_array_dimensions(&type_str);
-    }
-    Vec::new()
-  }
-
-  /// Compute the offset (in elements) for array indexing.
-  /// Handles multi-dimensional arrays using row-major order.
-  /// Converts 1-based indices (Lale convention) to 0-based offsets (memory convention).
-  fn compute_array_offset(
-    &mut self,
-    indices: &[Expr],
-    dimensions: &[i64],
-    location: &SourceLocation,
-  ) -> ValueId {
-    let mut total_offset = self.builder.const_int(IrType::I64, 0);
-
-    for (dim_idx, index_expr) in indices.iter().enumerate() {
-      let index_val = self.generate_expr_with_resolved_type(index_expr, Some(&IrType::I64));
-
-      // Bounds check: verify 1..length (Lale uses 1-based indexing)
-      if dim_idx < dimensions.len() {
-        let dim_size = self.builder.const_int(IrType::I64, dimensions[dim_idx]);
-        self.builder.bounds_check(
-          index_val,
-          dim_size,
-          "array index out of bounds",
-          location.source_file.clone(),
-          location.line as i64,
-          location.col as i64,
-        );
-      }
-
-      // Convert 1-based index to 0-based: subtract 1
-      let idx_type = self.get_value_type(index_val);
-      let one_typed = match idx_type.clone() {
-        IrType::I32 => self.builder.const_int(IrType::I32, 1),
-        IrType::I64 => self.builder.const_int(IrType::I64, 1),
-        IrType::U32 => self.builder.const_uint(IrType::U32, 1),
-        IrType::U64 => self.builder.const_uint(IrType::U64, 1),
-        _ => self.builder.const_int(IrType::I64, 1),
-      };
-
-      let zero_based_index = self.builder.sub(index_val, one_typed, idx_type.clone());
-
-      // Compute stride for this dimension
-      // For dimension i, stride = product of dimensions[i+1..n]
-      let mut stride = 1i64;
-      for dim in dimensions.iter().skip(dim_idx + 1) {
-        stride *= dim;
-      }
-
-      // Convert zero_based_index to i64 for offset computation
-      // Properly extend based on signedness
-      let zero_based_i64 = match idx_type.clone() {
-        IrType::I64 => zero_based_index,
-        IrType::U64 => self.builder.bitcast(zero_based_index, IrType::I64),
-        IrType::I32 => {
-          // Sign extend i32 to i64
-
-          self.builder.sext(zero_based_index, IrType::I64)
-        }
-        IrType::U32 => {
-          // Zero extend u32 to i64 (bitcast to i32 first, then zext)
-          let as_i32 = self.builder.bitcast(zero_based_index, IrType::I32);
-          self.builder.zext(as_i32, IrType::I64)
-        }
-        IrType::I16 => self.builder.sext(zero_based_index, IrType::I64),
-        IrType::U16 => {
-          let as_i16 = self.builder.bitcast(zero_based_index, IrType::I16);
-          self.builder.zext(as_i16, IrType::I64)
-        }
-        IrType::I8 => self.builder.sext(zero_based_index, IrType::I64),
-        IrType::U8 => {
-          let as_i8 = self.builder.bitcast(zero_based_index, IrType::I8);
-          self.builder.zext(as_i8, IrType::I64)
-        }
-        _ => {
-          ice!(
-            "Unhandled index type {:?} in array offset computation — semantic analysis should have validated index types",
-            idx_type
-          );
-        }
-      };
-
-      let stride_const = self.builder.const_int(IrType::I64, stride);
-      let dim_offset = self.builder.mul(zero_based_i64, stride_const, IrType::I64);
-
-      // Add to total offset
-      total_offset = self.builder.add(total_offset, dim_offset, IrType::I64);
-    }
-
-    total_offset
   }
 
   /// Generate constructor function for a type.
@@ -8895,7 +8642,14 @@ impl<'a> IrGenerator<'a> {
 
     let type_label = self.builder.const_string("\"type\": \"");
     self.concat_into(accumulator, type_label);
-    let element_type_name = self.ir_type_to_type_name_string(element);
+    // The element type is stated once for the whole array. A jagged element is
+    // itself an array, so its source spelling (`array of i32`) is the truthful
+    // label; the flat spelling `array` would lose the element type.
+    let element_type_name = if matches!(element, IrType::DynamicArray { .. }) {
+      self.ir_type_to_source_spelling(element)
+    } else {
+      self.ir_type_to_type_name_string(element)
+    };
     let element_type_val = self.builder.const_string(element_type_name);
     self.concat_into(accumulator, element_type_val);
     let unit_label = self.builder.const_string("\", \"unit\": \"");
@@ -9028,8 +8782,20 @@ impl<'a> IrGenerator<'a> {
     let zero_based = self.builder.sub(index, one, IrType::I64);
     if dimension + 1 == rank {
       let flat_index = self.builder.add(base, zero_based, IrType::I64);
-      let value = self.load_flat_dynamic_array_element(descriptor, element, flat_index);
-      let text = self.format_dynamic_array_element(value, element);
+      // A nested array element is a descriptor stored in this array's payload,
+      // so it is formatted from its address, recursively, exactly like the
+      // literal that constructed it (`[[1, 2], [3]]`, LDP-0003 §2.1.7/§3.4).
+      let text = if let IrType::DynamicArray {
+        element: inner,
+        rank: inner_rank,
+      } = element
+      {
+        let address = self.dynamic_array_flat_element_address(descriptor, element, flat_index);
+        self.format_dynamic_array_value(address, inner, *inner_rank)
+      } else {
+        let value = self.load_flat_dynamic_array_element(descriptor, element, flat_index);
+        self.format_dynamic_array_element(value, element)
+      };
       self.concat_into(accumulator, text);
     } else {
       let stride = strides[dimension as usize];
@@ -9107,20 +8873,37 @@ impl<'a> IrGenerator<'a> {
     let index = self.builder.load(counter, IrType::I64);
     let one = self.builder.const_int(IrType::I64, 1);
     let flat_index = self.builder.sub(index, one, IrType::I64);
-    let value = self.load_flat_dynamic_array_element(descriptor, element, flat_index);
-    let quote = matches!(
-      element,
-      IrType::Char | IrType::Vec2(_) | IrType::Vec3(_) | IrType::Vec4(_)
-    ) || matches!(element, IrType::Struct { name } if name == "text");
-    if quote {
-      let open_quote = self.builder.const_string("\"");
-      self.concat_into(accumulator, open_quote);
-    }
-    let text = self.format_dynamic_array_element(value, element);
-    self.concat_into(accumulator, text);
-    if quote {
-      let close_quote = self.builder.const_string("\"");
-      self.concat_into(accumulator, close_quote);
+    if let IrType::DynamicArray {
+      element: inner,
+      rank: inner_rank,
+    } = element
+    {
+      // A jagged element is a nested descriptor in this array's payload; its
+      // value list nests one more JSON array (§3.4 is silent on jagged shapes,
+      // so the nesting mirrors the source literal).
+      let address = self.dynamic_array_flat_element_address(descriptor, element, flat_index);
+      let open = self.builder.const_string("[");
+      self.concat_into(accumulator, open);
+      let (inner_counts, _) = self.dynamic_array_counts_and_strides(address, *inner_rank);
+      self.emit_flat_dynamic_array_values(address, inner, &inner_counts, accumulator);
+      let close = self.builder.const_string("]");
+      self.concat_into(accumulator, close);
+    } else {
+      let value = self.load_flat_dynamic_array_element(descriptor, element, flat_index);
+      let quote = matches!(
+        element,
+        IrType::Char | IrType::Vec2(_) | IrType::Vec3(_) | IrType::Vec4(_)
+      ) || matches!(element, IrType::Struct { name } if name == "text");
+      if quote {
+        let open_quote = self.builder.const_string("\"");
+        self.concat_into(accumulator, open_quote);
+      }
+      let text = self.format_dynamic_array_element(value, element);
+      self.concat_into(accumulator, text);
+      if quote {
+        let close_quote = self.builder.const_string("\"");
+        self.concat_into(accumulator, close_quote);
+      }
     }
     let index = self.builder.load(counter, IrType::I64);
     let one = self.builder.const_int(IrType::I64, 1);
@@ -9132,7 +8915,7 @@ impl<'a> IrGenerator<'a> {
   }
 
   /// The address of the flat element at `flat_index` (0-based).
-  fn load_flat_dynamic_array_element(
+  fn dynamic_array_flat_element_address(
     &mut self,
     descriptor: ValueId,
     element: &IrType,
@@ -9146,7 +8929,17 @@ impl<'a> IrGenerator<'a> {
     let byte_offset = self.builder.mul(flat_index, size, IrType::I64);
     let payload_address = self.add_descriptor_offset(descriptor, 0);
     let payload = self.builder.load(payload_address, IrType::raw_ptr());
-    let address = self.builder.add(payload, byte_offset, IrType::raw_ptr());
+    self.builder.add(payload, byte_offset, IrType::raw_ptr())
+  }
+
+  /// The address of the flat element at `flat_index` (0-based).
+  fn load_flat_dynamic_array_element(
+    &mut self,
+    descriptor: ValueId,
+    element: &IrType,
+    flat_index: ValueId,
+  ) -> ValueId {
+    let address = self.dynamic_array_flat_element_address(descriptor, element, flat_index);
     self.builder.load(address, element.clone())
   }
 
@@ -9463,7 +9256,7 @@ impl<'a> IrGenerator<'a> {
   /// literal written straight into its destination slot, instead of being
   /// generated as a temporary value (see `try_generate_var_def`).
   fn is_array_literal_target(ty: &IrType) -> bool {
-    matches!(ty, IrType::Array { .. } | IrType::DynamicArray { .. })
+    matches!(ty, IrType::DynamicArray { .. })
   }
 
   /// Initialize a dynamic array's descriptor and payload from a literal.
@@ -9567,7 +9360,7 @@ impl<'a> IrGenerator<'a> {
           .builder
           .const_int(IrType::I64, (index as i64) * element_size as i64);
         let elem_ptr = self.builder.add(payload, offset, IrType::raw_ptr());
-        let elem_val = self.try_generate_expr_with_resolved_type(elem_expr, Some(element))?;
+        let elem_val = self.generate_dynamic_array_element_value(elem_expr, element)?;
         let value_type = self.get_value_type(elem_val);
         if value_type != *element {
           return Err(CompileError::Generic(format!(
@@ -9613,6 +9406,41 @@ impl<'a> IrGenerator<'a> {
       self.builder.store(capacity_word, capacity_addr);
     }
     Ok(())
+  }
+
+  /// Build one element value of a dynamic-array literal.
+  ///
+  /// A nested array literal (the jagged form, `[[1, 2], [3]]`) is constructed
+  /// into a scratch descriptor slot and returned as a descriptor value; storing
+  /// it into the outer payload transfers ownership of its own buffer and inner
+  /// elements to the outer array (LDP-0003 §2.1.7). Every other element is
+  /// generated with the declared element type as its context.
+  fn generate_dynamic_array_element_value(
+    &mut self,
+    expr: &Expr,
+    element: &IrType,
+  ) -> CompileResult<ValueId> {
+    let inner_literal = match expr {
+      Expr::ArrayLiteral(literal) => Some(literal),
+      Expr::Grouped(grouped) => match grouped.as_ref() {
+        Expr::ArrayLiteral(literal) => Some(literal),
+        _ => None,
+      },
+      _ => None,
+    };
+    if let (
+      IrType::DynamicArray {
+        element: inner,
+        rank,
+      },
+      Some(literal),
+    ) = (element, inner_literal)
+    {
+      let slot = self.builder.alloca(element.clone());
+      self.initialize_dynamic_array_from_literal(slot, inner, *rank, literal)?;
+      return Ok(self.builder.load(slot, element.clone()));
+    }
+    self.try_generate_expr_with_resolved_type(expr, Some(element))
   }
 
   /// Initialise a rank-1 dynamic array from the new `[fill N elements with v]`
@@ -9681,7 +9509,7 @@ impl<'a> IrGenerator<'a> {
     self.builder.br(done);
 
     self.builder.position_at(nonzero);
-    let value = self.try_generate_expr_with_resolved_type(value_expr, Some(element))?;
+    let value = self.generate_dynamic_array_element_value(value_expr, element)?;
     let value_type = self.get_value_type(value);
     if value_type != *element {
       return Err(CompileError::Generic(format!(
@@ -10056,8 +9884,15 @@ impl<'a> IrGenerator<'a> {
     let index = self.builder.load(counter, IrType::I64);
     let offset = self.builder.mul(index, stride, IrType::I64);
     let address = self.builder.add(payload, offset, IrType::raw_ptr());
-    let value = self.builder.load(address, element.clone());
-    self.builder.destroy(value, element.clone());
+    if matches!(element, IrType::DynamicArray { .. }) {
+      // A nested array is a descriptor stored inline in the payload. Destroy it
+      // through its address so the recursion reaches its own elements and
+      // buffer; a loaded descriptor value owns no addressable payload.
+      self.emit_dynamic_array_destroy(address, element.clone());
+    } else {
+      let value = self.builder.load(address, element.clone());
+      self.builder.destroy(value, element.clone());
+    }
     let index = self.builder.load(counter, IrType::I64);
     let next = self.builder.add(index, one, IrType::I64);
     self.builder.store(next, counter);
@@ -10069,25 +9904,28 @@ impl<'a> IrGenerator<'a> {
   /// Deep-copy a dynamic array value, copying owning elements one at a time.
   ///
   /// `source` is a descriptor value (a by-value parameter, a loaded variable, or
-  /// a returned global); a pointer to a descriptor is loaded first. Non-owning
-  /// element types keep the word-level `DeepCopy` path. An owning element type
-  /// gets a fresh buffer whose elements are each `DeepCopy`ed, and a new
-  /// descriptor carrying the destination `ptr`; the zero-product shape stays a
+  /// a returned global) or a descriptor address (a nested element of a jagged
+  /// array); a pointer is loaded first. Non-owning element types keep the
+  /// word-level `DeepCopy` path. An owning element type gets a fresh buffer whose
+  /// elements are each copied in turn, recursing through a nested array element
+  /// so a jagged copy never aliases an inner row. The zero-product shape stays a
   /// null `ptr` with no allocation.
   fn emit_dynamic_array_deep_copy(&mut self, source: ValueId, array_type: &IrType) -> ValueId {
     let IrType::DynamicArray { element, rank } = array_type else {
       ice!("emit_dynamic_array_deep_copy called with non-array type '{array_type}'");
+    };
+    // A pointer source is a descriptor address; load the descriptor value so both
+    // the word-level copy and the per-element loop see the same shape.
+    let source = if matches!(self.get_value_type(source), IrType::Ptr(_)) {
+      self.builder.load(source, array_type.clone())
+    } else {
+      source
     };
     if !self.type_owns_heap_data(element) {
       return self.builder.deep_copy(source, array_type.clone());
     }
     let element = (**element).clone();
     let rank = *rank;
-    let source = if matches!(self.get_value_type(source), IrType::Ptr(_)) {
-      self.builder.load(source, array_type.clone())
-    } else {
-      source
-    };
 
     let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
       Some(fields) => fields,
@@ -10182,8 +10020,14 @@ impl<'a> IrGenerator<'a> {
     let index = self.builder.load(counter, IrType::I64);
     let offset = self.builder.mul(index, stride, IrType::I64);
     let source_address = self.builder.add(source_payload, offset, IrType::raw_ptr());
-    let value = self.builder.load(source_address, element.clone());
-    let copied = self.builder.deep_copy(value, element.clone());
+    let copied = if matches!(element, IrType::DynamicArray { .. }) {
+      // Recurse through the inner descriptor's address so an owning innermost
+      // element (text in a nested array) is copied too, never aliased.
+      self.emit_dynamic_array_deep_copy(source_address, &element)
+    } else {
+      let value = self.builder.load(source_address, element.clone());
+      self.builder.deep_copy(value, element.clone())
+    };
     let destination_address = self
       .builder
       .add(destination_payload, offset, IrType::raw_ptr());
@@ -10317,54 +10161,101 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
-  /// The IR type of a dynamic array used as an index operand.
+  /// The IR type of a dynamic-array operand used as an index target.
   ///
-  /// Only a variable (local or global) and a parenthesised variable are handled:
-  /// every other producer of a dynamic-array value (parameters, returns, fields,
-  /// conversions) is rejected in semantic analysis in this increment.
+  /// A variable (local or global), a parenthesised variable, or a **partial**
+  /// index that lands on a stored inner array (`rows[1]` of a jagged array,
+  /// LDP-0003 §2.1.7). Every other producer of a dynamic-array value
+  /// (parameters used as rvalues, returns, fields, conversions) is rejected in
+  /// semantic analysis in this increment.
   fn dynamic_array_operand_type(&self, expr: &Expr) -> Option<IrType> {
-    let name = match expr {
-      Expr::Identifier(id) => id.name(),
-      Expr::Grouped(inner) => return self.dynamic_array_operand_type(inner),
-      _ => return None,
-    };
-    let info = self.lookup_var(name)?;
-    matches!(info.var_type, IrType::DynamicArray { .. }).then_some(info.var_type)
+    match expr {
+      Expr::Identifier(id) => {
+        let info = self.lookup_var(id.name())?;
+        matches!(info.var_type, IrType::DynamicArray { .. }).then_some(info.var_type)
+      }
+      Expr::Grouped(inner) => self.dynamic_array_operand_type(inner),
+      Expr::ArrayIndex(index) => {
+        // Type-only walk: no IR is emitted here. Each layer consumes its own
+        // rank of indices; a stopping layer that is an array is storage.
+        let mut ty = self.dynamic_array_operand_type(&index.array)?;
+        let mut remaining = index.indices.len();
+        while remaining > 0 {
+          let IrType::DynamicArray { element, rank } = ty else {
+            return None;
+          };
+          if (rank as usize) > remaining {
+            return None;
+          }
+          remaining -= rank as usize;
+          ty = *element;
+        }
+        matches!(ty, IrType::DynamicArray { .. }).then_some(ty)
+      }
+      _ => None,
+    }
   }
 
-  /// Address of an element of a dynamic array.
+  /// Walk a chain of indices over one or more dynamic-array layers.
+  ///
+  /// `descriptor` is the outermost descriptor's address. Each layer consumes
+  /// exactly its own rank of indices, with a per-dimension bounds check, then
+  /// continues into the element when further indices remain. Only a nested
+  /// (jagged) element type can be indexed again. The result is the address and
+  /// type of the denoted value: a scalar for a full index, or a `DynamicArray`
+  /// for a partial index that lands on a stored inner descriptor.
+  fn dynamic_array_index_walk(
+    &mut self,
+    descriptor: ValueId,
+    array_type: &IrType,
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) -> CompileResult<(ValueId, IrType)> {
+    let mut current = descriptor;
+    let mut current_type = array_type.clone();
+    let mut consumed = 0usize;
+    while consumed < indices.len() {
+      let IrType::DynamicArray { element, rank } = &current_type else {
+        return Err(CompileError::Generic(format!(
+          "`[...]` was applied past the innermost element type '{current_type}'"
+        )));
+      };
+      let rank = *rank;
+      let remaining = indices.len() - consumed;
+      if (remaining as u64) < rank {
+        return Err(CompileError::Generic(format!(
+          "a {rank}D dynamic array takes exactly {rank} indices, got {remaining}"
+        )));
+      }
+      let mut index_values = Vec::with_capacity(rank as usize);
+      for index_expr in &indices[consumed..consumed + rank as usize] {
+        index_values
+          .push(self.try_generate_expr_with_resolved_type(index_expr, Some(&IrType::I64))?);
+      }
+      let address = self.dynamic_array_element_address_values(
+        current,
+        element,
+        rank,
+        &index_values,
+        location,
+      )?;
+      consumed += rank as usize;
+      current_type = (**element).clone();
+      current = address;
+    }
+    Ok((current, current_type))
+  }
+
+  /// Address of an element from already-generated index values.
   ///
   /// `descriptor` is the address of the descriptor. Every dimension's index is
   /// checked against its live `count_i` word with the same 1-based bound the
   /// fixed-array path emits, then the row-major offset
   /// `((i1-1)*c2 + (i2-1))*c3 + ...` is scaled by the element size (LDP-0003
   /// §4.2.3/§4.2.4). A rank-1 array reduces to the previous
-  /// `ptr + (index - 1) * sizeof(T)` form.
-  fn dynamic_array_element_address(
-    &mut self,
-    descriptor: ValueId,
-    element: &IrType,
-    rank: u64,
-    indices: &[Expr],
-    location: &SourceLocation,
-  ) -> CompileResult<ValueId> {
-    if indices.len() as u64 != rank {
-      return Err(CompileError::Generic(format!(
-        "a {rank}D dynamic array takes exactly {rank} indices, got {}",
-        indices.len()
-      )));
-    }
-    let mut index_values = Vec::with_capacity(indices.len());
-    for index_expr in indices {
-      index_values.push(self.try_generate_expr_with_resolved_type(index_expr, Some(&IrType::I64))?);
-    }
-    self.dynamic_array_element_address_values(descriptor, element, rank, &index_values, location)
-  }
-
-  /// Address of an element from already-generated index values.
-  ///
-  /// This is the shared core of expression indexing and the formatting loop,
-  /// whose index is a runtime counter rather than a source expression.
+  /// `ptr + (index - 1) * sizeof(T)` form. This is the shared core of expression
+  /// indexing, the jagged index walk, and the formatting loop, whose index is a
+  /// runtime counter rather than a source expression.
   fn dynamic_array_element_address_values(
     &mut self,
     descriptor: ValueId,

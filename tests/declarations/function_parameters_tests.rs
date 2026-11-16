@@ -222,11 +222,11 @@ write p.x
   #[test]
   fn test_array_by_value_mutation_not_visible() {
     let code = r#"
-fn mutate(arr as i32[3]) returns nothing
+fn mutate(arr as array of i32) returns nothing
     arr[1] = 99
 end fn
 
-var a as i32[3] = [1, 2, 3]
+var a as array of i32 = [1, 2, 3]
 mutate(a)
 write a[1]
 "#;
@@ -235,30 +235,38 @@ write a[1]
     assert_eq!(stdout.trim(), "1");
   }
 
+  /// `ref` dynamic-array parameters are a Phase 4 feature, so the declaration is
+  /// rejected with the gate diagnostic rather than silently copying the array.
   #[test]
-  fn test_array_ref_mutation_visible() {
+  fn test_array_ref_parameter_is_gated() {
     let code = r#"
-fn mutate(ref arr as i32[3]) returns nothing
+fn mutate(ref arr as array of i32) returns nothing
     arr[1] = 99
 end fn
 
-var a as i32[3] = [1, 2, 3]
+var a as array of i32 = [1, 2, 3]
 mutate(a)
 write a[1]
 "#;
-    let (stdout, _stderr, success) = run_lale(code);
-    assert!(success);
-    assert_eq!(stdout.trim(), "99");
+    let (_stdout, stderr, success) = run_lale(code);
+    assert!(
+      !success,
+      "a `ref` array parameter must be gated; stderr: {stderr}"
+    );
+    assert!(
+      stderr.contains("`ref` / `copy` dynamic array parameters are not implemented yet"),
+      "expected the ref-parameter gate diagnostic, got: {stderr}"
+    );
   }
 
   #[test]
   fn test_2d_array_by_value_read() {
     let code = r#"
-fn read_corner(m as i32[2][2]) returns i32
+fn read_corner(m as 2D array of i32) returns i32
     return m[2][2]
 end fn
 
-var a as i32[2][2] = [[1, 2], [3, 4]]
+var a as 2D array of i32 = [[1, 2], [3, 4]]
 write read_corner(a)
 "#;
     let (stdout, _stderr, success) = run_lale(code);
@@ -271,11 +279,11 @@ write read_corner(a)
     // Regression: a non-void function whose return-slot `ValueId` collided with
     // the caller's array-literal temporary used to leak the temporary.
     let code = r#"
-fn read2(arr as i32[3]) returns i32
+fn read2(arr as array of i32) returns i32
     return arr[2]
 end fn
 
-var a as i32[3] = [1, 2, 3]
+var a as array of i32 = [1, 2, 3]
 write read2(a)
 "#;
     let (stdout, stderr, success) = run_lale(code);
@@ -315,7 +323,7 @@ write bob.name
   #[test]
   fn test_array_of_str_init_and_read_no_leak() {
     let code = r#"
-var a as text[2] = ["Hi", "Bye"]
+var a as array of text = ["Hi", "Bye"]
 write a[1]
 write a[2]
 "#;
@@ -331,11 +339,11 @@ write a[2]
   #[test]
   fn test_array_of_str_by_value_deep_copy_isolated() {
     let code = r#"
-fn mutate(arr as text[2]) returns nothing
+fn mutate(arr as array of text) returns nothing
     unsafe value at arr[1].ptr = 88 as u8
 end fn
 
-var a as text[2] = ["Hi", "Bye"]
+var a as array of text = ["Hi", "Bye"]
 mutate(a)
 write a[1]
 write a[2]

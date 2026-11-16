@@ -123,7 +123,7 @@ fn test_fn_parameter_copy_with_unit() {
 
 #[test]
 fn test_fn_parameter_complex_type() {
-  let result = LaleParser::parse(Rule::fn_parameter, "data as text[100]");
+  let result = LaleParser::parse(Rule::fn_parameter, "data as array of text");
   assert!(result.is_ok());
 }
 
@@ -208,7 +208,7 @@ fn test_parameters_with_newlines() {
 fn test_parameters_complex_mix() {
   let result = LaleParser::parse(
     Rule::parameters,
-    "copy a as u32, b as f64 in <m>, c as text[50]",
+    "copy a as u32, b as f64 in <m>, c as array of text",
   );
   assert!(result.is_ok());
 }
