@@ -189,10 +189,11 @@ write "{q.name} {q.age}"
     !body.is_empty(),
     "make_person should be in the IR; got:\n{ir}"
   );
-  // The return site clears the owning field (an empty `text` written through a
-  // field pointer), so the frame cleanup's free is a no-op on this path only.
+  // The return site clears the owning field (the struct is rebuilt with an
+  // empty `text` and stored back), so the frame cleanup's free is a no-op on
+  // this path only.
   assert!(
-    body.contains("getfieldptr %Person") && body.contains("buildstruct %text"),
+    body.contains("buildstruct %Person") && body.contains("buildstruct %text"),
     "the returned struct's owning field must be cleared at the return site; got:\n{body}"
   );
 }

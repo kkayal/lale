@@ -594,6 +594,37 @@ mod tests {
   }
 
   #[test]
+  fn test_struct_layout_dynamic_array_field_rank_one() {
+    let mut module = Module::new("t");
+    let mut s = StructDef::new("S");
+    s.add_field("tag", IrType::I8);
+    s.add_field("items", IrType::dynamic_array(IrType::I32, 1));
+    s.add_field("tail", IrType::I8);
+    module.add_struct(s);
+    let layout = module.struct_layout("S").expect("layout");
+    // i8 @0; a descriptor aligns to 8 and occupies its four words (32 bytes);
+    // the trailing i8 lands at 40 and the struct rounds up to 8.
+    assert_eq!(layout.offsets, vec![0, 8, 40]);
+    assert_eq!(layout.size, 48);
+    assert_eq!(layout.align, 8);
+  }
+
+  #[test]
+  fn test_struct_layout_dynamic_array_field_rectangular_rank() {
+    let mut module = Module::new("t");
+    let mut s = StructDef::new("S");
+    s.add_field("grid", IrType::dynamic_array(IrType::I32, 2));
+    s.add_field("cube", IrType::dynamic_array(IrType::F64, 3));
+    module.add_struct(s);
+    let layout = module.struct_layout("S").expect("layout");
+    // A rectangular rank `r` descriptor is `2 + rank` words: rank 2 is four
+    // words (32 bytes) and rank 3 is five (40 bytes).
+    assert_eq!(layout.offsets, vec![0, 32]);
+    assert_eq!(layout.size, 72);
+    assert_eq!(layout.align, 8);
+  }
+
+  #[test]
   fn test_optional_layout_is_aapcs64_packed() {
     let module = Module::new("t");
 

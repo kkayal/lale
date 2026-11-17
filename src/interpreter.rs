@@ -2458,10 +2458,28 @@ fn free_text_data(val: &Value, mm: &mut MemoryManager) {
 /// which makes a second destroy a no-op. A zero-product shape stores a null `ptr`
 /// and no payload (§4.2.4); the memory model materialises that word as a zero
 /// integer, and a moved-from value as `null`, so both mean "nothing to release".
+///
+/// A descriptor may also arrive as an **aggregate value**: an optional array's
+/// payload is stored as the in-register `array<T>` struct, not as four separate
+/// words. Its `ptr` is the first field, and clearing replaces the blob with a
+/// null pointer, which a later destroy treats as nothing to release.
 fn destroy_descriptor(mm: &mut MemoryManager, descriptor: i64) -> Result<(), Box<dyn Error>> {
   let payload = match mm.load(descriptor) {
     Value::Pointer(addr) => Some(addr as i64),
     Value::Int(0) | Value::Uint(0) | Value::Null => None,
+    Value::Struct(name, fields) if name.contains("array<") => match fields.first() {
+      Some(Value::Pointer(addr)) => Some(*addr as i64),
+      Some(Value::Int(0) | Value::Uint(0) | Value::Null) | None => None,
+      Some(other) => {
+        return Err(
+          format!(
+            "Destroy: descriptor struct at {:#x} has a non-pointer first field, got {:?}",
+            descriptor, other
+          )
+          .into(),
+        );
+      }
+    },
     other => {
       return Err(
         format!(
@@ -2505,6 +2523,13 @@ fn release_buffer(mm: &mut MemoryManager, base: i64) {
 fn destroy_value(val: &Value, mm: &mut MemoryManager) {
   match val {
     Value::Struct(name, fields) if is_managed_type(name) => {
+      if let Some(Value::Pointer(base)) = fields.first() {
+        release_buffer(mm, *base as i64);
+      }
+    }
+    // A descriptor value owns the payload its `ptr` word addresses, exactly as
+    // the in-memory descriptor destructor does (LDP-0003 §3.1.2).
+    Value::Struct(name, fields) if Value::is_descriptor_struct(name) => {
       if let Some(Value::Pointer(base)) = fields.first() {
         release_buffer(mm, *base as i64);
       }
@@ -3192,6 +3217,33 @@ fn struct_field_types(ir_module: &Module, name: &str) -> Option<Vec<IrType>> {
     .map(|def| def.fields.iter().map(|(_, ty)| ty.clone()).collect())
 }
 
+/// Materialise a dynamic array's descriptor at `address` as an aggregate value:
+/// one 8-byte word per ABI field (LDP-0003 §4.2.4).
+///
+/// The same representation is used whether the descriptor is a variable's slot,
+/// a struct field, or an element of a jagged array, so a by-value copy of any
+/// of them touches the words without aliasing the storage they describe.
+fn load_descriptor_value(
+  mem_manager: &MemoryManager,
+  address: i64,
+  ty: &IrType,
+) -> Result<Value, Box<dyn Error>> {
+  let IrType::DynamicArray { rank, .. } = ty else {
+    ice!("load_descriptor_value called with non-array type '{ty}'");
+  };
+  let descriptor_fields = match dynamic_array_descriptor_fields(*rank) {
+    Some(fields) => fields,
+    None => {
+      return Err(format!("Load: invalid dynamic-array rank {rank}").into());
+    }
+  };
+  let field_values = descriptor_fields
+    .iter()
+    .map(|field| mem_manager.load(address + field.offset as i64))
+    .collect();
+  Ok(Value::Struct(Value::descriptor_name(ty), field_values))
+}
+
 fn load_complex_mem(
   dst: &ValueId,
   address: i64,
@@ -3222,21 +3274,9 @@ fn load_complex_mem(
   // A dynamic array's value is its descriptor: one 8-byte word per ABI field
   // (LDP-0003 §4.2.4). Materialise the words as a struct value so a by-value
   // pass or return can copy the descriptor without aliasing its storage.
-  if let IrType::DynamicArray { rank, .. } = ty {
-    let descriptor_fields = match dynamic_array_descriptor_fields(*rank) {
-      Some(fields) => fields,
-      None => {
-        return Err(format!("Load: invalid dynamic-array rank {rank}").into());
-      }
-    };
-    let field_values = descriptor_fields
-      .iter()
-      .map(|field| mem_manager.load(address + field.offset as i64))
-      .collect();
-    values.insert(
-      *dst,
-      Value::Struct(Value::descriptor_name(ty), field_values),
-    );
+  if matches!(ty, IrType::DynamicArray { .. }) {
+    let value = load_descriptor_value(mem_manager, address, ty)?;
+    values.insert(*dst, value);
     return Ok(());
   }
 

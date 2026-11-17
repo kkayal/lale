@@ -226,16 +226,31 @@ rank = { ASCII_DIGIT+ ~ "D" ~ !identifier_continue }
 //   array of i32 of 5 elements
 //   2D array of i32 of 5 by 3 elements
 //
-// The element type is a full type name, so the nested spelling `array of array of T` parses here
-// too. That spelling is the explicit *jagged* form (LDP-0003 §4.2.12); it is recognised in
+// The element type may itself be an array, so the nested spelling `array of array of T` parses
+// here too. That spelling is the explicit *jagged* form (LDP-0003 §4.2.12); it is recognised in
 // *semantic analysis* rather than fixed by the grammar, so the two forms stay distinct:
 // `ND array of T` is rectangular (equal row lengths) and `array of array of T` is ragged.
 //
 // `of` has two grammatically distinct uses: here it separates a type constructor from its
 // element *type* (`array of T`), while `extent_clause` below uses it to introduce a *value*
 // count (`of N elements`). Keeping them separate stops a count from being read as a type.
-array_type = {
-  (rank ~ ms_ln)? ~ array_word ~ ms_ln ~ "of" ~ ms_ln ~ type_name ~ extent_clause? ~ optional_marker?
+array_type = { array_type_core ~ optional_marker? }
+
+// The array without its own optional marker. An element type may not consume a
+// trailing `?`, so the marker always binds to the **outermost** array:
+// `array of i32?` is an optional array, not an array of optional elements,
+// and `array of array of i32?` is an optional outer array. This is the reading
+// LDP-0003 §2.1.8 / Annex B uses for optional initialisers.
+array_type_core = {
+  (rank ~ ms_ln)? ~ array_word ~ ms_ln ~ "of" ~ ms_ln ~ array_element_type ~ extent_clause?
+}
+
+array_element_type = {
+  ownership_type |
+  array_type_core |
+  vector_type |
+  ((u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
+    f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier))
 }
 
 array_word = _{ "array" ~ !identifier_continue }

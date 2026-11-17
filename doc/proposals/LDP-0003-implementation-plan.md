@@ -887,14 +887,22 @@ freeze and escape rules are sound from the start.
 **Constraint.** `grow` / `shrink` cannot precede freeze tracking (§4.1), so the
 reference and freeze work lands first and the resizing statements follow.
 
-**Why it is split.** The phase covers three independently verifiable layers:
-(4a) the reference value model and the static freeze rules, (4b) the resizing
-statements, and (4c) the specification updates. Within 4a, array references land
+**Why it is split.** The phase covers independently verifiable layers:
+(4a) the reference value model and the static freeze rules; (4b-0) optional
+dynamic arrays; (4b-1) dynamic-array struct fields; (4b-2) the resizing
+statements; and (4c) the specification updates. Within 4a, array references land
 first (4a-i), then the inline-field value path (4a-0), then `text` / `binary`
 references and the element-level freeze (4a-ii), then the escape and
 global-eligibility analyses (4a-iii). Each increment is independently green; they
 are **not** each independently safe, and the open points below say exactly which
 guarantee a later increment supplies.
+
+The two 4b prerequisites are not optional polish. `grow xs by n = init` may take
+an optional initialiser that evaluates to `nothing` (§2.1.8, Annex B), which needs
+`array of T?` to be a usable type — and the same type is the result of `inverse`
+in Phase 6. `grow s.items by 2` and `s.items[1] = v` are 1.0.0 requirements
+(§2.1.8), which need dynamic-array struct fields; today only
+`inline array of T of N elements` fields exist.
 
 > **Do not release between increments.** 4a-i ended with three explicitly
 > tracked open points (O1–O3). O1 (escape through a `type`) and O2 (borrowing a
@@ -913,7 +921,7 @@ reference, with root freeze, for dynamic arrays of every rank.
 
 - Add the **grammar and AST** for the `ref to x` and `copy of x` expression forms
   (distinguished from the `ref`/`copy` parameter modifiers and the `X of T` type
-  family). `grow` / `shrink` are 4b.
+  family). `grow` / `shrink` are 4b-2.
 - Add `IrType::Reference { target }`: a reference value is an 8-byte pointer to a
   materialised **copy** of the target's descriptor (LDP-0003 §3.1.4, "not a
   pointer to the descriptor"). It owns nothing: `Destroy` is a no-op, a shallow
@@ -934,8 +942,8 @@ reference, with root freeze, for dynamic arrays of every rank.
   aliases the caller's descriptor (element mutation only, no rebinding or
   resizing); `copy` stays an explicit by-value deep copy.
 - Land **root freeze**: while a reference to an array is bound in the function,
-  `grow`, `shrink`, and whole-array reassignment of that array (or of its root
-  through a subobject) are compile errors. 4b consumes the same mark.
+  `shrink`, and whole-array reassignment of that array (or of its root
+  through a subobject) are compile errors. 4b-2 consumes the same mark.
 
 **Exit criteria.**
 
@@ -1086,7 +1094,7 @@ path rule is documented with its table in `ARCHITECTURE.md §4.5.5`, “Borrowin
 Long-Lived Storage”. Suite storage is covered with the same machinery, keyed by
 `SharedStorageId::Suite(name)`.
 
-**Hook for 4b.** `grow` / `shrink` are invalidating writes too. When 4b lands,
+**Hook for 4b-2.** `grow` / `shrink` are invalidating writes too. When 4b-2 lands,
 each of them must call `SemanticAnalyzer::record_shared_mutation` with its target
 path; otherwise a borrow can survive a resize performed in another function.
 
@@ -1287,8 +1295,8 @@ flat.
   `ref to <sub-object>` freezes reassignment of that sub-object and of the whole
   root, while a write strictly inside the referenced object stays allowed. All
   §3.1.4 cases are covered: `p.name = ...`, `xs[i] = ...` (text / binary / nested
-  array), `rows[1] = row` (the Phase-4 gate still reports first; the mark is
-  recorded for 4b), and `s.values = ...`. §3.1.5's owned-buffer rule rejects
+  `rows[1] = row` (the Phase-4 gate still reports first; the mark is
+  recorded for 4b-2), and `s.values = ...`. §3.1.5's owned-buffer rule rejects
   replacing a `text` / `binary` / nested-array element or field through a writable
   reference or a `ref` parameter; scalar element/field writes remain allowed.
 
@@ -1401,41 +1409,268 @@ inside a `type` value freezes its origin exactly like a direct binding.
 Verification: 3706 nextest tests pass (3666 baseline + 40 new); build, fmt, and
 clippy are clean; `examples/complex.lale` is byte-identical plain and
 `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is unchanged at
-`0 HIGH / 11 MEDIUM / 151 LOW (162)`. Phase 4a is complete; next is 4b.
+`0 HIGH / 11 MEDIUM / 151 LOW (162)`. Phase 4a is complete; next is 4b-0.
 
-### Phase 4b — `grow` / `shrink`
+### Phase 4b-0 — Optional dynamic arrays
 
-**Goal.** Land the resizing statements against the now-sound freeze model.
+**Goal.** Make `array of T?` a usable type. It is required by 4b-2 (`grow xs by
+n = init` where `init` evaluates to `nothing` skips the grow, §2.1.8 / Annex B)
+and by Phase 6 (`inverse` returns the optional form of a rank-2 array and yields
+`nothing` when singular).
+
+**Current state.** `visit_type_name` rejects `array of T?` with “optional dynamic
+arrays … not implemented yet”. The IR groundwork exists: `T?` uses the AAPCS64
+packing `{ is_present, value }` ([T-036] resolved), `none` / `unwrapoptional`
+handle composite payloads, optional helper names are sanitised for `array<T>`,
+and ownership cleanup already recurses through optional payloads.
 
 **Work items.**
 
-- Grammar and AST: `grow xs by n = init`, `shrink xs by n`, and the rectangular
-  `grow dimension d of m by k = init` / `shrink dimension d of m by k`.
-- Implement `grow` / `shrink` / `by` for rank-1 and rectangular arrays, with
-  survivor moves, dropped-element destruction, the zero-extent rules, and the
-  normative evaluation order (§2.1.8). Rank-1 keeps amortised-append capacity;
-  rectangular arrays have no spare capacity and always rebuild a compact buffer.
-- Transition a static- or stack-backed buffer to heap ownership when a resize
-  requires a new buffer; recursive destruction frees only heap-owned buffers.
-- Call `SemanticAnalyzer::record_shared_mutation` for every `grow` / `shrink`
-  target (including indexed elements and struct fields), so the whole-module
-  borrow check (O2) sees the resize. Without it, a borrow could survive a resize
-  performed in another function.
-- Reject `grow` / `shrink` through a reference, a `ref` parameter, or a
-  `readonly ref`.
+- Lift the gate in `visit_type_name`. Accept `array of T?` (and optional
+  rectangular / jagged arrays) wherever an owning array is accepted: local and
+  global declarations, by-value parameters, returns, and — with 4b-1 — struct
+  fields.
+- Construction: `nothing` and auto-wrapping of an owning array; `has value` /
+  `has no value`; `value of` on a present optional yields the array (§5.17).
+- Copy / move / destroy: a deep copy of a present payload, a move that transfers
+  the descriptor, and destruction that frees only the payload.
+- `==` / `!=` with `nothing` for optional arrays.
+- IR serialisation: `optional<array<T>>` values survive `--roundtrip`.
+- Global initialisers: `nothing` folds; a present literal folds when the static
+  folder already supports it, otherwise it stays on the runtime path. Test and
+  record which.
+- Keep `ref of array of T?` and `array of ref of T` rejected.
+- Do **not** implement the grow skip here: it belongs to 4b-2's evaluation order.
 
 **Exit criteria.**
 
-- A `grow`/`shrink`/reassignment of an array with a live reference is a compile
-  error, across all six freeze cases.
-- `grow xs by 2 = [7, 8]` appends, `shrink xs by 3` drops and destructs, and the
-  evaluation-order and zero-extent rules hold.
-- Z3.18 (survivor-move) passes under a leak detector.
+- `fn try_read(n as u64) returns array of i32?` compiles and can return `nothing`
+  or a present array; `has value` / `value of` work on the result.
+- A copy of a present optional array is independent; destroying the copy does not
+  free the original (leak-detector clean).
+- `optional<array<i32>>` survives `--roundtrip`.
+- `lale-validate` does not increase.
+
+**Done (4b-0).** Optional dynamic arrays are live. Three pieces landed beyond
+the original bullet list:
+
+- **The `?` binding rule.** The grammar previously let the element type consume
+  the marker, so `array of i32?` parsed as _array of optional `i32`_ and the
+  array itself was not optional. `array_type` now wraps a new
+  `array_type_core`, and an element type cannot take a trailing `?`; the marker
+  therefore always applies to the outermost array (`array of i32?` = optional
+  array, `array of array of i32?` = optional outer array). Optional array
+  _elements_ are not expressible in 1.0.0; nothing requires them.
+- **Value paths.** The literal, return, assignment, and binding paths build the
+  descriptor at the inner array type and wrap it. Binding from stored storage
+  (`var b = a`, `value of a`, `var xs = value of a`) deep-copies, so value
+  semantics hold; an owned rvalue moves. Reassignment releases the previous
+  payload after the new value is ready, and `a = nothing` clears it.
+- **`nothing` assignment.** `s = nothing` was rejected for _every_ optional,
+  not just arrays (the RHS renders as `unknown`). Assignment now accepts
+  `nothing` into any `T?` target, which the language already allowed in a `var`
+  initialiser.
+
+Destruction covers locals, suite/global storage, and the interpreter's
+descriptor destructor, which now also accepts a descriptor stored as an
+aggregate value (an optional payload keeps the in-register `array<T>` struct
+rather than four separate words). `ref of array of T?` is rejected with a
+source-type diagnostic, since an absent optional has no descriptor to point at.
+
+Verification: 3715 nextest tests pass (3706 baseline + 9 new: 6 runtime, 3
+semantic); build, fmt, and clippy are clean; `examples/complex.lale` is
+byte-identical plain and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is
+**161** (`0 HIGH / 11 MEDIUM / 150 LOW`), one LOW lower than before because the
+rank parse now reports a malformed rank instead of falling back to 1.
+**Next: 4b-1 (dynamic-array struct fields).**
+
+### Phase 4b-1 — Dynamic-array struct fields
+
+**Goal.** Let a `type` field be an owning dynamic array, so
+§2.1.8's field mutation targets exist (`grow s.items by 2`, `s.items[1] = v`,
+`ref to s.items`). Enum variant fields remain gated until the enum payload slot
+can hold a descriptor (see the Work items note).
+
+**State before this increment.** `visit_type_def` rejected non-`inline` dynamic-array fields with
+“dynamic array struct fields (only `inline array of T of N elements` fields are
+supported)”. Only the descriptorless `[N x T]` form existed.
+
+**Work items.**
+
+- Lift the gate for `type` fields. `array of T`,
+  `ND array of T`, `array of array of T`, and (with 4b-0) `array of T?` become
+  descriptor values inside the aggregate. **Enum variant fields stay gated**:
+  an enum value lives in one fixed-size slot whose payload is still laid out as
+  eight-byte words, so a descriptor does not fit; even a `text` variant payload
+  fails on that slot today. They need a tagged-union layout, tracked as
+  [T-044] and scheduled for a later phase (decided 2026-11-17); that work also
+  fixes the existing `text` variant payload failure.
+- Layout: place the descriptor (rank 1: four words `{ptr, rank, count, capacity}`;
+  rectangular: `2 + rank` words; jagged: a rank-1 descriptor whose element is a
+  descriptor) at its field offset with correct alignment and padding. Extend
+  `Module::type_size_inner` / `type_align_inner` and the ABI layout tests.
+- Construction: `Bag([1, 2, 3])` moves the array value into the field; a literal
+  element is constructed in place.
+- Access: read as a value (a binding deep-copies, §3.1.1), element read/write
+  (`s.items[1]`, `s.items[1] = v`), whole-field assignment (`s.items = ...`), and
+  `ref to s.items` (a reference into the field's descriptor; the O2 path already
+  records field paths).
+- Copy / move / destroy: recursive through the field; a moved-from struct must
+  not free the moved array; overwriting a field releases the old buffer first.
+- By-value parameters and returns for a struct containing an array field.
+- IR serialisation: a `%Struct` with an `array<T>` field survives `--roundtrip`.
+- Keep `inline array of T of N elements` as the fixed `[N x T]` form; the two
+  spellings stay distinct (§2.1.9).
+- Decide and test the global case: a folded global struct with an array field
+  either folds to static storage or is rejected by the existing
+  global-initialiser rule (§5.29).
+
+**Exit criteria.**
+
+- `type Bag` with an `array of i32` field constructs, reads, writes, copies, and
+  destroys with no leak; `ref to bag.items` works.
+- A struct with an `array of text` field is leak-free on copy/destroy and
+  survives `--roundtrip`.
+- `s.items = [...]` is rejected while a reference into it is live;
+  `s.items[1] = v` is allowed.
+- ABI layout tests cover the field's offset and alignment for rank 1 and rank 2.
+
+**Done (4b-1).** A `type` field may own a dynamic array. What landed:
+
+- **Semantic gate.** `visit_type_def` no longer rejects a non-`inline`,
+  non-`reference` array field. The enum-variant gate stays with a message that
+  names the reason (see the enum note under Work items; the tagged-union layout
+  is [T-044]).
+- **Layout.** `Module::type_size_inner` / `type_align_inner` already gave a
+  `DynamicArray` its descriptor size (rank 1: four words; rectangular:
+  `2 + rank`) and 8-byte alignment; unit tests now cover a rank-1 field with a
+  trailing byte field and the rank-2 / rank-3 sizes.
+- **Construction and values.** An array literal in a dynamic-array context (a
+  constructor argument, a call argument, or a return) builds its descriptor
+  through `initialize_dynamic_array_from_literal`; the generic
+  `generate_array_literal` never receives a dynamic hint. The stale “an array
+  literal cannot be passed directly to a parameter” gate was removed.
+- **Field access is value-based.** The interpreter stores an aggregate-typed
+  field as one memory entry, so a field read yields the descriptor value and
+  `dynamic_array_operand_storage` materialises it in a slot that owns nothing
+  (its `ptr` still addresses the field's payload). Element reads and writes,
+  `.elements` / `.dimensions`, `size of`, `write`, and `ref to` therefore reach
+  the origin. A field of a _nested_ struct is read the same way.
+- **Whole-field assignment** (`s.items = [...]`, `s.items = nothing`) rebuilds
+  the containing struct with `InsertField` and stores it back, releasing the old
+  payload first. An address-based store would replace the single field entry.
+- **Copies, parameters, returns, destruction.** A struct copy uses
+  `emit_owned_value_copy`, which recurses through descriptor fields with the
+  existing per-element copy (a word-level `DeepCopy` would alias an owning
+  element type such as `text`). By-value parameters and returns use the same
+  helper. A returned local's struct value is rebuilt with its owned leaves
+  cleared (`clear_register_value`), so the epilogue destructor is a no-op.
+  Local and global storage is destroyed by `emit_owned_value_destroy`, which
+  reads aggregate fields as values and destroys descriptor payloads through the
+  existing address-based destructors.
+- **Globals.** A global struct with an array field is initialised by its
+  top-level constructor statement (as other struct globals already are), and its
+  payload is released at program exit. The IR is not folded to static storage
+  because the constructor is not a constant expression.
+- **Freeze.** `b.items = ...` is rejected while a reference to the field is
+  live; `b.items[1] = v` is allowed, because an element write changes the
+  payload in place.
+
+Known limits recorded for the next increments:
+
+- An enum variant field of array type stays gated until the enum payload slot
+  can hold a descriptor. The tagged-union layout is tracked as [T-044] and is
+  planned for a later phase (decided 2026-11-17), because it also fixes the
+  existing `text` variant payload failure.
+- A three-segment assignment target (`o.inner.items[1] = v`) is rejected by
+  semantic analysis; two-segment field targets are implemented.
+- A `grow` / `shrink` of a struct field needs the same rebuild path as
+  whole-field assignment, and lands in 4b-2.
+
+Verification: 3729 nextest tests (3716 before 4b-1 + 13 new: 9 runtime, 2
+semantic, 2 layout); build, fmt, and clippy clean; `examples/complex.lale` is
+byte-identical plain and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is
+**161** (`0 HIGH / 11 MEDIUM / 150 LOW`), unchanged.
+**Next: 4b-2 (`grow` / `shrink`).**
+
+### Phase 4b-2 — `grow` / `shrink`
+
+**Goal.** Land the resizing statements against the now-sound freeze model, with
+optional initialisers (4b-0) and field targets (4b-1) available.
+
+**Work items.**
+
+- **Grammar and AST.** `grow <target> by <n> = <init>`, `shrink <target> by <n>`,
+  `grow dimension <d> of <target> by <k> = <init>`, and
+  `shrink dimension <d> of <target> by <k>`. Attach comments and spans like
+  every other statement.
+- **Target forms.** A variable, a jagged row or rectangular stored sub-object
+  (`rows[1]`, `m[2]`), a struct field (`s.items`, `bag.rows[1]`), and nested
+  chains. An indexed target designates the **stored** element, never a temporary
+  read (§8.1.2). `rows[1] = other` (whole-sub-array assignment, currently
+  rejected “until Phase 4”) lands here too, on the same target machinery.
+- **Amount.** `u64 in <elements>`; a literal infers that type and unit from the
+  `by` context; no implicit conversion (`grow xs by (n as u64)`); a negative
+  literal is a type error; `by 0` is a no-op and does not evaluate `init`.
+- **Rank-1 ordinary grow.** The initialiser supplies exactly `n` elements
+  (including `[fill n elements with v]`); a statically known count mismatch is a
+  compile error, a runtime mismatch a failure; an initialiser that evaluates to
+  `nothing` skips the grow (4b-0). Capacity grows amortised; survivors **move**
+  without running destructors; the old buffer is released after the transfer.
+- **Rectangular grow / shrink.** `d` is a compile-time constant in `1..rank`;
+  rank 1 keeps `grow m by k`. The initialiser is a rank-`r` block with extent `k`
+  along `d` and the current extents elsewhere; `k == 1` may omit the singleton
+  extent (a rank-`(r-1)` slice). Static shape mismatch = compile error, runtime = failure.
+  Survivors move to their corresponding row-major indices, removed
+  elements are destructed once, and the buffer is rebuilt compact (rectangular
+  arrays have no spare capacity). A new shape with a zero extent has `ptr == null`
+  and no payload.
+- **Zero-extent rules.** If the added slice has zero element slots because
+  another extent is zero, change the shape only: do not evaluate or shape-check
+  `init`, allocate nothing, and copy/destruct nothing. A zero → non-empty resize
+  requires an explicit `init`; a runtime shape mismatch is a failure before any
+  modification.
+- **Normative evaluation order** (§2.1.8). Evaluate the amount once; `0` is a
+  no-op; otherwise evaluate `init` once; `nothing` skips; check the count/shape;
+  allocate and commit last. A failure leaves the target unchanged (never
+  corrupted); side effects of evaluating the amount or initialiser are not
+  undone.
+- **Failure handling.** Allocation failure is fatal; a partially completed deep
+  copy cleans up before the abort; survivors and removed elements are moved and
+  destructed exactly once.
+- **Storage transition.** A resize of a folded global moves its payload to heap
+  provenance; recursive destruction frees only heap-owned buffers. A resize of an
+  imported global updates the exporter's descriptor (shared by reference,
+  §2.1.6).
+- **Rejections.** `grow` / `shrink` through a `ref of` value, a `ref` parameter,
+  or a `readonly ref`; a frozen root or frozen path (reuse
+  `check_frozen_path_write`); a binding that does not own its buffer.
+- **Borrow check hook.** Call `record_shared_mutation` for every resize target
+  (including indexed elements and struct fields), so the O2 whole-module check
+  sees it. Without this, a borrow can survive a resize performed in another
+  function.
+- **Diagnostics.** Amount type/unit, an extent check that names the dimension
+  and extent, a shape mismatch that names the expected and actual extents, and
+  the failure messages.
+
+**Exit criteria.**
+
+- Z3.01–Z3.13 pass, including the shape-only zero-extent cases and the exact
+  evaluation counts.
+- Z3.14 (`nothing` initialiser) passes — enabled by 4b-0.
+- Z3.15 / Z3.15w (runtime count mismatch; target unchanged before the abort),
+  Z3.16 (initialiser evaluated once), Z3.17 (partial-copy cleanup), and Z3.18
+  (survivor move with resource-owning elements) pass under the leak detector.
+- A `grow`/`shrink`/reassignment of any borrowed path is rejected, including a
+  write performed in another function.
+- `grow s.items by 2` and an indexed target such as `m[i]` work (4b-1), and an
+  allocation failure leaves the target unchanged and leaks nothing.
 
 ### Phase 4c — Documentation
 
 **Goal.** Apply the §4.2.7 remainder: `grow` / `shrink`, the reference forms,
-parameter passing (`copy` / `ref` / `readonly ref`), and the escape rule.
+parameter passing (`copy` / `ref` / `readonly ref`), the escape rule, optional
+dynamic arrays (`array of T?`), and dynamic-array struct fields.
 
 **Exit criteria.**
 
@@ -1595,13 +1830,15 @@ check; "1.0.0" means it is also a final acceptance gate.
 | Deep copy / move / moved-from                | 3           | semantic, IR              | copy/move tests                          | Phase |
 | Static folding + static→heap transition      | 3           | IR, interpreter           | global mutation + leak test              | Phase |
 | Jagged lifecycle (recursive ownership)       | 3           | interpreter               | nested-array move/destroy tests          | Phase |
+| Optional dynamic arrays (`array of T?`)      | 4b-0        | semantic, IR, interpreter | optional-array construct/copy/destroy    | Phase |
+| Dynamic-array struct fields                  | 4b-1        | semantic, IR, ABI         | field construct/copy/destroy + layout    | Phase |
 | Fill grammar (§4.2.13)                       | 3           | grammar                   | fill-literal tests                       | Phase |
 | Freeze tracking (six cases)                  | 4           | semantic                  | freeze-rejection tests                   | Phase |
 | Reference-origin validation                  | 4           | semantic                  | rvalue-rejection tests                   | Phase |
 | Escape checks (return/store local/param)     | 4           | semantic                  | escape-rejection tests                   | Phase |
 | Global-reference eligibility                 | 4           | semantic                  | whole-module scan tests                  | Phase |
 | `ref of text` / `ref of binary` + freeze     | 4           | semantic                  | text/binary freeze tests                 | Phase |
-| `grow`/`shrink` behaviour (§2.1.8)           | 4           | semantic, interpreter     | survivor-move/zero-extent tests          | Phase |
+| `grow`/`shrink` behaviour (§2.1.8)           | 4b-2        | semantic, interpreter     | survivor-move/zero-extent tests          | Phase |
 | `ref to` / `copy of` creation                | 4           | grammar, semantic         | origin/rvalue tests                      | Phase |
 | FFI boundary (pointer/count, no marshalling) | 5           | FFI                       | arity/type tests                         | Phase |
 | FFI unit warning/error                       | 5           | unit analysis             | unit tests                               | Phase |

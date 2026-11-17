@@ -617,9 +617,9 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
 
   let mut base_type = BaseType::I32;
   let mut inner_type: Option<Box<BaseType>> = None;
-  let mut array_dimensions = Vec::new();
+  let array_dimensions = Vec::new();
   let mut array_element: Option<Box<TypeName>> = None;
-  let mut rank: u64 = 0;
+  let rank: u64 = 0;
   let mut is_optional = false;
 
   for inner in pair.into_inner() {
@@ -673,40 +673,16 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
         }
       }
       Rule::array_type => {
-        // `array of T` / `ND array of T` (LDP-0003 §4.2). The element type is kept in
-        // `array_element`; a nested element (`array of array of T`) is the explicit jagged
-        // form (§4.2.12), not an error. The remaining fields are flattened from the element
-        // type so the rest of the pipeline sees a usable type.
-        let mut element: Option<TypeName> = None;
-        let mut extents: Vec<Expr> = Vec::new();
-        // A plain `array of T` is rank 1; an explicit `ND` prefix overrides this below.
-        rank = 1;
+        // `array of T?`: the marker belongs to the **array**, not to the element
+        // (see the grammar note on `array_type_core`).
+        let mut core: Option<Pair<Rule>> = None;
         for part in inner.into_inner() {
-          match part.as_rule() {
-            Rule::type_name => element = Some(build_type_name(part)?),
-            Rule::rank => {
-              // `rank` is `ASCII_DIGIT+ ~ "D"` (e.g. "2D"); parse the leading digits. The
-              // grammar guarantees valid digits, so the `1` fallback is unreachable in
-              // practice and only guards against a malformed parse.
-              rank = part
-                .as_str()
-                .trim_end_matches('D')
-                .parse::<u64>()
-                .unwrap_or(1);
-            }
-            Rule::extent_clause => {
-              // `of N elements` / `of N by M elements` — the per-dimension initial extents.
-              for ext in part.into_inner() {
-                if ext.as_rule() == Rule::expression {
-                  extents.push(build_expression(ext)?);
-                }
-              }
-            }
-            _ => {}
+          if part.as_rule() == Rule::array_type_core {
+            core = Some(part);
           }
         }
-        let element = match element {
-          Some(e) => e,
+        let core = match core {
+          Some(core) => core,
           None => {
             return Err(format!(
               "array type `{}` has no element type (expected `array of T`)",
@@ -714,11 +690,12 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
             ));
           }
         };
-        base_type = element.base_type.clone();
-        inner_type = element.inner_type.clone();
-        array_dimensions = extents;
-        array_element = Some(Box::new(element));
+        let mut array = build_array_type(core)?;
+        array.is_optional = type_text.ends_with('?');
+        array.location = location;
+        return Ok(array);
       }
+      Rule::array_type_core => return build_array_type(inner),
       _ => {
         // optional_marker is silent — detected via pair text below
       }
@@ -737,6 +714,60 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
     array_element,
     rank,
     is_optional,
+    ownership: TypeOwnership::Owned,
+    reference_nesting: 0,
+    location,
+  })
+}
+
+/// Build an `array of T` / `ND array of T` from its `array_type_core` pair.
+///
+/// The core carries the rank prefix, the element type, and the optional extent
+/// clause. The outer `array_type` adds the optional marker, which always binds to
+/// the array itself (see the grammar note on `array_type_core`).
+fn build_array_type(pair: Pair<Rule>) -> Result<TypeName, String> {
+  let location = location_from_pair(&pair);
+  let type_text = pair.as_str().to_string();
+  let mut element: Option<TypeName> = None;
+  let mut extents: Vec<Expr> = Vec::new();
+  // A plain `array of T` is rank 1; an explicit `ND` prefix overrides this.
+  let mut rank: u64 = 1;
+  for part in pair.into_inner() {
+    match part.as_rule() {
+      Rule::type_name | Rule::array_element_type => element = Some(build_type_name(part)?),
+      Rule::rank => {
+        rank = match part.as_str().trim_end_matches('D').parse::<u64>() {
+          Ok(rank) => rank,
+          Err(e) => return Err(format!("invalid array rank '{}': {}", part.as_str(), e)),
+        };
+      }
+      Rule::extent_clause => {
+        // `of N elements` / `of N by M elements` — the per-dimension initial extents.
+        for ext in part.into_inner() {
+          if ext.as_rule() == Rule::expression {
+            extents.push(build_expression(ext)?);
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  let element = match element {
+    Some(element) => element,
+    None => {
+      return Err(format!(
+        "array type `{}` has no element type (expected `array of T`)",
+        type_text
+      ));
+    }
+  };
+  Ok(TypeName {
+    base_type: element.base_type.clone(),
+    inner_type: element.inner_type.clone(),
+    array_dimensions: extents,
+    array_element: Some(Box::new(element)),
+    rank,
+    is_optional: false,
     ownership: TypeOwnership::Owned,
     reference_nesting: 0,
     location,

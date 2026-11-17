@@ -1195,6 +1195,49 @@ Not registered — basic indentation and spacing rules
 
     None directly. Test-mode code generation only; unrelated to LDP-0003.
 
+15. **[T-044] Enum payloads use a fixed eight-byte-word slot (tagged-union layout)**
+
+    #### Status
+
+    🟢 Not started — surfaced by LDP-0003 Phase 4b-1 (enum variant array fields)
+
+    #### Source
+
+    `src/ir_gen.rs` (`generate_enum_constructors`, `generate_type_constructor`),
+    `src/interpreter.rs` (`load_complex_mem`, `store_value`), and
+    `src/ir/module.rs` (`struct_layout`)
+
+    #### Problem
+
+    Every enum type is registered as a struct of `1 + max(field count)` `i64`
+    fields, while each variant is registered with its real field types. A value
+    of an enum type is stored through the variant's layout but loaded through the
+    enum's all-`i64` layout, so any payload wider than eight bytes loses its
+    representation. `Named("x")` (a `text` payload, 24 bytes) already fails
+    today, and a dynamic-array variant field therefore stays gated in semantic
+    analysis: a descriptor cannot fit the slot.
+
+    #### Fix
+
+    Compute the enum's own struct layout as a tagged union: the discriminant at
+    offset 0 and a payload region sized and aligned for the largest variant (the
+    maximum of every variant's payload size and alignment). Store and load a
+    value through the layout of its _active variant_; `match` / `switch` payload
+    extraction must use the variant layout after the discriminant check. Then
+    lift the enum-variant gate in LDP-0003 Phase 4b-1 and add tests for a `text`
+    payload and an `array of T` payload (construct, match, copy, destroy,
+    `--roundtrip`).
+
+    #### Effort
+
+    Medium (~2–4 d): layout computation, store/load dispatch by variant, match
+    lowering, and diagnostics.
+
+    #### Depends on
+
+    None directly. Unblocks the enum-variant half of LDP-0003 Phase 4b-1 and
+    fixes the existing `text` variant payload failure.
+
 ---
 
 ## Design Proposals and Decisions

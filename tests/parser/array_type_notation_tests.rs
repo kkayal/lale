@@ -770,13 +770,21 @@ fn test_dynamic_array_return_type_is_accepted() {
 }
 
 #[test]
-fn test_dynamic_array_struct_field_is_gated() {
-  let analyzer = analyze("type S\n  xs as array of i32\nend type\n");
-  assert!(
-    has_error(analyzer.get_errors(), "dynamic array struct fields"),
-    "a descriptor field is owned by the struct lifecycle; errors: {:?}",
-    analyzer.get_errors()
-  );
+fn test_dynamic_array_struct_field_is_accepted() {
+  // LDP-0003 Phase 4b-1: a struct field may own a dynamic array; the struct's
+  // lifecycle constructs, reads, writes, copies, and destroys the descriptor.
+  for code in [
+    "type S\n  xs as array of i32\nend type\n",
+    "type S\n  xs as array of i32?\nend type\n",
+    "type S\n  xs as array of text\nend type\n",
+  ] {
+    let analyzer = analyze(code);
+    assert!(
+      !has_error(analyzer.get_errors(), "dynamic array struct fields"),
+      "an owning array field is implemented; errors: {:?}",
+      analyzer.get_errors()
+    );
+  }
 }
 
 #[test]

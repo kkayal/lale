@@ -1,0 +1,216 @@
+//! Optional dynamic arrays (`array of T?`, LDP-0003 Phase 4b-0).
+//!
+//! An optional array is the generic optional packing around an array descriptor:
+//! it is either `nothing` or one owned descriptor. It exists so `grow` can take
+//! an optional initialiser (`nothing` skips the grow, §2.1.8 / Annex B) and so
+//! `inverse` can return the optional form of a rank-2 array (Phase 6).
+//!
+//! These tests cover construction (`nothing`, an auto-wrapped literal), `has
+//! value` / `value of`, copy independence, reassignment (including clearing to
+//! `nothing`), parameters and returns, the IR round-trip, and leak-free
+//! destruction for locals and globals.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+/// Run Lale code through the interpreter and capture `(stdout, stderr, success)`.
+fn run_lale(code: &str) -> (String, String, bool) {
+  run_lale_with(code, &["run", "--no-color", "-"])
+}
+
+/// Run Lale code with `--roundtrip` (serialise, deserialise, execute).
+fn run_lale_roundtrip(code: &str) -> (String, String, bool) {
+  run_lale_with(code, &["run", "--no-color", "--roundtrip", "-"])
+}
+
+fn run_lale_with(code: &str, args: &[&str]) -> (String, String, bool) {
+  let mut child = Command::new(env!("CARGO_BIN_EXE_lale"))
+    .current_dir(env!("CARGO_MANIFEST_DIR"))
+    .args(args)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("failed to spawn lale");
+
+  {
+    let mut stdin = child.stdin.take().expect("failed to open stdin");
+    stdin
+      .write_all(code.as_bytes())
+      .expect("failed to write to stdin");
+  }
+
+  let output = child.wait_with_output().expect("failed to wait for lale");
+  (
+    String::from_utf8_lossy(&output.stdout).to_string(),
+    String::from_utf8_lossy(&output.stderr).to_string(),
+    output.status.success(),
+  )
+}
+
+fn assert_no_leak(stderr: &str) {
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the optional array must be destroyed without leaking: {stderr}"
+  );
+}
+
+#[test]
+fn nothing_and_present_are_both_constructible() {
+  let code = r#"
+var empty as array of i32? = nothing
+when empty has no value
+    write "none"
+end when
+
+var present as array of i32? = [1, 2, 3]
+when present has value
+    var xs as array of i32 = value of present
+    write xs.elements
+    write xs[2]
+end when
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "none\n3\n2", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+#[test]
+fn a_copy_of_an_optional_array_is_independent() {
+  let code = r#"
+var original as array of i32? = [1, 2, 3]
+var copy as array of i32? = original
+
+when copy has value
+    var changed as array of i32 = value of copy
+    changed[1] = 99
+end when
+
+when original has value
+    var read_back as array of i32 = value of original
+    write read_back[1]
+end when
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "1",
+    "modifying the copy must not reach the original: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+#[test]
+fn reassignment_replaces_and_releases_the_payload() {
+  let code = r#"
+var xs as array of i32? = [1, 2, 3]
+xs = [5, 6]
+when xs has value
+    var read_back as array of i32 = value of xs
+    write read_back[2]
+end when
+
+xs = nothing
+when xs has no value
+    write "cleared"
+end when
+
+xs = [7, 8, 9]
+when xs has value
+    var last as array of i32 = value of xs
+    write last[3]
+end when
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "6\ncleared\n9", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+#[test]
+fn optional_arrays_pass_to_and_return_from_functions() {
+  let code = r#"
+fn try_read(n as u64) returns array of i32?
+    when n > 0
+        var xs as array of i32 = [7, 8, 9]
+        return xs
+    end when
+    return nothing
+end fn
+
+fn count(o as array of i32?) returns u64
+    if o has value
+        var xs as array of i32 = value of o
+        return xs.elements
+    else
+        return 0 as u64
+    end if
+end fn
+
+var good as array of i32? = try_read(1 as u64)
+var empty as array of i32? = try_read(0 as u64)
+write count(good)
+write count(empty)
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "3\n0", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+#[test]
+fn a_local_optional_array_is_destroyed_at_frame_exit() {
+  let code = r#"
+fn build() returns i32
+    var xs as array of i32? = [1, 2, 3]
+    when xs has value
+        var read_back as array of i32 = value of xs
+        return read_back[2]
+    end when
+    return 0
+end fn
+
+write build()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "2", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+#[test]
+fn optional_arrays_survive_the_ir_roundtrip() {
+  let code = r#"
+fn try_read(n as u64) returns array of i32?
+    when n > 0
+        var xs as array of i32 = [4, 5]
+        return xs
+    end when
+    return nothing
+end fn
+
+var present as array of i32? = try_read(1 as u64)
+when present has value
+    var xs as array of i32 = value of present
+    write xs[1]
+end when
+
+var empty as array of i32? = try_read(0 as u64)
+when empty has no value
+    write "none"
+end when
+"#;
+  let plain = run_lale(code);
+  let roundtrip = run_lale_roundtrip(code);
+  assert!(plain.2, "plain run failed: {}", plain.1);
+  assert!(roundtrip.2, "roundtrip run failed: {}", roundtrip.1);
+  assert_eq!(
+    plain.0, roundtrip.0,
+    "round-trip output must match the plain run"
+  );
+  assert_eq!(plain.0.trim(), "4\nnone", "stderr: {}", plain.1);
+  assert_no_leak(&plain.1);
+  assert_no_leak(&roundtrip.1);
+}

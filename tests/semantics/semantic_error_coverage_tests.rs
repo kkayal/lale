@@ -1593,6 +1593,60 @@ end test suite
 }
 
 #[test]
+fn test_optional_dynamic_array_is_accepted() {
+  let analyzer = analyze_code(
+    r#"
+var empty as array of i32? = nothing
+var present as array of i32? = [1, 2, 3]
+
+fn try_read(n as u64) returns array of i32?
+  when n > 0
+    var xs as array of i32 = [7, 8, 9]
+    return xs
+  end when
+  return nothing
+end fn
+"#,
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "an optional dynamic array is a usable type; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_nothing_assigns_to_any_optional() {
+  let analyzer = analyze_code(
+    r#"
+var s as text? = "hello"
+s = nothing
+var a as array of i32? = [1, 2]
+a = nothing
+"#,
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "`nothing` is the absent value of every optional; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_reference_to_an_optional_array_is_rejected() {
+  // An optional array may hold no descriptor, so a reference has no stable
+  // count-carrying source (LDP-0003 §3.1.4).
+  assert_error(
+    r#"
+fn f(xs as array of i32) returns nothing
+  var r as ref of array of i32? = ref to xs
+end fn
+"#,
+    "a reference's source type must be a count-carrying type, not an optional",
+  );
+}
+
+#[test]
 fn test_local_struct_with_reference_field_is_accepted() {
   let analyzer = analyze_code(
     r#"
@@ -2172,6 +2226,52 @@ fn f() returns nothing
 end fn
 "#,
     "cannot reassign 'p.name' while a reference to it is live",
+  );
+}
+
+/// A live reference into an owning array field freezes the field: replacing the
+/// descriptor would leave the reference pointing at the old payload (§3.1.4,
+/// §8.1.2).
+#[test]
+fn test_reassigning_a_referenced_array_field_is_rejected() {
+  assert_error(
+    r#"
+type Bag
+    items as array of i32
+end type
+
+fn f() returns nothing
+  var b as Bag = Bag([1, 2, 3])
+  var r as ref of array of i32 = ref to b.items
+  b.items = [4, 5]
+end fn
+"#,
+    "cannot reassign 'b.items' while a reference to it is live",
+  );
+}
+
+/// An element write changes the payload in place, which a live reference keeps
+/// observing, so it stays allowed (LDP-0003 §3.1.4).
+#[test]
+fn test_writing_an_element_of_a_referenced_array_field_is_allowed() {
+  let analyzer = analyze_code(
+    r#"
+type Bag
+    items as array of i32
+end type
+
+fn f() returns nothing
+  var b as Bag = Bag([1, 2, 3])
+  var r as ref of array of i32 = ref to b.items
+  b.items[1] = 9 as i32
+  write r[1]
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "an element write through a live reference is allowed; errors: {:?}",
+    analyzer.get_errors()
   );
 }
 

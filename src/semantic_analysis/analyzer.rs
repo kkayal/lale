@@ -2740,11 +2740,20 @@ impl<'a> SemanticAnalyzer<'a> {
           // spelling. A nested literal consumes one layer of the declared
           // context, which lets element literals infer the declared width
           // (`2D array of i32 = [[1, 2], …]` infers `i32` for each element).
-          let element_context = context
+          // An optional declared type (`array of i32?`) wraps the array, not its
+          // elements, so the literal infers against the inner array spelling.
+          let array_context = match context {
+            Some(ctx) => match ctx.strip_suffix('?') {
+              Some(inner) => Some(inner),
+              None => Some(ctx),
+            },
+            None => None,
+          };
+          let element_context = array_context
             .and_then(TypeInference::dynamic_array_element_type)
             .map(str::to_string);
           let element_type =
-            self.expr_type_with_context(first, element_context.as_deref().or(context));
+            self.expr_type_with_context(first, element_context.as_deref().or(array_context));
           format!("array of {element_type}")
         } else {
           "[]".to_string()
@@ -3014,21 +3023,6 @@ impl<'a> SemanticAnalyzer<'a> {
       .zip(fn_call.arguments.iter())
       .enumerate()
     {
-      // Passing a literal would need a temporary descriptor constructed at the
-      // call site; rvalue construction and moves are LDP-0003 Phase 3.
-      let mut unwrapped_arg: &Expr = arg;
-      while let Expr::Grouped(inner) = unwrapped_arg {
-        unwrapped_arg = inner;
-      }
-      if param.type_annotation.is_array() && matches!(unwrapped_arg, Expr::ArrayLiteral(_)) {
-        self.add_error(
-          format!(
-            "passing an array literal directly to parameter '{}' is not implemented yet; bind it to a variable first (design: LDP-0003 Phase 3)",
-            param.name.node
-          ),
-          &fn_call.location,
-        );
-      }
       // Reference arguments are strict: `ref of T` takes a `ref of T` (or a
       // writable reference where `readonly` is expected), and an owning value
       // never converts implicitly (LDP-0003 §3.1.4). Other argument types keep
@@ -4744,16 +4738,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           &field.location,
         );
       }
-      // A descriptor field is constructed and destroyed by the struct's own
-      // lifecycle, which is LDP-0003 Phase 3; only the descriptorless `inline`
-      // form has an implemented byte layout today. A reference field owns
-      // nothing, so it is an ordinary 8-byte pointer and is implemented (4a-i).
-      if !field.is_inline && !field.field_type.is_reference() {
-        self.reject_dynamic_array_in_position(
-          &field.field_type,
-          "dynamic array struct fields (only `inline array of T of N elements` fields are supported)",
-        );
-      }
+      // A non-`inline` array field is an ABI descriptor owned by the struct's
+      // lifecycle (LDP-0003 Phase 4b-1): construction, copy, destruction, and
+      // `ref to` all recurse through it. A reference field owns nothing, so it
+      // is an ordinary 8-byte pointer (4a-i), and an `inline` field is the
+      // descriptorless fixed form (§3.2.1).
     }
 
     // Register the type in the type definition registry (not symbol table)
@@ -4845,9 +4834,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // be reported here rather than slipping through to IR generation.
       for field in &variant.fields {
         self.visit_type_name(&field.type_annotation);
+        // An enum value lives in one fixed-size slot that must hold every
+        // variant, and that slot still lays its payload out as eight-byte words.
+        // A descriptor is wider than that, so an owning array field needs the
+        // tagged-union layout first; the `type` field form is implemented.
         self.reject_dynamic_array_in_position(
           &field.type_annotation,
-          "dynamic array enum variant fields",
+          "dynamic array enum variant fields (an enum slot cannot carry a descriptor yet; \
+           declare a `type` with an array field instead)",
         );
         if let BaseType::Custom(type_name) = &field.type_annotation.base_type
           && !self.symbols.lookup_type(type_name).is_some()
@@ -5735,8 +5729,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let is_array_literal_into_array = matches!(&assign.value, Expr::ArrayLiteral(_))
       && TypeInference::dynamic_array_rank(&target_type).is_some()
       && !TypeInference::type_string_contains_reference(&target_type);
+    // `nothing` is the absent value of every optional, so it is assignable to a
+    // `T?` target even though its own type renders as `unknown`.
+    let is_nothing_into_optional =
+      matches!(&assign.value, Expr::NothingExpr) && TypeInference::is_optional_type(&target_type);
 
-    let types_ok = if TypeInference::types_compatible(&target_type, &value_type) {
+    let types_ok = if is_nothing_into_optional {
+      true
+    } else if TypeInference::types_compatible(&target_type, &value_type) {
       // Exact match or allowed compatibility (arrays, etc.)
       true
     } else if is_target_numeric
@@ -7904,12 +7904,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       );
     }
 
-    if type_name.is_optional {
-      self.add_error(
-        "optional dynamic arrays (`array of T?`) are not implemented yet (design: LDP-0003 Phase 3)",
-        &type_name.location,
-      );
-    }
+    // Optional dynamic arrays (`array of T?`) are accepted: the value is the
+    // generic optional packing around the array descriptor, used by `grow`'s
+    // optional initialiser and by optional-returning operations (LDP-0003
+    // §2.1.8, Annex B).
 
     if type_name.rank == 0 {
       self.add_error(
@@ -8787,6 +8785,16 @@ impl<'a> SemanticAnalyzer<'a> {
       );
       return;
     }
+    if type_name.is_optional {
+      // An optional array is not a count-carrying value at runtime: it may hold
+      // no descriptor at all, so a reference has nothing stable to point at.
+      self.add_error(
+        "a reference's source type must be a count-carrying type, not an optional \
+         (`ref of array of T?` is not allowed; LDP-0003 §3.1.4)",
+        &type_name.location,
+      );
+      return;
+    }
     let is_text = matches!(type_name.base_type, BaseType::Text);
     let is_binary = matches!(&type_name.base_type, BaseType::Custom(name) if name == "binary");
     if type_name.array_element.is_none() && !is_text && !is_binary {
@@ -8803,9 +8811,8 @@ impl<'a> SemanticAnalyzer<'a> {
   ///
   /// `test suite` variables are shared by every case and outlive each case, so
   /// the reference-escape rules treat them like globals: a reference stored
-  /// there would outlive the frame that produced its origin (LDP-0003 §3.1.4).
-  /// Suite storage is an implementation restriction recorded as O1b in the
-  /// implementation plan.
+  /// there would outlive the frame that produced its origin (LDP-0003 §3.1.4, which
+  /// defines the suite scope as the suite's global scope).
   fn declaration_storage(&self) -> Option<SharedStorage> {
     match self.symbols.current_scope() {
       VarScope::Global => Some(SharedStorage::Global),
