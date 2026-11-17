@@ -49,11 +49,12 @@
 
 use crate::ast::Spanned;
 use crate::ast::definitions::{
-  AddErrorStmt, AlertStmt, AllocateExpr, ArrayLiteral, AssertStmt, AssignStmt, AttachedComments,
-  BaseType, BinaryOp, BoolLiteral, CharLiteral, CompilerConstKind, CompoundAssignStmt, CompoundOp,
-  DebugStmt, EnumDefStmt, ExitProgramStmt, Expr, FloatLiteral, FnCall, FnDefStmt, HexLiteral,
-  IfStmt, IntLiteral, LogStmt, LoopStmt, MatchStmt, MissingCodeStmt, ParameterPassMode, Program,
-  ReleaseStmt, ReturnStmt, ReturnTypeKind, SourceLocation, StderrStmt, StdinStmt, StdoutStmt, Stmt,
+  AddErrorStmt, AlertStmt, AllocateExpr, ArrayIndex, ArrayLiteral, AssertStmt, AssignStmt,
+  AttachedComments, BaseType, BinaryOp, BoolLiteral, CharLiteral, CompilerConstKind,
+  CompoundAssignStmt, CompoundOp, DebugStmt, EnumDefStmt, ExitProgramStmt, Expr, FloatLiteral,
+  FnCall, FnDefStmt, GrowStmt, HexLiteral, IdentifierExpr, IfStmt, IntLiteral, LogStmt, LoopStmt,
+  MatchStmt, MemberAccess, MissingCodeStmt, ParameterPassMode, Program, ReleaseStmt, ReturnStmt,
+  ReturnTypeKind, ShrinkStmt, SourceLocation, StderrStmt, StdinStmt, StdoutStmt, Stmt,
   StringLiteral, StringPart, SwitchCase, SwitchPattern, SwitchPatternField, SwitchStmt,
   TypeDefStmt, TypeName, TypeOwnership, UintLiteral, UnaryExpr, UnaryOp, ValueAtAssignStmt,
   VarDefStmt, WhenStmt,
@@ -98,6 +99,36 @@ enum DynamicArrayReturnSource {
 /// emitted log statement, used to compute the delta column. It is initialized to
 /// `u64::MAX` (the "never logged" sentinel) and updated on every emitted log.
 const LOG_LAST_UPTIME_GLOBAL: &str = "__lale_log_last_uptime";
+
+/// Where a resize target's descriptor lives (LDP-0003 §2.1.8).
+struct ResizeTarget {
+  /// Address of the descriptor words (the variable slot, a jagged row inside an
+  /// outer payload, or an unowned copy of a struct field).
+  descriptor: ValueId,
+  /// The target array's declared IR type.
+  array_type: IrType,
+  /// Set for a direct struct field: the containing value must be rebuilt after
+  /// the descriptor changes (4b-1's aggregate-field rule).
+  field: Option<ResizeFieldCommit>,
+}
+
+/// The containing struct of a field resize target.
+struct ResizeFieldCommit {
+  obj_ptr: ValueId,
+  object_type: IrType,
+  struct_name: String,
+  field_index: u32,
+}
+
+/// An evaluated resize initialiser.
+///
+/// `Skip` is the `nothing` case: the grow is skipped and nothing is evaluated
+/// further. `Present` is an owned descriptor in a fresh slot; its elements are
+/// moved into the target and its buffer is released afterwards.
+enum ResizeInitializer {
+  Skip,
+  Present { slot: ValueId, array_type: IrType },
+}
 use crate::ir::builder::IrBuilder;
 use crate::ir::function::Linkage;
 use crate::ir::types::IrType;
@@ -2326,6 +2357,8 @@ impl<'a> IrGenerator<'a> {
         stmt,
         Stmt::VarDef(_)
           | Stmt::Assign(_)
+          | Stmt::Grow(_)
+          | Stmt::Shrink(_)
           | Stmt::CompoundAssign(_)
           | Stmt::If(_)
           | Stmt::When(_)
@@ -2430,6 +2463,8 @@ impl<'a> IrGenerator<'a> {
         stmt,
         Stmt::VarDef(_)
           | Stmt::Assign(_)
+          | Stmt::Grow(_)
+          | Stmt::Shrink(_)
           | Stmt::CompoundAssign(_)
           | Stmt::If(_)
           | Stmt::When(_)
@@ -2893,6 +2928,8 @@ impl<'a> IrGenerator<'a> {
     matches!(
       stmt,
       Stmt::Assign(_)
+        | Stmt::Grow(_)
+        | Stmt::Shrink(_)
         | Stmt::CompoundAssign(_)
         | Stmt::ValueAtAssign(_)
         | Stmt::FnCall(_)
@@ -3105,6 +3142,16 @@ impl<'a> IrGenerator<'a> {
         // In lib mode, skip top-level statements (require main function context)
         if self.builder.get_current_func().is_some() || self.mode == "main" {
           self.try_generate_assign(assign)?;
+        }
+      }
+      Stmt::Grow(grow) => {
+        if self.builder.get_current_func().is_some() || self.mode == "main" {
+          self.try_generate_grow(grow)?;
+        }
+      }
+      Stmt::Shrink(shrink) => {
+        if self.builder.get_current_func().is_some() || self.mode == "main" {
+          self.try_generate_shrink(shrink)?;
         }
       }
       Stmt::CompoundAssign(compound) => {
@@ -3765,14 +3812,28 @@ impl<'a> IrGenerator<'a> {
                 &assign.indices,
                 &assign.location,
               )?;
-              // Semantic analysis rejects a partial-index target; a descriptor
-              // here is an invariant violation rather than a storable element.
+              // A partial index into a rectangular layer is a borrowed view, not
+              // stored descriptor storage; semantic analysis rejects it, so a
+              // descriptor here must be a stored inner array (jagged/nested).
               if matches!(element_type, IrType::DynamicArray { .. }) {
-                return Err(CompileError::Generic(
-                  "assigning to a whole sub-array is not implemented yet; assign elements \
-                   individually (design: LDP-0003 Phase 4)"
-                    .to_string(),
-                ));
+                let outer_rank = match &array_type {
+                  IrType::DynamicArray { rank, .. } => *rank,
+                  other => ice!("an indexed array target must be a dynamic array, got '{other}'"),
+                };
+                if (assign.indices.len() as u64) < outer_rank {
+                  return Err(CompileError::Generic(
+                    "assigning to a rectangular sub-array view is not supported (LDP-0003 §2.1.8)"
+                      .to_string(),
+                  ));
+                }
+                // Whole-sub-array assignment: the RHS is deep-copied when it
+                // reads stored storage and moved when it is an owned rvalue; the
+                // old inner array is released first (LDP-0003 §2.1.8, §8.1.2).
+                let value =
+                  self.generate_owned_dynamic_array_value(&assign.value, &element_type)?;
+                self.emit_dynamic_array_destroy(target_addr, element_type.clone());
+                self.builder.store(value, target_addr);
+                return Ok(());
               }
               let value =
                 self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
@@ -3886,12 +3947,28 @@ impl<'a> IrGenerator<'a> {
                 &assign.indices,
                 &assign.location,
               )?;
+              // A partial index into a rectangular layer is a borrowed view, not
+              // stored descriptor storage; semantic analysis rejects it, so a
+              // descriptor here must be a stored inner array (jagged/nested).
               if matches!(element_type, IrType::DynamicArray { .. }) {
-                return Err(CompileError::Generic(
-                  "assigning to a whole sub-array is not implemented yet; assign elements \
-                   individually (design: LDP-0003 Phase 4)"
-                    .to_string(),
-                ));
+                let outer_rank = match &array_type {
+                  IrType::DynamicArray { rank, .. } => *rank,
+                  other => ice!("an indexed array field must be a dynamic array, got '{other}'"),
+                };
+                if (assign.indices.len() as u64) < outer_rank {
+                  return Err(CompileError::Generic(
+                    "assigning to a rectangular sub-array view is not supported (LDP-0003 §2.1.8)"
+                      .to_string(),
+                  ));
+                }
+                // Whole-sub-array assignment: the RHS is deep-copied when it
+                // reads stored storage and moved when it is an owned rvalue; the
+                // old inner array is released first (LDP-0003 §2.1.8, §8.1.2).
+                let value =
+                  self.generate_owned_dynamic_array_value(&assign.value, &element_type)?;
+                self.emit_dynamic_array_destroy(target_addr, element_type.clone());
+                self.builder.store(value, target_addr);
+                return Ok(());
               }
               let value =
                 self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
@@ -4218,6 +4295,1297 @@ impl<'a> IrGenerator<'a> {
       .builder
       .insert_field(object, struct_name, field_index, new_value);
     self.builder.store(updated, obj_ptr);
+  }
+
+  /// Generate a `grow` statement (LDP-0003 §2.1.8).
+  ///
+  /// Evaluation order is normative: the amount is evaluated once; `0` is a
+  /// no-op and does not evaluate the initialiser; `nothing` skips the grow; the
+  /// count/shape is checked before anything is allocated; and the new
+  /// descriptor is committed last, so a failure leaves the target unchanged.
+  fn try_generate_grow(&mut self, grow: &GrowStmt) -> CompileResult<()> {
+    let target = self.resolve_resize_target(&grow.target, &grow.indices, &grow.location)?;
+    let (element, rank) = match &target.array_type {
+      IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+      other => {
+        return Err(CompileError::Generic(format!(
+          "`grow` target is not a dynamic array ('{other}')"
+        )));
+      }
+    };
+    match (rank, grow.dimension) {
+      (1, None) => {
+        self.emit_rank_one_grow(&target, &element, &grow.amount, &grow.value, &grow.location)?
+      }
+      (1, Some(_)) => {
+        return Err(CompileError::Generic(
+          "a rank-1 array keeps `grow xs by k`".to_string(),
+        ));
+      }
+      (_, Some(dimension)) if dimension >= 1 => self.emit_rectangular_grow(
+        &target,
+        &element,
+        rank,
+        dimension as u64,
+        &grow.amount,
+        &grow.value,
+        &grow.location,
+      )?,
+      (_, Some(dimension)) => {
+        return Err(CompileError::Generic(format!(
+          "dimension {dimension} is not positive"
+        )));
+      }
+      (_, None) => {
+        return Err(CompileError::Generic(
+          "a rectangular grow needs `dimension d of`".to_string(),
+        ));
+      }
+    }
+    self.commit_resize_target(&target);
+    Ok(())
+  }
+
+  /// Generate a `shrink` statement: evaluate the amount once, check it against
+  /// the selected extent, then destruct the removed elements and commit.
+  fn try_generate_shrink(&mut self, shrink: &ShrinkStmt) -> CompileResult<()> {
+    let target = self.resolve_resize_target(&shrink.target, &shrink.indices, &shrink.location)?;
+    let (element, rank) = match &target.array_type {
+      IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+      other => {
+        return Err(CompileError::Generic(format!(
+          "`shrink` target is not a dynamic array ('{other}')"
+        )));
+      }
+    };
+    match (rank, shrink.dimension) {
+      (1, None) => {
+        self.emit_rank_one_shrink(&target, &element, &shrink.amount, &shrink.location)?
+      }
+      (1, Some(_)) => {
+        return Err(CompileError::Generic(
+          "a rank-1 array keeps `shrink xs by k`".to_string(),
+        ));
+      }
+      (_, Some(dimension)) if dimension >= 1 => self.emit_rectangular_shrink(
+        &target,
+        &element,
+        rank,
+        dimension as u64,
+        &shrink.amount,
+        &shrink.location,
+      )?,
+      (_, Some(dimension)) => {
+        return Err(CompileError::Generic(format!(
+          "dimension {dimension} is not positive"
+        )));
+      }
+      (_, None) => {
+        return Err(CompileError::Generic(
+          "a rectangular shrink needs `dimension d of`".to_string(),
+        ));
+      }
+    }
+    self.commit_resize_target(&target);
+    Ok(())
+  }
+
+  /// Resolve a resize target to its descriptor address and declared type.
+  ///
+  /// A direct struct field is read as a descriptor *value* (an aggregate-typed
+  /// field is one memory entry) and rebuilt after the resize; every other target
+  /// designates stored descriptor words, so it is updated in place.
+  fn resolve_resize_target(
+    &mut self,
+    target: &Spanned<Vec<String>>,
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) -> CompileResult<ResizeTarget> {
+    if target.node.len() == 2 && indices.is_empty() {
+      let object_name = &target.node[0];
+      let field_name = &target.node[1];
+      let var_info = match self.lookup_var(object_name) {
+        Some(info) => info,
+        None => {
+          return Err(CompileError::Generic(format!(
+            "resize target object '{object_name}' is not in scope"
+          )));
+        }
+      };
+      let object_type = var_info.var_type.clone();
+      let struct_name = match &object_type {
+        IrType::Struct { name } => name.clone(),
+        other => {
+          return Err(CompileError::Generic(format!(
+            "resize target '{object_name}' is not a struct ('{other}')"
+          )));
+        }
+      };
+      let (field_index, field_type) =
+        match self
+          .builder
+          .module()
+          .struct_def(&struct_name)
+          .and_then(|def| {
+            def
+              .fields
+              .iter()
+              .position(|(name, _)| name == field_name)
+              .map(|index| (index as u32, def.fields[index].1.clone()))
+          }) {
+          Some(found) => found,
+          None => {
+            return Err(CompileError::Generic(format!(
+              "'{struct_name}' has no field '{field_name}'"
+            )));
+          }
+        };
+      let obj_ptr = self.var_ptr(&var_info);
+      let object = self.builder.load(obj_ptr, object_type.clone());
+      let descriptor_value =
+        self
+          .builder
+          .extract_field(object, &struct_name, field_index, field_type.clone());
+      let slot = self.builder.alloca(field_type.clone());
+      self.builder.store(descriptor_value, slot);
+      return Ok(ResizeTarget {
+        descriptor: slot,
+        array_type: field_type.clone(),
+        field: Some(ResizeFieldCommit {
+          obj_ptr,
+          object_type,
+          struct_name,
+          field_index,
+        }),
+      });
+    }
+
+    let expr = Self::resize_target_expr(&target.node, indices, location);
+    let Some((descriptor, array_type)) = self.dynamic_array_storage(&expr)? else {
+      return Err(CompileError::Generic(format!(
+        "resize target '{}' is not a stored dynamic array",
+        target.node.join(".")
+      )));
+    };
+    Ok(ResizeTarget {
+      descriptor,
+      array_type,
+      field: None,
+    })
+  }
+
+  /// Rebuild a containing struct after a field resize (4b-1's aggregate-field
+  /// rule: the field is one memory entry, so it cannot be updated in place).
+  fn commit_resize_target(&mut self, target: &ResizeTarget) {
+    let Some(field) = &target.field else {
+      return;
+    };
+    let descriptor_value = self
+      .builder
+      .load(target.descriptor, target.array_type.clone());
+    let object = self.builder.load(field.obj_ptr, field.object_type.clone());
+    let updated = self.builder.insert_field(
+      object,
+      &field.struct_name,
+      field.field_index,
+      descriptor_value,
+    );
+    self.builder.store(updated, field.obj_ptr);
+  }
+
+  /// Build the expression a resize target denotes, so the existing storage and
+  /// indexing machinery can resolve it (`rows[1]`, `bag.rows[1]`, …).
+  fn resize_target_expr(target: &[String], indices: &[Expr], location: &SourceLocation) -> Expr {
+    let mut expr = Expr::Identifier(IdentifierExpr {
+      path: vec![target[0].clone()],
+      location: location.clone(),
+    });
+    for segment in &target[1..] {
+      expr = Expr::MemberAccess(MemberAccess {
+        object: Box::new(expr),
+        member: Spanned::new(segment.clone(), location.clone()),
+        location: location.clone(),
+      });
+    }
+    if !indices.is_empty() {
+      expr = Expr::ArrayIndex(ArrayIndex {
+        array: Box::new(expr),
+        indices: indices.to_vec(),
+        location: location.clone(),
+      });
+    }
+    expr
+  }
+
+  /// Generate the amount expression, typed `u64 in <elements>`.
+  fn generate_resize_amount(
+    &mut self,
+    amount: &Expr,
+    _location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    let value = self.try_generate_expr_with_resolved_type(amount, Some(&IrType::U64))?;
+    match self.get_value_type(value) {
+      IrType::U64 => Ok(value),
+      IrType::I64
+      | IrType::I32
+      | IrType::U32
+      | IrType::I16
+      | IrType::U16
+      | IrType::I8
+      | IrType::U8 => Ok(self.builder.bitcast(value, IrType::U64)),
+      other => Err(CompileError::Generic(format!(
+        "the resize amount must be `u64 in <elements>`, got '{other}'"
+      ))),
+    }
+  }
+
+  /// Evaluate a grow initialiser exactly once and return an owned descriptor.
+  ///
+  /// The expression is evaluated in the current block. An optional initialiser
+  /// branches: an absent value jumps to `done` (the grow is skipped), and a
+  /// present value leaves the builder positioned on the present path.
+  fn resize_initializer(
+    &mut self,
+    value: &Expr,
+    target: &IrType,
+    _location: &SourceLocation,
+    done: BlockId,
+  ) -> CompileResult<ResizeInitializer> {
+    if matches!(value, Expr::NothingExpr) {
+      return Ok(ResizeInitializer::Skip);
+    }
+    let init_type = self.resize_init_value_type(value, target);
+    if !matches!(init_type, IrType::DynamicArray { .. }) {
+      return Err(CompileError::Generic(format!(
+        "`grow` initialiser must be an array, got '{init_type}'"
+      )));
+    }
+
+    let declared = self.lookup_expr_type(value);
+    let target_spelling = self.ir_type_to_source_spelling(target);
+    let is_optional = TypeInference::is_optional_type(&declared)
+      && TypeInference::optional_inner_type(&declared) == target_spelling;
+    if is_optional {
+      let optional_type = IrType::optional(init_type.clone());
+      let optional = self.build_optional_dynamic_array_value(&optional_type, &init_type, value)?;
+      // The payload's elements are moved into the target below, so the optional
+      // temporary must not be released twice.
+      self.take_statement_temp(optional);
+      let struct_name = self.ensure_optional_struct(&init_type);
+      let present = self
+        .builder
+        .extract_field(optional, &struct_name, 0, IrType::Bool);
+      let present_block = self.builder.create_block("resize.init.present");
+      let absent_block = self.builder.create_block("resize.init.absent");
+      self.builder.cond_br(present, present_block, absent_block);
+      self.builder.position_at(absent_block);
+      self.builder.br(done);
+      self.builder.position_at(present_block);
+      let payload = self
+        .builder
+        .extract_field(optional, &struct_name, 1, init_type.clone());
+      let slot = self.builder.alloca(init_type.clone());
+      self.builder.store(payload, slot);
+      return Ok(ResizeInitializer::Present {
+        slot,
+        array_type: init_type,
+      });
+    }
+
+    let descriptor = self.generate_owned_dynamic_array_value(value, &init_type)?;
+    let slot = self.builder.alloca(init_type.clone());
+    self.builder.store(descriptor, slot);
+    Ok(ResizeInitializer::Present {
+      slot,
+      array_type: init_type,
+    })
+  }
+
+  /// Rectangular extents of a literal, outermost first; `None` for a ragged or
+  /// fill literal (whose shape comes from context).
+  fn literal_array_shape(literal: &ArrayLiteral) -> Option<Vec<u64>> {
+    if literal.fill.is_some() {
+      return None;
+    }
+    let mut shape = vec![literal.elements.len() as u64];
+    let mut nested: Option<Vec<u64>> = None;
+    for element in &literal.elements {
+      let Expr::ArrayLiteral(inner) = element else {
+        if nested.is_some() {
+          return None;
+        }
+        continue;
+      };
+      let inner_shape = Self::literal_array_shape(inner)?;
+      match &nested {
+        Some(existing) if *existing != inner_shape => return None,
+        Some(_) => {}
+        None => nested = Some(inner_shape),
+      }
+    }
+    if let Some(inner) = nested {
+      shape.extend(inner);
+    }
+    Some(shape)
+  }
+
+  /// The IR array type of a grow initialiser.
+  ///
+  /// A rank-1 target always takes one array layer: a nested literal supplies
+  /// elements of a jagged array, not extra dimensions. A rectangular literal
+  /// may be built at the rank of its own shape (so a `k == 1` slice can be
+  /// written as a rank-`(r-1)` literal); an expression keeps its declared rank.
+  /// `[fill N elements with v]` is a rank-1 initialiser.
+  fn resize_init_value_type(&mut self, value: &Expr, target: &IrType) -> IrType {
+    let (element, target_rank) = match target {
+      IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+      other => ice!("a resize target must be a dynamic array, got '{other}'"),
+    };
+    if let Expr::ArrayLiteral(literal) = value {
+      let rank = if target_rank == 1 {
+        1
+      } else {
+        match Self::literal_array_shape(literal) {
+          Some(shape) => shape.len() as u64,
+          None => 1,
+        }
+      };
+      return IrType::dynamic_array(element, rank);
+    }
+    let declared = self.lookup_expr_type(value);
+    if declared.is_empty() || declared == "unknown" {
+      return target.clone();
+    }
+    let inner = if TypeInference::is_optional_type(&declared) {
+      TypeInference::optional_inner_type(&declared).to_string()
+    } else {
+      declared
+    };
+    let ir_type = self.type_string_to_ir_type(&inner);
+    if matches!(ir_type, IrType::DynamicArray { .. }) {
+      ir_type
+    } else {
+      target.clone()
+    }
+  }
+
+  /// Rank-1 `grow`: append `n` elements, reallocating amortised when the
+  /// capacity is exhausted.
+  fn emit_rank_one_grow(
+    &mut self,
+    target: &ResizeTarget,
+    element: &IrType,
+    amount: &Expr,
+    value: &Expr,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let descriptor = target.descriptor;
+    let array_type = target.array_type.clone();
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot grow an array with non-positive element size {element_size}");
+    }
+    let element_size_u64 = self.builder.const_uint(IrType::U64, element_size as u64);
+    let n = self.generate_resize_amount(amount, location)?;
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_zero = self.builder.eq(n, zero);
+    let done = self.builder.create_block("grow.done");
+    let body = self.builder.create_block("grow.body");
+    self.builder.cond_br(is_zero, done, body);
+    self.builder.position_at(body);
+
+    let (init_slot, init_type) =
+      match self.resize_initializer(value, &array_type, location, done)? {
+        ResizeInitializer::Skip => {
+          self.builder.br(done);
+          self.builder.position_at(done);
+          return Ok(());
+        }
+        ResizeInitializer::Present { slot, array_type } => (slot, array_type),
+      };
+    let init_rank = match &init_type {
+      IrType::DynamicArray { rank, .. } => *rank,
+      other => {
+        return Err(CompileError::Generic(format!(
+          "a rank-1 grow needs a rank-1 initialiser, got '{other}'"
+        )));
+      }
+    };
+    if init_rank != 1 {
+      return Err(CompileError::Generic(format!(
+        "a rank-1 grow needs a rank-1 initialiser, got rank {init_rank}"
+      )));
+    }
+
+    let init_ptr = self.load_descriptor_word(init_slot, 1, "ptr", IrType::raw_ptr());
+    let init_count = self.load_descriptor_word(init_slot, 1, "count", IrType::U64);
+    let counts_match = self.builder.eq(init_count, n);
+    self.builder.fail_unless_parts(
+      counts_match,
+      vec![
+        crate::ir::RenderPart::Text(format!(
+          "ERROR at {}:{}:{}: the `grow` initialiser has ",
+          location.source_file, location.line, location.col
+        )),
+        crate::ir::RenderPart::Value(init_count),
+        crate::ir::RenderPart::Text(" elements, but this grow needs ".to_string()),
+        crate::ir::RenderPart::Value(n),
+        crate::ir::RenderPart::Text(" (LDP-0003 §2.1.8)".to_string()),
+      ],
+    );
+
+    let old_ptr = self.load_descriptor_word(descriptor, 1, "ptr", IrType::raw_ptr());
+    let old_count = self.load_descriptor_word(descriptor, 1, "count", IrType::U64);
+    let old_capacity = self.load_descriptor_word(descriptor, 1, "capacity", IrType::U64);
+    let new_count = self.builder.checked_add(
+      old_count,
+      n,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    // The survivor destination offset is shared by the in-place and the
+    // reallocating path, so it must dominate both branches.
+    let old_offset = self.element_byte_offset(old_count, element_size);
+
+    let fits = self.builder.le(new_count, old_capacity);
+    let in_place = self.builder.create_block("grow.in_place");
+    let allocate = self.builder.create_block("grow.allocate");
+    let commit = self.builder.create_block("grow.commit");
+    self.builder.cond_br(fits, in_place, allocate);
+
+    self.builder.position_at(in_place);
+    let destination = self.builder.add(old_ptr, old_offset, IrType::raw_ptr());
+    self.emit_element_copy_loop(init_ptr, destination, n, element, "grow.in_place.copy")?;
+    self.store_descriptor_count(descriptor, 1, new_count);
+    self.builder.br(commit);
+
+    self.builder.position_at(allocate);
+    let two = self.builder.const_uint(IrType::U64, 2);
+    let doubled = self.builder.checked_mul(
+      old_capacity,
+      two,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let new_capacity = self.select_u64(doubled, new_count, "grow.capacity");
+    let bytes = self.builder.checked_mul(
+      new_capacity,
+      element_size_u64,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let new_ptr = self.emit_checked_alloc(bytes, location)?;
+    self.emit_element_copy_loop(old_ptr, new_ptr, old_count, element, "grow.move.survivors")?;
+    let added_destination = self.builder.add(new_ptr, old_offset, IrType::raw_ptr());
+    self.emit_element_copy_loop(init_ptr, added_destination, n, element, "grow.move.added")?;
+    // Survivors have moved; the old buffer owns nothing any more.
+    self.builder.destroy(descriptor, array_type.clone());
+    self.store_descriptor_pointer(descriptor, 1, new_ptr);
+    let capacity_offset = Self::descriptor_field_offset(1, "capacity");
+    let capacity_address = self.add_descriptor_offset(descriptor, capacity_offset);
+    self.builder.store(new_capacity, capacity_address);
+    self.store_descriptor_count(descriptor, 1, new_count);
+    self.builder.br(commit);
+
+    self.builder.position_at(commit);
+    // The initialiser's elements moved out, so its buffer is now empty.
+    self.builder.destroy(init_slot, init_type);
+    self.builder.br(done);
+    self.builder.position_at(done);
+    Ok(())
+  }
+
+  /// Rank-1 `shrink`: drop the last `n` elements, destroying them exactly once.
+  fn emit_rank_one_shrink(
+    &mut self,
+    target: &ResizeTarget,
+    element: &IrType,
+    amount: &Expr,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let descriptor = target.descriptor;
+    let n = self.generate_resize_amount(amount, location)?;
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_zero = self.builder.eq(n, zero);
+    let done = self.builder.create_block("shrink.done");
+    let body = self.builder.create_block("shrink.body");
+    self.builder.cond_br(is_zero, done, body);
+    self.builder.position_at(body);
+
+    let count = self.load_descriptor_word(descriptor, 1, "count", IrType::U64);
+    let fits = self.builder.le(n, count);
+    self.builder.fail_unless_parts(
+      fits,
+      vec![
+        crate::ir::RenderPart::Text(format!(
+          "ERROR at {}:{}:{}: cannot shrink by ",
+          location.source_file, location.line, location.col
+        )),
+        crate::ir::RenderPart::Value(n),
+        crate::ir::RenderPart::Text("; the array has ".to_string()),
+        crate::ir::RenderPart::Value(count),
+        crate::ir::RenderPart::Text(" elements (LDP-0003 §2.1.8)".to_string()),
+      ],
+    );
+
+    if self.type_owns_heap_data(element) {
+      let element_size = self.ir_type_size(element);
+      let start_index = self.builder.checked_sub(
+        count,
+        n,
+        IrType::U64,
+        location.source_file.clone(),
+        location.line as i64,
+        location.col as i64,
+      );
+      let start_offset = self.element_byte_offset(start_index, element_size);
+      let old_ptr = self.load_descriptor_word(descriptor, 1, "ptr", IrType::raw_ptr());
+      let start = self.builder.add(old_ptr, start_offset, IrType::raw_ptr());
+      self.emit_element_destroy_loop_at(start, n, element, "shrink.destroy")?;
+    }
+    let new_count = self.builder.checked_sub(
+      count,
+      n,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    self.store_descriptor_count(descriptor, 1, new_count);
+    self.builder.br(done);
+    self.builder.position_at(done);
+    Ok(())
+  }
+
+  /// Rectangular `grow dimension d of m by k` (LDP-0003 §2.1.8).
+  ///
+  /// The buffer is rebuilt compact: survivors move to their new row-major
+  /// indices, the added block is moved in, and the old buffer is released after
+  /// the transfer. A zero-slot added block (another extent is zero) changes the
+  /// shape only, without evaluating the initialiser.
+  #[allow(clippy::too_many_arguments)]
+  fn emit_rectangular_grow(
+    &mut self,
+    target: &ResizeTarget,
+    element: &IrType,
+    rank: u64,
+    dimension: u64,
+    amount: &Expr,
+    value: &Expr,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let descriptor = target.descriptor;
+    let array_type = target.array_type.clone();
+    let dimension_index = (dimension - 1) as usize;
+    let added = self.generate_resize_amount(amount, location)?;
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_zero = self.builder.eq(added, zero);
+    let done = self.builder.create_block("rgrow.done");
+    let body = self.builder.create_block("rgrow.body");
+    self.builder.cond_br(is_zero, done, body);
+    self.builder.position_at(body);
+
+    let old_extents = self.load_descriptor_extents(descriptor, rank);
+    let new_extents: Vec<ValueId> = old_extents
+      .iter()
+      .enumerate()
+      .map(|(index, extent)| {
+        if index == dimension_index {
+          self.builder.checked_add(
+            *extent,
+            added,
+            IrType::U64,
+            location.source_file.clone(),
+            location.line as i64,
+            location.col as i64,
+          )
+        } else {
+          *extent
+        }
+      })
+      .collect();
+
+    let other_extents: Vec<ValueId> = old_extents
+      .iter()
+      .enumerate()
+      .filter(|(index, _)| *index != dimension_index)
+      .map(|(_, extent)| *extent)
+      .collect();
+    let other_product = self.emit_product(&other_extents, location);
+    let added_slots = self.builder.checked_mul(
+      added,
+      other_product,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let added_is_zero = self.builder.eq(added_slots, zero);
+    let shape_only = self.builder.create_block("rgrow.shape_only");
+    let initialise = self.builder.create_block("rgrow.initialise");
+    self.builder.cond_br(added_is_zero, shape_only, initialise);
+
+    self.builder.position_at(shape_only);
+    self.commit_descriptor_extents(descriptor, rank, &new_extents);
+    self.builder.br(done);
+
+    self.builder.position_at(initialise);
+    let (init_slot, init_type) =
+      match self.resize_initializer(value, &array_type, location, done)? {
+        ResizeInitializer::Skip => {
+          self.builder.br(done);
+          self.builder.position_at(done);
+          return Ok(());
+        }
+        ResizeInitializer::Present { slot, array_type } => (slot, array_type),
+      };
+    let init_rank = match &init_type {
+      IrType::DynamicArray { rank, .. } => *rank,
+      other => {
+        return Err(CompileError::Generic(format!(
+          "a rectangular grow needs an array initialiser, got '{other}'"
+        )));
+      }
+    };
+    self.emit_rectangular_grow_shape_check(
+      init_slot,
+      init_rank,
+      rank,
+      dimension_index,
+      added,
+      &old_extents,
+      location,
+    )?;
+
+    let suffix = self.emit_product(&old_extents[dimension_index + 1..], location);
+    let prefix = self.emit_product(&old_extents[..dimension_index], location);
+    let block_old = self.builder.checked_mul(
+      old_extents[dimension_index],
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let block_new = self.builder.checked_mul(
+      new_extents[dimension_index],
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let added_per_block = self.builder.checked_mul(
+      added,
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+
+    let old_ptr = self.load_descriptor_word(descriptor, rank, "ptr", IrType::raw_ptr());
+    let new_product = self.emit_product(&new_extents, location);
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot grow an array with non-positive element size {element_size}");
+    }
+    let element_size_u64 = self.builder.const_uint(IrType::U64, element_size as u64);
+    let bytes = self.builder.checked_mul(
+      new_product,
+      element_size_u64,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let new_ptr = self.emit_checked_alloc(bytes, location)?;
+
+    self.emit_block_element_copy(
+      old_ptr,
+      new_ptr,
+      prefix,
+      block_old,
+      block_new,
+      zero,
+      block_old,
+      element,
+      "rgrow.survivors",
+    )?;
+    let init_ptr = self.load_descriptor_word(init_slot, init_rank, "ptr", IrType::raw_ptr());
+    self.emit_block_element_copy(
+      init_ptr,
+      new_ptr,
+      prefix,
+      added_per_block,
+      block_new,
+      block_old,
+      added_per_block,
+      element,
+      "rgrow.added",
+    )?;
+
+    self.builder.destroy(descriptor, array_type.clone());
+    self.store_descriptor_pointer(descriptor, rank, new_ptr);
+    self.commit_descriptor_extents(descriptor, rank, &new_extents);
+    self.builder.destroy(init_slot, init_type);
+    self.builder.br(done);
+    self.builder.position_at(done);
+    Ok(())
+  }
+
+  /// Rectangular `shrink dimension d of m by k`.
+  #[allow(clippy::too_many_arguments)]
+  fn emit_rectangular_shrink(
+    &mut self,
+    target: &ResizeTarget,
+    element: &IrType,
+    rank: u64,
+    dimension: u64,
+    amount: &Expr,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let descriptor = target.descriptor;
+    let array_type = target.array_type.clone();
+    let dimension_index = (dimension - 1) as usize;
+    let removed = self.generate_resize_amount(amount, location)?;
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_zero = self.builder.eq(removed, zero);
+    let done = self.builder.create_block("rshrink.done");
+    let body = self.builder.create_block("rshrink.body");
+    self.builder.cond_br(is_zero, done, body);
+    self.builder.position_at(body);
+
+    let old_extents = self.load_descriptor_extents(descriptor, rank);
+    let old_dimension = old_extents[dimension_index];
+    let fits = self.builder.le(removed, old_dimension);
+    self.builder.fail_unless_parts(
+      fits,
+      vec![
+        crate::ir::RenderPart::Text(format!(
+          "ERROR at {}:{}:{}: cannot shrink dimension {dimension} by ",
+          location.source_file, location.line, location.col
+        )),
+        crate::ir::RenderPart::Value(removed),
+        crate::ir::RenderPart::Text("; the extent is ".to_string()),
+        crate::ir::RenderPart::Value(old_dimension),
+        crate::ir::RenderPart::Text(" (LDP-0003 §2.1.8)".to_string()),
+      ],
+    );
+
+    let new_extents: Vec<ValueId> = old_extents
+      .iter()
+      .enumerate()
+      .map(|(index, extent)| {
+        if index == dimension_index {
+          self.builder.checked_sub(
+            *extent,
+            removed,
+            IrType::U64,
+            location.source_file.clone(),
+            location.line as i64,
+            location.col as i64,
+          )
+        } else {
+          *extent
+        }
+      })
+      .collect();
+    let old_product = self.emit_product(&old_extents, location);
+    let suffix = self.emit_product(&old_extents[dimension_index + 1..], location);
+    let prefix = self.emit_product(&old_extents[..dimension_index], location);
+    let block_old = self.builder.checked_mul(
+      old_dimension,
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let block_new = self.builder.checked_mul(
+      new_extents[dimension_index],
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let new_product = self.emit_product(&new_extents, location);
+    let new_is_empty = self.builder.eq(new_product, zero);
+    let empty = self.builder.create_block("rshrink.empty");
+    let rebuild = self.builder.create_block("rshrink.rebuild");
+    self.builder.cond_br(new_is_empty, empty, rebuild);
+
+    self.builder.position_at(empty);
+    let old_ptr = self.load_descriptor_word(descriptor, rank, "ptr", IrType::raw_ptr());
+    if self.type_owns_heap_data(element) {
+      self.emit_element_destroy_loop_at(old_ptr, old_product, element, "rshrink.destroy_all")?;
+    }
+    self.builder.destroy(descriptor, array_type.clone());
+    self.commit_descriptor_extents(descriptor, rank, &new_extents);
+    self.builder.br(done);
+
+    self.builder.position_at(rebuild);
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot shrink an array with non-positive element size {element_size}");
+    }
+    let element_size_u64 = self.builder.const_uint(IrType::U64, element_size as u64);
+    let bytes = self.builder.checked_mul(
+      new_product,
+      element_size_u64,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let new_ptr = self.emit_checked_alloc(bytes, location)?;
+    let old_ptr = self.load_descriptor_word(descriptor, rank, "ptr", IrType::raw_ptr());
+
+    self.emit_block_element_copy(
+      old_ptr,
+      new_ptr,
+      prefix,
+      block_old,
+      block_new,
+      zero,
+      block_new,
+      element,
+      "rshrink.survivors",
+    )?;
+    if self.type_owns_heap_data(element) {
+      self.emit_block_element_destroy(
+        old_ptr,
+        prefix,
+        block_old,
+        block_new,
+        removed,
+        suffix,
+        element,
+        location,
+        "rshrink.removed",
+      )?;
+    }
+    self.builder.destroy(descriptor, array_type.clone());
+    self.store_descriptor_pointer(descriptor, rank, new_ptr);
+    self.commit_descriptor_extents(descriptor, rank, &new_extents);
+    self.builder.br(done);
+    self.builder.position_at(done);
+    Ok(())
+  }
+
+  /// Check a rectangular grow initialiser against the added block's shape.
+  #[allow(clippy::too_many_arguments)]
+  fn emit_rectangular_grow_shape_check(
+    &mut self,
+    init_descriptor: ValueId,
+    init_rank: u64,
+    rank: u64,
+    dimension_index: usize,
+    added: ValueId,
+    old_extents: &[ValueId],
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let one = self.builder.const_uint(IrType::U64, 1);
+    if init_rank == rank {
+      for (index, old_extent) in old_extents.iter().enumerate() {
+        let expected = if index == dimension_index {
+          added
+        } else {
+          *old_extent
+        };
+        let actual = self.load_descriptor_extent(init_descriptor, init_rank, index as u64 + 1);
+        self.emit_extent_check(actual, expected, index as u64 + 1, location);
+      }
+      return Ok(());
+    }
+    if init_rank + 1 == rank {
+      let added_is_one = self.builder.eq(added, one);
+      self.builder.fail_unless_parts(
+        added_is_one,
+        vec![crate::ir::RenderPart::Text(format!(
+          "ERROR at {}:{}:{}: a rank-{init_rank} slice initialiser needs `by 1` for a \
+           rank-{rank} grow (LDP-0003 §2.1.8)",
+          location.source_file, location.line, location.col
+        ))],
+      );
+      let mut init_extent = 1;
+      for target_dimension in 1..=rank {
+        if target_dimension as usize - 1 == dimension_index {
+          continue;
+        }
+        let actual = self.load_descriptor_extent(init_descriptor, init_rank, init_extent);
+        self.emit_extent_check(
+          actual,
+          old_extents[target_dimension as usize - 1],
+          target_dimension,
+          location,
+        );
+        init_extent += 1;
+      }
+      return Ok(());
+    }
+    Err(CompileError::Generic(format!(
+      "the initialiser for growing dimension {} must be rank {rank} or a rank-{} slice, \
+       got rank {init_rank}",
+      dimension_index + 1,
+      rank - 1
+    )))
+  }
+
+  /// Abort unless an initialiser extent matches the required one.
+  fn emit_extent_check(
+    &mut self,
+    actual: ValueId,
+    expected: ValueId,
+    dimension: u64,
+    location: &SourceLocation,
+  ) {
+    let matches = self.builder.eq(actual, expected);
+    self.builder.fail_unless_parts(
+      matches,
+      vec![
+        crate::ir::RenderPart::Text(format!(
+          "ERROR at {}:{}:{}: the initialiser's extent along dimension {dimension} is ",
+          location.source_file, location.line, location.col
+        )),
+        crate::ir::RenderPart::Value(actual),
+        crate::ir::RenderPart::Text(", but the new block needs ".to_string()),
+        crate::ir::RenderPart::Value(expected),
+        crate::ir::RenderPart::Text(" (LDP-0003 §2.1.8)".to_string()),
+      ],
+    );
+  }
+
+  /// Move `count` elements from `source` to `destination`.
+  ///
+  /// A typed load and store relocates the element representation without
+  /// running destructors, which is what "survivors move" means: an owning
+  /// element's buffers transfer instead of being copied or freed.
+  fn emit_element_copy_loop(
+    &mut self,
+    source: ValueId,
+    destination: ValueId,
+    count: ValueId,
+    element: &IrType,
+    label: &str,
+  ) -> CompileResult<()> {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot move elements of '{element}': size {element_size} is not positive");
+    }
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    self.emit_count_loop(count, label, move |this, index| {
+      let offset = this.builder.mul(index, stride, IrType::I64);
+      let src = this.builder.add(source, offset, IrType::raw_ptr());
+      let dst = this.builder.add(destination, offset, IrType::raw_ptr());
+      let value = this.builder.load(src, (*element).clone());
+      this.builder.store(value, dst);
+      Ok(())
+    })
+  }
+
+  /// Destroy `count` elements starting at `base`, recursing through an owning
+  /// element type exactly once.
+  fn emit_element_destroy_loop_at(
+    &mut self,
+    base: ValueId,
+    count: ValueId,
+    element: &IrType,
+    label: &str,
+  ) -> CompileResult<()> {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot destroy elements of '{element}': size {element_size} is not positive");
+    }
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    self.emit_count_loop(count, label, move |this, index| {
+      let offset = this.builder.mul(index, stride, IrType::I64);
+      let address = this.builder.add(base, offset, IrType::raw_ptr());
+      if matches!(element, IrType::DynamicArray { .. }) {
+        this.emit_dynamic_array_destroy(address, (*element).clone());
+      } else {
+        let value = this.builder.load(address, (*element).clone());
+        this.builder.destroy(value, (*element).clone());
+      }
+      Ok(())
+    })
+  }
+
+  /// Copy elements block by block: `count_per_block` elements from
+  /// `source + block*source_stride` to
+  /// `destination + block*destination_stride + destination_bias` (element
+  /// counts; the byte scaling happens in the loop).
+  #[allow(clippy::too_many_arguments)]
+  fn emit_block_element_copy(
+    &mut self,
+    source: ValueId,
+    destination: ValueId,
+    blocks: ValueId,
+    source_stride: ValueId,
+    destination_stride: ValueId,
+    destination_bias: ValueId,
+    count_per_block: ValueId,
+    element: &IrType,
+    label: &str,
+  ) -> CompileResult<()> {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot move elements of '{element}': size {element_size} is not positive");
+    }
+    let size = self.builder.const_int(IrType::I64, element_size);
+    let source_stride = self.builder.bitcast(source_stride, IrType::I64);
+    let destination_stride = self.builder.bitcast(destination_stride, IrType::I64);
+    let destination_bias = self.builder.bitcast(destination_bias, IrType::I64);
+    self.emit_count_loop(blocks, label, move |this, block| {
+      let source_elements = this.builder.mul(block, source_stride, IrType::I64);
+      let destination_elements = this.builder.mul(block, destination_stride, IrType::I64);
+      let destination_elements =
+        this
+          .builder
+          .add(destination_elements, destination_bias, IrType::I64);
+      let source_bytes = this.builder.mul(source_elements, size, IrType::I64);
+      let destination_bytes = this.builder.mul(destination_elements, size, IrType::I64);
+      let source_base = this.builder.add(source, source_bytes, IrType::raw_ptr());
+      let destination_base = this
+        .builder
+        .add(destination, destination_bytes, IrType::raw_ptr());
+      this.emit_element_copy_loop(
+        source_base,
+        destination_base,
+        count_per_block,
+        element,
+        &format!("{label}.elements"),
+      )
+    })
+  }
+
+  /// Destroy removed elements block by block: `count_per_block` elements at
+  /// `base + block*source_stride + bias` (element counts).
+  #[allow(clippy::too_many_arguments)]
+  fn emit_block_element_destroy(
+    &mut self,
+    base: ValueId,
+    blocks: ValueId,
+    source_stride: ValueId,
+    bias: ValueId,
+    removed: ValueId,
+    suffix: ValueId,
+    element: &IrType,
+    location: &SourceLocation,
+    label: &str,
+  ) -> CompileResult<()> {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot destroy elements of '{element}': size {element_size} is not positive");
+    }
+    let size = self.builder.const_int(IrType::I64, element_size);
+    let source_stride = self.builder.bitcast(source_stride, IrType::I64);
+    let bias = self.builder.bitcast(bias, IrType::I64);
+    let removed_per_block = self.builder.checked_mul(
+      removed,
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    self.emit_count_loop(blocks, label, move |this, block| {
+      let elements = this.builder.mul(block, source_stride, IrType::I64);
+      let elements = this.builder.add(elements, bias, IrType::I64);
+      let bytes = this.builder.mul(elements, size, IrType::I64);
+      let start = this.builder.add(base, bytes, IrType::raw_ptr());
+      this.emit_element_destroy_loop_at(
+        start,
+        removed_per_block,
+        element,
+        &format!("{label}.elements"),
+      )
+    })
+  }
+
+  /// A counted loop over `0..count` (`count` is u64); `body` receives the
+  /// 0-based index as i64.
+  fn emit_count_loop<F>(&mut self, count: ValueId, label: &str, mut body: F) -> CompileResult<()>
+  where
+    F: FnMut(&mut Self, ValueId) -> CompileResult<()>,
+  {
+    let count = self.builder.bitcast(count, IrType::I64);
+    let counter = self.builder.alloca(IrType::I64);
+    let zero = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(zero, counter);
+    let condition = self.builder.create_block(format!("{label}.cond"));
+    let body_block = self.builder.create_block(format!("{label}.body"));
+    let exit = self.builder.create_block(format!("{label}.exit"));
+    self.builder.br(condition);
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::I64);
+    let more = self.builder.lt(index, count);
+    self.builder.cond_br(more, body_block, exit);
+    self.builder.position_at(body_block);
+    let index = self.builder.load(counter, IrType::I64);
+    body(self, index)?;
+    let index = self.builder.load(counter, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+    self.builder.position_at(exit);
+    Ok(())
+  }
+
+  /// Choose the larger of two u64 values by branching through a slot.
+  fn select_u64(&mut self, lhs: ValueId, rhs: ValueId, label: &str) -> ValueId {
+    let slot = self.builder.alloca(IrType::U64);
+    let use_lhs = self.builder.ge(lhs, rhs);
+    let then_block = self.builder.create_block(format!("{label}.lhs"));
+    let else_block = self.builder.create_block(format!("{label}.rhs"));
+    let merge = self.builder.create_block(format!("{label}.merge"));
+    self.builder.cond_br(use_lhs, then_block, else_block);
+    self.builder.position_at(then_block);
+    self.builder.store(lhs, slot);
+    self.builder.br(merge);
+    self.builder.position_at(else_block);
+    self.builder.store(rhs, slot);
+    self.builder.br(merge);
+    self.builder.position_at(merge);
+    self.builder.load(slot, IrType::U64)
+  }
+
+  /// Allocate `bytes` on the heap and abort before the target is touched when
+  /// the allocator reports failure (LDP-0003 §2.1.8).
+  fn emit_checked_alloc(
+    &mut self,
+    bytes: ValueId,
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    if !self.builder.module().has_extern_func("__lale_malloc_u64") {
+      return Err(CompileError::Generic(
+        "`__lale_malloc_u64` is not declared, so a resize cannot allocate its payload".to_string(),
+      ));
+    }
+    let allocation = self
+      .builder
+      .call_named("__lale_malloc_u64", vec![bytes], IrType::raw_ptr());
+    let address = self.builder.bitcast(allocation, IrType::U64);
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let non_null = self.builder.ne(address, zero);
+    self.builder.fail_unless(
+      non_null,
+      "allocation failed while resizing an array",
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    Ok(allocation)
+  }
+
+  /// The byte offset of `index` elements, as i64.
+  fn element_byte_offset(&mut self, index: ValueId, element_size: i64) -> ValueId {
+    let size = self.builder.const_int(IrType::I64, element_size);
+    let index = self.builder.bitcast(index, IrType::I64);
+    self.builder.mul(index, size, IrType::I64)
+  }
+
+  /// Product of runtime u64 extents, starting at 1.
+  fn emit_product(&mut self, extents: &[ValueId], location: &SourceLocation) -> ValueId {
+    let mut product = self.builder.const_uint(IrType::U64, 1);
+    for extent in extents {
+      product = self.builder.checked_mul(
+        product,
+        *extent,
+        IrType::U64,
+        location.source_file.clone(),
+        location.line as i64,
+        location.col as i64,
+      );
+    }
+    product
+  }
+
+  /// Offset of a named descriptor field.
+  fn descriptor_field_offset(rank: u64, name: &str) -> u64 {
+    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank {rank}"),
+    };
+    match fields.iter().find(|field| field.name == name) {
+      Some(field) => field.offset,
+      None => ice!("rank-{rank} descriptor has no '{name}' field"),
+    }
+  }
+
+  /// Load a named descriptor word.
+  fn load_descriptor_word(
+    &mut self,
+    descriptor: ValueId,
+    rank: u64,
+    name: &str,
+    ty: IrType,
+  ) -> ValueId {
+    let offset = Self::descriptor_field_offset(rank, name);
+    let address = self.add_descriptor_offset(descriptor, offset);
+    self.builder.load(address, ty)
+  }
+
+  /// Load the extent word of dimension `dimension` (1-based).
+  fn load_descriptor_extent(&mut self, descriptor: ValueId, rank: u64, dimension: u64) -> ValueId {
+    let name = if rank == 1 {
+      "count".to_string()
+    } else {
+      format!("count_{dimension}")
+    };
+    self.load_descriptor_word(descriptor, rank, &name, IrType::U64)
+  }
+
+  /// Load every extent of a descriptor, in dimension order.
+  fn load_descriptor_extents(&mut self, descriptor: ValueId, rank: u64) -> Vec<ValueId> {
+    (1..=rank)
+      .map(|dimension| self.load_descriptor_extent(descriptor, rank, dimension))
+      .collect()
+  }
+
+  /// Store the `ptr` word of a descriptor.
+  fn store_descriptor_pointer(&mut self, descriptor: ValueId, rank: u64, pointer: ValueId) {
+    let offset = Self::descriptor_field_offset(rank, "ptr");
+    let address = self.add_descriptor_offset(descriptor, offset);
+    self.builder.store(pointer, address);
+  }
+
+  /// Store the live count of a rank-1 descriptor.
+  fn store_descriptor_count(&mut self, descriptor: ValueId, rank: u64, count: ValueId) {
+    let name = if rank == 1 {
+      "count".to_string()
+    } else {
+      "count_1".to_string()
+    };
+    let offset = Self::descriptor_field_offset(rank, &name);
+    let address = self.add_descriptor_offset(descriptor, offset);
+    self.builder.store(count, address);
+  }
+
+  /// Store a descriptor's rank and extent words, leaving `ptr` alone.
+  fn commit_descriptor_extents(&mut self, descriptor: ValueId, rank: u64, extents: &[ValueId]) {
+    let rank_word = self.builder.const_uint(IrType::U64, rank);
+    let offset = Self::descriptor_field_offset(rank, "rank");
+    let address = self.add_descriptor_offset(descriptor, offset);
+    self.builder.store(rank_word, address);
+    for (index, extent) in extents.iter().enumerate() {
+      let name = if rank == 1 {
+        "count".to_string()
+      } else {
+        format!("count_{}", index + 1)
+      };
+      let offset = Self::descriptor_field_offset(rank, &name);
+      let address = self.add_descriptor_offset(descriptor, offset);
+      self.builder.store(*extent, address);
+    }
   }
 
   /// Generate code for a compound assignment, returning Result on failure.

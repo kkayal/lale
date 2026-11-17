@@ -307,6 +307,8 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
     Rule::var => Ok(vec![Stmt::VarDef(build_var_def(pair)?)]),
     Rule::unsafe_decl => Ok(vec![Stmt::UnsafeDecl(build_unsafe_decl(pair)?)]),
     Rule::assign => Ok(vec![Stmt::Assign(build_assign(pair)?)]),
+    Rule::grow_stmt => Ok(vec![Stmt::Grow(build_grow(pair)?)]),
+    Rule::shrink_stmt => Ok(vec![Stmt::Shrink(build_shrink(pair)?)]),
     Rule::compound_assign => Ok(vec![Stmt::CompoundAssign(build_compound_assign(pair)?)]),
     Rule::value_at_assign => Ok(vec![Stmt::ValueAtAssign(build_value_at_assign(pair)?)]),
     Rule::fn_def => Ok(vec![Stmt::FnDef(build_fn_def(pair)?)]),
@@ -893,6 +895,132 @@ fn build_assign(pair: Pair<Rule>) -> Result<AssignStmt, String> {
     location,
     comments,
   })
+}
+
+/// Build a `grow` statement (LDP-0003 §2.1.8).
+fn build_grow(pair: Pair<Rule>) -> Result<GrowStmt, String> {
+  let fallback_location = location_from_pair(&pair);
+  let (comments, remaining, content_location) = extract_comments(pair);
+  let location = content_location.unwrap_or(fallback_location);
+  let mut target: Option<Spanned<Vec<String>>> = None;
+  let mut indices = Vec::new();
+  let mut dimension = None;
+  let mut amount = None;
+  let mut value = None;
+
+  for inner in remaining {
+    match inner.as_rule() {
+      Rule::resize_dimension => dimension = Some(build_resize_dimension(inner)?),
+      Rule::resize_target => {
+        let (resolved_target, resolved_indices) = build_resize_target(inner)?;
+        target = Some(resolved_target);
+        indices = resolved_indices;
+      }
+      Rule::expression => {
+        let expr = expr_parser::build_expression(inner)?;
+        if amount.is_none() {
+          amount = Some(expr);
+        } else {
+          value = Some(expr);
+        }
+      }
+      _ => unexpected!(inner, "build_grow", &location),
+    }
+  }
+
+  Ok(GrowStmt {
+    target: target.ok_or("`grow` requires a target")?,
+    indices,
+    dimension,
+    amount: amount.ok_or("`grow` requires an amount after `by`")?,
+    value: value.ok_or("`grow` requires an initialiser (`= …`)")?,
+    location,
+    comments,
+  })
+}
+
+/// Build a `shrink` statement.
+fn build_shrink(pair: Pair<Rule>) -> Result<ShrinkStmt, String> {
+  let fallback_location = location_from_pair(&pair);
+  let (comments, remaining, content_location) = extract_comments(pair);
+  let location = content_location.unwrap_or(fallback_location);
+  let mut target: Option<Spanned<Vec<String>>> = None;
+  let mut indices = Vec::new();
+  let mut dimension = None;
+  let mut amount = None;
+
+  for inner in remaining {
+    match inner.as_rule() {
+      Rule::resize_dimension => dimension = Some(build_resize_dimension(inner)?),
+      Rule::resize_target => {
+        let (resolved_target, resolved_indices) = build_resize_target(inner)?;
+        target = Some(resolved_target);
+        indices = resolved_indices;
+      }
+      Rule::expression => amount = Some(expr_parser::build_expression(inner)?),
+      _ => unexpected!(inner, "build_shrink", &location),
+    }
+  }
+
+  Ok(ShrinkStmt {
+    target: target.ok_or("`shrink` requires a target")?,
+    indices,
+    dimension,
+    amount: amount.ok_or("`shrink` requires an amount after `by`")?,
+    location,
+    comments,
+  })
+}
+
+/// Build the optional `dimension d of` prefix of a resize statement.
+///
+/// The value is kept signed here; semantic analysis checks `1 ..= rank` and
+/// reports a diagnostic at the statement, rather than failing the parse.
+fn build_resize_dimension(pair: Pair<Rule>) -> Result<i64, String> {
+  for inner in pair.into_inner() {
+    if inner.as_rule() == Rule::int {
+      return inner.as_str().trim().parse::<i64>().map_err(|_| {
+        format!(
+          "`dimension` must be a compile-time integer, got '{}'",
+          inner.as_str()
+        )
+      });
+    }
+  }
+  Err("`dimension` requires a compile-time integer".to_string())
+}
+
+/// Build a resize target: a variable or field path plus optional indices.
+fn build_resize_target(pair: Pair<Rule>) -> Result<(Spanned<Vec<String>>, Vec<Expr>), String> {
+  let location = location_from_pair(&pair);
+  let mut target: Option<Spanned<Vec<String>>> = None;
+  let mut indices = Vec::new();
+
+  for inner in pair.into_inner() {
+    match inner.as_rule() {
+      Rule::single_identifier => {
+        let id_location = location_from_pair(&inner);
+        let id_str = inner.as_str().to_string();
+        match &mut target {
+          None => target = Some(Spanned::new(vec![id_str], id_location)),
+          Some(t) => t.node.push(id_str),
+        }
+      }
+      Rule::arr_index => {
+        for arr_inner in inner.into_inner() {
+          if arr_inner.as_rule() == Rule::expression {
+            indices.push(expr_parser::build_expression(arr_inner)?);
+          }
+        }
+      }
+      _ => unexpected!(inner, "build_resize_target", &location),
+    }
+  }
+
+  Ok((
+    target.ok_or("a resize target requires a variable name")?,
+    indices,
+  ))
 }
 
 /// Build a compound assignment statement.

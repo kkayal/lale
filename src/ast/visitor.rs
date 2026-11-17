@@ -135,6 +135,8 @@ pub trait AstVisitor<T> {
       Stmt::VarDef(var_def) => self.visit_var_def(var_def),
       Stmt::UnsafeDecl(decl) => self.visit_unsafe_decl(decl),
       Stmt::Assign(assign) => self.visit_assign(assign),
+      Stmt::Grow(grow) => self.visit_grow(grow),
+      Stmt::Shrink(shrink) => self.visit_shrink(shrink),
       Stmt::CompoundAssign(compound) => self.visit_compound_assign(compound),
       Stmt::ValueAtAssign(value_at) => self.visit_value_at_assign(value_at),
       Stmt::FnDef(fn_def) => self.visit_fn_def(fn_def),
@@ -186,6 +188,10 @@ pub trait AstVisitor<T> {
   fn visit_unsafe_decl(&mut self, decl: &UnsafeDeclStmt) -> T;
   /// Visit assignment statement.
   fn visit_assign(&mut self, assign: &AssignStmt) -> T;
+  /// Visit `grow` statement: append elements to an owning array.
+  fn visit_grow(&mut self, grow: &GrowStmt) -> T;
+  /// Visit `shrink` statement: drop the last elements of an owning array.
+  fn visit_shrink(&mut self, shrink: &ShrinkStmt) -> T;
   /// Visit compound assignment statement.
   fn visit_compound_assign(&mut self, compound: &CompoundAssignStmt) -> T;
   /// Visit value-at assignment statement.

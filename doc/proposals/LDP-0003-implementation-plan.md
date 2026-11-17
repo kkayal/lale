@@ -1604,11 +1604,13 @@ optional initialisers (4b-0) and field targets (4b-1) available.
   `grow dimension <d> of <target> by <k> = <init>`, and
   `shrink dimension <d> of <target> by <k>`. Attach comments and spans like
   every other statement.
-- **Target forms.** A variable, a jagged row or rectangular stored sub-object
-  (`rows[1]`, `m[2]`), a struct field (`s.items`, `bag.rows[1]`), and nested
-  chains. An indexed target designates the **stored** element, never a temporary
-  read (§8.1.2). `rows[1] = other` (whole-sub-array assignment, currently
-  rejected “until Phase 4”) lands here too, on the same target machinery.
+- **Target forms.** A variable, a jagged row (`rows[1]`), a struct field
+  (`s.items`, `bag.rows[1]`), and nested chains. A rectangular partial index
+  (`m[2]`) is a borrowed view, not an owning array, so resizing it is rejected;
+  resize the whole array with `grow dimension d of m`. An indexed target
+  designates the **stored** element, never a temporary read (§8.1.2).
+  `rows[1] = other` (whole-sub-array assignment) lands here too, on the same
+  target machinery.
 - **Amount.** `u64 in <elements>`; a literal infers that type and unit from the
   `by` context; no implicit conversion (`grow xs by (n as u64)`); a negative
   literal is a type error; `by 0` is a no-op and does not evaluate `init`.
@@ -1665,6 +1667,64 @@ optional initialisers (4b-0) and field targets (4b-1) available.
   write performed in another function.
 - `grow s.items by 2` and an indexed target such as `m[i]` work (4b-1), and an
   allocation failure leaves the target unchanged and leaks nothing.
+
+**Done (4b-2).** `grow` / `shrink` are live for rank-1 arrays, jagged rows,
+struct fields (including nested field rows), and selected rectangular
+dimensions. What landed:
+
+- **Grammar, AST, builder, visitor, printer, exit paths.** `grow <target> by n =
+init`, `shrink <target> by n`, and the `dimension d of` forms, with comments
+  and spans.
+- **Semantic checks.** Dimension range, `u64 in <elements>` amount (explicit
+  widening, unit, no negative literal), the rank-1 vs `dimension` split,
+  literal count/shape checks, and the singleton-slice form for `k == 1`
+  (including a non-literal rank-`(r-1)` initialiser). Rejections: `ref` /
+  `readonly ref` / `ref of` targets, frozen paths, `inline` fields, rectangular
+  views, and resize targets in another function (the O2 hook).
+- **IR.** A new `FailUnless { condition, parts }` instruction renders the
+  count/shape/allocation diagnostics; the interpreter returns an error for a
+  non-bool/int/uint condition instead of treating it as false. Rank-1 growth
+  reuses spare capacity and doubles otherwise; rectangular resizing always
+  rebuilds a compact block. Survivors move without destructors, dropped elements
+  are destructed once, and zero-extent changes are shape-only.
+- **Whole-sub-array assignment.** `rows[1] = row` deep-copies an lvalue RHS,
+  moves a literal/rvalue, releases the replaced inner array, and is safe for
+  `rows[1] = rows[1]`. Rectangular partial-index assignment remains a rejected
+  view write.
+- **Globals.** A module global or a global struct field transitions from folded
+  static storage to heap storage and is freed at exit.
+
+Verification: **3768 nextest tests** (3729 before 4b-2, 39 new across runtime,
+semantics, and tooling); `cargo build --workspace`, `cargo fmt --all --check`,
+`cargo clippy --workspace -- -D warnings`, and `cargo test --workspace --doc`
+are clean; `examples/complex.lale` is byte-identical plain and `--roundtrip`
+(`76dfd17c…a30b`); `lale-validate` is **161**
+(`0 HIGH / 11 MEDIUM / 150 LOW`), unchanged.
+
+Known limits and open points:
+
+- **Imported-global owned buffers are not freed at exit** (pre-existing;
+  `g = [...]` leaks identically). Observed: the shared descriptor is updated and
+  the new value is visible, but the heap payload allocated by the importer is
+  never freed. Likely cause: the exporter's epilogue runs before the importer
+  mutates the descriptor, so no cleanup sees the replacement buffer. Options:
+  defer global cleanup to program end, transfer ownership to the importer, or
+  reject resizing/replacing imported globals. Decision pending.
+- **Z3.17** (partial-copy cleanup under an artificial allocation cap) has no test
+  hook; the resize paths allocate once before committing, so `grow` performs no
+  partial deep copy.
+- **A zero-product rectangular declaration without an initialiser** does not
+  parse yet (`var m as 2D array of i32 of 0 by 5 elements`); the 4b-2 probes
+  reach zero extents by shrinking first. This is a Phase 2/3 grammar gap.
+- **`unsafe decl` with an extent clause** does not materialise a descriptor
+  (`.dimensions` reports an ICE); unrelated to 4b-2.
+- **`.capacity` / `.ptr`** source properties are not implemented (`.ptr` is
+  Phase 5's FFI read; `.capacity` remains a proposal §4.2.7 item).
+- **Compound assignment to a whole sub-array** (`rows[1] += …`) is still
+  rejected; only plain whole-sub-array assignment landed.
+- The module-graph panic when a module exports both a global and a function and
+  another module imports both (`No cycles (already checked)`) is a pre-existing
+  module bug, not a resize issue.
 
 ### Phase 4c — Documentation
 

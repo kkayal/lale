@@ -1218,6 +1218,12 @@ fn parse_effect_instruction(
       let parts = parse_parts(cursor)?;
       Ok(Instruction::ZeroCheck { operand, parts })
     }
+    "failunless" => {
+      let condition = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let parts = parse_parts(cursor)?;
+      Ok(Instruction::FailUnless { condition, parts })
+    }
     "testbegin" => {
       let suite = cursor.expect_str()?;
       let case = cursor.expect_str()?;

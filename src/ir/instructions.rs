@@ -292,6 +292,13 @@ pub enum Instruction {
     operand: ValueId,
     parts: Vec<RenderPart>,
   },
+  /// Fail unless `condition` is true: render `parts` and abort otherwise.
+  /// Used for resize preconditions (count and shape checks, allocation failure)
+  /// that must be verified before the target is modified (LDP-0003 §2.1.8).
+  FailUnless {
+    condition: ValueId,
+    parts: Vec<RenderPart>,
+  },
 
   // ========== Test Operations ==========
   /// Begin a test case: set the current suite/case context for reporting.
@@ -665,6 +672,7 @@ impl Instruction {
       Instruction::Store { .. }
       | Instruction::BoundsCheck { .. }
       | Instruction::ZeroCheck { .. }
+      | Instruction::FailUnless { .. }
       | Instruction::TestBegin { .. }
       | Instruction::TestFail { .. }
       | Instruction::TestEnd
@@ -766,6 +774,9 @@ impl Instruction {
 
       // Zero check
       Instruction::ZeroCheck { operand, .. } => vec![*operand],
+
+      // Precondition check
+      Instruction::FailUnless { condition, .. } => vec![*condition],
 
       // Struct ops
       Instruction::BuildStruct { fields, .. } => fields.clone(),

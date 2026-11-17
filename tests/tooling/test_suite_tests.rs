@@ -1507,3 +1507,27 @@ end test suite
   assert!(!stderr.contains("HEAP LEAK"), "stderr: {}", stderr);
   assert!(stderr.contains("Pass: S / C"), "stderr: {}", stderr);
 }
+
+#[test]
+fn test_suite_array_var_grows_and_shrinks_without_leaking() {
+  // A suite variable is the test-mode substitute for a global scope; resizing
+  // it must follow the global storage path and free its heap payload at exit.
+  let code = r#"
+test suite S
+    var shared as array of text = ["a", "b"]
+
+    test case C
+        grow shared by 1 = ["c"]
+        assert shared.elements == 3
+        assert shared[3] == "c"
+        shrink shared by 2
+        assert shared.elements == 1
+        assert shared[1] == "a"
+    end test case
+end test suite
+"#;
+  let (_stdout, stderr, status) = run_lale_test_full(code, &[]);
+  assert!(status.success(), "stderr: {}", stderr);
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {}", stderr);
+  assert!(stderr.contains("Pass: S / C"), "stderr: {}", stderr);
+}

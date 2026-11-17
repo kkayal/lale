@@ -2503,18 +2503,253 @@ end fn
   );
 }
 
-/// Whole sub-array reassignment keeps its Phase-4 gate, and the freeze is
-/// recorded alongside it so 4b can reuse the mark.
+/// Whole-sub-array reassignment is live for stored (jagged/nested) inner
+/// arrays; a rectangular partial index remains a view, not storage.
 #[test]
-fn test_whole_subarray_assignment_keeps_the_phase_4_gate() {
-  assert_error(
+fn test_whole_subarray_assignment_is_accepted() {
+  let analyzer = analyze_code(
     r#"
 fn f() returns nothing
   var rows as array of array of i32 = [[1, 2], [3]]
   var row as array of i32 = [9]
   rows[1] = row
+  rows[2] = [4, 5]
 end fn
 "#,
-    "assigning to a whole sub-array is not implemented yet",
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "a stored inner array is a valid whole-sub-array target; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_rectangular_subarray_assignment_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var m as 2D array of i32 = [[1, 2], [3, 4]]
+  var row as array of i32 = [9, 9]
+  m[1] = row
+end fn
+"#,
+    "assigning to a rectangular sub-array view is not supported",
+  );
+}
+
+#[test]
+fn test_whole_subarray_assignment_while_a_reference_is_live_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var rows as array of array of i32 = [[1, 2], [3, 4]]
+  var r as ref of array of i32 = ref to rows[1]
+  rows[1] = [9, 9]
+  write r[1]
+end fn
+"#,
+    "cannot reassign 'rows[1]' while a reference to it is live",
+  );
+}
+
+// ==================== GROW / SHRINK (LDP-0003 PHASE 4B-2) ====================
+
+#[test]
+fn test_grow_through_ref_parameter_is_rejected() {
+  assert_error(
+    r#"
+fn f(ref xs as array of i32) returns nothing
+  grow xs by 1 = [9]
+end fn
+"#,
+    "a `ref` parameter cannot resize the caller's array",
+  );
+}
+
+#[test]
+fn test_grow_through_ref_of_value_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  var r as ref of array of i32 = ref to xs
+  grow r by 1 = [3]
+end fn
+"#,
+    "a `ref of` value cannot be resized",
+  );
+}
+
+#[test]
+fn test_grow_through_readonly_ref_is_rejected() {
+  assert_error(
+    r#"
+fn f(r as readonly ref of array of i32) returns nothing
+  grow r by 1 = [3]
+end fn
+"#,
+    "a `readonly ref of` value cannot be resized",
+  );
+}
+
+#[test]
+fn test_grow_while_a_reference_is_live_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  var r as ref of array of i32 = ref to xs
+  grow xs by 1 = [3]
+  write r[1]
+end fn
+"#,
+    "cannot resize 'xs' while a reference to it is live",
+  );
+}
+
+#[test]
+fn test_grow_rectangular_sub_object_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var m as 2D array of i32 = [[1, 2], [3, 4]]
+  grow m[1] by 1 = [5]
+end fn
+"#,
+    "is a rectangular sub-object (a view), not an owning array",
+  );
+}
+
+#[test]
+fn test_grow_amount_must_be_u64() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  var n as u32 = 1 as u32
+  grow xs by n = [3]
+end fn
+"#,
+    "the resize amount must be `u64 in <elements>`",
+  );
+}
+
+#[test]
+fn test_grow_negative_amount_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  grow xs by -1 = [3]
+end fn
+"#,
+    "a resize amount cannot be negative",
+  );
+}
+
+#[test]
+fn test_grow_dimension_out_of_range_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var m as 2D array of i32 = [[1, 2], [3, 4]]
+  grow dimension 3 of m by 1 = [5]
+end fn
+"#,
+    "dimension 3 is outside 1..2",
+  );
+}
+
+#[test]
+fn test_grow_rank_one_literal_count_mismatch_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  grow xs by 2 = [7]
+end fn
+"#,
+    "needs 2 new elements, but the initialiser has 1",
+  );
+}
+
+#[test]
+fn test_grow_rectangular_literal_shape_mismatch_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var m as 2D array of i32 = [[1, 2], [3, 4]]
+  grow dimension 2 of m by 1 = [[7, 8]]
+end fn
+"#,
+    "growing dimension 2 by 1 needs",
+  );
+}
+
+#[test]
+fn test_grow_jagged_target_rejects_a_scalar_element() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var rows as array of array of i32 = [[1, 2], [3, 4]]
+  grow rows by 1 = [5]
+end fn
+"#,
+    "where 'array of i32' is expected",
+  );
+}
+
+#[test]
+fn test_grow_scalar_target_rejects_a_nested_element() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  grow xs by 2 = [[7], [8]]
+end fn
+"#,
+    "must be a flat list of elements; got a nested list",
+  );
+}
+
+#[test]
+fn test_grow_runtime_singleton_slice_initialiser_is_accepted() {
+  // A rectangular grow with k == 1 may take a rank-(r-1) slice, including a
+  // non-literal expression whose rank is known from its declared type.
+  let analyzer = analyze_code(
+    r#"
+fn slice() returns array of i32?
+  var xs as array of i32 = [7, 8]
+  return xs
+end fn
+
+fn f() returns nothing
+  var m as 2D array of i32 = [[1, 2], [3, 4]]
+  grow dimension 1 of m by 1 = slice()
+end fn
+"#,
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "a rank-1 optional slice is the valid k == 1 initialiser; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_grow_inline_field_is_rejected() {
+  assert_error(
+    r#"
+type Sample
+  values as inline array of i32 of 3 elements
+end type
+
+fn f() returns nothing
+  var s as Sample = Sample([1, 2, 3])
+  grow s.values by 1 = [4]
+end fn
+"#,
+    "is an `inline` field: its bytes are fixed by the declared extents",
   );
 }

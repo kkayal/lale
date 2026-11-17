@@ -3761,6 +3761,28 @@ fn execute_instruction_with_memory(
       }
       Ok(())
     }
+    Instruction::FailUnless { condition, parts } => {
+      // Abort with the rendered message unless the condition holds. The resize
+      // paths emit a bool or integer condition; any other value is an IR
+      // invariant violation, not a false condition.
+      let holds = match values.get(condition) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Int(i)) => *i != 0,
+        Some(Value::Uint(u)) => *u != 0,
+        Some(other) => {
+          return Err(
+            format!("FailUnless condition must be bool, int, or uint, got {other:?}").into(),
+          );
+        }
+        None => {
+          return Err(format!("FailUnless condition value {condition} is not defined").into());
+        }
+      };
+      if !holds {
+        render_parts_and_abort(parts, values);
+      }
+      Ok(())
+    }
     Instruction::TestBegin { suite, case } => {
       TEST_STATE.with(|ts| {
         let mut ts = ts.borrow_mut();

@@ -2299,6 +2299,19 @@ impl<'a> SemanticAnalyzer<'a> {
       Stmt::Assign(assign) => {
         self.validate_expr_type(&assign.value, &assign.location);
       }
+      Stmt::Grow(grow) => {
+        self.validate_expr_type(&grow.amount, &grow.location);
+        self.validate_expr_type(&grow.value, &grow.location);
+        for index in &grow.indices {
+          self.validate_expr_type(index, &grow.location);
+        }
+      }
+      Stmt::Shrink(shrink) => {
+        self.validate_expr_type(&shrink.amount, &shrink.location);
+        for index in &shrink.indices {
+          self.validate_expr_type(index, &shrink.location);
+        }
+      }
       Stmt::CompoundAssign(ca) => {
         self.validate_expr_type(&ca.value, &ca.location);
       }
@@ -5340,7 +5353,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_expr(index);
     }
 
-    let target_name = assign.target.node.first().map(|s| s.as_str()).unwrap_or("");
+    let target_name = assign.target.node.first().map_or("", |s| s.as_str());
     if !self.symbols.is_variable_defined(target_name) {
       // Module-qualified assignment: `math.e = value`.
       let is_module_assign = assign.target.node.len() == 2
@@ -5582,7 +5595,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Check private field access: obj.private_field = value from outside the defining module
     if assign.target.node.len() >= 2 {
-      let field_name = assign.target.node.last().map(|s| s.as_str()).unwrap_or("");
+      let field_name = assign.target.node.last().map_or("", |s| s.as_str());
       if let Some(type_info) = self.symbols.lookup_type(
         &self
           .symbols
@@ -5675,20 +5688,39 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // e.g., the jagged `array of array of i32` reaches `i32` for two indices
       // (LDP-0003 §2.1.7).
       let reached = Self::element_type_after_indices(&assignment_base_type, assign.indices.len());
-      // A partial index designates a stored inner array, not an element. Copying
-      // a whole sub-array into the outer payload is the whole-array reassignment
-      // deferred to Phase 4, so reject it here rather than aliasing descriptors.
-      if TypeInference::dynamic_array_rank(&reached).is_some() {
+      // A partial index designates a stored value, not an element. Indexing a
+      // rank-1 outer layer fully reaches a *stored* inner descriptor (the jagged
+      // or nested form), so `rows[1] = row` is a whole-sub-array assignment
+      // (LDP-0003 §2.1.8, §8.1.2). A partial index into a rectangular layer is
+      // a borrowed row view, not stored descriptor storage, so it stays
+      // rejected.
+      if TypeInference::dynamic_array_rank(&reached).is_some()
+        && let Some(outer_rank) = TypeInference::dynamic_array_rank(&assignment_base_type)
+        && (assign.indices.len() as u64) < outer_rank
+      {
         self.add_error(
-          "assigning to a whole sub-array is not implemented yet; assign elements individually (design: LDP-0003 Phase 4)",
+          "assigning to a rectangular sub-array view is not supported; assign the whole array \
+           or its elements (LDP-0003 §2.1.8)",
           &assign.location,
         );
       }
       reached
     } else {
       // Simple assignment (or a whole-field assignment): use the storage's type
-      assignment_base_type
+      assignment_base_type.clone()
     };
+
+    // A whole-sub-array literal follows the same shape rules as a declaration
+    // (LDP-0003 §4.2.12): the stored inner array's type decides flat vs nested.
+    if !assign.indices.is_empty()
+      && let Expr::ArrayLiteral(_) = &assign.value
+      && let Some(outer_rank) = TypeInference::dynamic_array_rank(&assignment_base_type)
+      && (assign.indices.len() as u64) >= outer_rank
+      && TypeInference::dynamic_array_rank(&target_type).is_some()
+    {
+      let declared = SqliteSymbolManager::reconstruct_type_name(&target_type);
+      self.validate_nested_array_literals(&declared, &assign.value, &assign.location);
+    }
 
     let value_type = self.expr_type(&assign.value);
 
@@ -5789,6 +5821,129 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         ),
         &assign.location,
       );
+    }
+  }
+
+  /// Analyze a `grow` statement (LDP-0003 §2.1.8).
+  ///
+  /// The target must be an owning binding; the amount is `u64 in <elements>`;
+  /// the initialiser supplies exactly the added elements (or `nothing`, which
+  /// skips the grow). Static shape checks report the mismatches that need no
+  /// runtime extent, and code generation checks the rest before committing.
+  fn visit_grow(&mut self, grow: &GrowStmt) {
+    self.visit_expr(&grow.value);
+    self.visit_expr(&grow.amount);
+    for index in &grow.indices {
+      self.visit_expr(index);
+    }
+
+    let Some(target_type) = self.check_resize_target(&grow.target, &grow.indices, &grow.location)
+    else {
+      return;
+    };
+    let Some(rank) = TypeInference::dynamic_array_rank(&target_type) else {
+      return;
+    };
+
+    self.check_resize_amount(&grow.amount, &grow.location);
+    // A rectangular grow may supply a rank-(r-1) singleton slice when `k == 1`
+    // (LDP-0003 §2.1.8). The runtime check enforces the value of `k`; the type
+    // check accepts both spellings.
+    let slice_type = if grow.dimension.is_some() && rank > 1 {
+      TypeInference::dynamic_array_element_type(&target_type)
+        .map(|element| TypeInference::render_array_type((rank - 1) as usize, element))
+    } else {
+      None
+    };
+    self.check_resize_init_type(
+      &grow.value,
+      &target_type,
+      slice_type.as_deref(),
+      &grow.location,
+    );
+
+    match grow.dimension {
+      None => {
+        if rank != 1 {
+          self.add_error(
+            format!(
+              "a rank-{rank} array is resized with `grow dimension d of … by k`; \
+               the plain form is for rank-1 arrays (LDP-0003 §2.1.8)"
+            ),
+            &grow.location,
+          );
+          return;
+        }
+        let target_type_name = SqliteSymbolManager::reconstruct_type_name(&target_type);
+        self.validate_nested_array_literals(&target_type_name, &grow.value, &grow.location);
+        self.check_rank_one_grow_shape(&grow.amount, &grow.value, &grow.location);
+      }
+      Some(dimension) => {
+        if rank == 1 {
+          self.add_error(
+            "a rank-1 array keeps `grow xs by k`; `dimension` is for rectangular arrays \
+             (LDP-0003 §2.1.8)"
+              .to_string(),
+            &grow.location,
+          );
+          return;
+        }
+        if dimension < 1 || dimension as u64 > rank {
+          self.add_error(
+            format!("dimension {dimension} is outside 1..{rank} for a rank-{rank} array"),
+            &grow.location,
+          );
+          return;
+        }
+        self.check_rectangular_grow_shape(
+          dimension as u64,
+          rank,
+          &grow.amount,
+          &grow.value,
+          &grow.location,
+        );
+      }
+    }
+  }
+
+  /// Analyze a `shrink` statement (LDP-0003 §2.1.8).
+  fn visit_shrink(&mut self, shrink: &ShrinkStmt) {
+    self.visit_expr(&shrink.amount);
+    for index in &shrink.indices {
+      self.visit_expr(index);
+    }
+
+    let Some(target_type) =
+      self.check_resize_target(&shrink.target, &shrink.indices, &shrink.location)
+    else {
+      return;
+    };
+    let Some(rank) = TypeInference::dynamic_array_rank(&target_type) else {
+      return;
+    };
+
+    self.check_resize_amount(&shrink.amount, &shrink.location);
+
+    match shrink.dimension {
+      None if rank != 1 => self.add_error(
+        format!(
+          "a rank-{rank} array is shrunk with `shrink dimension d of … by k`; \
+           the plain form is for rank-1 arrays (LDP-0003 §2.1.8)"
+        ),
+        &shrink.location,
+      ),
+      None => {}
+      Some(_) if rank == 1 => self.add_error(
+        "a rank-1 array keeps `shrink xs by k`; `dimension` is for rectangular arrays \
+         (LDP-0003 §2.1.8)"
+          .to_string(),
+        &shrink.location,
+      ),
+      Some(dimension) if dimension < 1 || dimension as u64 > rank => self.add_error(
+        format!("dimension {dimension} is outside 1..{rank} for a rank-{rank} array"),
+        &shrink.location,
+      ),
+      Some(_) => {}
     }
   }
 
@@ -8224,6 +8379,347 @@ fn is_widening_numeric_conversion(source: &str, target: &str) -> bool {
 
 // Implement check_binary_operand_types as a method on SemanticAnalyzer
 impl<'a> SemanticAnalyzer<'a> {
+  /// Validate a resize target and return the dynamic-array type it denotes.
+  ///
+  /// A resize needs an **owning** binding: a reference (including a `ref`
+  /// parameter) cannot resize the caller's array, a moved-from variable owns
+  /// nothing, and a live reference freezes the path. An indexed target walks
+  /// whole array layers, so a jagged row (`rows[1]`) is a target while a
+  /// rectangular sub-object (`m[2]`) is a borrowed view and is rejected.
+  fn check_resize_target(
+    &mut self,
+    target: &Spanned<Vec<String>>,
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) -> Option<String> {
+    let root = target.node.first()?.clone();
+    if !self.symbols.is_variable_defined(&root) {
+      self.add_error(
+        format!("resize target '{root}' is not a variable"),
+        location,
+      );
+      return None;
+    }
+
+    let declared_type = self.symbols.lookup_var_type(&root)?;
+    if let Some((readonly, _)) = TypeInference::strip_reference_prefix(&declared_type) {
+      let capability = if readonly { "readonly " } else { "" };
+      self.add_error(
+        format!(
+          "a `{capability}ref of` value cannot be resized: `grow` / `shrink` need an owning \
+           binding (LDP-0003 §2.1.8)"
+        ),
+        location,
+      );
+      return None;
+    }
+    if self.ref_params.contains(&root) {
+      self.add_error(
+        "a `ref` parameter cannot resize the caller's array; pass an owning binding or a \
+         `ref` and resize at the call site (LDP-0003 §2.1.8)"
+          .to_string(),
+        location,
+      );
+      return None;
+    }
+    if self.flow.moved.contains(&root) {
+      self.add_error(
+        format!(
+          "variable '{root}' was moved by an earlier `return`, so resizing it is a \
+           use-after-move (LDP-0003 §3.1.2)"
+        ),
+        location,
+      );
+      return None;
+    }
+
+    // An `inline` field is the struct's own bytes fixed by the declared extents;
+    // it has no descriptor, a pointer, or a capacity to resize (LDP-0003 §3.2.1).
+    if self.inline_field_path_extents(&target.node).is_some() {
+      self.add_error(
+        format!(
+          "'{}' is an `inline` field: its bytes are fixed by the declared extents and it has \
+           no descriptor to resize (LDP-0003 §3.2.1)",
+          target.node.join(".")
+        ),
+        location,
+      );
+      return None;
+    }
+
+    if target.node.len() == 1 && indices.is_empty() && self.frozen_roots.contains_key(&root) {
+      self.add_error(
+        format!(
+          "cannot resize '{root}' while a reference to it is live; the reference \
+           would dangle (LDP-0003 §3.1.4)"
+        ),
+        location,
+      );
+      return None;
+    }
+    self.check_frozen_path_write(&target.node, indices, location);
+    self.record_shared_mutation(&target.node, indices, location);
+
+    let base_type = if target.node.len() > 1 {
+      match self.field_path_type(&target.node) {
+        Some(field_type) => field_type,
+        None => {
+          self.add_error(
+            format!("cannot resolve resize target '{}'", target.node.join(".")),
+            location,
+          );
+          return None;
+        }
+      }
+    } else {
+      declared_type
+    };
+
+    // Walk whole array layers with the index chain. Consuming fewer indices
+    // than a layer's rank is a rectangular partial index, which is a borrowed
+    // view, not an owning array.
+    let mut current = base_type;
+    let mut remaining = indices.len();
+    while remaining > 0 {
+      let Some(rank) = TypeInference::dynamic_array_rank(&current) else {
+        self.add_error(
+          format!(
+            "resize target '{}' is indexed past its innermost array",
+            target.node.join(".")
+          ),
+          location,
+        );
+        return None;
+      };
+      if remaining < rank as usize {
+        self.add_error(
+          format!(
+            "'{}' is a rectangular sub-object (a view), not an owning array; resize the \
+             whole array with `… dimension d of …` (LDP-0003 §2.1.8)",
+            target.node.join(".")
+          ),
+          location,
+        );
+        return None;
+      }
+      let element = TypeInference::dynamic_array_element_type(&current)?;
+      current = element.to_string();
+      remaining -= rank as usize;
+    }
+
+    if TypeInference::dynamic_array_rank(&current).is_none() {
+      self.add_error(
+        format!(
+          "resizing requires an owning dynamic array, but '{}' has type '{current}'",
+          target.node.join(".")
+        ),
+        location,
+      );
+      return None;
+    }
+    Some(current)
+  }
+
+  /// Check the amount: a `u64` count in `<elements>`, never negative.
+  fn check_resize_amount(&mut self, amount: &Expr, location: &SourceLocation) {
+    if Self::is_negative_amount(amount) {
+      self.add_error(
+        "a resize amount cannot be negative; the amount is `u64 in <elements>` \
+         (LDP-0003 §2.1.8)"
+          .to_string(),
+        location,
+      );
+      return;
+    }
+    let amount_type = self.expr_type_with_context(amount, Some("u64"));
+    if amount_type != "u64" && amount_type != "unknown" {
+      self.add_error(
+        format!(
+          "the resize amount must be `u64 in <elements>`; got '{amount_type}'. \
+           Widen it explicitly: `(n as u64)` (LDP-0003 §2.1.8)"
+        ),
+        location,
+      );
+    }
+    let amount_unit = self.expr_unit(amount);
+    let expected = ExprUnit::from_string("elements");
+    if !amount_unit.is_unitless() && !ExprUnit::same_unit(&expected, &amount_unit) {
+      self.add_error(
+        format!(
+          "the resize amount is a count, but the expression has unit {}; expected \
+           <elements> (LDP-0003 §2.1.8)",
+          amount_unit.display()
+        ),
+        location,
+      );
+    }
+  }
+
+  /// The initialiser must be the target array's type, an optional one (`nothing`
+  /// skips the grow), or — for a rectangular grow with `k == 1` — the
+  /// rank-`(r-1)` singleton slice (LDP-0003 §2.1.8). A literal is typed by
+  /// context and its element types are checked by the ordinary expression
+  /// visitor.
+  fn check_resize_init_type(
+    &mut self,
+    value: &Expr,
+    target_type: &str,
+    slice_type: Option<&str>,
+    location: &SourceLocation,
+  ) {
+    // `nothing` skips the grow; a literal is typed by its context and its
+    // element types are checked by the ordinary expression visitor.
+    if matches!(value, Expr::NothingExpr | Expr::ArrayLiteral(_)) {
+      return;
+    }
+    let actual = self.expr_type_with_context(value, Some(target_type));
+    let actual_inner = TypeInference::optional_inner_type(&actual);
+    let acceptable = actual == target_type
+      || actual == "unknown"
+      || actual_inner == target_type
+      || slice_type.is_some_and(|slice| actual == slice || actual_inner == slice);
+    if !acceptable {
+      let expected = match slice_type {
+        Some(slice) => format!(
+          "'{target_type}', '{target_type}?', or the singleton-slice form \
+           '{slice}' / '{slice}?'"
+        ),
+        None => format!("'{target_type}' or '{target_type}?'"),
+      };
+      self.add_error(
+        format!("`grow` initialiser type mismatch: expected {expected}, got '{actual}'"),
+        location,
+      );
+    }
+  }
+
+  /// Statically check a rank-1 grow's initialiser against a literal amount.
+  fn check_rank_one_grow_shape(&mut self, amount: &Expr, value: &Expr, location: &SourceLocation) {
+    let Some(added) = Self::literal_count(amount) else {
+      return;
+    };
+    // A zero amount is a no-op: the initialiser is neither evaluated nor
+    // shape-checked (LDP-0003 §2.1.8).
+    if added == 0 {
+      return;
+    }
+    let Expr::ArrayLiteral(literal) = value else {
+      return;
+    };
+    if let (Some(count_expr), Some(_)) = (&literal.fill_count, &literal.fill) {
+      if let Some(stated) = Self::literal_count(count_expr)
+        && stated != added
+      {
+        self.add_error(
+          format!(
+            "`grow … by {added}` needs exactly {added} new elements, but the fill states \
+             {stated}"
+          ),
+          location,
+        );
+      }
+      return;
+    }
+    if literal.fill.is_some() {
+      self.add_error(
+        "`[fill with …]` cannot initialise a grow; use `[fill N elements with …]` \
+         (LDP-0003 §2.1.13)"
+          .to_string(),
+        location,
+      );
+      return;
+    }
+    let actual = literal.elements.len() as u64;
+    if actual != added {
+      self.add_error(
+        format!(
+          "`grow … by {added}` needs {added} new elements, but the initialiser has \
+           {actual}"
+        ),
+        location,
+      );
+    }
+  }
+
+  /// Statically check a rectangular grow's initialiser shape against a literal
+  /// amount: extent `k` along the grown dimension, and rank `r` (or the rank-
+  /// `(r-1)` slice form when `k == 1`). Other extents are runtime values.
+  fn check_rectangular_grow_shape(
+    &mut self,
+    dimension: u64,
+    rank: u64,
+    amount: &Expr,
+    value: &Expr,
+    location: &SourceLocation,
+  ) {
+    let Some(added) = Self::literal_count(amount) else {
+      return;
+    };
+    // A zero amount is a no-op: the initialiser is neither evaluated nor
+    // shape-checked (LDP-0003 §2.1.8).
+    if added == 0 {
+      return;
+    }
+    let Expr::ArrayLiteral(literal) = value else {
+      return;
+    };
+    if literal.fill.is_some() {
+      // A fill is typed by context, so its shape comes from the new block.
+      return;
+    }
+    let Some(shape) = Self::array_literal_shape(literal) else {
+      self.add_error(
+        format!("the initialiser for growing dimension {dimension} must be a rectangular block"),
+        location,
+      );
+      return;
+    };
+    let dimension_index = (dimension - 1) as usize;
+    let full_rank_matches =
+      shape.len() == rank as usize && shape.get(dimension_index) == Some(&added);
+    let slice_matches = added == 1 && shape.len() == rank as usize - 1;
+    if !full_rank_matches && !slice_matches {
+      let expected = if added == 1 {
+        format!(
+          "rank {rank} with extent 1 along dimension {dimension}, or a rank-{} slice",
+          rank - 1
+        )
+      } else {
+        format!("rank {rank} with extent {added} along dimension {dimension}")
+      };
+      self.add_error(
+        format!(
+          "the initialiser has shape {}, but growing dimension {dimension} by {added} \
+           needs {expected}",
+          Self::render_extents(&shape)
+        ),
+        location,
+      );
+    }
+  }
+
+  /// A non-negative integer literal, if the expression is one.
+  fn literal_count(expr: &Expr) -> Option<u64> {
+    match expr {
+      Expr::IntLiteral(lit) if lit.value >= 0 => Some(lit.value as u64),
+      Expr::UintLiteral(lit) => Some(lit.value),
+      Expr::Grouped(inner) => Self::literal_count(inner),
+      _ => None,
+    }
+  }
+
+  /// True when a resize amount is syntactically negative.
+  fn is_negative_amount(expr: &Expr) -> bool {
+    match expr {
+      Expr::IntLiteral(lit) => lit.value < 0,
+      Expr::Unary(unary) if matches!(unary.operator, UnaryOp::Neg) => {
+        matches!(&*unary.operand, Expr::IntLiteral(_) | Expr::UintLiteral(_))
+      }
+      Expr::Grouped(inner) => Self::is_negative_amount(inner),
+      _ => false,
+    }
+  }
+
   /// The declared extents when `path` denotes an `inline` array field of a struct
   /// variable, walking intermediate field types. `None` otherwise.
   ///
@@ -9095,18 +9591,12 @@ impl<'a> SemanticAnalyzer<'a> {
 
   /// Element type reached by `indices` indices into `type_str`.
   ///
-  /// Each index drops one `array of` layer, so a jagged `array of array of i32`
-  /// indexed twice yields `i32` (LDP-0003 §2.1.7). Extents are values, so a
-  /// partially indexed array yields the remaining array type.
+  /// A rank-`r` layer consumes `r` indices; a partial index yields the
+  /// rank-reduced array view. A jagged `array of array of i32` indexed twice
+  /// yields `i32` (LDP-0003 §2.1.7). Extents are values, so a partially indexed
+  /// array yields the remaining array type.
   fn element_type_after_indices(type_str: &str, indices: usize) -> String {
-    let mut current = type_str.to_string();
-    for _ in 0..indices {
-      match TypeInference::dynamic_array_element_type(&current) {
-        Some(element) => current = element.to_string(),
-        None => break,
-      }
-    }
-    current
+    TypeInference::index_result_type(type_str, indices)
   }
 
   /// Evaluate a compile-time condition expression.

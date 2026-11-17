@@ -112,6 +112,10 @@ kw_move_on     = _{ "move on" }
 kw_missing_code = _{ "missing code" }
 kw_allocate    = _{ "allocate" }
 kw_release     = _{ "release" }
+kw_grow        = _{ "grow" }
+kw_shrink      = _{ "shrink" }
+kw_by          = _{ "by" }
+kw_dimension   = _{ "dimension" }
 kw_on_exit     = _{ "on exit" }
 kw_test_suite  = _{ "test suite" }
 kw_test_case   = _{ "test case" }
@@ -763,6 +767,27 @@ value_at_assign = {
   (info)?
 }
 
+// ==================== RESIZING ====================
+// `grow` / `shrink` change the live count of an owning array (LDP-0003 §2.1.8).
+// A rank-1 array keeps the plain form; a rectangular array names the dimension,
+// which is a compile-time constant in 1..rank.
+
+resize_target = { single_identifier ~ ("." ~ single_identifier)* ~ arr_index? }
+resize_dimension = { kw_dimension ~ ms_ln ~ int ~ ms_ln ~ "of" ~ ms_ln }
+
+grow_stmt = {
+  statement_comments ~
+  kw_grow ~ ms_ln ~ resize_dimension? ~ resize_target ~ ms_ln ~ kw_by ~ ms_ln ~ expression ~
+  os ~ "=" ~ os ~ expression ~
+  (info)?
+}
+
+shrink_stmt = {
+  statement_comments ~
+  kw_shrink ~ ms_ln ~ resize_dimension? ~ resize_target ~ ms_ln ~ kw_by ~ ms_ln ~ expression ~
+  (info)?
+}
+
 
 // Error stack statements (write/warn placed before generic stdout/stderr via ordered choice)
 error_push_stmt   = { "add error" ~ ms ~ expression }
@@ -809,7 +834,7 @@ test_suite = {
 
 // Statement categories
 var_and_declaration_statement = _{ use_stmt | type_def | enum_def | var | unsafe_decl | fn_signature | fn_def }
-imperative_statement = _{ compound_assign | value_at_assign | assign | release_stmt | fn_call | exit_program }
+imperative_statement = _{ grow_stmt | shrink_stmt | compound_assign | value_at_assign | assign | release_stmt | fn_call | exit_program }
 conditional_statement = _{ if_stmt | when_stmt | switch_stmt | match_stmt }
 noop_statement = _{ move_on_stmt | missing_code_stmt | on_exit_stmt }
 looping_statement = _{ loop_stmt | return_stmt | exit_loop | rewind | assert_stmt }

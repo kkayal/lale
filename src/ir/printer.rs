@@ -498,6 +498,9 @@ impl IrPrinter {
       Instruction::ZeroCheck { operand, parts } => {
         format!("zerocheck {}, {}", operand, format_parts(parts))
       }
+      Instruction::FailUnless { condition, parts } => {
+        format!("failunless {}, {}", condition, format_parts(parts))
+      }
       Instruction::TestBegin { suite, case } => {
         format!("testbegin \"{}\" \"{}\"", suite, case)
       }

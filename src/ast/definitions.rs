@@ -139,6 +139,10 @@ pub enum Stmt {
   UnsafeDecl(UnsafeDeclStmt),
   /// Assignment to existing variable: `x = 5`
   Assign(AssignStmt),
+  /// Grow an owning array: `grow xs by 2 = [7, 8]`
+  Grow(GrowStmt),
+  /// Shrink an owning array: `shrink xs by 3`
+  Shrink(ShrinkStmt),
   /// Compound assignment: `x += 5`
   CompoundAssign(CompoundAssignStmt),
   /// Assignment through pointer: `value at ptr = value`
@@ -446,6 +450,57 @@ pub struct UnsafeDeclStmt {
   /// Optional physical unit for dimensional analysis.
   pub unit: Option<Unit>,
   /// Location spanning the entire declaration statement.
+  pub location: SourceLocation,
+  /// Comments attached to this statement.
+  pub comments: AttachedComments,
+}
+
+/// `grow` statement: append elements to an owning array (LDP-0003 §2.1.8).
+///
+/// # Example
+///
+/// ```lale
+/// grow xs by 2 = [7, 8]
+/// grow dimension 2 of m by 1 = [9, 9]
+/// ```
+#[derive(Debug, Clone)]
+pub struct GrowStmt {
+  /// The resize target path (e.g. `["bag", "items"]` for `bag.items`).
+  pub target: Spanned<Vec<String>>,
+  /// Array indices on the target (e.g. `rows[1]`).
+  pub indices: Vec<Expr>,
+  /// `Some(d)` for `grow dimension d of …`; `None` for a rank-1 grow.
+  /// The builder keeps the source value; semantic analysis checks `1..=rank`.
+  pub dimension: Option<i64>,
+  /// The amount, typed `u64 in <elements>` by semantic analysis.
+  pub amount: Expr,
+  /// The initialiser for exactly the added elements; `nothing` skips the grow.
+  pub value: Expr,
+  /// Location spanning the entire statement.
+  pub location: SourceLocation,
+  /// Comments attached to this statement.
+  pub comments: AttachedComments,
+}
+
+/// `shrink` statement: drop the last elements of an owning array.
+///
+/// # Example
+///
+/// ```lale
+/// shrink xs by 3
+/// shrink dimension 2 of m by 2
+/// ```
+#[derive(Debug, Clone)]
+pub struct ShrinkStmt {
+  /// The resize target path.
+  pub target: Spanned<Vec<String>>,
+  /// Array indices on the target.
+  pub indices: Vec<Expr>,
+  /// `Some(d)` for `shrink dimension d of …`; `None` for a rank-1 shrink.
+  pub dimension: Option<i64>,
+  /// The amount, typed `u64 in <elements>` by semantic analysis.
+  pub amount: Expr,
+  /// Location spanning the entire statement.
   pub location: SourceLocation,
   /// Comments attached to this statement.
   pub comments: AttachedComments,

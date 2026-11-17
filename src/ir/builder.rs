@@ -896,6 +896,28 @@ impl IrBuilder {
     self.emit(Instruction::ZeroCheck { operand, parts });
   }
 
+  /// Emit a precondition check: abort with `parts` unless `condition` holds.
+  ///
+  /// Resize preconditions (count and shape checks, allocation failure) use a
+  /// rendered message with embedded values, so the caller supplies the parts
+  /// directly (LDP-0003 §2.1.8).
+  pub fn fail_unless_parts(&mut self, condition: ValueId, parts: Vec<RenderPart>) {
+    self.emit(Instruction::FailUnless { condition, parts });
+  }
+
+  /// Emit a precondition check with a plain location-prefixed message.
+  pub fn fail_unless(
+    &mut self,
+    condition: ValueId,
+    message: impl Into<String>,
+    file: impl Into<String>,
+    line: i64,
+    column: i64,
+  ) {
+    let parts = trap_parts(&file.into(), line, column, &message.into());
+    self.emit(Instruction::FailUnless { condition, parts });
+  }
+
   /// Emit the start of a test case (sets suite/case reporting context).
   pub fn test_begin(&mut self, suite: impl Into<String>, case: impl Into<String>) {
     self.emit(Instruction::TestBegin {

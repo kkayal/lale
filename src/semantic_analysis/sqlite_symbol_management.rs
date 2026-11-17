@@ -1853,7 +1853,7 @@ CREATE TABLE IF NOT EXISTS metadata (
   /// spellings (`array of T` / `ND array of T`, including nested jagged forms)
   /// are reconstructed recursively; extents are values and are not part of the
   /// stored type.
-  fn reconstruct_type_name(type_str: &str) -> TypeName {
+  pub(crate) fn reconstruct_type_name(type_str: &str) -> TypeName {
     let location = SourceLocation {
       line: 0,
       col: 0,

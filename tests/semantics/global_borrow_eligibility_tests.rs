@@ -469,3 +469,43 @@ end fn
     "a transient reference passed to a call must not freeze the caller",
   );
 }
+
+#[test]
+fn test_grow_in_another_function_invalidates_a_borrow() {
+  // `grow` / `shrink` are invalidating writes; the whole-module scan must see
+  // a resize performed in another function (LDP-0003 §2.1.8).
+  assert_rejected(
+    r#"
+var g as array of i32 = [1, 2, 3]
+
+fn grow_it() returns nothing
+  grow g by 1 = [4]
+end fn
+
+fn peek() returns i32
+  var r as ref of array of i32 = ref to g
+  return r[2]
+end fn
+"#,
+    "would dangle",
+  );
+}
+
+#[test]
+fn test_shrink_in_another_function_invalidates_a_borrow() {
+  assert_rejected(
+    r#"
+var g as array of i32 = [1, 2, 3]
+
+fn shrink_it() returns nothing
+  shrink g by 1
+end fn
+
+fn peek() returns i32
+  var r as ref of array of i32 = ref to g
+  return r[2]
+end fn
+"#,
+    "would dangle",
+  );
+}
