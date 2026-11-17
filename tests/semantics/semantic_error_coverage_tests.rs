@@ -679,6 +679,151 @@ var c as u64 = t.chars
   );
 }
 
+/// An array's descriptor words are read-only too, including the properties
+/// added in 4c (`.rank`, `.ptr`, `.capacity`) (LDP-0003 §2.1.3, §4.2.16).
+#[test]
+fn test_array_ptr_assignment_rejected() {
+  assert_error(
+    r#"
+var xs as array of i32 = [1, 2, 3]
+xs.ptr = 0 as pointer
+"#,
+    "read-only field 'ptr'",
+  );
+}
+
+#[test]
+fn test_array_rank_compound_assignment_rejected() {
+  assert_error(
+    r#"
+var xs as array of i32 = [1, 2, 3]
+xs.rank += 1 as u64
+"#,
+    "read-only field 'rank'",
+  );
+}
+
+#[test]
+fn test_array_capacity_assignment_rejected() {
+  assert_error(
+    r#"
+var xs as array of i32 = [1, 2, 3]
+xs.capacity = 4 as u64
+"#,
+    "read-only field 'capacity'",
+  );
+}
+
+/// A rectangular array is always compact, so `.capacity` does not exist there
+/// (LDP-0003 §2.1.3). Reporting it as a missing member would be misleading; the
+/// diagnostic names the reason.
+#[test]
+fn test_array_capacity_on_rectangular_rejected() {
+  assert_error(
+    r#"
+var m as 2D array of i32 = [[1, 2], [3, 4]]
+var c as u64 = m.capacity
+"#,
+    "only defined on a rank-1 array",
+  );
+}
+
+/// Array properties stay readable: `.ptr` is the FFI idiom.
+#[test]
+fn test_array_descriptor_fields_remain_readable() {
+  let code = r#"
+var xs as array of i32 = [1, 2, 3]
+var p as pointer = xs.ptr
+var r as u64 = xs.rank
+var c as u64 = xs.capacity
+var n as u64 = xs.elements
+"#;
+  let analyzer = analyze_code(code);
+  let errors = analyzer.get_errors();
+  assert!(
+    !errors.iter().any(|e| e.contains("read-only field")),
+    "reading array descriptor properties must stay allowed, got: {:?}",
+    errors
+  );
+}
+
+// ==================== NO OPERATORS ON DYNAMIC ARRAYS (LDP-0003 §3.7) ====================
+
+/// No binary operator is defined on a dynamic array in 1.0.0. Accepting `a + b`
+/// used to produce a descriptor "addition" that failed at run time.
+#[test]
+fn test_array_addition_rejected() {
+  assert_error(
+    r#"
+var a as array of i32 = [1, 2, 3]
+var b as array of i32 = [4, 5, 6]
+var c as array of i32 = a + b
+"#,
+    "not defined on a dynamic array",
+  );
+}
+
+/// `~` (append) follows the same rule: the array branch in
+/// `check_binary_operand_types_ok` promised concatenation that code generation
+/// never implemented (it reached an ICE).
+#[test]
+fn test_array_append_rejected() {
+  assert_error(
+    r#"
+var a as array of i32 = [1, 2, 3]
+var b as array of i32 = [4, 5]
+var c as array of i32 = a ~ b
+"#,
+    "not defined on a dynamic array",
+  );
+}
+
+/// A whole-array compound assignment is rejected at compile time rather than
+/// reaching the runtime with a descriptor operand.
+#[test]
+fn test_array_compound_assignment_rejected() {
+  assert_error(
+    r#"
+var a as array of i32 = [1, 2, 3]
+a += [4, 5, 6]
+"#,
+    "no compound operator is defined on a dynamic array",
+  );
+}
+
+/// A partial index that stops on a stored inner array is the same case.
+#[test]
+fn test_subarray_compound_assignment_rejected() {
+  assert_error(
+    r#"
+var rows as array of array of i32 = [[1, 2, 3], [10, 20, 30]]
+rows[1] += [100, 200, 300]
+"#,
+    "no compound operator is defined on a dynamic array",
+  );
+}
+
+/// The rejection must not over-reach: an element is a scalar, so element-level
+/// compound assignment stays valid, including through a partial index.
+#[test]
+fn test_element_compound_assignment_remains_valid() {
+  let code = r#"
+var xs as array of i32 = [1, 2, 3]
+xs[1] += 10 as i32
+var rows as array of array of i32 = [[1, 2, 3], [10, 20, 30]]
+rows[1][2] += 5 as i32
+"#;
+  let analyzer = analyze_code(code);
+  let errors = analyzer.get_errors();
+  assert!(
+    !errors
+      .iter()
+      .any(|e| e.contains("not defined on a dynamic array")),
+    "element-level compound assignment must stay allowed, got: {:?}",
+    errors
+  );
+}
+
 // ==================== DYNAMIC-ARRAY INITIALISER SHAPE (LDP-0003 2b-i-4) ====================
 
 /// A rank-2 type needs rows: a flat list cannot say what each row's extent is.

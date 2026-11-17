@@ -1697,7 +1697,7 @@ init`, `shrink <target> by n`, and the `dimension d of` forms, with comments
   single program-end cleanup: it also covers globals merged from non-root
   modules, whose own synthetic `main` is not merged.
 
-Verification: **3775 nextest tests** (3729 before 4b-2, 46 new across runtime,
+Verification: **3788 nextest tests** (3729 before 4b-2, 59 new across runtime,
 semantics, tooling, and modules); `cargo build --workspace`, `cargo fmt --all
 --check`, `cargo clippy --workspace -- -D warnings`, and `cargo test
 --workspace --doc` are clean; `examples/complex.lale` is byte-identical plain
@@ -1737,21 +1737,47 @@ and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is **161**
   `ModuleGraph::add_module` now deduplicate. Covered by
   `test_separate_use_statements_for_a_global_and_a_function` and the unit test
   `test_topological_sort_with_duplicate_dependencies`.
+- **Array source properties.** `.rank`, `.ptr`, and `.capacity` now resolve in
+  both the analyzer and IR generation (LDP-0003 §2.1.3): `.rank` folds to the
+  static rank, `.ptr` reads the descriptor's first word for every rank, and
+  `.capacity` reads the rank-1 capacity word. `.capacity` is **rank-1 only** —
+  a rectangular array is always compact, so the property is reported as
+  undefined there rather than silently returning the element count. `.capacity`
+  carries the `<elements>` unit like `.elements`. All five array properties are
+  read-only, and `.ptr` on a non-array still reaches the `text` / `binary`
+  field and an ordinary struct field. Covered by
+  `rank_ptr_and_capacity_report_the_descriptor`,
+  `capacity_follows_the_rank_one_invariants`,
+  `rank_ptr_and_capacity_on_synthesised_descriptors`, and four rejection tests.
+- **Compound assignment to a whole sub-array.** Resolved by **rejecting all
+  operators on dynamic-array operands**, not by implementing element-wise
+  arithmetic: the proposal defines no array operator in 1.0.0 (§3.7's
+  component-wise and matrix operations belong to the vector/matrix migration),
+  and the previous behaviour was worse than the recorded limitation. `a + b`
+  and `a ~ b` passed the "types match exactly" rule and produced garbage IR
+  (`Add: operand type mismatch`, or an ICE for `~`), and a whole-variable
+  `a += b` reached the same runtime error, while only the sub-array form was
+  rejected. Binary operators and compound assignment on an array now report a
+  semantic error naming the alternative (a loop, `grow`, `copy of`);
+  element-level compound assignment still works. Covered by
+  `test_array_addition_rejected`, `test_array_append_rejected`,
+  `test_array_compound_assignment_rejected`,
+  `test_subarray_compound_assignment_rejected`, and
+  `test_element_compound_assignment_remains_valid`.
 
 **Still open:**
 
 - **Z3.17** (partial-copy cleanup under an artificial allocation cap) has no test
-  hook; the resize paths allocate once before committing, so `grow` performs no
-  partial deep copy.
+  hook. The stated reason — "the resize paths allocate once before committing" —
+  describes `grow`, not `copy`: `emit_dynamic_array_deep_copy` allocates the
+  outer payload and then one buffer per inner array, checking neither failure
+  nor cleaning up the partial copy. The requirement is therefore reachable and
+  still unmet.
 - **A zero-product rectangular declaration without an initialiser** does not
   parse yet (`var m as 2D array of i32 of 0 by 5 elements`); the 4b-2 probes
   reach zero extents by shrinking first. This is a Phase 2/3 grammar gap.
-- **`unsafe decl` with an extent clause** does not materialise a descriptor
-  (`.dimensions` reports an ICE); unrelated to 4b-2.
-- **`.capacity` / `.ptr`** source properties are not implemented (`.ptr` is
-  Phase 5's FFI read; `.capacity` remains a proposal §4.2.7 item).
-- **Compound assignment to a whole sub-array** (`rows[1] += …`) is still
-  rejected; only plain whole-sub-array assignment landed.
+- **`unsafe decl` with an extent clause** does not materialise a descriptor:
+  `generate_unsafe_decl` emits no IR at all, so `.elements` reports an ICE.
 
 ### Phase 4c — Documentation
 

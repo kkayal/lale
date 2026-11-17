@@ -1856,6 +1856,84 @@ impl<'a> IrGenerator<'a> {
     )))
   }
 
+  /// Generate `.rank` (LDP-0003 §2.1.3): the number of dimensions.
+  ///
+  /// The rank is fixed by the static type, so this folds to a constant; the
+  /// descriptor's `rank` word is not read. Resolving the operand as storage
+  /// first keeps the error behaviour identical to `.elements` (an array value
+  /// with no descriptor is reported instead of silently returning a constant)
+  /// and materialises an rvalue array as a statement temporary.
+  fn generate_array_rank(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    let Some((_descriptor, storage_type)) = self.dynamic_array_storage(operand)? else {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.rank` on an array value with type '{type_str}' has no descriptor to read"
+      )));
+    };
+    let IrType::DynamicArray { rank, .. } = &storage_type else {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.rank` requires an array, got '{type_str}'"
+      )));
+    };
+    Ok(self.builder.const_uint(IrType::U64, *rank))
+  }
+
+  /// Generate `.ptr` (LDP-0003 §2.1.3, §3.1.4): the address of the element
+  /// buffer. This is the descriptor's first word, for every rank.
+  ///
+  /// The property is read-only, so reading it is the FFI idiom
+  /// `c_sum(xs.ptr, xs.elements)`; writing it would fabricate a descriptor.
+  fn generate_array_ptr(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    let Some((descriptor, storage_type)) = self.dynamic_array_storage(operand)? else {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.ptr` on an array value with type '{type_str}' has no descriptor to read"
+      )));
+    };
+    if !matches!(storage_type, IrType::DynamicArray { .. }) {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.ptr` requires an array, got '{type_str}'"
+      )));
+    }
+    Ok(self.builder.load(descriptor, IrType::raw_ptr()))
+  }
+
+  /// Generate `.capacity` (LDP-0003 §2.1.3): the number of element slots the
+  /// buffer has room for. Only a rank-1 array has spare capacity; a rectangular
+  /// array is always compact, so the property does not exist there and
+  /// semantic analysis rejects it before this point.
+  fn generate_array_capacity(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    let Some((descriptor, storage_type)) = self.dynamic_array_storage(operand)? else {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.capacity` on an array value with type '{type_str}' has no descriptor to read"
+      )));
+    };
+    let IrType::DynamicArray { rank, .. } = &storage_type else {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.capacity` requires an array, got '{type_str}'"
+      )));
+    };
+    if *rank != 1 {
+      return Err(CompileError::Generic(format!(
+        "`.capacity` is only defined on a rank-1 array, got rank {rank}"
+      )));
+    }
+    let fields = match crate::ir::dynamic_array_descriptor_fields(1) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank 1"),
+    };
+    let capacity = match fields.iter().find(|field| field.name == "capacity") {
+      Some(field) => field,
+      None => ice!("rank-1 dynamic-array descriptor has no 'capacity' field"),
+    };
+    let address = self.add_descriptor_offset(descriptor, capacity.offset);
+    Ok(self.builder.load(address, IrType::U64))
+  }
+
   /// Generate `.dimensions` (LDP-0003 §4.2.14): an owning rank-1 `array of u64`
   /// holding the per-dimension extents, in order.
   ///
@@ -2213,6 +2291,9 @@ impl<'a> IrGenerator<'a> {
         return match acc.member.node.as_str() {
           "elements" => "u64".to_string(),
           "dimensions" => "array of u64".to_string(),
+          "rank" => "u64".to_string(),
+          "ptr" => "pointer".to_string(),
+          "capacity" => "u64".to_string(),
           _ => "unknown".to_string(),
         };
       }
@@ -8102,24 +8183,38 @@ impl<'a> IrGenerator<'a> {
           return Ok(self.builder.load(ptr, ir_ty));
         }
 
-        // Array introspection (LDP-0003 §4.2.14): `.elements` is the total
-        // element count and `.dimensions` is an owning rank-1 `array of u64`.
+        // Array introspection (LDP-0003 §2.1.3, §4.2.14): `.elements` is the
+        // total element count, `.dimensions` an owning rank-1 `array of u64`,
+        // `.rank` the statically known rank, `.ptr` the payload address, and
+        // (rank 1 only) `.capacity` the spare capacity.
+        //
+        // `ptr` is also a `text` / `binary` field and an ordinary struct field
+        // name, so a non-array object falls through to the normal member path;
+        // only the array-exclusive properties report "requires an array".
         if matches!(
           member_access.member.node.as_str(),
-          "elements" | "dimensions"
+          "elements" | "dimensions" | "rank" | "ptr" | "capacity"
         ) {
           let object_type = self.lookup_expr_type(&member_access.object);
           if is_array_type_str(&object_type) {
             return match member_access.member.node.as_str() {
               "elements" => self.generate_array_elements(&member_access.object),
               "dimensions" => self.generate_dimensions_array(&member_access.object),
+              "rank" => self.generate_array_rank(&member_access.object),
+              "ptr" => self.generate_array_ptr(&member_access.object),
+              "capacity" => self.generate_array_capacity(&member_access.object),
               _ => unreachable!("array introspection member checked above"),
             };
           }
-          return Err(CompileError::Generic(format!(
-            "'.{}' requires an array, got '{object_type}'",
-            member_access.member.node
-          )));
+          if matches!(
+            member_access.member.node.as_str(),
+            "elements" | "dimensions"
+          ) {
+            return Err(CompileError::Generic(format!(
+              "'.{}' requires an array, got '{object_type}'",
+              member_access.member.node
+            )));
+          }
         }
 
         // Generate code for the object expression

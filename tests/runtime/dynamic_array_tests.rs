@@ -1123,6 +1123,105 @@ check()
   );
 }
 
+/// `.rank` is the statically known rank, `.ptr` the payload address, and
+/// `.capacity` the slot count (LDP-0003 §2.1.3). Reading the first element
+/// through `.ptr` proves the word addresses the buffer.
+#[test]
+fn rank_ptr_and_capacity_report_the_descriptor() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var grid as 2D array of i32 = [[1, 2], [3, 4]]
+    var empty as array of i32 = []
+    write "{xs.rank} {xs.elements} {xs.capacity}"
+    write "{grid.rank} {grid.elements} {empty.rank} {empty.capacity}"
+    var first as i32 = unsafe value at xs.ptr unsafe bitcast
+    var grid_first as i32 = unsafe value at grid.ptr unsafe bitcast
+    write "{first} {grid_first}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "1 3 3\n2 4 1 0\n1 1", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the descriptor properties own nothing, got: {stderr}"
+  );
+}
+
+/// The rank-1 capacity guarantees (LDP-0003 §3.6): `capacity >= elements`,
+/// `grow` never decreases it, `shrink` never increases it. A reference reads
+/// the same word, and a stored jagged row reports its own capacity.
+#[test]
+fn capacity_follows_the_rank_one_invariants() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    write "{xs.capacity} {xs.elements}"
+    grow xs by 1 = [4]
+    write "{xs.capacity} {xs.elements}"
+    shrink xs by 1
+    write "{xs.capacity} {xs.elements}"
+
+    var r as ref of array of i32 = ref to xs
+    write "{r.rank} {r.elements} {r.capacity}"
+
+    var rows as array of array of i32 = [[1, 2, 3], [4, 5]]
+    write "{rows[1].rank} {rows[1].elements} {rows[1].capacity}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "3 3\n6 4\n6 3\n1 3 6\n1 3 3",
+    "stderr: {stderr}"
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the capacity reads own nothing, got: {stderr}"
+  );
+}
+
+/// A synthesised descriptor exposes the same properties: a rectangular partial
+/// index reports synthetic `capacity == count` (LDP-0003 §3.5.3), and so does an
+/// `inline` array field read as a reference (§3.2.2).
+#[test]
+fn rank_ptr_and_capacity_on_synthesised_descriptors() {
+  let code = r#"
+type Grid
+    values as inline array of i32 of 3 elements
+end type
+
+fn check() returns nothing
+    var m as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+    var row as ref of array of i32 = ref to m[1]
+    write "{row.rank} {row.elements} {row.capacity}"
+    var first as i32 = unsafe value at row.ptr unsafe bitcast
+    write "{first}"
+
+    var g as Grid = Grid([7, 8, 9])
+    var view as ref of array of i32 = ref to g.values
+    write "{view.rank} {view.elements} {view.capacity}"
+    var inline_first as i32 = unsafe value at view.ptr unsafe bitcast
+    write "{inline_first}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "1 3 3\n1\n1 3 3\n7", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "a view owns nothing, got: {stderr}"
+  );
+}
+
 /// `size of` reports shallow content size: `.elements × sizeof(T)` for arrays,
 /// `.bytes` for `text` and `binary`, and a pure text literal folds.
 #[test]

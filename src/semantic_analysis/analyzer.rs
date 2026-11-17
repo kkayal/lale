@@ -355,9 +355,13 @@ fn is_readonly_descriptor_field(type_name: &str, field_name: &str) -> bool {
   match type_name {
     "text" => matches!(field_name, "ptr" | "bytes" | "chars"),
     "binary" => matches!(field_name, "ptr" | "bytes"),
-    // An array's element count and shape are facts about the buffer it owns;
-    // assigning them would fabricate a descriptor (LDP-0003 §4.2.16).
-    _ if is_array_type_str(type_name) => matches!(field_name, "elements" | "dimensions"),
+    // An array's address, element count, rank, shape, and spare capacity are
+    // facts about the buffer it owns; assigning them would fabricate a
+    // descriptor (LDP-0003 §2.1.3, §4.2.16).
+    _ if is_array_type_str(type_name) => matches!(
+      field_name,
+      "elements" | "dimensions" | "rank" | "ptr" | "capacity"
+    ),
     _ => false,
   }
 }
@@ -2847,16 +2851,37 @@ impl<'a> SemanticAnalyzer<'a> {
             _ => "unknown".to_string(),
           }
         } else if is_array_type_str(&object_type) {
-          // Array introspection (LDP-0003 §4.2.14): the total element count and
-          // the per-dimension extents. The descriptor fields themselves
-          // (`count`, `count_i`) are not source-level members.
+          // Array introspection (LDP-0003 §2.1.3, §4.2.14): the total element
+          // count, the per-dimension extents, the rank, the payload address, and
+          // (rank 1 only) the spare capacity. The descriptor retains `count` and
+          // `count_i` words, but those are representation names, not source-level
+          // members.
           match acc.member.node.as_str() {
             "elements" => "u64".to_string(),
             "dimensions" => "array of u64".to_string(),
+            "rank" => "u64".to_string(),
+            "ptr" => "pointer".to_string(),
+            "capacity" => {
+              // A rectangular array is always compact, so it has no spare
+              // capacity and the property is rank-1 only (LDP-0003 §2.1.3).
+              if TypeInference::dynamic_array_rank(&object_type) == Some(1) {
+                "u64".to_string()
+              } else {
+                self.add_error(
+                  format!(
+                    "'.capacity' is only defined on a rank-1 array; '{object_type}' is \
+                     rectangular and has no spare capacity (LDP-0003 §2.1.3)"
+                  ),
+                  &acc.location,
+                );
+                "unknown".to_string()
+              }
+            }
             other => {
               self.add_error(
                 format!(
-                  "Array type '{object_type}' has no member '{other}'; arrays expose '.elements' and '.dimensions'"
+                  "Array type '{object_type}' has no member '{other}'; arrays expose \
+                   '.elements', '.dimensions', '.rank', '.ptr', and (rank 1) '.capacity'"
                 ),
                 &acc.location,
               );
@@ -6054,16 +6079,26 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       .symbols
       .update_variable_const_value(target_name, new_const);
 
-    // A compound assignment needs a scalar element. A partial index reaches a
-    // stored inner array, which the deferred whole-array reassignment covers.
-    if !compound.indices.is_empty()
-      && let Some(declared_type) = self.symbols.lookup_var_type(target_name)
+    // Compound assignment needs a scalar target. No compound operator is
+    // defined on a dynamic array (LDP-0003 §3.7 defers component-wise
+    // operations to the vector/matrix migration), and `xs += [...]` used to
+    // reach the runtime with a descriptor operand. Reject both a whole-array
+    // target and a partial index that stops on a stored inner array.
+    if let Some(declared_type) = self.symbols.lookup_var_type(target_name)
       && TypeInference::dynamic_array_rank(&declared_type).is_some()
     {
-      let reached = Self::element_type_after_indices(&declared_type, compound.indices.len());
+      let reached = if compound.indices.is_empty() {
+        declared_type
+      } else {
+        Self::element_type_after_indices(&declared_type, compound.indices.len())
+      };
       if TypeInference::dynamic_array_rank(&reached).is_some() {
         self.add_error(
-          "compound assignment to a whole sub-array is not implemented yet; assign elements individually (design: LDP-0003 Phase 4)",
+          format!(
+            "no compound operator is defined on a dynamic array ('{reached}'); \
+             assign the whole value or update the elements individually \
+             (LDP-0003 §3.7)"
+          ),
           &compound.location,
         );
       }
@@ -8259,6 +8294,29 @@ fn check_binary_type_compatibility(
   left_type: &str,
   right_type: &str,
 ) {
+  // No binary operator is defined on a dynamic array. The proposal defines
+  // component-wise and matrix operations only for the arrays that replace the
+  // vector/matrix types (LDP-0003 §3.7, the vector/matrix migration), and no
+  // array operator exists in 1.0.0. Without this check `a + b` passed the
+  // "types match exactly" rule and reached the runtime, where descriptor
+  // operands failed with an operand-type error.
+  if let Some(array_type) = [left_type, right_type]
+    .into_iter()
+    .find(|ty| TypeInference::dynamic_array_rank(ty).is_some())
+  {
+    analyzer.add_error(
+      format!(
+        "'{}' is not defined on a dynamic array ('{array_type}'); \
+         combine the elements explicitly (a loop, `grow`, or `copy of`) — \
+         component-wise array and matrix operations arrive with the \
+         vector/matrix migration (LDP-0003 §3.7)",
+        TypeChecker::operator_name(&bin.operator)
+      ),
+      &bin.location,
+    );
+    return;
+  }
+
   // Check for type mismatches
   if !UnitAnalyzer::check_binary_operand_types_ok(left_type, right_type, &bin.operator) {
     let msg = match bin.operator {

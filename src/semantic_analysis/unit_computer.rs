@@ -93,14 +93,15 @@ impl<'a> UnitComputer<'a> {
       }
       Expr::MemberAccess(acc) => {
         // Array introspection carries the element-count unit (LDP-0003
-        // §4.2.14): `.elements` is the total and `.dimensions` holds the
+        // §2.1.3, §4.2.14): `.elements` is the total, `.capacity` the spare
+        // slots (both a count of elements), and `.dimensions` holds the
         // per-dimension extents, which are themselves counts.
         if let Expr::Identifier(obj) = &*acc.object
           && let Some(obj_type) = self.symbols.lookup_var_type(obj.name())
           && super::type_compatibility::is_array_type_str(&obj_type)
         {
           return match acc.member.node.as_str() {
-            "elements" | "dimensions" => ExprUnit::from_string("elements"),
+            "elements" | "dimensions" | "capacity" => ExprUnit::from_string("elements"),
             _ => ExprUnit::Unitless,
           };
         }
