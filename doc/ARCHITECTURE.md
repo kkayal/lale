@@ -1585,6 +1585,16 @@ the value without propagating top-level `Store` instructions. Non-constant setup
 written explicitly as top-level code in the entry point. Tests use the dedicated
 `test_suite` / `test_case` keywords.
 
+**Global cleanup belongs to the entry point.** A non-root module's synthetic
+`main` — which carries its own global cleanup — is not merged into the root, so
+its epilogue never runs. The root module's epilogue is the single program-end
+cleanup: it destroys the dynamic-array payloads and frees the `text` / `binary`
+buffers of every global in the merged module, including globals merged from
+imported modules. `Import` placeholders are skipped and candidates are
+deduplicated by `GlobalId`. This is what lets an importing module resize or
+reassign an exported global without leaking the replacement payload (LDP-0003
+§2.1.6).
+
 #### Circular Import Prevention
 
 The compiler builds a dependency graph during semantic analysis:

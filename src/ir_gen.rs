@@ -826,6 +826,34 @@ impl<'a> IrGenerator<'a> {
       self.collect_text_allocas(value, ty, &mut to_free);
     }
 
+    // Globals from merged non-root modules (and the stdlib/builtins) are copied
+    // into this module without their own synthetic `main`, whose epilogue would
+    // have freed them. The root epilogue is the single program-end cleanup, so
+    // include every merged definition not already covered above. An `Import`
+    // entry is a placeholder for another module's storage, not a definition.
+    let mut covered: std::collections::HashSet<GlobalId> =
+      candidates.iter().filter_map(|(_, gid, _)| *gid).collect();
+    for (gid, _) in &self.suite_globals {
+      covered.insert(*gid);
+    }
+    let module_globals: Vec<(GlobalId, IrType)> = self
+      .builder
+      .module()
+      .globals
+      .iter()
+      .filter(|g| g.linkage != Linkage::Import && !covered.contains(&g.id))
+      .map(|g| (g.id, g.ty.clone()))
+      .collect();
+    for (gid, ty) in module_globals {
+      let addr = self.builder.global_addr(gid);
+      let value = if Self::collects_text_by_value(&ty) {
+        self.builder.load(addr, ty.clone())
+      } else {
+        addr
+      };
+      self.collect_text_allocas(value, &ty, &mut to_free);
+    }
+
     for ptr in &to_free {
       self
         .builder
@@ -859,6 +887,28 @@ impl<'a> IrGenerator<'a> {
         candidates.push((*gid, ty.clone()));
       }
     }
+
+    // Globals from merged non-root modules (and the stdlib/builtins) are copied
+    // into this module without their own synthetic `main`, whose epilogue would
+    // have released them. The root epilogue is the single program-end cleanup,
+    // so include every merged definition not already covered above. An `Import`
+    // entry is a placeholder for another module's storage, not a definition.
+    let mut covered: std::collections::HashSet<GlobalId> =
+      candidates.iter().map(|(gid, _)| *gid).collect();
+    for (gid, _) in &self.suite_globals {
+      covered.insert(*gid);
+    }
+    let module_globals: Vec<(GlobalId, IrType)> = self
+      .builder
+      .module()
+      .globals
+      .iter()
+      .filter(|g| g.linkage != Linkage::Import && !covered.contains(&g.id))
+      .filter(|g| self.type_owns_dynamic_array(&g.ty))
+      .map(|g| (g.id, g.ty.clone()))
+      .collect();
+    candidates.extend(module_globals);
+
     for (gid, ty) in candidates {
       let addr = self.builder.global_addr(gid);
       self.emit_owned_value_destroy(addr, &ty);

@@ -1692,24 +1692,35 @@ init`, `shrink <target> by n`, and the `dimension d of` forms, with comments
   `rows[1] = rows[1]`. Rectangular partial-index assignment remains a rejected
   view write.
 - **Globals.** A module global or a global struct field transitions from folded
-  static storage to heap storage and is freed at exit.
+  static storage to heap storage and is freed at exit. The root epilogue is the
+  single program-end cleanup: it also covers globals merged from non-root
+  modules, whose own synthetic `main` is not merged.
 
-Verification: **3768 nextest tests** (3729 before 4b-2, 39 new across runtime,
-semantics, and tooling); `cargo build --workspace`, `cargo fmt --all --check`,
-`cargo clippy --workspace -- -D warnings`, and `cargo test --workspace --doc`
-are clean; `examples/complex.lale` is byte-identical plain and `--roundtrip`
-(`76dfd17c…a30b`); `lale-validate` is **161**
+Verification: **3770 nextest tests** (3729 before 4b-2, 41 new across runtime,
+semantics, tooling, and modules); `cargo build --workspace`, `cargo fmt --all
+--check`, `cargo clippy --workspace -- -D warnings`, and `cargo test
+--workspace --doc` are clean; `examples/complex.lale` is byte-identical plain
+and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is **161**
 (`0 HIGH / 11 MEDIUM / 150 LOW`), unchanged.
 
 Known limits and open points:
 
-- **Imported-global owned buffers are not freed at exit** (pre-existing;
-  `g = [...]` leaks identically). Observed: the shared descriptor is updated and
-  the new value is visible, but the heap payload allocated by the importer is
-  never freed. Likely cause: the exporter's epilogue runs before the importer
-  mutates the descriptor, so no cleanup sees the replacement buffer. Options:
-  defer global cleanup to program end, transfer ownership to the importer, or
-  reject resizing/replacing imported globals. Decision pending.
+- **Imported-global cleanup (fixed).** A non-root module's synthetic `main`
+  (which carries its global cleanup) is not merged into the root, so resizing or
+  reassigning an imported global used to leak the replacement heap payload. The
+  root epilogue now also walks every merged module global (excluding `Import`
+  placeholders and deduplicating by `GlobalId`), making it the single
+  program-end cleanup. Covered by two module tests: an imported `array of i32`
+  resized/reassigned without a leak (also under `--roundtrip`), and an imported
+  scalar `text` assigned a heap buffer without a leak.
+- **Non-root module IR generation lacks the prelude.** A non-root module that
+  declares an `array of text` or a struct-with-array global fails at module
+  compilation (`ir_type_size: struct 'text' layout unavailable`, or a missing
+  `__lale_malloc_u64`). This is a separate module-pipeline gap; the cleanup fix
+  is independent.
+- **An imported scalar `text` global's initial value is empty on first read**
+  (`export var s as text = "abc"` then `write s` prints an empty line); a later
+  assignment works. Pre-existing and separate from the cleanup fix.
 - **Z3.17** (partial-copy cleanup under an artificial allocation cap) has no test
   hook; the resize paths allocate once before committing, so `grow` performs no
   partial deep copy.

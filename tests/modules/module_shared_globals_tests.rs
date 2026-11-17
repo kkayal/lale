@@ -243,9 +243,14 @@ fn test_define_symbol_allows_same_name_in_different_modules() {
 // ==================== cross-module ambiguity (end-to-end) ====================
 
 fn run_main_file(dir: &Path) -> (String, String, bool) {
+  run_main_file_with(dir, &[])
+}
+
+fn run_main_file_with(dir: &Path, extra: &[&str]) -> (String, String, bool) {
   let main = dir.join("main.lale");
   let out = Command::new(env!("CARGO_BIN_EXE_lale"))
     .args(["run", main.to_str().unwrap(), "--no-color"])
+    .args(extra)
     .output()
     .expect("Failed to run lale");
   (
@@ -490,5 +495,94 @@ fn test_module_qualified_function_call_unknown_module_rejected() {
   assert!(
     stderr.contains("not exported from module"),
     "expected a 'not exported from module' error, got: {stderr}"
+  );
+}
+
+// ==================== Imported-global cleanup ====================
+
+/// A non-root module's synthetic `main` (which carries its global cleanup) is
+/// not merged into the root. The root epilogue is the single program-end
+/// cleanup, so a resize or reassignment performed through an imported name must
+/// still release the replacement heap payload (LDP-0003 §2.1.6).
+#[test]
+fn test_imported_array_global_resize_releases_the_heap_payload() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modgrow.lale"),
+    "export var g as array of i32 = [1, 2, 3]\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    r#"
+use g from local.modgrow
+
+fn check() returns nothing
+    write g
+    g = [9, 8]
+    write g
+    grow g by 1 = [7]
+    write g
+    shrink g by 1
+    write g
+end fn
+
+check()
+"#,
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(
+    stdout.contains("[1, 2, 3]") && stdout.contains("[9, 8, 7]") && stdout.contains("[9, 8]"),
+    "stdout: {stdout}"
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the imported global's heap payload must be freed: {stderr}"
+  );
+
+  // The cleanup is part of the merged root IR, so it must survive serialisation.
+  let (rt_stdout, rt_stderr, rt_ok) = run_main_file_with(dir.path(), &["--roundtrip"]);
+  assert!(rt_ok, "roundtrip run failed: {rt_stderr}");
+  assert!(
+    rt_stdout.contains("[9, 8, 7]"),
+    "roundtrip stdout: {rt_stdout}"
+  );
+  assert!(
+    !rt_stderr.contains("HEAP LEAK"),
+    "the roundtrip must also free the imported global's heap payload: {rt_stderr}"
+  );
+}
+
+/// The same single-cleanup rule applies to a `text` buffer stored in an
+/// imported global: the exporter's cleanup has already run, so the root epilogue
+/// must free the replacement buffer.
+#[test]
+fn test_imported_text_global_assignment_releases_the_heap_buffer() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modtext.lale"),
+    "export var s as text = \"abc\"\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    r#"
+use s from local.modtext
+
+s = "hello, " ~ "world"
+write s
+"#,
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(stdout.contains("hello, world"), "stdout: {stdout}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the imported text buffer must be freed: {stderr}"
   );
 }
