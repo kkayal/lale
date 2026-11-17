@@ -281,39 +281,14 @@ impl MemoryManager {
         },
       );
 
-      if let Some(init) = &global.initializer {
-        // A folded global dynamic array stores its descriptor here and its
-        // elements, including the bytes of any `text` element, in static
-        // storage, so module load performs no runtime allocation
-        // (LDP-0003 §2.1.6).
-        if let IrType::DynamicArray { element, rank } = &global.ty
-          && matches!(init, Constant::Array(_))
-        {
-          self.init_static_dynamic_array(base, element, *rank, init, module)?;
-          continue;
-        }
-        // text globals need a pointer to separate string data, matching the
-        // AOT layout (.rodata for bytes, .data for the struct wrapper).
-        // Without this special case, init_constant would store raw bytes
-        // inline at offset 0 instead of a proper Value::Pointer.
-        if let IrType::Struct { name } = &global.ty
-          && name == "text"
-          && let Constant::Struct(fields) = init
-        {
-          if let Some((_, Constant::String(s))) = fields.first() {
-            let data_addr = self.alloc_static_string(s);
-            self.store(base, Value::Pointer(data_addr as u64))?;
-          }
-          if let Some((_, Constant::Uint(len))) = fields.get(1) {
-            self.store(base + 8, Value::Uint(*len))?;
-          }
-          if let Some((_, Constant::Uint(chars))) = fields.get(2) {
-            self.store(base + 16, Value::Uint(*chars))?;
-          }
-          // `continue` to skip the generic init_constant below.
-          continue;
-        }
-        self.init_constant(base, init)?;
+      if let Some(init) = &global.initializer
+        && !matches!(init, Constant::Zero)
+      {
+        // Build the value the same expression would produce at run time, then
+        // place it with the normal store layout: text bytes go to static
+        // storage, dynamic-array payloads to their own static block, and struct
+        // fields at their ABI offsets (LDP-0003 §2.1.6).
+        self.init_value_at(base, &global.ty, init, module)?;
       }
     }
     Ok(())
@@ -368,55 +343,6 @@ impl MemoryManager {
     }
   }
 
-  /// Initialize a memory region with a constant value
-  fn init_constant(&mut self, addr: i64, constant: &Constant) -> Result<(), Box<dyn Error>> {
-    match constant {
-      Constant::Int(i) => {
-        self.store(addr, Value::Int(*i))?;
-      }
-      Constant::Uint(u) => {
-        self.store(addr, Value::Uint(*u))?;
-      }
-      Constant::Float(f) => {
-        self.store(addr, Value::Float(*f))?;
-      }
-      Constant::Bool(b) => {
-        self.store(addr, Value::Bool(*b))?;
-      }
-      Constant::String(s) => {
-        for (i, byte) in s.bytes().enumerate() {
-          self.store(addr + i as i64, Value::Uint(byte as u64))?;
-        }
-      }
-      Constant::Null => {
-        self.store(addr, Value::Null)?;
-      }
-      Constant::Array(elements) => {
-        for (i, elem) in elements.iter().enumerate() {
-          let offset = addr + (i as i64) * 8;
-          match elem {
-            Constant::Uint(u) => {
-              self.store(offset, Value::Uint(*u))?;
-            }
-            Constant::Int(v) => {
-              self.store(offset, Value::Int(*v))?;
-            }
-            _ => {
-              self.init_constant(offset, elem)?;
-            }
-          }
-        }
-      }
-      Constant::Struct(fields) => {
-        for (i, (_name, val)) in fields.iter().enumerate() {
-          self.init_constant(addr + (i as i64) * 8, val)?;
-        }
-      }
-      Constant::Zero => {}
-    }
-    Ok(())
-  }
-
   /// Reserve `size` bytes of static (`.data`-like) storage and return its
   /// address.
   ///
@@ -440,93 +366,6 @@ impl MemoryManager {
       },
     );
     base
-  }
-
-  /// Materialise a constant dynamic-array value at `descriptor`: the element
-  /// payload in a fresh static buffer and the descriptor words into the
-  /// global's own static region (LDP-0003 §2.1.6, $4.2.4).
-  ///
-  /// A zero-product shape stores a null `ptr` and allocates no payload, exactly
-  /// like the construction rule for a zero extent.
-  fn init_static_dynamic_array(
-    &mut self,
-    descriptor: i64,
-    element: &IrType,
-    rank: u64,
-    constant: &Constant,
-    module: &Module,
-  ) -> Result<(), Box<dyn Error>> {
-    let (extents, elements) = Self::flatten_array_constant(constant, rank).ok_or_else(|| {
-      format!("folded dynamic-array initialiser does not nest {rank} levels deep with equal rows")
-    })?;
-    let count = extents
-      .iter()
-      .try_fold(1u64, |product, extent| product.checked_mul(*extent));
-    let Some(count) = count else {
-      return Err("folded dynamic-array initialiser overflows its element count".into());
-    };
-    let element_size = Self::compute_type_size(element, module);
-    let payload = if count == 0 {
-      0
-    } else {
-      let bytes = count.checked_mul(element_size as u64).ok_or_else(|| {
-        format!("folded dynamic-array payload of {count} x {element_size} bytes is too large")
-      })?;
-      let bytes = usize::try_from(bytes).map_err(|_| {
-        format!("folded dynamic-array payload of {bytes} bytes does not fit in memory")
-      })?;
-      let payload = self.alloc_static_bytes(bytes);
-      for (index, value) in elements.iter().enumerate() {
-        let address = payload + (index as i64) * element_size;
-        self.init_value_at(address, element, value, module)?;
-      }
-      payload
-    };
-
-    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
-      Some(fields) => fields,
-      None => {
-        return Err(format!("no dynamic-array descriptor layout for rank {rank}").into());
-      }
-    };
-    for field in fields {
-      let address = descriptor + field.offset as i64;
-      self.store(
-        address,
-        match field.name.as_str() {
-          "ptr" => {
-            if payload == 0 {
-              Value::Null
-            } else {
-              Value::Pointer(payload as u64)
-            }
-          }
-          "rank" => Value::Uint(rank),
-          // A rank-1 descriptor carries the live count as its capacity; a
-          // rectangular descriptor has no capacity word (§4.2.4).
-          "capacity" => Value::Uint(count),
-          "count" => Value::Uint(extents[0]),
-          name if name.starts_with("count_") => {
-            let dimension = name["count_".len()..].parse::<usize>().map_err(|_| {
-              format!("dynamic-array descriptor field '{name}' has no dimension index")
-            })?;
-            match extents.get(dimension.wrapping_sub(1)) {
-              Some(extent) => Value::Uint(*extent),
-              None => {
-                return Err(
-                  format!("rank {rank} descriptor has a '{name}' field but only {rank} extents")
-                    .into(),
-                );
-              }
-            }
-          }
-          other => {
-            return Err(format!("unexpected dynamic-array descriptor field '{other}'").into());
-          }
-        },
-      )?;
-    }
-    Ok(())
   }
 
   /// Flatten a (possibly nested) array constant to its per-dimension extents and
@@ -623,6 +462,56 @@ impl MemoryManager {
           }
         }
         Ok(Value::Struct(name.clone(), field_values))
+      }
+      (IrType::DynamicArray { element, rank }, Constant::Array(_)) => {
+        // Materialise the payload in its own static block and build the
+        // descriptor value the runtime uses (LDP-0003 §2.1.6, §4.2.4).
+        let (extents, elements) =
+          Self::flatten_array_constant(constant, *rank).ok_or_else(|| {
+            format!(
+              "folded dynamic-array initialiser does not nest {rank} levels deep with equal rows"
+            )
+          })?;
+        let count = extents
+          .iter()
+          .try_fold(1u64, |product, extent| product.checked_mul(*extent))
+          .ok_or_else(|| {
+            "folded dynamic-array initialiser overflows its element count".to_string()
+          })?;
+        let element_size = Self::compute_type_size(element.as_ref(), module);
+        let payload = if count == 0 {
+          0
+        } else {
+          let bytes = count.checked_mul(element_size as u64).ok_or_else(|| {
+            format!("folded dynamic-array payload of {count} x {element_size} bytes is too large")
+          })?;
+          let bytes = usize::try_from(bytes).map_err(|_| {
+            format!("folded dynamic-array payload of {bytes} bytes does not fit in memory")
+          })?;
+          let payload = self.alloc_static_bytes(bytes);
+          for (index, value) in elements.iter().enumerate() {
+            let address = payload + (index as i64) * element_size;
+            self.init_value_at(address, element.as_ref(), value, module)?;
+          }
+          payload
+        };
+        let mut fields = vec![
+          if payload == 0 {
+            Value::Null
+          } else {
+            Value::Pointer(payload as u64)
+          },
+          Value::Uint(*rank),
+        ];
+        if *rank == 1 {
+          fields.push(Value::Uint(extents[0]));
+          fields.push(Value::Uint(count));
+        } else {
+          for extent in &extents {
+            fields.push(Value::Uint(*extent));
+          }
+        }
+        Ok(Value::Struct(Value::descriptor_name(ty), fields))
       }
       (_, Constant::Int(value)) => Ok(Value::Int(*value)),
       (_, Constant::Uint(value)) => Ok(Value::Uint(*value)),

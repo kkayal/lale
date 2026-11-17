@@ -1595,6 +1595,15 @@ deduplicated by `GlobalId`. This is what lets an importing module resize or
 reassign an exported global without leaking the replacement payload (LDP-0003
 §2.1.6).
 
+**Every module is generated against the merged prelude.** A non-root module's IR
+is built with the module merged so far as its base and with the standard-library
+externs seeded into it (each added only when not already present), so a module
+that declares, say, an `array of text` global sees the `text` struct layout and
+`__lale_malloc_u64`. Static initialisation then goes through a single
+`init_value_at` path: the constant stored in `Global.initializer` is materialised
+by the ordinary store logic, which is also what lets a folded dynamic-array
+global allocate its payload in static storage.
+
 #### Circular Import Prevention
 
 The compiler builds a dependency graph during semantic analysis:

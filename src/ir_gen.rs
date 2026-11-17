@@ -1372,7 +1372,15 @@ impl<'a> IrGenerator<'a> {
       }
       ConstValue::Uint(u) => Some(Constant::Uint(*u)),
       ConstValue::Float(bits) => Some(Constant::Float(f64::from_bits(*bits))),
-      ConstValue::Text(s) => Some(Constant::String(s.clone())),
+      ConstValue::Text(s) => match ty {
+        // A bare string constant materialises only for a `text` / `binary`
+        // global. An optional text (or another wrapper) has no single-slot
+        // constant spelling and keeps the runtime store path.
+        IrType::Struct { name } if matches!(name.as_str(), "text" | "binary") => {
+          Some(Constant::String(s.clone()))
+        }
+        _ => None,
+      },
     }
   }
 
@@ -1393,6 +1401,18 @@ impl<'a> IrGenerator<'a> {
   fn eval_const(&self, expr: &Expr) -> EvalResult {
     match expr {
       Expr::BoolLiteral(l) => EvalResult::Value(ConstValue::Bool(l.value)),
+      Expr::StringLiteral(l) => {
+        // Only a literal with no embedded values is a compile-time constant:
+        // `{expr}` depends on runtime state.
+        let mut text = String::new();
+        for part in &l.parts {
+          match part {
+            StringPart::Text(chunk) => text.push_str(&chunk.node),
+            StringPart::EmbeddedValue(_) => return EvalResult::Unknown,
+          }
+        }
+        EvalResult::Value(ConstValue::Text(text))
+      }
       Expr::IntLiteral(l) => EvalResult::Value(ConstValue::Int(l.value)),
       Expr::UintLiteral(u) => EvalResult::Value(ConstValue::Uint(u.value)),
       Expr::FloatLiteral(f) => EvalResult::Value(ConstValue::float(f.value)),
@@ -2802,7 +2822,25 @@ impl<'a> IrGenerator<'a> {
     checked_overflow: bool,
     test_mode: bool,
   ) -> CompileResult<()> {
-    let mut ir_gen = IrGenerator::new(module_name);
+    // Generate against the already-merged module so builtin types (`text`,
+    // `binary`), externs (`__lale_malloc_u64`, `write`, …), and previously
+    // merged user modules are visible. `copy_module_to_target` below copies only
+    // the definitions this module adds; the prelude and earlier modules are
+    // skipped by name.
+    let mut base = target_module.clone();
+    base.name = module_name.to_string();
+    // The root adds the stdlib externs when it generates, after the non-root
+    // modules; seed them here so a module that allocates or prints compiles.
+    // Deduplicate by name because builtins may already declare some hooks.
+    let mut hooks = Module::new("__stdlib_externs");
+    hooks.add_stdlib_externs();
+    for ext in hooks.extern_funcs {
+      if !base.has_extern_func(&ext.name) {
+        base.add_extern_func(ext);
+      }
+    }
+    let mut ir_gen =
+      IrGenerator::with_module_and_stdlib(base, "main", crate::config::StdlibLevel::Full);
     // Qualify this module's globals by its file name so same-named exports across
     // modules stay distinct in the merged IR (`@math.lale.e` vs `@physics.lale.e`).
     ir_gen.set_module_qualifier(module_name);
@@ -2812,7 +2850,7 @@ impl<'a> IrGenerator<'a> {
       is_debug,
       checked_overflow,
       test_mode,
-      false, // no stdlib externs for a user module
+      false, // the prelude already declares the stdlib externs
     )?;
     Self::copy_module_to_target(target_module, &src_module);
     Ok(())
@@ -3755,11 +3793,18 @@ impl<'a> IrGenerator<'a> {
     // Record a compile-time-constant initializer in the global itself (§5.29),
     // so the value travels with the global during module merge instead of living
     // only in a top-level `Store` (which the merge does not carry over).
-    if let Some(gid) = global_id
-      && let EvalResult::Value(cv) = self.eval_const(&var_def.value)
-      && let Some(constant) = Self::const_value_to_constant(&cv, &ir_type)
-    {
-      self.builder.set_global_init(gid, constant);
+    if let Some(gid) = global_id {
+      // Aggregates (structs with array/text fields) fold through
+      // `element_constant`; the scalar fold remains as a fallback.
+      let constant = self.element_constant(&var_def.value, &ir_type).or_else(|| {
+        match self.eval_const(&var_def.value) {
+          EvalResult::Value(cv) => Self::const_value_to_constant(&cv, &ir_type),
+          EvalResult::Unknown | EvalResult::Trap => None,
+        }
+      });
+      if let Some(constant) = constant {
+        self.builder.set_global_init(gid, constant);
+      }
     }
 
     // Track the allocation in the scope
@@ -4454,15 +4499,19 @@ impl<'a> IrGenerator<'a> {
     if target.node.len() == 2 && indices.is_empty() {
       let object_name = &target.node[0];
       let field_name = &target.node[1];
-      let var_info = match self.lookup_var(object_name) {
-        Some(info) => info,
-        None => {
-          return Err(CompileError::Generic(format!(
-            "resize target object '{object_name}' is not in scope"
-          )));
-        }
+      // The object may be a local, a module global, or an imported global
+      // (shared storage in the exporter's module, LDP-0003 §2.1.6).
+      let (obj_ptr, object_type) = match self.lookup_var(object_name) {
+        Some(info) => (self.var_ptr(&info), info.var_type),
+        None => match self.lookup_imported_global(object_name) {
+          Some((gid, ir_type)) => (self.builder.global_addr(gid), ir_type),
+          None => {
+            return Err(CompileError::Generic(format!(
+              "resize target object '{object_name}' is not in scope"
+            )));
+          }
+        },
       };
-      let object_type = var_info.var_type.clone();
       let struct_name = match &object_type {
         IrType::Struct { name } => name.clone(),
         other => {
@@ -4490,7 +4539,6 @@ impl<'a> IrGenerator<'a> {
             )));
           }
         };
-      let obj_ptr = self.var_ptr(&var_info);
       let object = self.builder.load(obj_ptr, object_type.clone());
       let descriptor_value =
         self
@@ -13010,12 +13058,17 @@ impl<'a> IrGenerator<'a> {
         }
         Some(Constant::Struct(values))
       }
-      // A nested dynamic array is the jagged form (Phase 3c), an optional has no
+      // A nested dynamic array is the jagged form (Phase 3c); it folds through
+      // the same literal path as a top-level array global. An optional has no
       // constant spelling yet, and an inline fixed-array field has no
       // single-value representation to fold into.
-      IrType::Array { .. } | IrType::DynamicArray { .. } | IrType::Optional(_) | IrType::Void => {
-        None
+      IrType::DynamicArray { element, rank } => {
+        let Expr::ArrayLiteral(literal) = expr else {
+          return None;
+        };
+        self.dynamic_array_constant(element, *rank, literal)
       }
+      IrType::Array { .. } | IrType::Optional(_) | IrType::Void => None,
       _ => {
         if let Expr::CharLiteral(literal) = expr {
           // A `char` is its code point in the IR (a `u32`), so a character

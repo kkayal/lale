@@ -124,7 +124,7 @@ impl StructDef {
 }
 
 /// The top-level IR module.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Module {
   /// Module name
   pub name: String,

@@ -693,9 +693,10 @@ _Progress and handover._
   constructed at module load, which is pre-existing leniency unchanged here.
   §2.1.6's "declared without an element initializer" case is not expressible in
   today's grammar (a global `var` needs `= expr`, and the `of N by M elements`
-  extent clause is not parsed). Dynamic arrays in a non-root user module remain
-  unsupported for a pre-existing reason (that module's IR does not declare
-  `__lale_malloc_u64`).
+  extent clause is not parsed). Dynamic arrays in a non-root user module were
+  initially unsupported because that module's IR did not declare
+  `__lale_malloc_u64`; Phase 4b-2 fixed this by generating non-root modules
+  against the merged module and seeding the stdlib externs.
 - **Tests:** `tests/runtime/static_folding_tests.rs` asserts, on the printed IR,
   that a folded global carries its literal initialiser and that the entry point
   contains no `__lale_malloc_u64` call — the direct form of "module load performs
@@ -1696,16 +1697,16 @@ init`, `shrink <target> by n`, and the `dimension d of` forms, with comments
   single program-end cleanup: it also covers globals merged from non-root
   modules, whose own synthetic `main` is not merged.
 
-Verification: **3770 nextest tests** (3729 before 4b-2, 41 new across runtime,
+Verification: **3775 nextest tests** (3729 before 4b-2, 46 new across runtime,
 semantics, tooling, and modules); `cargo build --workspace`, `cargo fmt --all
 --check`, `cargo clippy --workspace -- -D warnings`, and `cargo test
 --workspace --doc` are clean; `examples/complex.lale` is byte-identical plain
 and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is **161**
 (`0 HIGH / 11 MEDIUM / 150 LOW`), unchanged.
 
-Known limits and open points:
+**Previously open, now fixed:**
 
-- **Imported-global cleanup (fixed).** A non-root module's synthetic `main`
+- **Imported-global cleanup.** A non-root module's synthetic `main`
   (which carries its global cleanup) is not merged into the root, so resizing or
   reassigning an imported global used to leak the replacement heap payload. The
   root epilogue now also walks every merged module global (excluding `Import`
@@ -1713,14 +1714,32 @@ Known limits and open points:
   program-end cleanup. Covered by two module tests: an imported `array of i32`
   resized/reassigned without a leak (also under `--roundtrip`), and an imported
   scalar `text` assigned a heap buffer without a leak.
-- **Non-root module IR generation lacks the prelude.** A non-root module that
-  declares an `array of text` or a struct-with-array global fails at module
-  compilation (`ir_type_size: struct 'text' layout unavailable`, or a missing
-  `__lale_malloc_u64`). This is a separate module-pipeline gap; the cleanup fix
-  is independent.
-- **An imported scalar `text` global's initial value is empty on first read**
-  (`export var s as text = "abc"` then `write s` prints an empty line); a later
-  assignment works. Pre-existing and separate from the cleanup fix.
+- **Non-root module IR generation lacked the prelude.** A non-root module
+  is now generated against the merged module as its base, with the stdlib
+  externs added only when absent (`include_stdlib = false`), so an
+  `array of text` or a struct-with-array global no longer fails with
+  `ir_type_size: struct 'text' layout unavailable` or a missing
+  `__lale_malloc_u64`. Global constant folding gained a
+  `DynamicArray` element arm and a `const_eval` fallback, and the interpreter's
+  static initialisation is now the single `init_value_at` path (the dead
+  `init_constant` / `init_static_dynamic_array` helpers were removed). Covered by
+  the imported `array of text` and imported struct-with-array tests.
+- **An imported scalar `text` global's initial value was empty on first read.**
+  `eval_const` folds a literal-only string to `ConstValue::Text`, and
+  `const_value_to_constant` materialises `Constant::String` **only** for a
+  `text` / `binary` destination — an optional `text` keeps the runtime store path,
+  because a bare string has no optional single-slot constant spelling. Covered by
+  `test_imported_text_global_reads_its_initial_value`.
+- **Module-graph panic on split `use` statements.** Several `use`
+  statements naming one module pushed duplicate dependency edges, which inflated
+  the topological sort's in-degree and reported a phantom cycle
+  (`No cycles (already checked)`). Both `discover_module` and
+  `ModuleGraph::add_module` now deduplicate. Covered by
+  `test_separate_use_statements_for_a_global_and_a_function` and the unit test
+  `test_topological_sort_with_duplicate_dependencies`.
+
+**Still open:**
+
 - **Z3.17** (partial-copy cleanup under an artificial allocation cap) has no test
   hook; the resize paths allocate once before committing, so `grow` performs no
   partial deep copy.
@@ -1733,9 +1752,6 @@ Known limits and open points:
   Phase 5's FFI read; `.capacity` remains a proposal §4.2.7 item).
 - **Compound assignment to a whole sub-array** (`rows[1] += …`) is still
   rejected; only plain whole-sub-array assignment landed.
-- The module-graph panic when a module exports both a global and a function and
-  another module imports both (`No cycles (already checked)`) is a pre-existing
-  module bug, not a resize issue.
 
 ### Phase 4c — Documentation
 

@@ -586,3 +586,126 @@ write s
     "the imported text buffer must be freed: {stderr}"
   );
 }
+
+#[test]
+fn test_separate_use_statements_for_a_global_and_a_function() {
+  // Each `use` names the same module. Duplicate dependency edges used to make
+  // the topological sort report an acyclic program as cyclic.
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modmisc.lale"),
+    "export var g as array of i32 = [1, 2, 3]\n\nexport fn double(x as i32) returns i32\n    return x * 2\nend fn\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use g from local.modmisc\nuse double from local.modmisc\n\nwrite double(21)\nwrite g\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(
+    ok,
+    "separate `use` statements from one module must not look like a cycle: {stderr}"
+  );
+  assert!(
+    stdout.contains("42") && stdout.contains("[1, 2, 3]"),
+    "stdout: {stdout}"
+  );
+}
+
+#[test]
+fn test_imported_text_global_reads_its_initial_value() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modtext.lale"),
+    "export var s as text = \"abc\"\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use s from local.modtext\n\nwrite s\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert_eq!(stdout.trim(), "abc", "stdout: {stdout}");
+}
+
+#[test]
+fn test_imported_array_of_text_global_is_usable() {
+  // A non-root module is generated against the merged prelude, so `text` and
+  // `__lale_malloc_u64` are available while compiling its global initialiser.
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modtexts.lale"),
+    "export var xs as array of text = [\"a\", \"b\"]\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    r#"
+use xs from local.modtexts
+
+fn check() returns nothing
+    write xs
+    grow xs by 1 = ["c"]
+    write xs
+end fn
+
+check()
+"#,
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(
+    stdout.contains("[a, b]") && stdout.contains("[a, b, c]"),
+    "stdout: {stdout}"
+  );
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
+
+#[test]
+fn test_imported_struct_with_array_global_is_usable() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modbag.lale"),
+    "type Bag\n    items as array of i32\n    label as u8\nend type\n\nexport var bag as Bag = Bag([1, 2], 7 as u8)\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    r#"
+use bag from local.modbag
+
+fn check() returns nothing
+    write bag.items
+    grow bag.items by 1 = [3]
+    write bag.items
+    write bag.label
+end fn
+
+check()
+"#,
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(
+    stdout.contains("[1, 2]") && stdout.contains("[1, 2, 3]") && stdout.contains("7"),
+    "stdout: {stdout}"
+  );
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+
+  let (rt_stdout, rt_stderr, rt_ok) = run_main_file_with(dir.path(), &["--roundtrip"]);
+  assert!(rt_ok, "roundtrip run failed: {rt_stderr}");
+  assert!(
+    rt_stdout.contains("[1, 2, 3]"),
+    "roundtrip stdout: {rt_stdout}"
+  );
+  assert!(!rt_stderr.contains("HEAP LEAK"), "stderr: {rt_stderr}");
+}
