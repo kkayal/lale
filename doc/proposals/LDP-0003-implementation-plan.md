@@ -1697,7 +1697,7 @@ init`, `shrink <target> by n`, and the `dimension d of` forms, with comments
   single program-end cleanup: it also covers globals merged from non-root
   modules, whose own synthetic `main` is not merged.
 
-Verification: **3802 nextest tests** (3729 before 4b-2, 73 new across runtime,
+Verification: **3803 nextest tests** (3729 before 4b-2, 74 new across runtime,
 semantics, tooling, and modules); `cargo build --workspace`, `cargo fmt --all
 --check`, `cargo clippy --workspace -- -D warnings`, and `cargo test
 --workspace --doc` are clean; `examples/complex.lale` is byte-identical plain
@@ -1788,15 +1788,37 @@ and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is **161**
   with no rows to nest — and it needs no change to the serialisation format.
   Covered by `zero_product_declaration_without_initialiser` (plain and
   `--roundtrip`) and six rejection/acceptance tests.
+- **Z3.17 (partial-copy cleanup under an artificial allocation cap).** Three
+  pieces: an allocation-failure hook (`lale run --alloc-fail-at N`, hidden from
+  `--help`), checked allocation at every constructor site (array literal, `fill`,
+  `.dimensions`, and the deep-copy loop — previously all of them stored a null
+  `payload` and carried on), and a **cleanup chain** through the copy recursion.
+  A copy records `(payload, elements-stored-so-far, element type)` for each
+  enclosing frame; when an allocation fails inside an element's copy, the failure
+  block destroys the elements already stored and frees the payload — innermost
+  frame first, which can never double-free because an element is stored in its
+  parent only after its own copy has succeeded. The same chain covers the literal
+  constructor, whose element count is static. Since the runtime aborts by killing
+  the process, the residual heap is reported from `write_error_and_abort` under
+  injection (frame slots excluded: abandoned frames are not a program leak), so
+  the test can compare the residual of a failed copy against its own first
+  allocation. Covered by
+  `nested_copy_releases_a_partial_copy_under_an_allocation_cap`, which sweeps
+  the cap over all six allocations of a nested `array of array of text` and
+  asserts that a failed literal leaves nothing behind and a failed copy leaves
+  exactly the source's residual — a mutation check (dropping the chain) raises
+  the residual from 7 to 8.
 
 **Still open:**
 
-- **Z3.17** (partial-copy cleanup under an artificial allocation cap) has no test
-  hook. The stated reason — "the resize paths allocate once before committing" —
-  describes `grow`, not `copy`: `emit_dynamic_array_deep_copy` allocates the
-  outer payload and then one buffer per inner array, checking neither failure
-  nor cleaning up the partial copy. The requirement is therefore reachable and
-  still unmet.
+- **Allocation-failure injection covers `__lale_malloc_u64` only.** Allocations
+  the interpreter makes on its own behalf — notably inside a `DeepCopy`
+  instruction, which is how a scalar-element array's buffer and a `text`
+  element's bytes are copied — are invisible to the cap. Those paths have no
+  compiled failure check and no cleanup, so a nested `array of array of i32`
+  copy is only cap-testable at its outermost allocation. Closing this needs
+  either a checked copy primitive or the same treatment for the interpreter's
+  internal allocations; recorded rather than attempted here.
 
 ### Phase 4c — Documentation
 

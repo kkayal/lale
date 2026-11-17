@@ -15,6 +15,11 @@ use crate::types::NormalizedUnit;
 /// Produces a single `Text` part: `ERROR at <file>:<line>:<col>: <message>`
 /// (no trailing newline — the output layer owns presentation).
 fn trap_parts(file: &str, line: i64, column: i64, message: &str) -> Vec<RenderPart> {
+  // A synthetic location (empty file) has nothing to point at, so the prefix is
+  // omitted rather than printing `at :0:0`.
+  if file.is_empty() {
+    return vec![RenderPart::Text(format!("ERROR: {message}"))];
+  }
   vec![RenderPart::Text(format!(
     "ERROR at {}:{}:{}: {}",
     file, line, column, message

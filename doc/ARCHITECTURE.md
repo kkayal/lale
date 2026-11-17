@@ -2083,9 +2083,26 @@ host platform C ABI.
 
 A thin `AllocLog` wrapper around `libc::malloc`/`free`:
 
-- `allocate N` → calls `malloc(N)`, logs `(address, size, file, line)`
+- `allocate N` → calls `malloc(N)`, logs `(address, size, file, line, storage)`
 - `release ptr` → calls `free(ptr)`, removes from log
 - Program exit: remaining entries in `AllocLog` are reported as leaks with source location
+
+Each entry records where the buffer lives (`Heap`, `Stack`, or `Static`). At a
+normal exit the distinction does not matter — frames have been reclaimed by
+then — but it does at an abort: the abandoned frame slots are not a program
+leak, while a residual heap buffer is.
+
+**Allocation-failure injection.** `lale run --alloc-fail-at N` (hidden from
+`--help`) makes the `N`-th `__lale_malloc_u64` call return a null pointer instead
+of allocating, the way a real allocator behaves under memory pressure. This
+exercises the compiler's checked allocation paths — the resize preconditions,
+the array-literal and `.dimensions` constructors, and the deep-copy loop — which
+otherwise only fail when the host is genuinely out of memory. While injection is
+armed, the runtime-error path reports the _heap_ buffers still allocated before
+aborting, so a test can verify that a failed operation released what it had
+already built (LDP-0003 Z3.17). The cap deliberately covers `__lale_malloc_u64`
+only: allocations the interpreter makes on its own behalf (for example inside a
+`DeepCopy` instruction) are not visible to it.
 
 #### Stack Frame Reclamation
 

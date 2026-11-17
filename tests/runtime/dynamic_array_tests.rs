@@ -1333,6 +1333,80 @@ local()
   }
 }
 
+/// The number of heap allocations a run reported as left behind, or zero when it
+/// reported none.
+fn heap_leak_count(stderr: &str) -> usize {
+  stderr
+    .lines()
+    .find_map(|line| line.strip_prefix("HEAP LEAK: "))
+    .and_then(|rest| rest.split_whitespace().next())
+    .and_then(|count| count.parse().ok())
+    .unwrap_or(0)
+}
+
+/// Z3.17 (white box): a nested copy under an artificial allocation cap releases
+/// every buffer it had already built before the abort, so the residual heap is
+/// exactly the source array's.
+///
+/// `--alloc-fail-at` makes the n-th `__lale_malloc_u64` report failure, as a real
+/// allocator does under memory pressure. Sweeping it over the three descriptor
+/// allocations of the literal and the three of the copy shows that neither path
+/// leaves a partial copy behind: a failed literal releases what it built (it
+/// aborts with nothing outstanding), and a failed copy leaves exactly the same
+/// residual as its own first — unsuccessful — allocation. Without the cleanup
+/// the inner failures would leave the enclosing payload and the elements already
+/// stored in it, so the residual would grow with each index.
+#[test]
+fn nested_copy_releases_a_partial_copy_under_an_allocation_cap() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of array of text = [["a", "b"], ["c", "d"]]
+    var ys as array of array of text = xs
+    write ys[2][2]
+end fn
+
+check()
+"#;
+
+  // The uncapped run must succeed, and the cap must be the only difference.
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "d", "stderr: {stderr}");
+
+  let mut copy_baseline: Option<usize> = None;
+  for index in 1..=6u64 {
+    let n = index.to_string();
+    let (_, stderr, success) =
+      run_lale_with_args(&["run", "--no-color", "--alloc-fail-at", &n, "-"], code);
+    assert!(!success, "allocation {index} must fail the run: {stderr}");
+    let leaks = heap_leak_count(&stderr);
+    if stderr.contains("building an array literal") {
+      assert_eq!(
+        leaks, 0,
+        "a failed literal must release the payload it built (allocation {index}): {stderr}"
+      );
+    } else {
+      assert!(
+        stderr.contains("copying an array"),
+        "allocation {index} must fail in the literal or the copy: {stderr}"
+      );
+      match copy_baseline {
+        None => copy_baseline = Some(leaks),
+        Some(baseline) => assert_eq!(
+          leaks, baseline,
+          "a failed copy must release every buffer it built, so its residual must match \
+           the first copy failure (allocation {index}): {stderr}"
+        ),
+      }
+    }
+  }
+  let baseline = copy_baseline.expect("the cap must reach at least one copy allocation");
+  assert!(
+    baseline > 0,
+    "the source array must still be live when the copy aborts"
+  );
+}
+
 /// `size of` reports shallow content size: `.elements × sizeof(T)` for arrays,
 /// `.bytes` for `text` and `binary`, and a pure text literal folds.
 #[test]

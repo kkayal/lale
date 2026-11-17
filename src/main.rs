@@ -186,6 +186,11 @@ enum Command {
     /// Disable the standard-library analysis cache
     #[arg(long, default_value_t = false)]
     no_stdlib_cache: bool,
+
+    /// Test facility: make the n-th heap allocation fail (1-based), exercising
+    /// the compiled allocation-failure checks and their cleanup (LDP-0003 Z3.17)
+    #[arg(long, hide = true)]
+    alloc_fail_at: Option<u64>,
   },
 
   /// Run test suites from the source file
@@ -256,6 +261,11 @@ enum Command {
     /// the case name.
     #[arg(long)]
     filter: Vec<String>,
+
+    /// Test facility: make the n-th heap allocation fail (1-based), exercising
+    /// the compiled allocation-failure checks and their cleanup (LDP-0003 Z3.17)
+    #[arg(long, hide = true)]
+    alloc_fail_at: Option<u64>,
   },
 
   /// Run the differential parity harness across registered backends
@@ -327,6 +337,7 @@ fn main() -> Result<(), Box<dyn Error>> {
       roundtrip,
       redirect_diagnostics_to_stdout,
       no_stdlib_cache,
+      alloc_fail_at,
     } => {
       let stdlib_parsed = StdlibLevel::parse(&stdlib).unwrap_or_else(|e| {
         eprintln!("{}", format!("Error: {}", e).red());
@@ -352,6 +363,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         roundtrip,
         redirect_diagnostics_to_stdout,
         no_stdlib_cache,
+        alloc_fail_at,
       )?;
     }
     Command::Test {
@@ -371,6 +383,7 @@ fn main() -> Result<(), Box<dyn Error>> {
       redirect_diagnostics_to_stdout,
       filter,
       no_stdlib_cache,
+      alloc_fail_at,
     } => {
       let stdlib_parsed = StdlibLevel::parse(&stdlib).unwrap_or_else(|e| {
         eprintln!("{}", format!("Error: {}", e).red());
@@ -396,6 +409,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         roundtrip,
         redirect_diagnostics_to_stdout,
         no_stdlib_cache,
+        alloc_fail_at,
       )?;
     }
     Command::Parity {
@@ -463,6 +477,7 @@ fn compile_and_execute(
   roundtrip: bool,
   redirect_diagnostics_to_stdout: bool,
   no_stdlib_cache: bool,
+  alloc_fail_at: Option<u64>,
 ) -> Result<(), Box<dyn Error>> {
   // Read source: from stdin if "-", otherwise from file
   let (input, display_name) = if source_file == "-" {
@@ -828,6 +843,10 @@ fn compile_and_execute(
 
   // Execute the IR module using the interpreter
   lale::interpreter::set_color_enabled(use_color);
+  if let Some(index) = alloc_fail_at {
+    // Test facility: cap the allocator so the compiled failure checks run.
+    lale::interpreter::arm_alloc_failure(index);
+  }
   match lale::interpreter::execute_module(&ir_module, is_debug) {
     Ok(exit_code) => {
       if exit_code != 0 {

@@ -43,6 +43,7 @@ use crate::ir::{
   BasicBlock, FuncRef, Function, Instruction, IrType, Module, RenderPart, ValueId,
   dynamic_array_descriptor_fields,
 };
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
@@ -56,6 +57,15 @@ thread_local! {
   static NEXT_FD: Mutex<i32> = const { Mutex::new(3) }; // Start fd numbering at 3 (0=stdin, 1=stdout, 2=stderr)
   /// V3 real-heap allocation log.
   static ALLOC_LOG: Mutex<AllocLog> = const { Mutex::new(AllocLog { entries: Vec::new() }) };
+  /// Test facility: the number of heap allocations still allowed before the
+  /// next `__lale_malloc_u64` reports failure. `None` when not armed, which is
+  /// the normal case (`--alloc-fail-at` arms it, see [`arm_alloc_failure`]).
+  static ALLOC_FAILURES_LEFT: Cell<Option<u64>> = const { Cell::new(None) };
+  /// True while `--alloc-fail-at` is in effect, so a failing run can report the
+  /// heap buffers it left behind: the ordinary leak report is skipped when
+  /// execution aborts, and cleanup of a partial copy is exactly what Z3.17 must
+  /// make observable.
+  static ALLOC_FAILURE_TESTS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Represents a value during IR execution
@@ -167,6 +177,11 @@ struct AllocLog {
 struct AllocEntry {
   ptr: *mut u8,
   size: usize,
+  /// Where the buffer lives. A frame slot is tracked so frame reclamation can
+  /// release it through the same path, but it is not a *program* allocation: an
+  /// abort keeps its frame alive, so only heap entries are leftovers Z3.17 can
+  /// blame on a partial copy.
+  storage: Storage,
   source_file: Option<String>,
   source_line: Option<i64>,
 }
@@ -183,7 +198,13 @@ impl AllocLog {
   }
 
   /// Allocate memory on the real heap and log the allocation.
-  fn alloc_log(&mut self, size: usize, file: Option<&str>, line: Option<i64>) -> *mut u8 {
+  fn alloc_log(
+    &mut self,
+    size: usize,
+    storage: Storage,
+    file: Option<&str>,
+    line: Option<i64>,
+  ) -> *mut u8 {
     // Alignment 8 is always a power of two, so layout construction is infallible.
     let layout = match Layout::from_size_align(size, 8) {
       Ok(l) => l,
@@ -196,6 +217,7 @@ impl AllocLog {
     self.entries.push(AllocEntry {
       ptr,
       size,
+      storage,
       source_file: file.map(|s| s.to_string()),
       source_line: line,
     });
@@ -217,6 +239,31 @@ impl AllocLog {
         true
       }
     });
+  }
+
+  /// Report heap leaks only, ignoring frame slots.
+  ///
+  /// A successful run has already reclaimed its frames, so this differs from
+  /// [`Self::report_leaks`] only after an abort: the abandoned frames are not
+  /// leaks the program could have avoided, while a residual heap buffer is
+  /// exactly what an allocation-failure test looks for (LDP-0003 Z3.17).
+  fn report_heap_leaks(&self) -> usize {
+    let leaks: Vec<&AllocEntry> = self
+      .entries
+      .iter()
+      .filter(|entry| entry.storage != Storage::Stack)
+      .collect();
+    if !leaks.is_empty() {
+      eprintln!("HEAP LEAK: {} allocation(s) not freed", leaks.len());
+      for entry in &leaks {
+        let src = match (&entry.source_file, entry.source_line) {
+          (Some(f), Some(l)) => format!(" ({}:{})", f, l),
+          _ => String::new(),
+        };
+        eprintln!("  leaked {:p} ({} bytes){}", entry.ptr, entry.size, src);
+      }
+    }
+    leaks.len()
   }
 
   /// Check for unfreed allocations. Returns count of leaks.
@@ -741,7 +788,7 @@ impl MemoryManager {
       log
         .lock()
         .expect("mutex poisoned")
-        .alloc_log(size, None, None)
+        .alloc_log(size, Storage::Heap, None, None)
     });
     // Write raw bytes to real heap (for FFI).
     unsafe {
@@ -775,7 +822,7 @@ impl MemoryManager {
       log
         .lock()
         .expect("mutex poisoned")
-        .alloc_log(size, None, None)
+        .alloc_log(size, Storage::Heap, None, None)
     });
     unsafe {
       std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
@@ -804,7 +851,7 @@ impl MemoryManager {
       log
         .lock()
         .expect("mutex poisoned")
-        .alloc_log(size, None, None)
+        .alloc_log(size, Storage::Heap, None, None)
     });
     let base = ptr as i64;
     self.regions.insert(
@@ -1694,16 +1741,35 @@ fn call_extern(
 
     // ── Memory management ──
     "__lale_malloc_u64" | "malloc" => {
+      // A test may cap the allocator so the checked paths can be exercised: the
+      // `n`-th heap allocation after `arm_alloc_failure(n)` reports failure the
+      // way a real allocator does, instead of aborting the host process.
+      let capped = ALLOC_FAILURES_LEFT.with(|left| match left.get() {
+        None => false,
+        Some(0) => {
+          left.set(None);
+          true
+        }
+        Some(remaining) => {
+          left.set(Some(remaining - 1));
+          false
+        }
+      });
+      if capped {
+        return Ok(Some(Value::Pointer(0)));
+      }
       let size = get_int_arg(args, 0, values, 64) as usize;
       let (stack_file, stack_line) = resolve_alloc_source();
       let src_file = stack_file.or(source_file.map(|s| s.to_string()));
       let src_line = stack_line.or(source_line);
       let ptr = ALLOC_LOG.with(|log| {
         #[allow(clippy::unwrap_used, clippy::expect_used)]
-        log
-          .lock()
-          .expect("mutex poisoned")
-          .alloc_log(size, src_file.as_deref(), src_line)
+        log.lock().expect("mutex poisoned").alloc_log(
+          size,
+          Storage::Heap,
+          src_file.as_deref(),
+          src_line,
+        )
       });
       // Create a MemoryManager region so subsequent stores don't overlap with nearby allocations.
       #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -2074,7 +2140,7 @@ fn call_extern(
         log
           .lock()
           .expect("mutex poisoned")
-          .alloc_log(size, None, None)
+          .alloc_log(size, Storage::Heap, None, None)
       });
       let base_i64 = base as i64;
       mem.regions.insert(
@@ -2169,7 +2235,7 @@ fn call_extern(
         log
           .lock()
           .expect("mutex poisoned")
-          .alloc_log(size, None, None)
+          .alloc_log(size, Storage::Heap, None, None)
       });
       let base_i64 = base as i64;
       mem.regions.insert(
@@ -2280,6 +2346,16 @@ fn colorize_error(line: &str) -> String {
 fn write_error_and_abort(msg: &str) -> ! {
   let _ = write_to_fd(2, msg.as_bytes());
   print_call_stack();
+  // Under allocation-failure injection the abandoned heap buffers are exactly
+  // what the test is about: the compiled cleanup should have released every
+  // partial copy before reaching this point (LDP-0003 Z3.17). Frame slots are
+  // excluded — the abandoned frames are not a program leak.
+  if ALLOC_FAILURE_TESTS.with(|active| active.get()) {
+    ALLOC_LOG.with(|log| {
+      #[allow(clippy::unwrap_used, clippy::expect_used)]
+      log.lock().expect("mutex poisoned").report_heap_leaks();
+    });
+  }
   std::process::abort();
 }
 
@@ -2517,6 +2593,23 @@ thread_local! {
       any_failed: false,
       ran_any_test: false,
     }) };
+}
+
+/// Make the `index`-th heap allocation from now on report failure (LDP-0003
+/// Z3.17).
+///
+/// A test-only facility: the interpreter's `__lale_malloc_u64` returns a null
+/// pointer instead of allocating, exactly as a real allocator does under memory
+/// pressure, so the compiled-in failure checks and their cleanup can be
+/// exercised. It also makes a failing run report the heap buffers it left
+/// behind, because the ordinary leak report only runs on success.
+///
+/// `index` is 1-based: `arm_alloc_failure(1)` fails the very next allocation.
+/// Failing once is enough — the compiled check aborts the program — so the cap
+/// disarms itself when it fires.
+pub fn arm_alloc_failure(index: u64) {
+  ALLOC_FAILURE_TESTS.with(|active| active.set(true));
+  ALLOC_FAILURES_LEFT.with(|left| left.set(index.checked_sub(1)));
 }
 
 /// Execute an Lale IR module by interpreting it
@@ -3613,7 +3706,7 @@ fn execute_instruction_with_memory(
         log
           .lock()
           .expect("mutex poisoned")
-          .alloc_log(size as usize, None, None)
+          .alloc_log(size as usize, Storage::Stack, None, None)
       });
       // Create a properly‑sized MemoryManager region at the real address.
       // This prevents byte‑level stores from creating overlapping 8‑byte regions.
@@ -3865,7 +3958,7 @@ fn execute_instruction_with_memory(
             log
               .lock()
               .expect("mutex poisoned")
-              .alloc_log(24, None, None)
+              .alloc_log(24, Storage::Heap, None, None)
           }) as i64;
           mem_manager.store(struct_addr, Value::Pointer(text_data_addr as u64))?;
           mem_manager.store(struct_addr + 8, Value::Uint(s.len() as u64))?;
@@ -3898,10 +3991,12 @@ fn execute_instruction_with_memory(
             Some((fv, size)) => {
               let field_addr = ALLOC_LOG.with(|log| {
                 #[allow(clippy::unwrap_used, clippy::expect_used)]
-                log
-                  .lock()
-                  .expect("mutex poisoned")
-                  .alloc_log(size as usize, None, None)
+                log.lock().expect("mutex poisoned").alloc_log(
+                  size as usize,
+                  Storage::Heap,
+                  None,
+                  None,
+                )
               }) as i64;
               mem_manager.store(field_addr, fv)?;
               values.insert(*dst, Value::Pointer(field_addr as u64));
@@ -5687,10 +5782,12 @@ fn execute_instruction_with_memory(
       let byte_len = msg.len() as u64;
       let ptr = ALLOC_LOG.with(|log| {
         #[allow(clippy::unwrap_used, clippy::expect_used)]
-        log
-          .lock()
-          .expect("mutex poisoned")
-          .alloc_log((byte_len + 1) as usize, None, None)
+        log.lock().expect("mutex poisoned").alloc_log(
+          (byte_len + 1) as usize,
+          Storage::Heap,
+          None,
+          None,
+        )
       }) as i64;
       for (i, byte) in msg.as_bytes().iter().enumerate() {
         mem_manager.store(ptr + i as i64, Value::Int(*byte as i64))?;

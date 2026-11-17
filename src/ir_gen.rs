@@ -387,6 +387,27 @@ pub struct IrGenerator<'a> {
   statement_temp_frames: Vec<(usize, Option<BlockId>)>,
 }
 
+/// A partially built dynamic-array copy that must be released if a deeper
+/// allocation fails (LDP-0003 Z3.17).
+///
+/// A copy allocates its payload first and each owning element afterwards, so a
+/// failure inside an element's copy leaves the enclosing frames' payloads — and
+/// the elements already stored in them — allocated. Recording each frame lets
+/// the failure path release them before the abort, innermost first, because an
+/// element is only stored into its parent after its own copy has succeeded (so
+/// the reverse order can never double-free).
+#[derive(Clone)]
+struct CopyCleanup {
+  /// The destination payload: the elements copied so far live here.
+  payload: ValueId,
+  /// How many elements have already been stored, as an `i64` value. It is the
+  /// progress at the point where a deeper allocation can fail, so it must be a
+  /// value in scope there rather than a slot read at failure time.
+  count: ValueId,
+  /// The element type, which decides how each copied element is destroyed.
+  element: IrType,
+}
+
 impl<'a> IrGenerator<'a> {
   /// Create a new IR generator in "main" mode (executable).
   pub fn new(module_name: impl Into<String>) -> Self {
@@ -1985,9 +2006,8 @@ impl<'a> IrGenerator<'a> {
     };
 
     let bytes = self.builder.const_uint(IrType::U64, dimension_count * 8);
-    let payload = self
-      .builder
-      .call_named("__lale_malloc_u64", vec![bytes], IrType::raw_ptr());
+    let payload =
+      self.emit_checked_alloc_at(bytes, "allocating a `.dimensions` array", None, 0, 0, &[])?;
     for (index, extent) in extents.iter().enumerate() {
       let offset = self.builder.const_int(IrType::I64, (index as i64) * 8);
       let address = self.builder.add(payload, offset, IrType::raw_ptr());
@@ -3700,7 +3720,7 @@ impl<'a> IrGenerator<'a> {
       let temporary = self
         .builder
         .alloca_named(inner_type.clone(), "optional_array_literal");
-      self.initialize_dynamic_array_from_literal(temporary, &element, rank, arr_lit)?;
+      self.initialize_dynamic_array_from_literal(temporary, &element, rank, arr_lit, &[])?;
       let descriptor = self.builder.load(temporary, inner_type);
       let wrapped = self.builder.some(descriptor);
       self.builder.store(wrapped, allocation);
@@ -3735,7 +3755,7 @@ impl<'a> IrGenerator<'a> {
       if global_id.is_none() {
         self.emit_dynamic_array_destroy(allocation, ir_type.clone());
       }
-      self.initialize_dynamic_array_from_literal(allocation, &element, rank, arr_lit)?;
+      self.initialize_dynamic_array_from_literal(allocation, &element, rank, arr_lit, &[])?;
       self.define_var(var_name, allocation, ir_type, global_id);
       return Ok(());
     }
@@ -4376,7 +4396,7 @@ impl<'a> IrGenerator<'a> {
     };
     if let Expr::ArrayLiteral(literal) = expr {
       let slot = self.builder.alloca(array_type.clone());
-      self.initialize_dynamic_array_from_literal(slot, element, *rank, literal)?;
+      self.initialize_dynamic_array_from_literal(slot, element, *rank, literal, &[])?;
       return Ok(self.builder.load(slot, array_type.clone()));
     }
     let value = self.try_generate_expr_with_resolved_type(expr, Some(array_type))?;
@@ -4440,7 +4460,7 @@ impl<'a> IrGenerator<'a> {
         let temporary = self
           .builder
           .alloca_named(inner.clone(), "optional_array_literal");
-        self.initialize_dynamic_array_from_literal(temporary, &element, rank, literal)?;
+        self.initialize_dynamic_array_from_literal(temporary, &element, rank, literal, &[])?;
         let descriptor = self.builder.load(temporary, inner.clone());
         self.builder.some(descriptor)
       }
@@ -5556,22 +5576,59 @@ impl<'a> IrGenerator<'a> {
     element: &IrType,
     label: &str,
   ) -> CompileResult<()> {
+    self.emit_element_destroy_range(base, count, element, label);
+    Ok(())
+  }
+
+  /// Destroy `count` elements starting at `base`, accepting either a `u64` or an
+  /// `i64` count.
+  ///
+  /// Used both by the resize paths (a `u64` element count) and by the
+  /// allocation-failure cleanup (an `i64` progress counter).
+  fn emit_element_destroy_range(
+    &mut self,
+    base: ValueId,
+    count: ValueId,
+    element: &IrType,
+    label: &str,
+  ) {
     let element_size = self.ir_type_size(element);
     if element_size <= 0 {
       ice!("cannot destroy elements of '{element}': size {element_size} is not positive");
     }
+    let count = if matches!(self.get_value_type(count), IrType::I64) {
+      count
+    } else {
+      self.builder.bitcast(count, IrType::I64)
+    };
     let stride = self.builder.const_int(IrType::I64, element_size);
-    self.emit_count_loop(count, label, move |this, index| {
-      let offset = this.builder.mul(index, stride, IrType::I64);
-      let address = this.builder.add(base, offset, IrType::raw_ptr());
-      if matches!(element, IrType::DynamicArray { .. }) {
-        this.emit_dynamic_array_destroy(address, (*element).clone());
-      } else {
-        let value = this.builder.load(address, (*element).clone());
-        this.builder.destroy(value, (*element).clone());
-      }
-      Ok(())
-    })
+    let counter = self.builder.alloca(IrType::I64);
+    let zero = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(zero, counter);
+    let condition = self.builder.create_block(format!("{label}.cond"));
+    let body = self.builder.create_block(format!("{label}.body"));
+    let exit = self.builder.create_block(format!("{label}.exit"));
+    self.builder.br(condition);
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::I64);
+    let more = self.builder.lt(index, count);
+    self.builder.cond_br(more, body, exit);
+    self.builder.position_at(body);
+    let index = self.builder.load(counter, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let address = self.builder.add(base, offset, IrType::raw_ptr());
+    if matches!(element, IrType::DynamicArray { .. }) {
+      self.emit_dynamic_array_destroy(address, element.clone());
+    } else {
+      let value = self.builder.load(address, element.clone());
+      self.builder.destroy(value, element.clone());
+    }
+    let index = self.builder.load(counter, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+    self.builder.position_at(exit);
   }
 
   /// Copy elements block by block: `count_per_block` elements from
@@ -5723,9 +5780,34 @@ impl<'a> IrGenerator<'a> {
     operation: &str,
     location: &SourceLocation,
   ) -> CompileResult<ValueId> {
+    self.emit_checked_alloc_at(
+      bytes,
+      operation,
+      Some(location.source_file.clone()),
+      location.line as i64,
+      location.col as i64,
+      &[],
+    )
+  }
+
+  /// [`Self::emit_checked_alloc`] with an explicit diagnostic location and an
+  /// optional cleanup chain for a partially built copy.
+  ///
+  /// `cleanup` names the enclosing partial copies, outermost first. On failure
+  /// they are released innermost-first before the abort, so a nested copy leaves
+  /// no partly owned buffer behind (LDP-0003 Z3.17).
+  fn emit_checked_alloc_at(
+    &mut self,
+    bytes: ValueId,
+    operation: &str,
+    file: Option<String>,
+    line: i64,
+    col: i64,
+    cleanup: &[CopyCleanup],
+  ) -> CompileResult<ValueId> {
     if !self.builder.module().has_extern_func("__lale_malloc_u64") {
       return Err(CompileError::Generic(
-        "`__lale_malloc_u64` is not declared, so a resize cannot allocate its payload".to_string(),
+        "`__lale_malloc_u64` is not declared, so this allocation cannot be made".to_string(),
       ));
     }
     let allocation = self
@@ -5734,14 +5816,51 @@ impl<'a> IrGenerator<'a> {
     let address = self.builder.bitcast(allocation, IrType::U64);
     let zero = self.builder.const_uint(IrType::U64, 0);
     let non_null = self.builder.ne(address, zero);
+    if cleanup.is_empty() {
+      self.builder.fail_unless(
+        non_null,
+        format!("allocation failed while {operation}"),
+        file.unwrap_or_default(),
+        line,
+        col,
+      );
+      return Ok(allocation);
+    }
+    let failed = self.builder.create_block("alloc.failed");
+    let done = self.builder.create_block("alloc.ok");
+    self.builder.cond_br(non_null, done, failed);
+    self.builder.position_at(failed);
+    for frame in cleanup.iter().rev() {
+      self.emit_partial_copy_cleanup(frame);
+    }
+    // The condition is known false on this path; the instruction renders the
+    // diagnostic and aborts.
     self.builder.fail_unless(
       non_null,
       format!("allocation failed while {operation}"),
-      location.source_file.clone(),
-      location.line as i64,
-      location.col as i64,
+      file.unwrap_or_default(),
+      line,
+      col,
     );
+    // Unreachable, but the block needs a terminator so the CFG stays well formed.
+    self.builder.br(done);
+    self.builder.position_at(done);
     Ok(allocation)
+  }
+
+  /// Release one partially built copy: destroy the elements already stored, then
+  /// free the payload.
+  fn emit_partial_copy_cleanup(&mut self, frame: &CopyCleanup) {
+    self.emit_element_destroy_range(frame.payload, frame.count, &frame.element, "alloc.cleanup");
+    if !self.builder.module().has_extern_func("__lale_free_pointer") {
+      ice!(
+        "`__lale_free_pointer` is not declared, so a failed copy cannot release its partial \
+         payload"
+      );
+    }
+    self
+      .builder
+      .call_void_named("__lale_free_pointer", vec![frame.payload]);
   }
 
   /// The byte offset of `index` elements, as i64.
@@ -8431,7 +8550,7 @@ impl<'a> IrGenerator<'a> {
             other => ice!("dynamic-array literal hint expected, got '{other}'"),
           };
           let slot = self.builder.alloca(array_type.clone());
-          self.initialize_dynamic_array_from_literal(slot, &element, rank, arr_lit)?;
+          self.initialize_dynamic_array_from_literal(slot, &element, rank, arr_lit, &[])?;
           let descriptor = self.builder.load(slot, array_type.clone());
           if wrap_optional {
             let optional_type = IrType::optional(array_type);
@@ -12951,6 +13070,7 @@ impl<'a> IrGenerator<'a> {
     element: &IrType,
     rank: u64,
     arr_lit: &ArrayLiteral,
+    outer: &[CopyCleanup],
   ) -> CompileResult<()> {
     // The new `[fill N elements with v]` form states its own count and fills a
     // rank-1 array (LDP-0003 §4.2.13).
@@ -12961,7 +13081,8 @@ impl<'a> IrGenerator<'a> {
             .to_string(),
         ));
       }
-      return self.initialize_dynamic_array_fill(allocation, element, count_expr, value_expr);
+      return self
+        .initialize_dynamic_array_fill(allocation, element, count_expr, value_expr, outer);
     }
     if arr_lit.fill.is_some() {
       return Err(CompileError::Generic(
@@ -13028,16 +13149,31 @@ impl<'a> IrGenerator<'a> {
         ))
       })?;
       let size = self.builder.const_uint(IrType::U64, bytes);
-      let payload = self
-        .builder
-        .call_named("__lale_malloc_u64", vec![size], IrType::raw_ptr());
+      let payload = self.emit_checked_alloc_at(
+        size,
+        "building an array literal",
+        Some(arr_lit.location.source_file.clone()),
+        arr_lit.location.line as i64,
+        arr_lit.location.col as i64,
+        outer,
+      )?;
 
       for (index, elem_expr) in elements.iter().enumerate() {
         let offset = self
           .builder
           .const_int(IrType::I64, (index as i64) * element_size as i64);
         let elem_ptr = self.builder.add(payload, offset, IrType::raw_ptr());
-        let elem_val = self.generate_dynamic_array_element_value(elem_expr, element)?;
+        // Elements are stored in order, so a failure while building element `k`
+        // has to release the `k` already stored and this payload
+        // (LDP-0003 Z3.17).
+        let mut frames = outer.to_vec();
+        let stored = self.builder.const_int(IrType::I64, index as i64);
+        frames.push(CopyCleanup {
+          payload,
+          count: stored,
+          element: (*element).clone(),
+        });
+        let elem_val = self.generate_dynamic_array_element_value(elem_expr, element, &frames)?;
         let value_type = self.get_value_type(elem_val);
         if value_type != *element {
           return Err(CompileError::Generic(format!(
@@ -13099,6 +13235,7 @@ impl<'a> IrGenerator<'a> {
     &mut self,
     expr: &Expr,
     element: &IrType,
+    outer: &[CopyCleanup],
   ) -> CompileResult<ValueId> {
     let inner_literal = match expr {
       Expr::ArrayLiteral(literal) => Some(literal),
@@ -13117,7 +13254,7 @@ impl<'a> IrGenerator<'a> {
     ) = (element, inner_literal)
     {
       let slot = self.builder.alloca(element.clone());
-      self.initialize_dynamic_array_from_literal(slot, inner, *rank, literal)?;
+      self.initialize_dynamic_array_from_literal(slot, inner, *rank, literal, outer)?;
       return Ok(self.builder.load(slot, element.clone()));
     }
     self.try_generate_expr_with_resolved_type(expr, Some(element))
@@ -13133,6 +13270,7 @@ impl<'a> IrGenerator<'a> {
     element: &IrType,
     count_expr: &Expr,
     value_expr: &Expr,
+    outer: &[CopyCleanup],
   ) -> CompileResult<()> {
     let element_size = self.ir_type_size(element);
     if element_size <= 0 {
@@ -13189,7 +13327,7 @@ impl<'a> IrGenerator<'a> {
     self.builder.br(done);
 
     self.builder.position_at(nonzero);
-    let value = self.generate_dynamic_array_element_value(value_expr, element)?;
+    let value = self.generate_dynamic_array_element_value(value_expr, element, outer)?;
     let value_type = self.get_value_type(value);
     if value_type != *element {
       return Err(CompileError::Generic(format!(
@@ -13205,9 +13343,8 @@ impl<'a> IrGenerator<'a> {
     }
     let elem_size = self.builder.const_uint(IrType::U64, element_size as u64);
     let bytes = self.builder.mul(count, elem_size, IrType::U64);
-    let payload = self
-      .builder
-      .call_named("__lale_malloc_u64", vec![bytes], IrType::raw_ptr());
+    let payload =
+      self.emit_checked_alloc_at(bytes, "building a filled array", None, 0, 0, outer)?;
 
     // Loop: for i in 0..count, store the value at payload + i * element_size.
     let counter = self.builder.alloca(IrType::U64);
@@ -13603,6 +13740,18 @@ impl<'a> IrGenerator<'a> {
   /// so a jagged copy never aliases an inner row. The zero-product shape stays a
   /// null `ptr` with no allocation.
   fn emit_dynamic_array_deep_copy(&mut self, source: ValueId, array_type: &IrType) -> ValueId {
+    self.emit_dynamic_array_deep_copy_guarded(source, array_type, &[])
+  }
+
+  /// [`Self::emit_dynamic_array_deep_copy`] carrying the enclosing partial
+  /// copies, so a failed allocation anywhere in the recursion releases them
+  /// before the abort (LDP-0003 Z3.17).
+  fn emit_dynamic_array_deep_copy_guarded(
+    &mut self,
+    source: ValueId,
+    array_type: &IrType,
+    outer: &[CopyCleanup],
+  ) -> ValueId {
     let IrType::DynamicArray { element, rank } = array_type else {
       ice!("emit_dynamic_array_deep_copy called with non-array type '{array_type}'");
     };
@@ -13682,9 +13831,13 @@ impl<'a> IrGenerator<'a> {
     }
     let element_size_u64 = self.builder.const_uint(IrType::U64, element_size as u64);
     let bytes = self.builder.mul(count, element_size_u64, IrType::U64);
-    let allocation = self
-      .builder
-      .call_named("__lale_malloc_u64", vec![bytes], IrType::raw_ptr());
+    let allocation = match self.emit_checked_alloc_at(bytes, "copying an array", None, 0, 0, outer)
+    {
+      Ok(allocation) => allocation,
+      // The only failure is a module without `__lale_malloc_u64`, which the check
+      // above already rejects, so reaching this is a compiler bug.
+      Err(error) => ice!("cannot allocate a dynamic-array copy: {error}"),
+    };
     self.builder.store(allocation, payload_slot);
     self.builder.br(merge_block);
 
@@ -13712,10 +13865,19 @@ impl<'a> IrGenerator<'a> {
     let index = self.builder.load(counter, IrType::I64);
     let offset = self.builder.mul(index, stride, IrType::I64);
     let source_address = self.builder.add(source_payload, offset, IrType::raw_ptr());
+    // This frame's own partial copy, plus the enclosing ones, is what an
+    // element's allocation failure has to release: `index` elements are already
+    // stored, and the element being copied now is not.
+    let mut frames = outer.to_vec();
+    frames.push(CopyCleanup {
+      payload: destination_payload,
+      count: index,
+      element: element.clone(),
+    });
     let copied = if matches!(element, IrType::DynamicArray { .. }) {
       // Recurse through the inner descriptor's address so an owning innermost
       // element (text in a nested array) is copied too, never aliased.
-      self.emit_dynamic_array_deep_copy(source_address, &element)
+      self.emit_dynamic_array_deep_copy_guarded(source_address, &element, &frames)
     } else {
       let value = self.builder.load(source_address, element.clone());
       self.emit_owned_value_copy(value, &element)
