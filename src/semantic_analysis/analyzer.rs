@@ -2298,7 +2298,9 @@ impl<'a> SemanticAnalyzer<'a> {
   fn validate_expr_types_in_stmt(&mut self, stmt: &Stmt) {
     match stmt {
       Stmt::VarDef(def) => {
-        self.validate_expr_type(&def.value, &def.location);
+        if let Some(value) = &def.value {
+          self.validate_expr_type(value, &def.location);
+        }
       }
       Stmt::Assign(assign) => {
         self.validate_expr_type(&assign.value, &assign.location);
@@ -3558,6 +3560,191 @@ impl<'a> SemanticAnalyzer<'a> {
           }
         }
       }
+    }
+  }
+
+  /// Fold an array type's extent clause to constant extents.
+  ///
+  /// An extent is an ordinary expression, and a runtime one is legal when a
+  /// value supplies the count elsewhere (LDP-0003 §2.1.11). The forms that have
+  /// no value need the shape before the program runs, so every non-constant
+  /// extent is reported at the type's location and the result is `None`.
+  fn constant_array_extents(&mut self, type_name: &TypeName, reason: &str) -> Option<Vec<u64>> {
+    let mut extents = Vec::with_capacity(type_name.array_dimensions.len());
+    for extent in &type_name.array_dimensions {
+      let value = match self.expr_const_value_typed(extent, Some("u64")) {
+        EvalResult::Value(ConstValue::Int(value)) if value >= 0 => value as u64,
+        EvalResult::Value(ConstValue::Uint(value)) => value,
+        _ => {
+          self.add_error(
+            format!("this extent must be a compile-time constant: {reason} (LDP-0003 §2.1.11)"),
+            &type_name.location,
+          );
+          return None;
+        }
+      };
+      extents.push(value);
+    }
+    Some(extents)
+  }
+
+  /// Validate that an array type used by a declaration without an element value
+  /// states a complete, usable shape (LDP-0003 §2.1.11).
+  ///
+  /// `zero_product_required` selects the safe-declaration rule: a `var` with no
+  /// initialiser must leave no element slot uninitialised, so its product must be
+  /// zero wherever it appears, while an `unsafe decl` only needs that at module
+  /// level (a function-local one may allocate a real payload at run time).
+  ///
+  /// Returns the constant extents when the shape is usable and constant.
+  fn validate_stated_array_shape(
+    &mut self,
+    declared_type: &TypeName,
+    declared_str: &str,
+    rank: u64,
+    location: &SourceLocation,
+    what: &str,
+    zero_product_required: bool,
+  ) -> Option<Vec<u64>> {
+    if declared_type.array_dimensions.is_empty() {
+      self.add_error(
+        format!(
+          "{what} needs an extent clause stating its count (`of N elements`; LDP-0003 §2.1.11)"
+        ),
+        location,
+      );
+      return None;
+    }
+    if declared_type.array_dimensions.len() as u64 != rank {
+      self.add_error(
+        format!(
+          "the extent clause states {} extent(s) but '{declared_str}' has rank {rank} \
+           (LDP-0003 §2.1.12)",
+          declared_type.array_dimensions.len()
+        ),
+        location,
+      );
+      return None;
+    }
+    let module_level = self.declaration_storage().is_some();
+    if !module_level && !zero_product_required {
+      // Function-local storage may allocate its payload at run time, so a
+      // runtime extent and a nonzero product are both fine here.
+      return None;
+    }
+    let reason = if module_level {
+      "module-level storage is static data, so its shape must be known when the program is compiled"
+    } else {
+      "a declaration without an initialiser states its whole shape, so the extents must be \
+       known when the program is compiled"
+    };
+    let extents = self.constant_array_extents(declared_type, reason)?;
+    match extents
+      .iter()
+      .try_fold(1u64, |product, extent| product.checked_mul(*extent))
+    {
+      Some(0) => Some(extents),
+      Some(_) if module_level => {
+        self.add_error(
+          format!(
+            "{what} at module level needs a zero-product shape: '{declared_str}' would need \
+             its element payload allocated when the program loads, but module-level storage is \
+             static data (LDP-0003 §2.1.6). Declare it inside a function instead."
+          ),
+          location,
+        );
+        None
+      }
+      Some(_) => {
+        self.add_error(
+          format!(
+            "{what} needs a zero-product shape: '{declared_str}' would leave its elements \
+             uninitialised. Write an element list, or use `unsafe decl` to state that the \
+             storage is intentionally uninitialised (LDP-0003 §2.1.11)"
+          ),
+          location,
+        );
+        None
+      }
+      None => {
+        self.add_error(
+          format!("the product of the extents of '{declared_str}' overflows u64"),
+          location,
+        );
+        None
+      }
+    }
+  }
+
+  /// Validate a declaration whose value is its stated shape (LDP-0003 §2.1.11).
+  ///
+  /// The only accepted form is a zero-product array with constant extents: it
+  /// has no element slots to initialise, so the shape is the whole value. There
+  /// is no expression to analyse, so this path covers the type, the shape, and
+  /// the symbol-table entry, and nothing else.
+  fn validate_shape_only_var_def(&mut self, def: &VarDefStmt) {
+    let declared_type = match &def.type_annotation {
+      Some(declared_type) => declared_type,
+      None => {
+        self.add_error(
+          format!(
+            "'{}' has no initialiser, so it needs a declared array type whose extent clause \
+             states its shape (LDP-0003 §2.1.11)",
+            def.name.node
+          ),
+          &def.location,
+        );
+        return;
+      }
+    };
+    self.visit_type_name(declared_type);
+    let declared_str = TypeInference::type_name_to_string(declared_type);
+    match TypeInference::dynamic_array_rank(&declared_str) {
+      Some(rank) => {
+        for extent in &declared_type.array_dimensions {
+          self.visit_expr(extent);
+        }
+        self.validate_stated_array_shape(
+          declared_type,
+          &declared_str,
+          rank,
+          &def.location,
+          "a `var` without an initialiser",
+          true,
+        );
+      }
+      None => {
+        self.add_error(
+          format!(
+            "'{}' has no initialiser; a declaration needs a value unless it is a zero-product \
+             array whose shape is fully stated (LDP-0003 §2.1.11)",
+            def.name.node
+          ),
+          &def.location,
+        );
+      }
+    }
+
+    // Register the variable so later statements resolve it, mirroring the
+    // ordinary path. There is no initial value to fold into a constant.
+    let symbol_unit = def.unit.as_ref().map(|unit| unit.raw.clone());
+    self.record_branch_def(
+      &def.name.node,
+      &declared_str,
+      symbol_unit.clone(),
+      &def.location,
+    );
+    if !self.is_sibling_join(&def.name.node) {
+      self.register_variable_decl_with_pointer(
+        &def.name.node,
+        &def.name.span,
+        Some(declared_type),
+        symbol_unit,
+        def.is_export,
+        def.is_import,
+        true,
+        None,
+      );
     }
   }
 
@@ -4977,6 +5164,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// 3. Both have units → Must match, otherwise error
   /// 4. Both unitless → No unit
   fn visit_var_def(&mut self, def: &VarDefStmt) {
+    // A declaration with no initialiser states its whole value as a shape: a
+    // zero-product array with constant extents (LDP-0003 §2.1.11). It has no
+    // value expression to analyse, so it takes its own small path.
+    let Some(value_expr) = def.value.as_ref() else {
+      self.validate_shape_only_var_def(def);
+      return;
+    };
+
     // Set the current assignment type context for binary operation checking
     let assignment_type = def
       .type_annotation
@@ -4985,13 +5180,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let old_context = self.current_assignment_type.take();
     self.current_assignment_type = assignment_type.clone();
 
-    self.visit_expr(&def.value);
+    self.visit_expr(value_expr);
 
     // Binding a reference freezes the origin's root for the rest of the
     // function, and — for a sub-object origin — the referenced path
     // (LDP-0003 §3.1.4, §8.1.2). A `ref to` initialiser always produces a
     // reference, whether the declaration spells the type or infers it.
-    self.freeze_reference_binding(&def.value, &def.location);
+    self.freeze_reference_binding(value_expr, &def.location);
 
     // A reference may not be stored in long-lived storage — a module global or a
     // suite variable shared by every case — because both outlive the frame that
@@ -5015,7 +5210,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       } else {
         let type_str = match &def.type_annotation {
           Some(annotation) => TypeInference::type_name_to_string(annotation),
-          None => self.expr_type(&def.value),
+          None => self.expr_type(value_expr),
         };
         if let Some(path) = self.reference_path_in_type(&type_str) {
           self.add_error(
@@ -5044,10 +5239,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     if let Some(declared_type) = &def.type_annotation {
       let declared_type_str = TypeInference::type_name_to_string(declared_type);
       // Use context-aware type inference: literals infer type from the declaration
-      let rhs_type = self.expr_type_with_context(&def.value, Some(&declared_type_str));
+      let rhs_type = self.expr_type_with_context(value_expr, Some(&declared_type_str));
 
       // Check if this is a fill literal (which returns [] from expr_type)
-      let is_fill_literal = if let Expr::ArrayLiteral(arr) = &def.value {
+      let is_fill_literal = if let Expr::ArrayLiteral(arr) = value_expr {
         arr.fill.is_some()
       } else {
         false
@@ -5056,7 +5251,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // Check if this is a `value at p unsafe bitcast` pattern
       // AST structure: ValueAt(UnsafeBitcast(Identifier))
       // For unsafe bitcast, the type is determined by the assignment context (bit reinterpretation)
-      let is_unsafe_bitcast_pattern = if let Expr::Unary(value_at_unary) = &def.value {
+      let is_unsafe_bitcast_pattern = if let Expr::Unary(value_at_unary) = value_expr {
         if matches!(value_at_unary.operator, UnaryOp::ValueAt) {
           if let Expr::Unary(unsafe_bitcast_unary) = &*value_at_unary.operand {
             matches!(unsafe_bitcast_unary.operator, UnaryOp::UnsafeBitcast)
@@ -5096,9 +5291,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // - Reject assigning numeric to non-numeric types
       // - Allow unsafe bitcast patterns (type determined by declaration context)
       // - Allow fill literals (type determined by annotation)
-      let is_numeric_literal = TypeChecker::is_numeric_literal_expr(&def.value);
-      let is_float_literal = TypeChecker::is_float_literal(&def.value);
-      let is_binary_arithmetic = TypeChecker::is_binary_arithmetic(&def.value);
+      let is_numeric_literal = TypeChecker::is_numeric_literal_expr(value_expr);
+      let is_float_literal = TypeChecker::is_float_literal(value_expr);
+      let is_binary_arithmetic = TypeChecker::is_binary_arithmetic(value_expr);
       let is_declared_numeric = matches!(
         declared_type_str.as_str(),
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
@@ -5151,29 +5346,29 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             def.name.node,
             declared_type_str,
             rhs_type,
-            mismatch_conversion_hint(&def.value, &declared_type_str, &rhs_type)
+            mismatch_conversion_hint(value_expr, &declared_type_str, &rhs_type)
           ),
           &def.location,
         );
       }
 
       // Validate that the literal value fits in the declared type's range
-      self.validate_literal_range(&declared_type_str, &def.value, &def.location);
+      self.validate_literal_range(&declared_type_str, value_expr, &def.location);
 
       // If the RHS is a `value at p unsafe bitcast` pattern, validate bit-width and unit compatibility
       if is_unsafe_bitcast_pattern {
-        self.validate_unsafe_bitcast_compatibility(&declared_type_str, &def.value, &def.location);
+        self.validate_unsafe_bitcast_compatibility(&declared_type_str, value_expr, &def.location);
       }
 
       // Validate array initialization
-      self.validate_array_initialization(declared_type, &def.value, &def.location);
+      self.validate_array_initialization(declared_type, value_expr, &def.location);
       // Check the literal's nesting, including the jagged element layers.
-      self.validate_nested_array_literals(declared_type, &def.value, &def.location);
+      self.validate_nested_array_literals(declared_type, value_expr, &def.location);
     } else {
       // No type annotation: check that the RHS is not a bare numeric literal.
       // Bare literals have no type to infer from — the programmer must provide
       // context via `as type` on either the LHS or RHS.
-      if is_bare_numeric_literal(&def.value) {
+      if is_bare_numeric_literal(value_expr) {
         self.add_error(
           format!(
             "Cannot infer type for ‘{}’: literal has no type without context. Use ‘var {} as <type> = ...’ or ‘var {} = ... as <type>’",
@@ -5184,7 +5379,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
     }
 
-    let rhs_unit = self.expr_unit(&def.value);
+    let rhs_unit = self.expr_unit(value_expr);
     let declared_unit = ExprUnit::from_option(&def.unit);
 
     match (&declared_unit, &rhs_unit) {
@@ -5218,14 +5413,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Compute the inferred type if no type annotation was provided
     let inferred_type_str = if def.type_annotation.is_none() {
-      self.expr_type(&def.value)
+      self.expr_type(value_expr)
     } else {
       String::new() // Empty - will use declared type below
     };
 
     // Track the source type if this pointer is created from a `pointer to` expression
-    let pointer_source_type = if self.expr_type(&def.value) == "pointer" {
-      Self::extract_pointer_source_type(&def.value)
+    let pointer_source_type = if self.expr_type(value_expr) == "pointer" {
+      Self::extract_pointer_source_type(value_expr)
     } else {
       None
     };
@@ -5272,7 +5467,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Track pointer provenance for escape checking: a local pointer variable
     // initialized from `pointer to <local>`.
-    if let Some(source) = self.pointer_to_local_source(&def.value) {
+    if let Some(source) = self.pointer_to_local_source(value_expr) {
       self
         .local_pointer_vars
         .insert(def.name.node.clone(), source);
@@ -5296,7 +5491,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         .symbols
         .update_variable_const_value(&def.name.node, None);
     } else {
-      let const_value = self.expr_const_value(&def.value);
+      let const_value = self.expr_const_value(value_expr);
       self
         .symbols
         .update_variable_const_value(&def.name.node, const_value);
@@ -5304,7 +5499,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Track allocate() assignments for missing-release detection.
     // If the initializer is allocate(...), record the variable for post-body checking.
-    if matches!(&def.value, Expr::Allocate(_)) {
+    if matches!(value_expr, Expr::Allocate(_)) {
       self
         .allocated_vars_in_scope
         .insert(def.name.node.clone(), def.location.clone());
@@ -5335,9 +5530,25 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Check type for backend restrictions
     if let Some(declared_type) = &decl.type_annotation {
       self.visit_type_name(declared_type);
+      // A dynamic array has no value to derive its count from, so the extent
+      // clause supplies the shape (LDP-0003 §2.1.11). `unsafe decl` is the form
+      // for storage whose elements are written before they are read.
+      let declared_str = TypeInference::type_name_to_string(declared_type);
+      if let Some(rank) = TypeInference::dynamic_array_rank(&declared_str) {
+        for extent in &declared_type.array_dimensions {
+          self.visit_expr(extent);
+        }
+        self.validate_stated_array_shape(
+          declared_type,
+          &declared_str,
+          rank,
+          &decl.location,
+          "an `unsafe decl` of a dynamic array",
+          false,
+        );
+      }
       if let Some(storage) = self.declaration_storage() {
         let storage_desc = storage.description();
-        let declared_str = TypeInference::type_name_to_string(declared_type);
         if matches!(declared_type.ownership, TypeOwnership::Ref { .. }) {
           self.add_error(
             format!(

@@ -195,7 +195,9 @@ fn collect_callees_from_stmts(stmts: &[Stmt], callees: &mut HashSet<String>) {
         }
       }
       Stmt::VarDef(def) => {
-        collect_callees_from_expr(&def.value, callees);
+        if let Some(value) = &def.value {
+          collect_callees_from_expr(value, callees);
+        }
       }
       Stmt::Assign(assign) => {
         collect_callees_from_expr(&assign.value, callees);
@@ -502,7 +504,9 @@ fn collect_from_statements(stmts: &[Stmt], paths: &mut Vec<ExitPath>, is_debug: 
         }
       }
       Stmt::VarDef(def) => {
-        collect_from_expr(&def.value, paths);
+        if let Some(value) = &def.value {
+          collect_from_expr(value, paths);
+        }
       }
       Stmt::Assign(assign) => {
         collect_from_expr(&assign.value, paths);

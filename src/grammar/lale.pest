@@ -580,12 +580,19 @@ decl_symbol = { kw_decl ~ ms_ln ~ single_identifier ~
 (ms_ln ~ kw_as ~ ms_ln ~ type_name)? ~
 (ms_ln ~ kw_in ~ ms_ln ~ unit)? }
 
-// Variable definition: declares and initializes a variable with a value
-// Syntax: [export|import] var identifier [as type] [in unit] = expression
+// Variable definition: declares a variable, with or without an initializer.
+// Syntax: [export|import] var identifier [as type] [in unit] [= expression]
 // Example: var x as u8 = 5
+//
+// The initializer is optional in the grammar so that a declaration whose whole
+// value is its stated shape (`var m as 2D array of i32 of 0 by 5 elements`) can
+// be written at all (LDP-0003 §2.1.11). Semantic analysis accepts a missing
+// initializer only for a zero-product array with constant extents; every other
+// declaration still needs one (complete initialisation, ARCHITECTURE §5.10).
 var = {
   statement_comments ~
-  ((kw_export | kw_import) ~ ms_ln)? ~ var_symbol ~ os ~ "=" ~ os ~ expression ~
+  ((kw_export | kw_import) ~ ms_ln)? ~ var_symbol ~
+  (os ~ "=" ~ os ~ expression)? ~
   (info)?
 
 }

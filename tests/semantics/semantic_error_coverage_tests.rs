@@ -824,6 +824,135 @@ rows[1][2] += 5 as i32
   );
 }
 
+// ==================== `unsafe decl` WITH AN EXTENT CLAUSE (LDP-0003 §2.1.11) ====================
+
+/// A dynamic array has no value to derive its count from, so the extent clause
+/// is what supplies the shape; without it there is nothing to allocate.
+#[test]
+fn test_unsafe_decl_array_without_extent_rejected() {
+  assert_error(
+    r#"
+unsafe decl xs as array of i32
+"#,
+    "needs an extent clause stating its count",
+  );
+}
+
+/// The extent count must agree with the rank, as the type rules require
+/// elsewhere (LDP-0003 §2.1.12).
+#[test]
+fn test_unsafe_decl_extent_count_mismatch_rejected() {
+  assert_error(
+    r#"
+unsafe decl m as 2D array of i32 of 5 elements
+"#,
+    "extent clause states 1 extent(s)",
+  );
+}
+
+/// Module-level storage is static data, so a nonzero payload would have to be
+/// allocated when the program loads (LDP-0003 §2.1.6).
+#[test]
+fn test_module_level_unsafe_decl_array_nonzero_product_rejected() {
+  assert_error(
+    r#"
+unsafe decl m as 2D array of i32 of 2 by 3 elements
+"#,
+    "needs a zero-product shape",
+  );
+}
+
+/// A module-level extent must be known when the program is compiled.
+#[test]
+fn test_module_level_unsafe_decl_array_runtime_extent_rejected() {
+  assert_error(
+    r#"
+fn three() returns u64
+    return 3 as u64
+end fn
+
+unsafe decl xs as array of i32 of three() elements
+"#,
+    "must be a compile-time constant",
+  );
+}
+
+// ==================== DECLARATIONS WITHOUT AN INITIALISER (LDP-0003 §2.1.11) ====================
+
+/// A zero-product shape is a complete value, so it needs no element list — at
+/// module level (static data) and inside a function alike.
+#[test]
+fn test_zero_product_declaration_without_initialiser_accepted() {
+  for code in [
+    "var m as 2D array of i32 of 0 by 5 elements\n",
+    "fn f() returns nothing\n    var m as 2D array of i32 of 0 by 5 elements\nend fn\n",
+  ] {
+    let analyzer = analyze_code(code);
+    let errors = analyzer.get_errors();
+    assert!(
+      !errors.iter().any(|e| e.contains("has no initialiser")),
+      "a zero-product declaration must be accepted, got: {:?}",
+      errors
+    );
+  }
+}
+
+/// Complete initialisation still binds: a nonzero product with no element list
+/// leaves slots uninitialised, so `unsafe decl` is required to say so.
+#[test]
+fn test_nonzero_product_var_without_initialiser_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+    var m as 2D array of i32 of 2 by 3 elements
+end fn
+"#,
+    "needs a zero-product shape",
+  );
+}
+
+/// A scalar has no stated shape to stand in for a value.
+#[test]
+fn test_scalar_var_without_initialiser_rejected() {
+  assert_error(
+    "var x as i32\n",
+    "declaration needs a value unless it is a zero-product array",
+  );
+}
+
+/// Without a type there is not even a shape to check.
+#[test]
+fn test_var_without_type_or_initialiser_rejected() {
+  assert_error(
+    "var x\n",
+    "needs a declared array type whose extent clause states its shape",
+  );
+}
+
+/// The shape must be known at compile time, because there is no value to
+/// compute it from when the declaration runs.
+#[test]
+fn test_shape_only_declaration_needs_constant_extents() {
+  assert_error(
+    r#"
+fn f(n as u64) returns nothing
+    var xs as array of i32 of n elements
+end fn
+"#,
+    "must be a compile-time constant",
+  );
+}
+
+/// As everywhere else, the extent count must agree with the rank
+/// (LDP-0003 §2.1.12).
+#[test]
+fn test_shape_only_declaration_extent_count_mismatch_rejected() {
+  assert_error(
+    "var m as 2D array of i32 of 0 elements\n",
+    "extent clause states 1 extent(s)",
+  );
+}
+
 // ==================== DYNAMIC-ARRAY INITIALISER SHAPE (LDP-0003 2b-i-4) ====================
 
 /// A rank-2 type needs rows: a flat list cannot say what each row's extent is.

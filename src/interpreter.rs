@@ -513,6 +513,44 @@ impl MemoryManager {
         }
         Ok(Value::Struct(Value::descriptor_name(ty), fields))
       }
+      (IrType::DynamicArray { rank, .. }, Constant::Struct(values)) => {
+        // A descriptor supplied as static data (LDP-0003 §2.1.6). The named
+        // form is what makes a zero-product shape expressible: `0 by 5` has no
+        // rows to nest, so `Constant::Array` cannot carry the second extent.
+        // Such a shape owns no payload, so `ptr` is null and every word is a
+        // constant.
+        let fields = crate::ir::dynamic_array_descriptor_fields(*rank).ok_or_else(|| {
+          format!("static dynamic-array descriptor has no layout for rank {rank}")
+        })?;
+        let mut words = Vec::with_capacity(fields.len());
+        for field in fields {
+          let value = match values.iter().find(|(name, _)| *name == field.name) {
+            Some((_, Constant::Null)) if field.name == "ptr" => Value::Null,
+            Some((_, Constant::Uint(value))) => Value::Uint(*value),
+            Some((_, Constant::Int(value))) => Value::Uint(*value as u64),
+            Some((_, other)) => {
+              return Err(
+                format!(
+                  "static dynamic-array descriptor field '{}' is not an integer word: {other:?}",
+                  field.name
+                )
+                .into(),
+              );
+            }
+            None => {
+              return Err(
+                format!(
+                  "static dynamic-array descriptor for rank {rank} has no '{}' field",
+                  field.name
+                )
+                .into(),
+              );
+            }
+          };
+          words.push(value);
+        }
+        Ok(Value::Struct(Value::descriptor_name(ty), words))
+      }
       (_, Constant::Int(value)) => Ok(Value::Int(*value)),
       (_, Constant::Uint(value)) => Ok(Value::Uint(*value)),
       (_, Constant::Float(value)) => Ok(Value::Float(*value)),

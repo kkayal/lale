@@ -691,12 +691,12 @@ _Progress and handover._
 - **Known gaps.** §2.1.6 requires a _non-constant_ global initialiser to be a
   compile error (`var b as array of i32 = [x, y]`); today it is accepted and
   constructed at module load, which is pre-existing leniency unchanged here.
-  §2.1.6's "declared without an element initializer" case is not expressible in
-  today's grammar (a global `var` needs `= expr`, and the `of N by M elements`
-  extent clause is not parsed). Dynamic arrays in a non-root user module were
-  initially unsupported because that module's IR did not declare
-  `__lale_malloc_u64`; Phase 4b-2 fixed this by generating non-root modules
-  against the merged module and seeding the stdlib externs.
+  Dynamic arrays in a non-root user module were initially unsupported because
+  that module's IR did not declare `__lale_malloc_u64`; Phase 4b-2 fixed this by
+  generating non-root modules against the merged module and seeding the stdlib
+  externs. §2.1.6's "declared without an element initializer" case needed the
+  `var` initialiser to become optional; that landed after 4b-2 and is described
+  under Phase 4b-2's fixed items.
 - **Tests:** `tests/runtime/static_folding_tests.rs` asserts, on the printed IR,
   that a folded global carries its literal initialiser and that the entry point
   contains no `__lale_malloc_u64` call — the direct form of "module load performs
@@ -1697,7 +1697,7 @@ init`, `shrink <target> by n`, and the `dimension d of` forms, with comments
   single program-end cleanup: it also covers globals merged from non-root
   modules, whose own synthetic `main` is not merged.
 
-Verification: **3788 nextest tests** (3729 before 4b-2, 59 new across runtime,
+Verification: **3802 nextest tests** (3729 before 4b-2, 73 new across runtime,
 semantics, tooling, and modules); `cargo build --workspace`, `cargo fmt --all
 --check`, `cargo clippy --workspace -- -D warnings`, and `cargo test
 --workspace --doc` are clean; `examples/complex.lale` is byte-identical plain
@@ -1764,6 +1764,30 @@ and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is **161**
   `test_array_compound_assignment_rejected`,
   `test_subarray_compound_assignment_rejected`, and
   `test_element_compound_assignment_remains_valid`.
+- **`unsafe decl` with an extent clause.** `visit_unsafe_decl` now requires a
+  complete extent clause for a dynamic array (stating the count and matching the
+  rank) and `try_generate_unsafe_decl` builds the descriptor and payload, leaving
+  the elements uninitialised — which is what `unsafe decl` requests. A
+  function-local extent may be a runtime expression, so
+  `unsafe decl xs as array of i32 of n elements` allocates `n` slots and starts
+  `capacity` at the count. Module-level storage is static data, so only a
+  zero-product shape is accepted there (D3). Covered by
+  `unsafe_decl_reserves_storage_from_an_extent_clause`,
+  `unsafe_decl_accepts_a_runtime_extent`,
+  `module_level_unsafe_decl_zero_product_is_static`, and four rejection tests.
+- **A zero-product declaration without an initialiser.** The grammar made the
+  `var` initialiser optional, `VarDefStmt::value` became `Option<Expr>`, and a
+  valueless declaration takes its own semantic path and IR path: the extent
+  clause states the whole value, so a module-level declaration emits the
+  descriptor as static data (§2.1.6) and a function-local one builds it when it
+  executes. Accepted only for a zero-product shape with constant extents;
+  every other declaration still needs a value, and the diagnostic points at
+  `unsafe decl` when uninitialised storage is what the programmer wants.
+  A static descriptor is spelled as a **named-field `Constant::Struct`**, which
+  is what makes `0 by 5` expressible — `Constant::Array` cannot carry an extent
+  with no rows to nest — and it needs no change to the serialisation format.
+  Covered by `zero_product_declaration_without_initialiser` (plain and
+  `--roundtrip`) and six rejection/acceptance tests.
 
 **Still open:**
 
@@ -1773,11 +1797,6 @@ and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is **161**
   outer payload and then one buffer per inner array, checking neither failure
   nor cleaning up the partial copy. The requirement is therefore reachable and
   still unmet.
-- **A zero-product rectangular declaration without an initialiser** does not
-  parse yet (`var m as 2D array of i32 of 0 by 5 elements`); the 4b-2 probes
-  reach zero extents by shrinking first. This is a Phase 2/3 grammar gap.
-- **`unsafe decl` with an extent clause** does not materialise a descriptor:
-  `generate_unsafe_decl` emits no IR at all, so `.elements` reports an ICE.
 
 ### Phase 4c — Documentation
 

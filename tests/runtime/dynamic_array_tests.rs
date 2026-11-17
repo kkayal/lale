@@ -1222,6 +1222,117 @@ check()
   );
 }
 
+/// `unsafe decl` of a dynamic array takes its shape from the extent clause and
+/// leaves the elements uninitialised (LDP-0003 §2.1.11). Writing then reading
+/// them must work, and the payload is released at scope exit.
+#[test]
+fn unsafe_decl_reserves_storage_from_an_extent_clause() {
+  let code = r#"
+fn check() returns nothing
+    unsafe decl buf as 2D array of i32 of 2 by 3 elements
+    write "{buf.elements} {buf.rank} {buf.dimensions[1]} {buf.dimensions[2]}"
+    buf[1][1] = 11 as i32
+    buf[2][3] = 23 as i32
+    write "{buf[1][1]} {buf[2][3]}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "6 2 2 3\n11 23", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "an unsafe array's payload must be released at scope exit, got: {stderr}"
+  );
+}
+
+/// The extent may be a runtime expression: the shape is computed when the
+/// declaration executes (LDP-0003 §2.1.11), and capacity starts equal to the
+/// count because a fresh array has no spare room.
+#[test]
+fn unsafe_decl_accepts_a_runtime_extent() {
+  let code = r#"
+fn reserve(n as u64) returns nothing
+    unsafe decl xs as array of i32 of n elements
+    write "{xs.elements} {xs.capacity}"
+    loop var i as u64 from 1 to n
+        xs[i] = 7 as i32
+    end loop
+    write "{xs[1]} {xs[n]}"
+end fn
+
+reserve(4 as u64)
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "4 4\n7 7", "stderr: {stderr}");
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
+
+/// A module-level `unsafe decl` is static data, so only a zero-product shape is
+/// accepted; its descriptor is a named-field constant that survives IR
+/// serialisation (`Constant::Array` cannot express `0 by 5`).
+#[test]
+fn module_level_unsafe_decl_zero_product_is_static() {
+  let code = r#"
+unsafe decl m as 2D array of i32 of 0 by 5 elements
+
+write "{m.elements} {m.rank}"
+write "{m.dimensions[1]} {m.dimensions[2]}"
+"#;
+  for args in [
+    &["run", "--no-color", "-"][..],
+    &["run", "--no-color", "--roundtrip", "-"][..],
+  ] {
+    let (stdout, stderr, success) = run_lale_with_args(args, code);
+    assert!(success, "program failed under {args:?}: {stderr}");
+    assert_eq!(stdout.trim(), "0 2\n0 5", "stderr under {args:?}: {stderr}");
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "stderr under {args:?}: {stderr}"
+    );
+  }
+}
+
+/// A zero-product shape is its own complete value, so a `var` may state it
+/// without an element initialiser (LDP-0003 §2.1.11). The module-level form is
+/// static data with a null `ptr`; the function-local one builds the same
+/// descriptor when it executes. Both must survive IR serialisation.
+#[test]
+fn zero_product_declaration_without_initialiser() {
+  let code = r#"
+var m as 2D array of i32 of 0 by 5 elements
+
+write "{m.elements} {m.rank}"
+write "{m.dimensions[1]} {m.dimensions[2]}"
+
+fn local() returns nothing
+    var n as 2D array of i32 of 3 by 0 elements
+    write "{n.elements} {n.rank}"
+    write "{n.dimensions[1]} {n.dimensions[2]}"
+end fn
+
+local()
+"#;
+  for args in [
+    &["run", "--no-color", "-"][..],
+    &["run", "--no-color", "--roundtrip", "-"][..],
+  ] {
+    let (stdout, stderr, success) = run_lale_with_args(args, code);
+    assert!(success, "program failed under {args:?}: {stderr}");
+    assert_eq!(
+      stdout.trim(),
+      "0 2\n0 5\n0 2\n3 0",
+      "stderr under {args:?}: {stderr}"
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "stderr under {args:?}: {stderr}"
+    );
+  }
+}
+
 /// `size of` reports shallow content size: `.elements × sizeof(T)` for arrays,
 /// `.bytes` for `text` and `binary`, and a pure text literal folds.
 #[test]

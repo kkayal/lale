@@ -3305,7 +3305,7 @@ impl<'a> IrGenerator<'a> {
         }
       }
       Stmt::UnsafeDecl(decl) => {
-        self.generate_unsafe_decl(decl);
+        self.try_generate_unsafe_decl(decl)?;
       }
       Stmt::Assign(assign) => {
         // In lib mode, skip top-level statements (require main function context)
@@ -3585,6 +3585,14 @@ impl<'a> IrGenerator<'a> {
   fn try_generate_var_def(&mut self, var_def: &VarDefStmt) -> CompileResult<()> {
     let var_name = var_def.name.node.clone();
 
+    // A declaration with no initialiser states its whole value as a shape: a
+    // zero-product array with constant extents (LDP-0003 §2.1.11). Semantic
+    // analysis rejected every other valueless form, so the remaining cases are
+    // exactly the ones below.
+    let Some(value_expr) = var_def.value.as_ref() else {
+      return self.generate_shape_only_var_def(var_def);
+    };
+
     // Determine type: use annotation if present, else infer from expression value.
     // When no annotation exists, we generate the expression first to extract its IR type,
     // then allocate at that type. This avoids the brittle default-I64 fallback.
@@ -3597,18 +3605,18 @@ impl<'a> IrGenerator<'a> {
       // freed, so skip it and let `initialize_array_from_literal` do the work.
       // Dynamic arrays follow the same rule through
       // `initialize_dynamic_array_from_literal`.
-      if Self::is_array_literal_target(&ty) && matches!(&var_def.value, Expr::ArrayLiteral(_)) {
+      if Self::is_array_literal_target(&ty) && matches!(value_expr, Expr::ArrayLiteral(_)) {
         (ty, None)
       } else {
-        let val = self.try_generate_expr_with_resolved_type(&var_def.value, Some(&ty))?;
+        let val = self.try_generate_expr_with_resolved_type(value_expr, Some(&ty))?;
         (ty, Some(val))
       }
     } else {
       // No type annotation: generate expression without context to determine its IR type.
       // This works for self-typing expressions (string literals, type constructors,
       // function calls). Unannotated numeric literals are rejected by semantic analysis.
-      let val = self.try_generate_expr(&var_def.value)?;
-      let ty = if Self::is_dimensions_expr(&var_def.value) {
+      let val = self.try_generate_expr(value_expr)?;
+      let ty = if Self::is_dimensions_expr(value_expr) {
         // `.dimensions` yields an owning rank-1 `array of u64` whose IR value is
         // a descriptor address, so the type is known even without an annotation.
         IrType::dynamic_array(IrType::U64, 1)
@@ -3684,7 +3692,7 @@ impl<'a> IrGenerator<'a> {
     // `array_type_core`).
     if let IrType::Optional(inner) = &ir_type
       && let IrType::DynamicArray { element, rank } = inner.as_ref()
-      && let Expr::ArrayLiteral(arr_lit) = &var_def.value
+      && let Expr::ArrayLiteral(arr_lit) = value_expr
     {
       let inner_type = (**inner).clone();
       let element = (**element).clone();
@@ -3703,7 +3711,7 @@ impl<'a> IrGenerator<'a> {
     // A dynamic array is a descriptor in the variable's slot; its payload lives
     // in a separate buffer the descriptor owns (LDP-0003 §4.2.4).
     if let IrType::DynamicArray { element, rank } = &ir_type
-      && let Expr::ArrayLiteral(arr_lit) = &var_def.value
+      && let Expr::ArrayLiteral(arr_lit) = value_expr
     {
       let element = (**element).clone();
       let rank = *rank;
@@ -3749,7 +3757,7 @@ impl<'a> IrGenerator<'a> {
         let copied = self.emit_dynamic_array_deep_copy(loaded, &ir_type);
         // `.dimensions` produced an owning temporary; the variable now has its
         // own deep copy, so release the temporary's payload immediately.
-        if Self::is_dimensions_expr(&var_def.value) {
+        if Self::is_dimensions_expr(value_expr) {
           self.emit_dynamic_array_destroy(value, ir_type.clone());
         }
         Some(copied)
@@ -3770,7 +3778,7 @@ impl<'a> IrGenerator<'a> {
       (IrType::Optional(inner), Some(value))
         if matches!(inner.as_ref(), IrType::DynamicArray { .. })
           && matches!(self.get_value_type(value), IrType::Optional(_))
-          && Self::expr_reads_stored_owning_value(&var_def.value) =>
+          && Self::expr_reads_stored_owning_value(value_expr) =>
       {
         Some(self.emit_optional_dynamic_array_deep_copy(value, inner))
       }
@@ -3779,7 +3787,7 @@ impl<'a> IrGenerator<'a> {
       (IrType::Optional(inner), Some(value))
         if matches!(inner.as_ref(), IrType::DynamicArray { .. })
           && matches!(self.get_value_type(value), IrType::DynamicArray { .. })
-          && Self::expr_reads_stored_owning_value(&var_def.value) =>
+          && Self::expr_reads_stored_owning_value(value_expr) =>
       {
         let inner_type = (**inner).clone();
         Some(self.emit_dynamic_array_deep_copy(value, &inner_type))
@@ -3788,7 +3796,7 @@ impl<'a> IrGenerator<'a> {
       // binding copies it rather than aliasing the optional's buffer.
       (IrType::DynamicArray { .. }, Some(value))
         if matches!(self.get_value_type(value), IrType::DynamicArray { .. })
-          && Self::expr_reads_stored_owning_value(&var_def.value) =>
+          && Self::expr_reads_stored_owning_value(value_expr) =>
       {
         Some(self.emit_dynamic_array_deep_copy(value, &ir_type))
       }
@@ -3796,7 +3804,7 @@ impl<'a> IrGenerator<'a> {
       // stored storage; an owned rvalue is moved (LDP-0003 §3.1.1).
       (IrType::Struct { .. }, Some(value))
         if self.type_owns_dynamic_array(&ir_type)
-          && Self::expr_reads_stored_owning_value(&var_def.value) =>
+          && Self::expr_reads_stored_owning_value(value_expr) =>
       {
         Some(self.emit_owned_value_copy(value, &ir_type))
       }
@@ -3811,7 +3819,7 @@ impl<'a> IrGenerator<'a> {
       Some(value)
         if !matches!(ir_type, IrType::DynamicArray { .. })
           && Self::needs_deep_copy(&ir_type)
-          && self.expr_borrows_dynamic_array_element(&var_def.value) =>
+          && self.expr_borrows_dynamic_array_element(value_expr) =>
       {
         Some(self.builder.deep_copy(value, ir_type.clone()))
       }
@@ -3877,12 +3885,13 @@ impl<'a> IrGenerator<'a> {
     if let Some(gid) = global_id {
       // Aggregates (structs with array/text fields) fold through
       // `element_constant`; the scalar fold remains as a fallback.
-      let constant = self.element_constant(&var_def.value, &ir_type).or_else(|| {
-        match self.eval_const(&var_def.value) {
-          EvalResult::Value(cv) => Self::const_value_to_constant(&cv, &ir_type),
-          EvalResult::Unknown | EvalResult::Trap => None,
-        }
-      });
+      let constant =
+        self
+          .element_constant(value_expr, &ir_type)
+          .or_else(|| match self.eval_const(value_expr) {
+            EvalResult::Value(cv) => Self::const_value_to_constant(&cv, &ir_type),
+            EvalResult::Unknown | EvalResult::Trap => None,
+          });
       if let Some(constant) = constant {
         self.builder.set_global_init(gid, constant);
       }
@@ -3890,6 +3899,74 @@ impl<'a> IrGenerator<'a> {
 
     // Track the allocation in the scope
     self.define_var(var_name, allocation, ir_type, global_id);
+    Ok(())
+  }
+
+  /// Generate a declaration whose value is its stated shape (LDP-0003 §2.1.11).
+  ///
+  /// Only a zero-product array with constant extents reaches here: there are no
+  /// element slots to initialise, so the whole value is the descriptor itself.
+  /// Module-level storage emits that descriptor as static data (§2.1.6), while
+  /// function-local storage builds it when the declaration executes.
+  fn generate_shape_only_var_def(&mut self, var_def: &VarDefStmt) -> CompileResult<()> {
+    let var_name = var_def.name.node.clone();
+    let type_annotation = match &var_def.type_annotation {
+      Some(annotation) => annotation,
+      None => ice!(
+        "'{}' has neither an initialiser nor a type annotation — semantic analysis should \
+         have rejected it",
+        var_name
+      ),
+    };
+    let ir_type = self.type_name_to_ir_type(type_annotation);
+    let (element, rank) = match &ir_type {
+      IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+      _ => ice!(
+        "'{}' has no initialiser but its type is '{ir_type}' — semantic analysis should have \
+         rejected it",
+        var_name
+      ),
+    };
+
+    if !self.in_user_function && !var_def.is_loop_var {
+      let extents = self.constant_extents(&type_annotation.array_dimensions, &var_def.location)?;
+      let constant = Self::descriptor_constant(rank, &extents)?;
+      let storage_name = match (&self.suite_scope_name, &self.module_qualifier) {
+        (Some(prefix), _) => format!("{}{}", prefix, var_name),
+        (None, Some(qualifier)) => format!("{}.{}", qualifier, var_name),
+        (None, None) => var_name.clone(),
+      };
+      let linkage = if var_def.is_export {
+        Linkage::Export
+      } else {
+        Linkage::Internal
+      };
+      let gid = self
+        .builder
+        .add_global(&storage_name, ir_type.clone(), linkage);
+      self.builder.set_global_init(gid, constant);
+      let ptr = self.builder.global_addr(gid);
+      self.define_var(var_name, ptr, ir_type, Some(gid));
+      return Ok(());
+    }
+
+    let extents = type_annotation
+      .array_dimensions
+      .iter()
+      .map(|extent| self.try_generate_expr_with_resolved_type(extent, Some(&IrType::U64)))
+      .collect::<CompileResult<Vec<_>>>()?;
+    let allocation = self.builder.alloca_named(ir_type.clone(), &var_name);
+    // A declaration inside a loop body reuses one slot; the descriptor is
+    // overwritten here, so release whatever a previous iteration left.
+    self.emit_dynamic_array_destroy(allocation, ir_type.clone());
+    self.initialize_dynamic_array_from_extents(
+      allocation,
+      &element,
+      rank,
+      &extents,
+      &var_def.location,
+    )?;
+    self.define_var(var_name, allocation, ir_type, None);
     Ok(())
   }
 
@@ -4959,7 +5036,7 @@ impl<'a> IrGenerator<'a> {
       location.line as i64,
       location.col as i64,
     );
-    let new_ptr = self.emit_checked_alloc(bytes, location)?;
+    let new_ptr = self.emit_checked_alloc(bytes, "resizing an array", location)?;
     self.emit_element_copy_loop(old_ptr, new_ptr, old_count, element, "grow.move.survivors")?;
     let added_destination = self.builder.add(new_ptr, old_offset, IrType::raw_ptr());
     self.emit_element_copy_loop(init_ptr, added_destination, n, element, "grow.move.added")?;
@@ -5184,7 +5261,7 @@ impl<'a> IrGenerator<'a> {
       location.line as i64,
       location.col as i64,
     );
-    let new_ptr = self.emit_checked_alloc(bytes, location)?;
+    let new_ptr = self.emit_checked_alloc(bytes, "resizing an array", location)?;
 
     self.emit_block_element_copy(
       old_ptr,
@@ -5324,7 +5401,7 @@ impl<'a> IrGenerator<'a> {
       location.line as i64,
       location.col as i64,
     );
-    let new_ptr = self.emit_checked_alloc(bytes, location)?;
+    let new_ptr = self.emit_checked_alloc(bytes, "resizing an array", location)?;
     let old_ptr = self.load_descriptor_word(descriptor, rank, "ptr", IrType::raw_ptr());
 
     self.emit_block_element_copy(
@@ -5638,10 +5715,12 @@ impl<'a> IrGenerator<'a> {
   }
 
   /// Allocate `bytes` on the heap and abort before the target is touched when
-  /// the allocator reports failure (LDP-0003 §2.1.8).
+  /// the allocator reports failure (LDP-0003 §2.1.8). `operation` completes the
+  /// diagnostic ("allocation failed while …").
   fn emit_checked_alloc(
     &mut self,
     bytes: ValueId,
+    operation: &str,
     location: &SourceLocation,
   ) -> CompileResult<ValueId> {
     if !self.builder.module().has_extern_func("__lale_malloc_u64") {
@@ -5657,7 +5736,7 @@ impl<'a> IrGenerator<'a> {
     let non_null = self.builder.ne(address, zero);
     self.builder.fail_unless(
       non_null,
-      "allocation failed while resizing an array",
+      format!("allocation failed while {operation}"),
       location.source_file.clone(),
       location.line as i64,
       location.col as i64,
@@ -6197,28 +6276,246 @@ impl<'a> IrGenerator<'a> {
     Self::unwrap_or_panic(self.try_generate_stmt(stmt), "generate_stmt");
   }
 
-  /// Generate code for an unsafe declaration (uninitialized variable).
+  /// Generate storage for an unsafe declaration (uninitialised storage).
   ///
-  /// Unsafe declarations (e.g., `unsafe x: i64`) allocate stack space without initializing.
-  /// Unlike regular definitions, there is no stored value until an assignment occurs.
+  /// A scalar declaration needs no instruction: its address is the symbol-table
+  /// entry, and the programmer initialises it before reading. A **dynamic array**
+  /// is different — the descriptor and its payload have no other source — so the
+  /// extent clause becomes storage here and the elements stay uninitialised,
+  /// which is exactly what `unsafe decl` requests (LDP-0003 §2.1.11).
   ///
-  /// Implementation Note:
-  /// The unsafe declaration is handled entirely by semantic analysis. When the semantic
-  /// analyzer processes an unsafe declaration, it:
-  /// 1. Creates a symbol table entry marking the variable as unsafe
-  /// 2. Does NOT assign an initial value (unlike regular definitions)
-  /// 3. Tracks that the variable requires initialization before use
+  /// A module-level declaration is static data, so semantic analysis accepts it
+  /// only for a zero-product shape; its every descriptor word is therefore a
+  /// constant (§2.1.6).
+  fn try_generate_unsafe_decl(
+    &mut self,
+    decl: &crate::ast::definitions::UnsafeDeclStmt,
+  ) -> CompileResult<()> {
+    let Some(type_annotation) = &decl.type_annotation else {
+      return Ok(());
+    };
+    let ir_type = self.type_name_to_ir_type(type_annotation);
+    let (element, rank) = match &ir_type {
+      IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+      _ => return Ok(()),
+    };
+    if type_annotation.array_dimensions.is_empty() {
+      // Semantic analysis requires the extent clause for this form; reaching
+      // code generation without one means the shape is unknowable.
+      return Err(CompileError::Generic(format!(
+        "`unsafe decl` of '{}' has no extent clause to derive its shape from",
+        decl.name.node
+      )));
+    }
+
+    if !self.in_user_function {
+      let extents = self.constant_extents(&type_annotation.array_dimensions, &decl.location)?;
+      let constant = Self::descriptor_constant(rank, &extents)?;
+      let storage_name = match (&self.suite_scope_name, &self.module_qualifier) {
+        (Some(prefix), _) => format!("{}{}", prefix, decl.name.node),
+        (None, Some(qualifier)) => format!("{}.{}", qualifier, decl.name.node),
+        (None, None) => decl.name.node.clone(),
+      };
+      let linkage = if decl.is_export {
+        Linkage::Export
+      } else {
+        Linkage::Internal
+      };
+      let gid = self
+        .builder
+        .add_global(&storage_name, ir_type.clone(), linkage);
+      self.builder.set_global_init(gid, constant);
+      let ptr = self.builder.global_addr(gid);
+      self.define_var(decl.name.node.clone(), ptr, ir_type, Some(gid));
+      return Ok(());
+    }
+
+    let extents = type_annotation
+      .array_dimensions
+      .iter()
+      .map(|extent| self.try_generate_expr_with_resolved_type(extent, Some(&IrType::U64)))
+      .collect::<CompileResult<Vec<_>>>()?;
+    let allocation = self.builder.alloca_named(ir_type.clone(), &decl.name.node);
+    // A declaration inside a loop body reuses one slot, so release whatever a
+    // previous iteration left there before overwriting the descriptor.
+    self.emit_dynamic_array_destroy(allocation, ir_type.clone());
+    self.initialize_dynamic_array_from_extents(
+      allocation,
+      &element,
+      rank,
+      &extents,
+      &decl.location,
+    )?;
+    self.define_var(decl.name.node.clone(), allocation, ir_type, None);
+    Ok(())
+  }
+
+  /// Fold an extent clause's expressions to `u64` constants.
   ///
-  /// At the IR generation level, no explicit code is needed because:
-  /// - The variable allocation happens during semantic analysis passes
-  /// - Stack space is managed by the scope stack (lookup_var handles retrieval)
-  /// - Assignment statements (Stmt::Assign) handle storing actual values
-  /// - Use-before-initialization is validated by semantic analysis
+  /// Semantic analysis has already required the extents of a module-level
+  /// declaration to be constant, so a non-constant extent here is an internal
+  /// inconsistency rather than a user error.
+  fn constant_extents(
+    &mut self,
+    dimensions: &[Expr],
+    location: &SourceLocation,
+  ) -> CompileResult<Vec<u64>> {
+    let mut extents = Vec::with_capacity(dimensions.len());
+    for dimension in dimensions {
+      match self.eval_const(dimension) {
+        EvalResult::Value(ConstValue::Uint(value)) => extents.push(value),
+        EvalResult::Value(ConstValue::Int(value)) if value >= 0 => extents.push(value as u64),
+        EvalResult::Value(_) | EvalResult::Unknown | EvalResult::Trap => {
+          return Err(CompileError::Generic(format!(
+            "extent '{}' is not a constant u64 at {}:{}:{} although semantic analysis \
+             accepted it for module-level storage",
+            ExpressionAnalyzer::expr_to_string(dimension),
+            location.source_file,
+            location.line,
+            location.col
+          )));
+        }
+      }
+    }
+    Ok(extents)
+  }
+
+  /// Build a static descriptor for a zero-product shape (LDP-0003 §2.1.6).
   ///
-  /// This design follows Lale's philosophy of explicit error checking at compile time
-  /// rather than runtime initialization checks.
-  fn generate_unsafe_decl(&mut self, _decl: &crate::ast::definitions::UnsafeDeclStmt) {
-    // No IR generation needed - semantic analysis handles everything
+  /// The named-field form is what makes the shape expressible: `0 by 5` has no
+  /// rows to nest, so an element list cannot carry the second extent. A
+  /// zero-product shape owns no payload, so `ptr` is null and every word is a
+  /// constant.
+  fn descriptor_constant(rank: u64, extents: &[u64]) -> CompileResult<crate::ir::module::Constant> {
+    use crate::ir::module::Constant;
+    let fields = crate::ir::dynamic_array_descriptor_fields(rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    let count = extents
+      .iter()
+      .try_fold(1u64, |product, extent| product.checked_mul(*extent))
+      .ok_or_else(|| {
+        CompileError::Generic(format!(
+          "the product of the extents of a rank-{rank} array overflows u64"
+        ))
+      })?;
+    let mut words = Vec::with_capacity(fields.len());
+    for field in fields {
+      let value = match field.name.as_str() {
+        "ptr" => Constant::Null,
+        "rank" => Constant::Uint(rank),
+        "capacity" => Constant::Uint(count),
+        name => {
+          let dimension = if name == "count" {
+            0
+          } else {
+            let suffix = name.strip_prefix("count_").ok_or_else(|| {
+              CompileError::Generic(format!("unexpected descriptor field '{name}'"))
+            })?;
+            let dimension = suffix
+              .parse::<usize>()
+              .map_err(|_| CompileError::Generic(format!("malformed descriptor field '{name}'")))?;
+            dimension.checked_sub(1).ok_or_else(|| {
+              CompileError::Generic(format!("malformed descriptor field '{name}'"))
+            })?
+          };
+          let extent = extents.get(dimension).ok_or_else(|| {
+            CompileError::Generic(format!(
+              "descriptor field '{name}' has no extent ({} supplied for rank {rank})",
+              extents.len()
+            ))
+          })?;
+          Constant::Uint(*extent)
+        }
+      };
+      words.push((field.name, value));
+    }
+    Ok(Constant::Struct(words))
+  }
+
+  /// Store a descriptor built from an extent clause, allocating the payload but
+  /// leaving every element uninitialised (`unsafe decl`, LDP-0003 §2.1.11).
+  ///
+  /// A zero-product shape keeps a null `ptr` and allocates nothing, exactly as
+  /// the literal path does (§4.2.4). The capacity word exists only at rank 1 and
+  /// a fresh array has no spare room, so it starts equal to the count.
+  fn initialize_dynamic_array_from_extents(
+    &mut self,
+    allocation: ValueId,
+    element: &IrType,
+    rank: u64,
+    extents: &[ValueId],
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let fields = crate::ir::dynamic_array_descriptor_fields(rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    let field_offset = |name: &str| -> CompileResult<u64> {
+      fields
+        .iter()
+        .find(|field| field.name == name)
+        .map(|field| field.offset)
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic-array descriptor for rank {rank} has no '{name}' field"
+          ))
+        })
+    };
+
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot reserve elements of type '{element}': the element size is not positive"
+      )));
+    }
+
+    let count = self.emit_product(extents, location);
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_empty = self.builder.eq(count, zero);
+
+    let payload_slot = self.builder.alloca(IrType::raw_ptr());
+    let empty_block = self.builder.create_block("unsafe_array.empty");
+    let alloc_block = self.builder.create_block("unsafe_array.alloc");
+    let merge_block = self.builder.create_block("unsafe_array.merge");
+    self.builder.cond_br(is_empty, empty_block, alloc_block);
+
+    self.builder.position_at(empty_block);
+    let null = self.builder.const_null();
+    self.builder.store(null, payload_slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(alloc_block);
+    let element_size = self.builder.const_uint(IrType::U64, element_size as u64);
+    let bytes = self.builder.mul(count, element_size, IrType::U64);
+    let payload =
+      self.emit_checked_alloc(bytes, "declaring uninitialised array storage", location)?;
+    self.builder.store(payload, payload_slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(merge_block);
+    let payload = self.builder.load(payload_slot, IrType::raw_ptr());
+    self.builder.store(payload, allocation);
+    let rank_word = self.builder.const_uint(IrType::U64, rank);
+    let rank_address = self.add_descriptor_offset(allocation, field_offset("rank")?);
+    self.builder.store(rank_word, rank_address);
+    for (dimension, extent) in extents.iter().enumerate() {
+      let field_name = if rank == 1 {
+        "count".to_string()
+      } else {
+        format!("count_{}", dimension + 1)
+      };
+      let address = self.add_descriptor_offset(allocation, field_offset(&field_name)?);
+      self.builder.store(*extent, address);
+    }
+    if fields.iter().any(|field| field.name == "capacity") {
+      let address = self.add_descriptor_offset(allocation, field_offset("capacity")?);
+      self.builder.store(count, address);
+    }
+    Ok(())
   }
 
   fn generate_value_at_assign(&mut self, value_at: &ValueAtAssignStmt) {

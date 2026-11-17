@@ -332,7 +332,7 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
           name: Spanned::new(range.variable.node.clone(), range.variable.span.clone()),
           type_annotation: Some(range.var_type.clone()),
           unit: None,
-          value: range.from.clone(),
+          value: Some(range.from.clone()),
           location: range.variable.span.clone(),
           comments: AttachedComments::default(),
         };
@@ -367,13 +367,13 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
           location: stdin.location.clone(),
         }),
         unit: None,
-        value: Expr::StringLiteral(StringLiteral {
+        value: Some(Expr::StringLiteral(StringLiteral {
           parts: vec![StringPart::Text(Spanned::new(
             "".to_string(),
             stdin.location.clone(),
           ))],
           location: stdin.location.clone(),
-        }),
+        })),
         location: stdin.location.clone(),
         comments: AttachedComments::default(),
       };
@@ -806,7 +806,10 @@ fn build_var_def(pair: Pair<Rule>) -> Result<VarDefStmt, String> {
     name: name.ok_or("Definition requires a name")?,
     type_annotation,
     unit,
-    value: value.ok_or("Definition requires a value expression")?,
+    // A missing initializer is accepted here and checked by semantic analysis:
+    // only a zero-product array with constant extents may omit it
+    // (LDP-0003 §2.1.11).
+    value,
     location,
     comments,
   })

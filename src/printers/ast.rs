@@ -264,8 +264,14 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
         printer.print_leaf("unit", &unit.raw, &unit.location);
       }
 
-      printer.print_label("value");
-      printer.with_indent(|p| p.visit_expr(&var_def.value));
+      if let Some(value) = &var_def.value {
+        printer.print_label("value");
+        printer.with_indent(|p| p.visit_expr(value));
+      } else {
+        // A shape-only declaration has no value expression to show; its shape
+        // lives in the type annotation printed above (LDP-0003 §2.1.11).
+        printer.print_leaf("value", "(none: stated shape)", &var_def.location);
+      }
     });
   }
 

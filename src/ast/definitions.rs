@@ -419,8 +419,11 @@ pub struct VarDefStmt {
   pub type_annotation: Option<TypeName>,
   /// Optional physical unit for dimensional analysis.
   pub unit: Option<Unit>,
-  /// The initialization expression.
-  pub value: Expr,
+  /// The initialization expression, or `None` for a declaration whose whole
+  /// value is its stated shape: a zero-product array with constant extents
+  /// (`var m as 2D array of i32 of 0 by 5 elements`, LDP-0003 §2.1.11). Every
+  /// other declaration needs one (complete initialisation, §2.1.2).
+  pub value: Option<Expr>,
   /// Location spanning the entire definition statement.
   pub location: SourceLocation,
   /// Comments attached to this statement.

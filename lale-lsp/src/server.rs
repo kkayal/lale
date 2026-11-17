@@ -448,7 +448,9 @@ fn collect_stmt(stmt: &Stmt, doc: &DocState, out: &mut Vec<SpanEntry>) {
           out,
         );
       }
-      collect_expr(&s.value, doc, out);
+      if let Some(value) = &s.value {
+        collect_expr(value, doc, out);
+      }
     }
     Stmt::FnDef(s) => {
       add_label(
@@ -1468,7 +1470,9 @@ fn extract_defs_from_stmt(
     Stmt::VarDef(v) => {
       let loc = &v.name.span;
       defs.insert(v.name.node.clone(), (loc.start_pos, loc.end_pos));
-      extract_defs_from_expr(&v.value, defs);
+      if let Some(value) = &v.value {
+        extract_defs_from_expr(value, defs);
+      }
     }
     Stmt::FnDef(f) => {
       let loc = &f.name.span;
