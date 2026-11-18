@@ -505,6 +505,121 @@ check()
 }
 
 #[test]
+fn zero_and_null_contract_checks_are_emitted() {
+  let module = compile_to_ir(
+    r#"
+import fn signature lib_ints(n as u64) returns ref of array of i8 of n elements
+import fn signature lib_mat(r as u64, c as u64) returns ref of 2D array of i8 of r by c elements
+
+fn check() returns nothing
+    var r as ref of array of i8 = lib_ints(2 as u64)
+    var m as ref of 2D array of i8 = lib_mat(2 as u64, 0 as u64)
+    write r.elements
+    write m.dimensions
+end fn
+
+check()
+"#,
+  );
+  let ir = print_module(&module);
+  assert!(
+    ir.contains("a null pointer for a non-empty result"),
+    "every shape must reject `(NULL, n > 0)`:\n{ir}"
+  );
+  assert!(
+    ir.contains("a zero-product rectangular result must use a null pointer"),
+    "a rectangular zero-product result must be null:\n{ir}"
+  );
+}
+
+#[test]
+fn copy_zero_product_selects_a_null_pointer() {
+  let module = compile_to_ir(
+    r#"
+import fn signature lib_ints(n as u64) returns copy array of i8 of n elements
+
+var xs as array of i8 = lib_ints(0 as u64)
+"#,
+  );
+  let ir = print_module(&module);
+  assert!(
+    ir.contains("ffi.return.empty"),
+    "a zero-product copy must null its pointer word:\n{ir}"
+  );
+}
+
+#[test]
+fn zero_count_ref_preserves_the_origin_pointer() {
+  let (stdout, stderr, ok) = run_source(
+    r#"
+import fn signature malloc(n as u64) returns ref of array of i8 of n elements
+
+fn check() returns nothing
+    var r as ref of array of i8 = malloc(0 as u64)
+    write r.elements
+    write unsafe bitcast r.ptr as u64
+end fn
+
+check()
+"#,
+  );
+  assert!(ok, "program should run, stderr: {stderr}");
+  let mut lines = stdout.lines();
+  assert_eq!(lines.next(), Some("0"), "count must be zero: {stdout}");
+  let pointer: u64 = lines
+    .next()
+    .expect("the pointer line")
+    .parse()
+    .expect("the pointer must print as a number");
+  assert!(
+    pointer != 0,
+    "a zero-count rank-1 `ref` must keep the library's pointer: {stdout}"
+  );
+}
+
+#[test]
+fn zero_count_copy_does_not_take_the_foreign_pointer() {
+  let (stdout, stderr, ok) = run_source(
+    r#"
+import fn signature malloc(n as u64) returns copy array of i8 of n elements
+
+var xs as array of i8 = malloc(0 as u64)
+write xs.elements
+"#,
+  );
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert_eq!(stdout, "0\n", "stderr: {stderr}");
+  // The copy owns nothing, so it must not adopt the library's buffer; exactly
+  // the library's zero-byte allocation therefore remains outstanding.
+  assert!(
+    stderr.contains("HEAP LEAK: 1 allocation(s) not freed"),
+    "the copy must not adopt the foreign pointer, got: {stderr}"
+  );
+}
+
+#[test]
+fn rectangular_zero_product_requires_a_null_pointer() {
+  // `malloc(0)` yields a non-null pointer in the interpreter, while the extent
+  // product is zero, so the declaration's contract is violated.
+  let (_stdout, stderr, _ok) = run_source(
+    r#"
+import fn signature malloc(n as u64) returns ref of 2D array of i8 of n by n elements
+
+fn check() returns nothing
+    var m as ref of 2D array of i8 = malloc(0 as u64)
+    write m.dimensions
+end fn
+
+check()
+"#,
+  );
+  assert!(
+    stderr.contains("a zero-product rectangular result must use a null pointer"),
+    "expected the rectangular zero rule, got: {stderr}"
+  );
+}
+
+#[test]
 fn text_scan_rejects_a_buffer_shorter_than_declared() {
   // The simulated buffer is zero-filled, so it holds no code point at all.
   let (_stdout, stderr, ok) = run_source(

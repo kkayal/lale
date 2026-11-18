@@ -10991,7 +10991,18 @@ impl<'a> IrGenerator<'a> {
           .iter()
           .map(|index| bound_argument(*index, "an extent"))
           .collect::<CompileResult<Vec<_>>>()?;
-        let descriptor = self.build_foreign_array_descriptor(&array_type, raw, &extent_values)?;
+        let count = self.emit_product(&extent_values, location);
+        self.emit_ffi_pointer_contract_checks(raw, count, *rank > 1, location);
+        // A zero-product `copy` owns no payload, so its descriptor must use a
+        // null pointer: keeping the library's pointer would make an owning value
+        // alias a foreign buffer and free it at scope exit. A rank-1 `ref`
+        // instead preserves the origin pointer verbatim (LDP-0003 §4.2.5).
+        let pointer = match contract.mode {
+          FfiReturnMode::Copy => self.select_nonempty_pointer(raw, count),
+          FfiReturnMode::Ref { .. } => raw,
+        };
+        let descriptor =
+          self.build_foreign_array_descriptor(&array_type, pointer, &extent_values)?;
         match contract.mode {
           // The library retains the original, so Lale owns an independent copy.
           FfiReturnMode::Copy => Ok(self.emit_dynamic_array_deep_copy(descriptor, &array_type)),
@@ -11002,6 +11013,7 @@ impl<'a> IrGenerator<'a> {
       }
       FfiReturnShape::Text { chars } => {
         let chars_value = bound_argument(*chars, "`chars`")?;
+        self.emit_ffi_pointer_contract_checks(raw, chars_value, false, location);
         let bytes_value = self.emit_ffi_text_scan(raw, chars_value, location)?;
         let target = IrType::struct_ref("text");
         let descriptor = self
@@ -11011,6 +11023,7 @@ impl<'a> IrGenerator<'a> {
       }
       FfiReturnShape::Binary { bytes } => {
         let bytes_value = bound_argument(*bytes, "`bytes`")?;
+        self.emit_ffi_pointer_contract_checks(raw, bytes_value, false, location);
         let target = IrType::struct_ref("binary");
         let descriptor = self
           .builder
@@ -11032,6 +11045,80 @@ impl<'a> IrGenerator<'a> {
       FfiReturnMode::Copy => self.builder.deep_copy(descriptor, target),
       FfiReturnMode::Ref { .. } => self.reference_to_descriptor(descriptor, target),
     }
+  }
+
+  /// Enforce the FFI return pointer contract (LDP-0003 §3.3.2, §4.2.5).
+  ///
+  /// `(NULL, n > 0)` is a contract violation for every shape: a non-empty result
+  /// must address a buffer. A **rectangular** zero-product result is the mirror
+  /// rule: the foreign function must return null and leave no allocation,
+  /// because the empty value has no descriptor word in which a pointer could be
+  /// kept and later released. A rank-1 zero-count result may carry either null
+  /// or a real pointer; `ref` preserves whatever it is.
+  fn emit_ffi_pointer_contract_checks(
+    &mut self,
+    raw: ValueId,
+    count: ValueId,
+    rectangular: bool,
+    location: &SourceLocation,
+  ) {
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_empty = self.builder.eq(count, zero);
+    let address = self.builder.ptr_to_int(raw);
+    let null_address = self.builder.const_int(IrType::I64, 0);
+    let is_null = self.builder.eq(address, null_address);
+
+    // A non-empty result must not be null: `is_empty || !is_null`.
+    let non_null = self.builder.not(is_null);
+    let allowed = self.builder.or(is_empty, non_null);
+    self.builder.fail_unless(
+      allowed,
+      "FFI return: the foreign function returned a null pointer for a non-empty result \
+       (LDP-0003 §3.3.2)",
+      location.source_file.as_str(),
+      location.line as i64,
+      location.col as i64,
+    );
+
+    if rectangular {
+      // `!is_empty || is_null`.
+      let has_elements = self.builder.not(is_empty);
+      let ok = self.builder.or(has_elements, is_null);
+      self.builder.fail_unless(
+        ok,
+        "FFI return: a zero-product rectangular result must use a null pointer \
+         (LDP-0003 §4.2.5)",
+        location.source_file.as_str(),
+        location.line as i64,
+        location.col as i64,
+      );
+    }
+  }
+
+  /// The pointer word of a `copy` array result: `raw` when the result has
+  /// elements, null when its extent product is zero. A zero-product copy owns
+  /// no payload, so keeping the library's pointer would make an owning value
+  /// alias a foreign buffer and free it at scope exit (LDP-0003 §4.2.5).
+  fn select_nonempty_pointer(&mut self, raw: ValueId, count: ValueId) -> ValueId {
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_empty = self.builder.eq(count, zero);
+    let slot = self.builder.alloca(IrType::raw_ptr());
+    let empty_block = self.builder.create_block("ffi.return.empty");
+    let live_block = self.builder.create_block("ffi.return.live");
+    let merge_block = self.builder.create_block("ffi.return.merge");
+    self.builder.cond_br(is_empty, empty_block, live_block);
+
+    self.builder.position_at(empty_block);
+    let null = self.builder.const_null();
+    self.builder.store(null, slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(live_block);
+    self.builder.store(raw, slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(merge_block);
+    self.builder.load(slot, IrType::raw_ptr())
   }
 
   /// Wrap a descriptor value in a non-owning reference: the reference is the

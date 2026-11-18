@@ -1299,6 +1299,13 @@ impl IrBuilder {
     dst
   }
 
+  /// Emit a pointer-to-integer conversion (the address as an `i64`).
+  pub fn ptr_to_int(&mut self, src: ValueId) -> ValueId {
+    let dst = self.alloc_value(IrType::I64);
+    self.emit(Instruction::PtrToInt { dst, src });
+    dst
+  }
+
   // ========== String Operations ==========
 
   /// Emit a string concatenation.

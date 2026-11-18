@@ -1873,7 +1873,7 @@ inline fields stay out of Phase 4 (§6.2).
 **Goal.** Implement the C→Lale direction — imported signatures and return
 handling — without depending on the `export C fn` work scheduled for Phase 7.
 
-**Status (2026-11-18): phases 5a–5b landed; 5c–5e remain.**
+**Status (2026-11-18): phases 5a–5c landed; 5d–5e remain.**
 
 - **Done (5a): the declaration form and one resolution.** `signature_return`
   accepts an optional `copy` before the type and an `ffi_extent_clause` after it;
@@ -1911,11 +1911,18 @@ handling — without depending on the `export C fn` work scheduled for Phase 7.
   byte length: `__lale_text_scan_bytes` (a new runtime hook, documented in
   `ABI_SPECIFICATION.md`) counts `chars` code points and verifies the terminator;
   `chars == 0` reads no byte. The interim call gate from 5a is gone.
-- **Next (5c): the two zero rules** — a rank-1 zero-count `ref` preserves the
-  origin pointer verbatim, a rectangular zero-product result must have a null
-  pointer, `(NULL, n > 0)` is a runtime contract violation for every shape, and
-  `text` with `chars == 0` constructs empty (the hook already does not
-  dereference). Then 5d (the FFI unit rule) and 5e (the F1 documentation rows).
+- **Done (5c): the two zero rules and the null contract.** Every shape rejects
+  `(NULL, n > 0)` with a runtime contract error before any dereference. A
+  rectangular zero-product result must come back as null (a non-null pointer
+  aborts, because the empty value has no word in which to keep and release it).
+  A rank-1 zero-count `ref` preserves the origin pointer verbatim, which is what
+  lets the program release it with the library's deallocator. A zero-product
+  `copy` instead selects a null `ptr` (the copy owns nothing and must not adopt
+  the library's buffer). `text` with `chars == 0` builds an empty descriptor and
+  reads no terminator.
+- **Next (5d): the FFI unit rule** — a mismatch against a declared unit is an
+  error; a unit-carrying value passed to a unitless foreign parameter warns.
+  Then 5e (the F1 documentation rows).
 
 **Work items.**
 
