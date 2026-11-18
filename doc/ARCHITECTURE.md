@@ -71,6 +71,7 @@ This document describes the internal architecture of the Lale compiler for devel
      - [Stack Frame Reclamation](#stack-frame-reclamation)
      - [Bounds Checking](#bounds-checking)
      - [FFI](#ffi)
+     - [Imported Return Contracts](#imported-return-contracts)
      - [Key Instructions](#key-instructions)
      - [Test Execution](#test-execution)
      - [Write System and String Handling](#write-system-and-string-handling)
@@ -2151,6 +2152,65 @@ The FFI boundary uses the **host platform C ABI** (not the internal AAPCS64 ABI)
 The `call_extern` dispatcher keeps thin match arms for typed value extraction and
 marshal Lale-only types (`text`, `T?`) to C-compatible forms at the boundary.
 
+#### Imported Return Contracts
+
+An `import fn signature` may return an array, `text`, or `binary` through an
+**FFI return contract** (LDP-0003 §3.3.2, §4.2.5). The foreign symbol still
+returns a bare pointer; the contract says how the compiler turns that pointer into
+a Lale value and binds the result's count to one of the declared parameters.
+
+**Declaration and resolution.** `signature_return` in `lale.pest` accepts an
+optional `copy` before the type and an extent clause after it
+(`ffi_extent_clause`). `FnSignatureStmt` carries `is_copy_return`,
+`return_extents`, and `return_extent_word`. `resolve_ffi_return` (`src/ffi.rs`) is
+the single resolution used by semantic analysis and IR generation, so the two
+cannot disagree: it enforces one ownership mode, the extent placement (inside an
+array type, after `text` / `binary`), one extent per dimension, the noun
+(`elements` / `chars` / `bytes`), and that every extent is a bare `u64`
+parameter. The contract types live in `src/ir/ffi.rs`; the analyzer re-exports
+them, keeping the IR module free of AST dependencies.
+
+**Carrying and serialising the contract.** The resolved `FfiReturnSpec` is stored
+on the `ExternFunc` as `ffi_return`. The IR printer appends it as a trailing
+`[copy array 1 0]` / `[readonly ref text 1]` (IR format minor 1.1), and the IR
+parser reads it back, so `--roundtrip` preserves it. A contract-free extern keeps
+the historical `declare @name(params) -> ret` spelling. Generated code declares
+the text-scan hook lazily; `copy_module_to_target` copies a module's contracted
+externs and any extern its merged functions call (including that hook), so the
+root module declares every foreign symbol it names.
+
+**Call-site materialisation** (`materialize_ffi_return` in `src/ir_gen.rs`). After
+the foreign call yields a `ptr`, the compiler:
+
+1. checks `(NULL, n > 0)` with `ptr_to_int` + `failunless` before any dereference;
+2. builds the descriptor words from the pointer, the declared rank, and the
+   runtime extent arguments bound by the declaration (rank 1's `capacity` equals
+   its count);
+3. finishes according to the mode — `copy` deep-copies the payload (per element
+   when the element type owns heap data), while `ref` / `readonly ref` stores the
+   descriptor in a frame slot and yields `ref<T>` to that copy.
+
+**Zero rules.** A rank-1 `ref` keeps the returned pointer verbatim at any count,
+so `x.ptr` can be released by the library's own deallocator. Every other
+zero-product result selects a null `ptr` (`select_nonempty_pointer`): a
+rectangular empty shape has no word in which to keep a pointer, and an owning
+copy must not adopt the library's buffer. A stray non-null pointer at a
+rectangular zero-product shape is dropped, never freed (F1.03).
+
+**`text` returns.** A `text` descriptor needs `bytes` as well as `chars`, so the
+call site invokes the `__lale_text_scan_bytes` runtime hook
+(`doc/ABI_SPECIFICATION.md` §4). The hook counts `chars` code points, requires a
+NUL terminator at that byte, and performs no UTF-8 validation; `chars == 0`
+returns zero without dereferencing the pointer. The builtin
+`__lale_construct_text_in_place(ptr, bytes)` scans the other way — from a known
+byte length to `chars` — so it does not fit a declaration that supplies `chars`;
+this hook plus the ordinary `%text` descriptor is the implemented mechanism.
+
+**Units.** A declared foreign unit is checked like any other parameter unit. A
+unit-carrying argument passed to a unitless foreign parameter warns, naming the
+declaration fix; see `doc/ABI_SPECIFICATION.md` §4 and `doc/lale.md`
+§ C Foreign Function Interface.
+
 #### Key Instructions
 
 | Instruction                                   | Behaviour                                                                                              |
@@ -2968,7 +3028,7 @@ The `text` type is a struct `{ ptr: pointer, bytes: u64, chars: u64 }` — a "fa
 
 Every Lale `text` is null‑terminated: the byte immediately following the data (at offset `bytes` from `ptr`) is always `\0`. This means `s.ptr` can be passed directly to C functions expecting `const char*` — for example, `write(fd, s.ptr, s.bytes)` or `fopen(s.ptr, "r")`. The `bytes` field remains authoritative for Lale code (never scanned for the terminator).
 
-This is a one‑way bridge: `s.ptr` is C‑compatible, but a bare `char*` from C is not a Lale `text`. Lale always needs the length. The `__lale_construct_text_in_place` function wraps a known pointer+length into a `text` for FFI interop.
+This is a one‑way bridge: `s.ptr` is C‑compatible, but a bare `char*` from C is not a Lale `text`. Lale always needs the length. Wrap a known pointer and length with the `text(ptr, bytes, chars)` constructor, or declare an FFI return contract (`returns ref of text of n chars` / `returns copy text of n chars`) and let the compiler build the descriptor (see §4.8 "Imported Return Contracts").
 
 #### What It Costs
 

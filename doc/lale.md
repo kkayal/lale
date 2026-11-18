@@ -2080,7 +2080,85 @@ When calling C functions, Lale types map directly to C types:
 and `buf.bytes` (a `size_t`), or `buf.ptr` alone when a raw byte buffer is expected.
 A `binary` has no C representation of its own.
 
-**Important**: Lale `text` values are null‑terminated: the byte at `ptr[bytes]` is always `\0`. This means `s.ptr` can be passed directly to C functions expecting `const char*`. The `bytes` field carries the byte count — Lale code never scans for the terminator. A bare `char*` from C is not a Lale `text`; use `__lale_construct_text_in_place(ptr, bytes)` to wrap it with a known length.
+**Important**: Lale `text` values are null‑terminated: the byte at `ptr[bytes]` is always `\0`. This means `s.ptr` can be passed directly to C functions expecting `const char*`. The `bytes` field carries the byte count — Lale code never scans for the terminator. A bare `char*` from C is not a Lale `text`. If you know its **byte** length, `__lale_construct_text_in_place(ptr, bytes)` wraps it (it checks the terminator and counts the code points). If you know the **code-point** count, use the `text(ptr, bytes, chars)` constructor, or declare an FFI return contract (below) and let the compiler build the value.
+
+##### Returning Arrays, Text, and Binary from C
+
+A C function that returns a buffer hands back a bare pointer. Lale also needs the
+count, so the declaration binds the result's count to one of its parameters. An
+**extent** is the name of a `u64` parameter whose runtime value becomes the
+count.
+
+```lale
+// C: const int32_t *lib_ints(size_t n);   // library-owned; the library retains it
+import fn signature lib_ints(n as u64) returns copy array of i32 of n elements
+
+var xs as array of i32 = lib_ints(5 as u64)   // Lale owns an independent copy
+write xs.elements                               // 5
+```
+
+There are two ownership modes:
+
+| Mode                   | Lale value                                   | Who frees the buffer                        |
+| ---------------------- | -------------------------------------------- | ------------------------------------------- |
+| `ref` / `readonly ref` | a non-owning reference (`ref of array of T`) | the program, with the library's deallocator |
+| `copy`                 | an owning `array of T` / `text` / `binary`   | Lale, at scope exit                         |
+
+Use `copy` for a **getter that keeps the original** — the library still owns that
+buffer, so Lale must not free it, and neither must the program. Use `ref` for a
+**library-allocated** buffer: the value describes the buffer without owning it,
+and the program releases the original through the library's own function.
+`readonly ref` only promises that _your_ Lale code will not write through the
+reference; it cannot stop the C side (or another alias, or another thread) from
+changing the buffer.
+
+```lale
+// C: int32_t *lib_alloc_ints(size_t n);   // library-allocated
+import fn signature lib_alloc_ints(n as u64) returns ref of array of i32 of n elements
+import fn signature lib_free(p as pointer) returns nothing
+
+var ys as ref of array of i32 = lib_alloc_ints(5 as u64)
+lib_free(ys.ptr)   // ✅ the library's deallocator — never free(ys.ptr)
+```
+
+Rectangular results name one extent per dimension, outermost first:
+
+```lale
+// C: const double *lib_matrix(size_t rows, size_t cols);
+import fn signature lib_matrix(rows as u64, cols as u64) \
+    returns readonly ref of 2D array of f64 of rows by cols elements
+```
+
+`text` and `binary` results use `of n chars` and `of n bytes`. A `text` result is
+scanned to the declared code-point count and must have a NUL terminator there;
+the scan does **no** UTF‑8 validation, so a short or hostile buffer is read past
+its end before the failure fires. **Only bind trusted strings as `text`.** For
+untrusted or unverified data, use `binary of n bytes`: it copies exactly the
+declared bytes and has no terminator rule.
+
+**Zero results.** A non-empty result with a null pointer is a runtime contract
+violation — the program stops with a clear error instead of reading through null.
+`(NULL, 0)` is a valid empty result. A zero-count rank‑1 `ref` keeps the returned
+pointer verbatim, so you can still pass `x.ptr` to the library's deallocator; a
+rectangular empty result (any extent zero) reports a null pointer even if the
+library returned a stray one, and Lale never frees that stray allocation. An
+empty `text` (`0 chars`) is built without reading the buffer.
+
+**Units.** `xs.elements` carries unit `<elements>`, and `.bytes` carries
+`<bytes>`. Passing such a value to a **unitless** foreign parameter is a warning,
+because the C side cannot check a unit. To make it a checked contract, declare
+the unit in the import signature:
+
+```lale
+import fn signature c_sum(data as pointer, count as u64 in <elements>) returns i32
+
+var xs as array of i32 = [10, 20, 30]
+write c_sum(xs.ptr, xs.elements)   // now checked
+```
+
+There is **no marshalling layer**: the programmer passes each foreign parameter
+explicitly (`xs.ptr` and `xs.elements`, or `t.ptr` and `t.bytes`). Passing the
+array itself where two parameters are declared is an ordinary arity error.
 
 ##### Standard Library Pattern: Wrapping C Functions
 
@@ -2129,7 +2207,7 @@ Unlike many languages, all C dependencies in Lale are **explicit**:
 - Every `import fn signature` is visible in your code
 - You see exactly which C libraries you depend on
 - In no-std environments, you can provide custom implementations of any hook
-- The runtime hooks (`write`, `read`, `open`, `close`, `lseek`, `malloc`, `free`, `pow`, `puts`, `strtod`, `strtol`, `strtoul`, `clock_gettime`, `__lale_exit`, `__lale_malloc_u64`, `__lale_free_pointer`, `__lale_read_line`, `__lale_timestamp`, `__lale_log_level`) are user-replaceable; the authoritative set is `doc/ABI_SPECIFICATION.md`
+- The runtime hooks (`write`, `read`, `open`, `close`, `lseek`, `malloc`, `free`, `pow`, `puts`, `strtod`, `strtol`, `strtoul`, `clock_gettime`, `__lale_exit`, `__lale_malloc_u64`, `__lale_free_pointer`, `__lale_read_line`, `__lale_timestamp`, `__lale_log_level`, `__lale_text_scan_bytes`) are user-replaceable; the authoritative set is `doc/ABI_SPECIFICATION.md`
 
 ---
 

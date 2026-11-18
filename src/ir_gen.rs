@@ -2819,18 +2819,7 @@ impl<'a> IrGenerator<'a> {
   /// Functions that already exist in the target are remapped (not duplicated).
   /// Internal globals referenced by copied functions are also copied with ID remapping.
   fn copy_module_to_target(target_module: &mut Module, src_module: &Module) {
-    use crate::ir::instructions::Instruction;
-
-    // Extern declarations are informational, with one exception: an FFI return
-    // contract (LDP-0003 §3.3.2) is data that code generation and IR
-    // serialisation must preserve. A module's contracted externs therefore
-    // travel with it; a contract-free extern stays implicit (calls resolve by
-    // name), which keeps the merged IR in its historical form.
-    for ext in &src_module.extern_funcs {
-      if ext.ffi_return.is_some() && !target_module.has_extern_func(&ext.name) {
-        target_module.add_extern_func(ext.clone());
-      }
-    }
+    use crate::ir::instructions::{FuncRef, Instruction};
 
     // Copy struct definitions (e.g. `str` from builtins.lale) into the target.
     // Skip structs that already exist by name so a struct is never duplicated.
@@ -2854,6 +2843,38 @@ impl<'a> IrGenerator<'a> {
         let new_id = target_module.alloc_func_id();
         id_remap_map.insert(func.id, new_id);
         funcs_to_add.push((func.clone(), new_id));
+      }
+    }
+
+    // Extern declarations travel with the functions that call them. A contracted
+    // extern is always copied because its contract is data that code generation
+    // and IR serialisation need; a compiler-emitted hook (for example
+    // `__lale_text_scan_bytes`) is copied only when a merged function calls it,
+    // so the root module keeps a declaration for every foreign symbol it names.
+    // A contract-free extern with no call site stays implicit, which keeps the
+    // merged IR in its historical form.
+    let mut called_externs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (func, _) in &funcs_to_add {
+      for block in &func.blocks {
+        for instr in &block.instructions {
+          if let Instruction::Call {
+            func: FuncRef::External(name),
+            ..
+          }
+          | Instruction::CallVoid {
+            func: FuncRef::External(name),
+            ..
+          } = instr
+          {
+            called_externs.insert(name.as_str());
+          }
+        }
+      }
+    }
+    for ext in &src_module.extern_funcs {
+      let needed = ext.ffi_return.is_some() || called_externs.contains(ext.name.as_str());
+      if needed && !target_module.has_extern_func(&ext.name) {
+        target_module.add_extern_func(ext.clone());
       }
     }
 
@@ -10992,14 +11013,17 @@ impl<'a> IrGenerator<'a> {
           .map(|index| bound_argument(*index, "an extent"))
           .collect::<CompileResult<Vec<_>>>()?;
         let count = self.emit_product(&extent_values, location);
-        self.emit_ffi_pointer_contract_checks(raw, count, *rank > 1, location);
-        // A zero-product `copy` owns no payload, so its descriptor must use a
-        // null pointer: keeping the library's pointer would make an owning value
-        // alias a foreign buffer and free it at scope exit. A rank-1 `ref`
-        // instead preserves the origin pointer verbatim (LDP-0003 §4.2.5).
+        self.emit_ffi_pointer_contract_checks(raw, count, location);
+        // A rank-1 `ref` preserves the returned pointer verbatim at any count
+        // (F1.07): the program needs it to release the buffer with the library's
+        // own deallocator. Every other zero-product result nulls the
+        // descriptor's `ptr`: a rectangular empty shape has no word in which to
+        // keep a pointer, and a `copy` never adopts the library's buffer. A
+        // non-null pointer at a rectangular zero-product shape is the foreign
+        // side's contract breach; it is dropped, never freed (F1.03).
         let pointer = match contract.mode {
-          FfiReturnMode::Copy => self.select_nonempty_pointer(raw, count),
-          FfiReturnMode::Ref { .. } => raw,
+          FfiReturnMode::Ref { .. } if *rank == 1 => raw,
+          _ => self.select_nonempty_pointer(raw, count),
         };
         let descriptor =
           self.build_foreign_array_descriptor(&array_type, pointer, &extent_values)?;
@@ -11013,7 +11037,7 @@ impl<'a> IrGenerator<'a> {
       }
       FfiReturnShape::Text { chars } => {
         let chars_value = bound_argument(*chars, "`chars`")?;
-        self.emit_ffi_pointer_contract_checks(raw, chars_value, false, location);
+        self.emit_ffi_pointer_contract_checks(raw, chars_value, location);
         let bytes_value = self.emit_ffi_text_scan(raw, chars_value, location)?;
         let target = IrType::struct_ref("text");
         let descriptor = self
@@ -11023,7 +11047,7 @@ impl<'a> IrGenerator<'a> {
       }
       FfiReturnShape::Binary { bytes } => {
         let bytes_value = bound_argument(*bytes, "`bytes`")?;
-        self.emit_ffi_pointer_contract_checks(raw, bytes_value, false, location);
+        self.emit_ffi_pointer_contract_checks(raw, bytes_value, location);
         let target = IrType::struct_ref("binary");
         let descriptor = self
           .builder
@@ -11047,19 +11071,17 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
-  /// Enforce the FFI return pointer contract (LDP-0003 §3.3.2, §4.2.5).
+  /// Enforce the FFI return pointer contract (LDP-0003 §3.3.2).
   ///
   /// `(NULL, n > 0)` is a contract violation for every shape: a non-empty result
-  /// must address a buffer. A **rectangular** zero-product result is the mirror
-  /// rule: the foreign function must return null and leave no allocation,
-  /// because the empty value has no descriptor word in which a pointer could be
-  /// kept and later released. A rank-1 zero-count result may carry either null
-  /// or a real pointer; `ref` preserves whatever it is.
+  /// must address a buffer, so the runtime rejects it rather than reading
+  /// through null. A zero-count result may carry either null or a real pointer,
+  /// and the shape rules decide what the descriptor keeps (see
+  /// `select_nonempty_pointer`).
   fn emit_ffi_pointer_contract_checks(
     &mut self,
     raw: ValueId,
     count: ValueId,
-    rectangular: bool,
     location: &SourceLocation,
   ) {
     let zero = self.builder.const_uint(IrType::U64, 0);
@@ -11079,26 +11101,16 @@ impl<'a> IrGenerator<'a> {
       location.line as i64,
       location.col as i64,
     );
-
-    if rectangular {
-      // `!is_empty || is_null`.
-      let has_elements = self.builder.not(is_empty);
-      let ok = self.builder.or(has_elements, is_null);
-      self.builder.fail_unless(
-        ok,
-        "FFI return: a zero-product rectangular result must use a null pointer \
-         (LDP-0003 §4.2.5)",
-        location.source_file.as_str(),
-        location.line as i64,
-        location.col as i64,
-      );
-    }
   }
 
-  /// The pointer word of a `copy` array result: `raw` when the result has
-  /// elements, null when its extent product is zero. A zero-product copy owns
-  /// no payload, so keeping the library's pointer would make an owning value
-  /// alias a foreign buffer and free it at scope exit (LDP-0003 §4.2.5).
+  /// The pointer word of an array result that owns nothing when empty: `raw`
+  /// when the result has elements, null when its extent product is zero.
+  ///
+  /// A rectangular zero-product shape (F1.03) has no descriptor word in which a
+  /// pointer could be kept and released, so a stray non-null return is dropped —
+  /// never freed, never a crash. A zero-product `copy` likewise owns no payload,
+  /// so keeping the library's pointer would make an owning value alias a foreign
+  /// buffer and free it at scope exit.
   fn select_nonempty_pointer(&mut self, raw: ValueId, count: ValueId) -> ValueId {
     let zero = self.builder.const_uint(IrType::U64, 0);
     let is_empty = self.builder.eq(count, zero);

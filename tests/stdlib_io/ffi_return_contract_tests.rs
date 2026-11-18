@@ -648,17 +648,14 @@ check()
 }
 
 #[test]
-fn zero_and_null_contract_checks_are_emitted() {
+fn the_non_empty_null_contract_is_emitted() {
   let module = compile_to_ir(
     r#"
 import fn signature lib_ints(n as u64) returns ref of array of i8 of n elements
-import fn signature lib_mat(r as u64, c as u64) returns ref of 2D array of i8 of r by c elements
 
 fn check() returns nothing
     var r as ref of array of i8 = lib_ints(2 as u64)
-    var m as ref of 2D array of i8 = lib_mat(2 as u64, 0 as u64)
     write r.elements
-    write m.dimensions
 end fn
 
 check()
@@ -668,10 +665,6 @@ check()
   assert!(
     ir.contains("a null pointer for a non-empty result"),
     "every shape must reject `(NULL, n > 0)`:\n{ir}"
-  );
-  assert!(
-    ir.contains("a zero-product rectangular result must use a null pointer"),
-    "a rectangular zero-product result must be null:\n{ir}"
   );
 }
 
@@ -741,15 +734,17 @@ write xs.elements
 }
 
 #[test]
-fn rectangular_zero_product_requires_a_null_pointer() {
-  // `malloc(0)` yields a non-null pointer in the interpreter, while the extent
-  // product is zero, so the declaration's contract is violated.
-  let (_stdout, stderr, _ok) = run_source(
+fn rectangular_zero_product_drops_a_stray_pointer() {
+  // F1.03: `malloc(0)` yields a non-null pointer while the extent product is
+  // zero. Lale drops it (the descriptor's `ptr` is null), accepts the value, and
+  // neither crashes nor frees the foreign allocation.
+  let (stdout, stderr, ok) = run_source(
     r#"
 import fn signature malloc(n as u64) returns ref of 2D array of i8 of n by n elements
 
 fn check() returns nothing
     var m as ref of 2D array of i8 = malloc(0 as u64)
+    write m.elements
     write m.dimensions
 end fn
 
@@ -757,8 +752,15 @@ check()
 "#,
   );
   assert!(
-    stderr.contains("a zero-product rectangular result must use a null pointer"),
-    "expected the rectangular zero rule, got: {stderr}"
+    ok,
+    "a stray pointer must not abort the program, stderr: {stderr}"
+  );
+  assert_eq!(stdout, "0\n[0, 0]\n", "stderr: {stderr}");
+  // The stray allocation is the foreign side's contract breach: Lale must not
+  // free it, so exactly that one allocation remains outstanding.
+  assert!(
+    stderr.contains("HEAP LEAK: 1 allocation(s) not freed"),
+    "Lale must not free the stray foreign pointer, got: {stderr}"
   );
 }
 

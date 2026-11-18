@@ -1873,7 +1873,7 @@ inline fields stay out of Phase 4 (§6.2).
 **Goal.** Implement the C→Lale direction — imported signatures and return
 handling — without depending on the `export C fn` work scheduled for Phase 7.
 
-**Status (2026-11-18): phases 5a–5d landed; 5e remains.**
+**Status (2026-11-18): Phase 5 complete (5a–5e landed).**
 
 - **Done (5a): the declaration form and one resolution.** `signature_return`
   accepts an optional `copy` before the type and an `ffi_extent_clause` after it;
@@ -1913,12 +1913,12 @@ handling — without depending on the `export C fn` work scheduled for Phase 7.
   `chars == 0` reads no byte. The interim call gate from 5a is gone.
 - **Done (5c): the two zero rules and the null contract.** Every shape rejects
   `(NULL, n > 0)` with a runtime contract error before any dereference. A
-  rectangular zero-product result must come back as null (a non-null pointer
-  aborts, because the empty value has no word in which to keep and release it).
-  A rank-1 zero-count `ref` preserves the origin pointer verbatim, which is what
-  lets the program release it with the library's deallocator. A zero-product
-  `copy` instead selects a null `ptr` (the copy owns nothing and must not adopt
-  the library's buffer). `text` with `chars == 0` builds an empty descriptor and
+  rectangular zero-product descriptor holds a null `ptr`: a stray non-null
+  return is dropped, never freed, and never a crash (F1.03). A rank-1 zero-count
+  `ref` preserves the origin pointer verbatim (F1.01, F1.07), which is what lets
+  the program release it with the library's deallocator. A zero-product `copy`
+  instead selects a null `ptr` (the copy owns nothing and must not adopt the
+  library's buffer). `text` with `chars == 0` builds an empty descriptor and
   reads no terminator.
 - **Done (5d): the FFI unit rule.** A mismatch against a **declared** unit is
   an error for imported and Lale functions alike (unchanged). A unit-carrying
@@ -1929,8 +1929,20 @@ handling — without depending on the `export C fn` work scheduled for Phase 7.
   checked error. `binary.bytes` now carries `<bytes>` in `UnitComputer` (it was
   unitless); `text.bytes` already did. Passing an array where two foreign
   parameters are declared stays an arity error, with no hidden expansion.
-- **Next (5e): the F1 documentation rows** in `doc/lale.md`,
-  `ARCHITECTURE.md`, and `ABI_SPECIFICATION.md`.
+- **Done (5e): the boundary is documented and the F1 rows are pinned.**
+  `doc/lale.md` gains "Returning Arrays, Text, and Binary from C" (ownership
+  modes, extent binding, zero rules, text trust, units, no marshalling); the
+  `text`-interop paragraph now names the real alternatives (the builtin
+  `__lale_construct_text_in_place(ptr, bytes)` for a known byte length, the
+  `text(ptr, bytes, chars)` constructor for a known code-point count, or an FFI
+  return contract). `ARCHITECTURE.md` §4.8 documents the implementation
+  (declaration, one resolver, contract on the extern, IR suffix, call-site
+  materialisation, zero rules, text hook, unit rule). `ABI_SPECIFICATION.md` §4
+  documents the boundary table and zero rules, §3.2 scopes pointer preservation
+  to rank-1 references, and the new §6 records F1.01–F1.07 with their
+  interpreter coverage. The module merge now also copies any extern a merged
+  function calls, so the compiler-emitted text hook keeps its declaration in the
+  root module.
 
 **Work items.**
 

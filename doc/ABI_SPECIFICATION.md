@@ -152,8 +152,9 @@ rD array of T = { ptr: pointer, rank: u64, count_1: u64, ..., count_r: u64 }
   - A `ref of array of T` to a descriptorless origin (an `inline` field or an
     FFI `ref` result): `capacity = count` is synthetic metadata describing what
     the reference may read, not a claim about the foreign allocator. A
-    zero-count reference keeps the origin pointer verbatim instead of nulling
-    it.
+    zero-count **rank-1** reference keeps the origin pointer verbatim instead of
+    nulling it (F1.01, F1.07); a rectangular zero-product descriptor has a null
+    `ptr` (F1.03).
   - `ref to` an owning rank-1 array: the reference copies the origin's
     descriptor, so `capacity` is the origin's capacity and may exceed `count`.
   - `ref to` a rectangular array: the reference copies the counts; there is no
@@ -185,9 +186,63 @@ Extern symbols are **plain C names** — no mangling, no overloading; see
 
 - Integer/float args and returns map directly to their C equivalents.
 - `pointer` maps to a C pointer.
-- `bool` maps to a C `_Bool`-compatible 1-byte value.
+- Boolean `bool` maps to a C `_Bool`-compatible 1-byte value.
 - `text` is marshaled (it has no C representation).
 - `T?` and other Lale-only types are marshaled to C-compatible forms.
+
+### Imported return contracts (arrays, `text`, `binary`)
+
+A foreign function that returns an array, `text`, or `binary` returns a **bare
+pointer** (`void *`). There is no marshalling layer: the declaration binds the
+result's count to one of the declared parameters, and Lale code builds the
+descriptor after the call (LDP-0003 §3.3.2, §4.2.5).
+
+| Declaration                                          | Foreign return    | Lale value                                    | Ownership                     |
+| ---------------------------------------------------- | ----------------- | --------------------------------------------- | ----------------------------- |
+| `returns ref of array of i32 of n elements`          | `int32_t *`       | `ref of array of i32`, `count = n`            | non-owning; never freed       |
+| `returns readonly ref of array of i32 of n elements` | `const int32_t *` | `readonly ref of array of i32`                | non-owning; Lale never writes |
+| `returns copy array of i32 of n elements`            | `int32_t *`       | `array of i32`, `count = n`                   | Lale-owned deep copy          |
+| `returns ref of 2D array of f64 of r by c elements`  | `double *`        | `ref of 2D array of f64`, dimensions `[r, c]` | non-owning; never freed       |
+| `returns ref of text of n chars`                     | `char *`          | `ref of text`, `chars = n`                    | non-owning; never freed       |
+| `returns copy text of n chars`                       | `char *`          | `text`, `chars = n`                           | Lale-owned deep copy          |
+| `returns ref of binary of n bytes`                   | `void *`          | `ref of binary`, `bytes = n`                  | non-owning; never freed       |
+| `returns copy binary of n bytes`                     | `void *`          | `binary`, `bytes = n`                         | Lale-owned copy               |
+
+Each extent names a **`u64` parameter** of the declaration; its runtime value is
+the count. An array states its extents inside its type (`of n elements`, one per
+dimension, outermost first); `text` and `binary` state one count after the type
+(`of n chars`, `of n bytes`). A `copy` deep-copies the buffer (per element when
+the element type owns heap data); a `ref` / `readonly ref` stores the descriptor
+in a Lale frame slot and yields a non-owning reference.
+
+**Zero and null rules at the boundary** (LDP-0003 §3.3.2, §4.2.5; conformance
+rows F1.01–F1.07):
+
+- A **non-empty** result (`n > 0`) with a **null** pointer is a runtime contract
+  violation. The runtime aborts before reading through the pointer.
+- A **zero-count rank-1 `ref`** keeps the returned pointer verbatim, whatever it
+  is. The program needs `x.ptr` to release the buffer through the library's own
+  deallocator; `free` is wrong for a library-allocated buffer.
+- A **rectangular zero-product** result (any extent zero) has a null descriptor
+  `ptr`. A stray non-null return is the foreign side's contract breach: Lale
+  drops it, accepts the empty value, and never frees it (F1.03).
+- A zero-product **`copy`** also stores a null `ptr`; an owning value must never
+  alias the library's buffer.
+- A **`text`** result is scanned to the declared code-point count and must have a
+  NUL terminator at the resulting byte length. No UTF-8 validation is performed,
+  and a short or hostile buffer is read out of bounds before the failure fires;
+  bind untrusted data as `binary of n bytes` instead. `chars == 0` builds an
+  empty descriptor without dereferencing the pointer.
+
+`readonly ref` is a Lale-side marker only. It cannot stop the foreign side (or
+another alias, or another thread) from mutating the buffer, so it does not
+license optimisation that assumes the data is stable.
+
+**Units at the boundary.** A mismatch against a **declared** parameter unit is
+an error. Passing a unit-carrying value to a **unitless** foreign parameter
+warns, because the foreign side cannot check it. Examples are `xs.elements`
+(`<elements>`) and the `bytes` field of `text` / `binary` (`<bytes>`). Declaring
+the unit in the import signature turns the case into a checked error.
 
 ### Allowed extern set
 
@@ -266,5 +321,23 @@ builds buffered/stream abstractions **in Lale** on top of the single unbuffered
   `value` at `align_up(1, align(T))`); `Module::optional_payload_offset` exposes
   the payload offset so the interpreter's intrinsic `Some`/`none` pair and the
   named `optional_<T>` struct agree by construction.
-- Dynamic-array descriptors (§3.2) are specified here but not yet produced by
-  the compiler; the source-language switch lands with LDP-0003 Phase 2b.
+- Dynamic-array descriptors (§3.2) **are** produced by the compiler as of LDP-0003
+  Phase 2b; the source-language switch to `array of T` landed in Phase 3d.
+
+---
+
+## 6. FFI return conformance (LDP-0003 Group F1)
+
+The acceptance rows for a foreign array / `text` / `binary` return. "Interpreter
+coverage" names the test that exercises the row today; the Tier A fixtures in the
+proposal use native C stubs, which the interpreter-only tree does not build.
+
+| ID    | Foreign result                                    | Required behaviour                                                  | Interpreter coverage                                             |
+| ----- | ------------------------------------------------- | ------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| F1.01 | `(NULL, 0)`                                       | valid empty rank-1 value; no dereference, no failure                | shared path with F1.07; no null-returning hook exists yet        |
+| F1.02 | `(NULL, 5)`                                       | runtime contract error, not a read through null                     | emitted check pinned by `the_non_empty_null_contract_is_emitted` |
+| F1.03 | rectangular zero-product with a non-null pointer  | descriptor `ptr` null, value accepted, stray allocation never freed | `rectangular_zero_product_drops_a_stray_pointer`                 |
+| F1.04 | rectangular zero-product with `NULL`              | accepted, clean                                                     | same path as F1.03                                               |
+| F1.05 | `xs.elements` to a unitless foreign `count`       | warning naming the unit and the declared-unit fix                   | `element_count_passed_to_a_unitless_foreign_parameter_warns`     |
+| F1.06 | declared `in <elements>`, caller passes `<bytes>` | error, not a warning                                                | `a_declared_foreign_unit_turns_the_mismatch_into_an_error`       |
+| F1.07 | zero-count rank-1 `ref`, then `lib_free(x.ptr)`   | `x.ptr` round-trips the library's pointer                           | `zero_count_ref_preserves_the_origin_pointer`                    |

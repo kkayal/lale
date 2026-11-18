@@ -761,3 +761,29 @@ fn test_module_ffi_return_call_is_materialised() {
     "the descriptor must be built at the module's call site; stdout: {stdout}"
   );
 }
+
+#[test]
+fn test_module_ffi_text_hook_declaration_reaches_the_root() {
+  // `__lale_text_scan_bytes` is emitted by code generation and carries no
+  // contract, so the merge must copy it because a merged function calls it.
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("ffiwrap.lale"),
+    "import fn signature malloc(n as u64) returns copy text of n chars\n\n\
+     export fn empty_text() returns text\n    var t as text = malloc(0 as u64)\n    return t\nend fn\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use empty_text from local.ffiwrap\n\nwrite empty_text()\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file_with(dir.path(), &["--print-ir"]);
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert_eq!(stdout, "\n", "stderr: {stderr}");
+  assert!(
+    stderr.contains("declare @__lale_text_scan_bytes"),
+    "the compiler-emitted text hook must be declared in the merged module; IR:\n{stderr}"
+  );
+}
