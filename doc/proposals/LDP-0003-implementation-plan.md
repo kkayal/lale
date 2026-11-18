@@ -1697,7 +1697,7 @@ init`, `shrink <target> by n`, and the `dimension d of` forms, with comments
   single program-end cleanup: it also covers globals merged from non-root
   modules, whose own synthetic `main` is not merged.
 
-Verification: **3803 nextest tests** (3729 before 4b-2, 74 new across runtime,
+Verification: **3805 nextest tests** (3729 before 4b-2, 76 new across runtime,
 semantics, tooling, and modules); `cargo build --workspace`, `cargo fmt --all
 --check`, `cargo clippy --workspace -- -D warnings`, and `cargo test
 --workspace --doc` are clean; `examples/complex.lale` is byte-identical plain
@@ -1830,6 +1830,38 @@ dynamic arrays (`array of T?`), and dynamic-array struct fields.
 
 - `doc/lale.md` documents the reference model, resizing, and parameter passing.
 - The documentation matches the implemented diagnostics.
+
+**Done (4c).** `doc/lale.md` gained four sections: **Resizing with `grow` and
+`shrink`** (the rank-1 and `dimension d` forms, the `u64 in <elements>` amount, a
+`fill` whose count must agree, `by 0` as a no-op, `nothing` skipping the grow, a
+failed resize leaving the target untouched, and the owning-binding rule),
+**References to Arrays** (`ref of T` / `readonly ref of T`, `ref to` a stored
+value only, `copy of`, reads and writes through a reference, rebinding, one-way
+variance, the descriptor-copy rationale for freezing, the escape rule, and
+`text` / `binary`), **References as Parameters** (the three passing shapes in a
+table, replacing the stale "a read-only reference is not yet available"
+paragraph), **Optional arrays** under Optional Types, and **Fields Holding
+Arrays** under Types (including `inline` fields, which were previously
+undocumented). The Operators table no longer advertises array append, and
+arithmetic now states that a dynamic array has no operator.
+
+Every prose claim was checked against the compiler: each example in the new
+sections was compiled and run, and each quoted diagnostic was reproduced. That
+check found two defects, both fixed here:
+
+- **`ir_type_to_source_spelling` had no `Optional` arm**, so an optional array's
+  source spelling collapsed to the short name `array?`. Any consumer that parsed
+  the spelling back — `grow` with a _stored_ optional initialiser
+  (`grow xs by 3 = more`) — then failed with "Unknown type 'array'". The arm now
+  recurses, which also repairs optional vectors (`vec3<f64>?`).
+- **A `grow` initialiser was reported as an unchecked optional.** The warning for
+  `T?` variables never tested with `has value` did not recognise that a `grow`
+  initialiser consumes the optional (an absent value skips the grow), so the
+  idiomatic spelling produced a spurious warning. `visit_grow` now records the
+  initialiser as an optional check.
+
+Covered by `grow_accepts_a_stored_optional_initialiser` and
+`test_no_warn_grow_optional_initialiser`.
 
 ### Deferred to later versions
 

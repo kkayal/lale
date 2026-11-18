@@ -900,6 +900,33 @@ end if
 }
 
 #[test]
+fn test_no_warn_grow_optional_initialiser() {
+  // A `grow` initialiser consumes the optional: `nothing` skips the grow, so
+  // passing a T? variable here handles the absent case and must not be
+  // reported as unchecked.
+  let code = r#"
+fn maybe() returns array of i32?
+    return nothing
+end fn
+
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var more as array of i32? = maybe()
+    grow xs by 1 = more
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "Code should compile successfully: {output}");
+  assert!(
+    !output.contains("never checked with"),
+    "Should NOT warn when the optional feeds a `grow`, got: {}",
+    output
+  );
+}
+
+#[test]
 fn test_no_warn_checked_optional_has_no_value() {
   // T? variable checked with has no value should NOT emit a warning
   let code = r#"

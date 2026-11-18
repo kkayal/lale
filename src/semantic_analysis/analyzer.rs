@@ -6068,6 +6068,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// runtime extent, and code generation checks the rest before committing.
   fn visit_grow(&mut self, grow: &GrowStmt) {
     self.visit_expr(&grow.value);
+    // A `grow` initialiser consumes the optional: an absent value skips the grow
+    // (LDP-0003 §2.1.8), so passing one here *is* handling the absent case and
+    // must not be reported as an unchecked optional.
+    self.record_optional_check(&grow.value);
     self.visit_expr(&grow.amount);
     for index in &grow.indices {
       self.visit_expr(index);

@@ -11005,6 +11005,12 @@ impl<'a> IrGenerator<'a> {
           self.ir_type_to_source_spelling(element)
         )
       }
+      // The optional marker needs the *full* inner spelling: an array's short
+      // name is the bare word `array`, which no type parser accepts, and the
+      // resize paths read the inner spelling back to recover the element type.
+      IrType::Optional(inner) => {
+        format!("{}?", self.ir_type_to_source_spelling(inner))
+      }
       IrType::Reference { target } => {
         format!("ref of {}", self.ir_type_to_source_spelling(target))
       }

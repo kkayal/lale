@@ -55,6 +55,40 @@ fn assert_no_leak(stderr: &str) {
   );
 }
 
+/// A stored optional array is a valid `grow` initialiser: a present value is
+/// appended, and `nothing` skips the grow. Binding the producer's result to a
+/// variable first (rather than calling it inline) used to collapse the type
+/// spelling to the bare word `array` and fail during code generation.
+#[test]
+fn grow_accepts_a_stored_optional_initialiser() {
+  let code = r#"
+fn try_read(n as u64) returns array of i32?
+    when n > 0 as u64
+        var xs as array of i32 = [7, 8, 9]
+        return xs
+    end when
+    return nothing
+end fn
+
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var more as array of i32? = try_read(3 as u64)
+    grow xs by 3 = more
+    write xs.elements
+
+    var none as array of i32? = try_read(0 as u64)
+    grow xs by 3 = none
+    write xs.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "6\n6", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
 #[test]
 fn nothing_and_present_are_both_constructible() {
   let code = r#"

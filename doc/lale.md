@@ -843,6 +843,161 @@ the number of allocations stays predictable.
 A literal is constructed directly in the variable it initialises, with no
 intermediate temporary.
 
+##### Resizing with `grow` and `shrink`
+
+A dynamic array can change its element count after it is created. `grow` appends,
+`shrink` removes from the end, and both need an **owning binding** — a variable or
+a field that owns its buffer:
+
+```lale
+var xs as array of i32 = [1, 2, 3]
+
+grow xs by 2 = [4, 5]      // append two elements; count is now 5
+shrink xs by 3             // drop the last three; count is back to 2
+```
+
+Lale requires complete initialisation, so a `grow` must supply a value for every
+new slot. A uniform fill states its own count, which must agree with the `by`
+amount:
+
+```lale
+grow xs by 3 = [fill 3 elements with 0]
+```
+
+The amount is a count of elements, `u64 in <elements>`:
+
+```lale
+var n as u64 = 2
+grow xs by n = [7, 8]      // ✅ a count of elements
+// grow xs by 2<m>         // ❌ the amount must be a count, not a length
+```
+
+`grow xs by 0` and `shrink xs by 0` do nothing. A `grow` whose initialiser
+evaluates to `nothing` is **skipped** rather than failing, which is how an
+optional read decides whether to append:
+
+```lale
+var more as array of i32? = try_read(3 as u64)
+grow xs by 3 = more        // appends only if `more` has a value
+```
+
+A failed resize leaves the array untouched: the new block is built and checked
+first, and the descriptor is committed last. `shrink` destroys the dropped
+elements, so a `text` element's buffer is released exactly once.
+
+**Rectangular arrays** grow or shrink one dimension at a time, naming it:
+
+```lale
+var m as 2D array of i32 = [[1, 2], [3, 4]]
+
+grow dimension 1 of m by 1 = [[5, 6]]   // add a row
+shrink dimension 2 of m by 1            // drop the last column from every row
+```
+
+The dimension is 1-based. A rectangular array is always compact, so a resize
+rebuilds its buffer. The plain `grow xs by k` form is for rank-1 arrays; a
+rectangular array needs `dimension d`, and a rank-1 array rejects it.
+
+A **reference cannot resize**. `grow` and `shrink` need an owning binding, so a
+`ref` parameter cannot resize the caller's array — resize at the call site
+instead. Likewise, while a reference to an array is live, the array is frozen:
+reassigning it whole, growing it, and shrinking it are all compile errors (see
+[References to Arrays](#references-to-arrays)). Element writes stay allowed.
+
+##### References to Arrays
+
+Copying a large array just to read it is wasteful. A **reference** is a
+non-owning handle to an array that already exists: reading through it costs
+nothing, and nothing is duplicated.
+
+```lale
+fn summarise(r as ref of array of i32) returns u64
+    return r.elements
+end fn
+
+var xs as array of i32 = [1, 2, 3]
+var total as u64 = summarise(ref to xs)   // `xs` is not copied
+```
+
+The type is written `ref of T`, where `T` is an array, `text`, or `binary`.
+`readonly ref of T` adds a promise not to write through it:
+
+```lale
+var r as ref of array of i32 = ref to xs             // writable
+var ro as readonly ref of array of i32 = ref to xs   // read-only
+```
+
+`ref to x` requires a **stored** value — a variable, an element, or a field. A
+literal or a call result has no stable address, so it cannot be referenced:
+
+```lale
+// var bad as ref of array of i32 = ref to [1, 2, 3]   // ❌ a temporary
+var ys as array of i32 = [1, 2, 3]
+var good as ref of array of i32 = ref to ys            // ✅
+```
+
+A reference reads exactly like the array it points at: indexing, `.elements`,
+`.dimensions`, `.rank`, `.ptr`, `.capacity` (rank 1), `size of`, and `write` all
+work. `write r` prints the origin's elements.
+
+Writing through a writable reference changes the origin:
+
+```lale
+r[1] = 99
+write xs[1]        // 99
+```
+
+`readonly ref` rejects writes through it — `r[1] = 99` is a compile error — but
+the reference variable itself can still be rebound to another origin. A writable
+reference may be passed where a readonly one is expected; the reverse is
+rejected.
+
+`copy of` turns a reference back into an owned value with its own buffer, and it
+also accepts an owned array as an explicit deep copy:
+
+```lale
+var owned as array of i32 = copy of r
+var independent as array of i32 = copy of xs
+```
+
+That is the only way between the two: an owning array never converts from a
+reference implicitly.
+
+**Two consequences worth knowing.**
+
+1. _A reference holds a copy of the descriptor, not a shared one._ That is why
+   the origin is **frozen** while the reference is live: reassigning the whole
+   array, growing it, or shrinking it would strand the reference. Element writes
+   stay allowed, because they change the buffer both descriptors point at.
+
+   ```lale
+   var rr as ref of array of i32 = ref to xs
+   // xs = [7, 8]       // ❌ cannot reassign 'xs' while a reference to it is live
+   // shrink xs by 1    // ❌ cannot resize 'xs' while a reference to it is live
+   xs[1] = 5            // ✅ element writes are fine
+   ```
+
+   The same rule applies to a sub-object: `ref to rows[1]` freezes that row, so
+   `rows[1] = other` is rejected while writes inside it (`rows[1][2] = 0`) are
+   allowed.
+
+2. _References never escape their function._ A reference may not be a global, a
+   suite variable, a return type, or an array element type (directly or through a
+   struct field), because it would outlive the storage it points at. A reference to
+   a global is allowed only when that global is never reassigned or resized
+   anywhere in the module, and never when it is exported or imported — no module
+   can prove such storage stable. Element writes to it are fine, because they
+   change the buffer the reference already points at.
+
+`text` and `binary` support the same model:
+
+```lale
+var s as text = "hello"
+var rs as ref of text = ref to s
+write rs.bytes        // 5, without copying the string
+var copied as text = copy of rs
+```
+
 #### Pointers
 
 Lale has a single `pointer` type for data—all data pointers are raw (untyped):
@@ -1308,6 +1463,10 @@ uses the **Euclidean remainder**, which is always non-negative. For example,
 `-5 % 3` is `1` and `5 % -3` is `2`. This follows the mathematical convention
 that a remainder is never negative (useful for number theory and cyclic logic).
 
+Operands are scalars or vectors. A dynamic array has no binary operator at all —
+combine the elements explicitly with a loop, `grow`, or `copy of` (see
+[Resizing](#resizing-with-grow-and-shrink)).
+
 #### Comparison
 
 | Operator             | Description             |
@@ -1348,7 +1507,7 @@ that a remainder is never negative (useful for number theory and cyclic logic).
 
 | Operator | Description                                                                        |
 | -------- | ---------------------------------------------------------------------------------- |
-| `~`      | String/array append                                                                |
+| `~`      | String append — arrays use `grow` instead, and have no operator                    |
 | `?`      | Propagate optional (postfix) — returns `nothing` from enclosing function if absent |
 
 #### Member Access
@@ -1455,10 +1614,38 @@ The one exception to "deep": a `pointer` copies only the address, never the data
 it points to, because the compiler cannot know what a raw `pointer` points at. A
 `pointer` field inside a struct is copied the same way — just the address.
 
-A read-only reference ("cheap **and** immutable") is not yet available: `ref` is
-the only way to avoid a copy, and it is always mutable. A compiler-inferred
-read-only reference is deferred to 2.0.0 (see `ARCHITECTURE.md` §5.14d and
-`roadmap.md` §4.3 item 8).
+##### References as Parameters
+
+An array — or `text` / `binary` — can also be passed without copying in two
+further ways, and they mean different things:
+
+| Declaration                          | The callee receives                | Write elements?         | Rebind? |
+| ------------------------------------ | ---------------------------------- | ----------------------- | ------- |
+| `ref xs as array of i32`             | an alias of the caller's array     | yes                     | no      |
+| `xs as ref of array of i32`          | its own copy of a reference handle | yes, through the handle | yes     |
+| `xs as readonly ref of array of i32` | a copy of the handle, read-only    | no                      | yes     |
+
+`ref xs as array of T` aliases the caller's array: the callee sees the caller's
+elements and can change them, but it cannot reassign or resize `xs`, because the
+caller owns the binding. The modifier is written once, at the parameter
+declaration — never at the call site:
+
+```lale
+fn bump(ref xs as array of i32) returns nothing
+    xs[1] = xs[1] + 1 as i32
+end fn
+
+bump(xs)            // xs[1] is now one larger
+```
+
+`ref of array of T` as a _type_ is the reference described under
+[References to Arrays](#references-to-arrays): passing it copies nothing but the
+handle.
+
+For a read-only view, prefer `readonly ref of T`: it documents the intent and
+rejects accidental writes. A compiler-inferred read-only reference — one the
+compiler deduces without being told — is deferred to 2.0.0 (see
+`ARCHITECTURE.md` §5.14d).
 
 #### Return Units
 
@@ -1546,6 +1733,28 @@ end if
   ```
 
   In debug mode (default), propagation prints full diagnostics via `__lale_error`. In release mode (`--release`), a brief message like `error: function 'parse_float' returned nothing` is written to stderr. This can be customised using `#if #debug`.
+
+**Optional arrays.** A dynamic array can itself be optional: `array of T?` holds
+either `nothing` or one owned array. Assigning an array literal wraps it,
+`value of` unwraps, and `has value` tests presence:
+
+```lale
+var xs as array of i32? = [1, 2, 3]
+when xs has value
+    var owned as array of i32 = value of xs
+    write owned.elements
+end when
+
+xs = nothing
+when xs has no value
+    write "no array"
+end when
+```
+
+This is how an operation reports "no array" without a separate flag. The main
+use is `grow`'s optional initialiser: a `grow` whose initialiser is `nothing` is
+skipped rather than failing (see
+[Resizing](#resizing-with-grow-and-shrink)).
 
 ### Error Stack
 
@@ -3351,6 +3560,45 @@ write "{p.name} is {p.age} years old"
 ```
 
 A `type` must declare at least one field — an empty `type` is a parser error.
+
+### Fields Holding Arrays
+
+A field may hold a dynamic array. The type owns it, so construction, copying,
+whole-field assignment, and destruction all follow the array's value rules:
+
+```lale
+type Bag
+    items as array of i32
+    label as text
+end type
+
+var b as Bag = Bag([1, 2, 3], "first")
+write b.items.elements        // 3
+b.items[1] = 10               // write one element
+b.items = [4, 5]              // whole-field assignment; the old buffer is released
+
+var c as Bag = b              // deep copy: `c.items` has its own buffer
+c.items[1] = 99
+write b.items[1]              // 10 — `b` is untouched
+```
+
+`ref to b.items` gives a reference to the field's array. A field is resized the
+same way as a variable: `grow b.items by 2 = [6, 7]`.
+
+A field may also be written `inline array of T of n elements`. It stores exactly
+`n` elements inside the type with no descriptor at all, so `n` must be a
+constant; reading the field yields a `ref of array of T` view over those bytes.
+Use it for fixed-size storage only — an ordinary array field is dynamic.
+
+```lale
+type Grid
+    values as inline array of i32 of 3 elements
+end type
+
+var g as Grid = Grid([7, 8, 9])
+var v as ref of array of i32 = g.values
+write v[1]                    // 7
+```
 
 ### Fields with Physical Units
 
