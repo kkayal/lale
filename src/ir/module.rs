@@ -317,6 +317,11 @@ impl Module {
     self.extern_funcs.push(func);
   }
 
+  /// Mutably borrow an external function declaration by name.
+  pub fn extern_func_mut(&mut self, name: &str) -> Option<&mut ExternFunc> {
+    self.extern_funcs.iter_mut().find(|func| func.name == name)
+  }
+
   /// Check if an external function exists.
   pub fn has_extern_func(&self, name: &str) -> bool {
     self.extern_funcs.iter().any(|f| f.name == name)

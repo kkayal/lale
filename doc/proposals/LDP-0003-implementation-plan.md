@@ -1873,7 +1873,7 @@ inline fields stay out of Phase 4 (§6.2).
 **Goal.** Implement the C→Lale direction — imported signatures and return
 handling — without depending on the `export C fn` work scheduled for Phase 7.
 
-**Status (2026-11-18): phase 5a landed; 5b–5e remain.**
+**Status (2026-11-18): phases 5a–5b landed; 5c–5e remain.**
 
 - **Done (5a): the declaration form and one resolution.** `signature_return`
   accepts an optional `copy` before the type and an `ffi_extent_clause` after it;
@@ -1900,10 +1900,22 @@ handling — without depending on the `export C fn` work scheduled for Phase 7.
   the bare pointer can never be consumed as if it were a descriptor before the
   call-site code exists. Foreign parameters stay as declared (no array
   parameter; the caller passes `.ptr` and `.elements` explicitly).
-- **Next (5b): code generation at the call site** — build the descriptor from the
-  returned pointer and the extent arguments, deep-copying for `copy` and wrapping
-  non-owningly for `ref`, and remove the interim call gate above. Then 5c (the two
-  zero rules), 5d (the FFI unit rule), and 5e (the F1 documentation rows).
+- **Done (5b): call-site materialisation.** A call to a contracted import emits
+  the foreign call for a bare pointer and then builds the Lale value
+  (`materialize_ffi_return` in `src/ir_gen.rs`): the descriptor words are the
+  pointer, the declared rank, and the runtime values of the extent arguments the
+  declaration names (rank 1's `capacity` equals its count). `copy` deep-copies
+  the buffer (per element when the element type owns heap data); `ref` /
+  `readonly ref` stores the descriptor in a frame slot and yields a reference to
+  that copy, so the payload stays the library's. `text` additionally needs its
+  byte length: `__lale_text_scan_bytes` (a new runtime hook, documented in
+  `ABI_SPECIFICATION.md`) counts `chars` code points and verifies the terminator;
+  `chars == 0` reads no byte. The interim call gate from 5a is gone.
+- **Next (5c): the two zero rules** — a rank-1 zero-count `ref` preserves the
+  origin pointer verbatim, a rectangular zero-product result must have a null
+  pointer, `(NULL, n > 0)` is a runtime contract violation for every shape, and
+  `text` with `chars == 0` constructs empty (the hook already does not
+  dereference). Then 5d (the FFI unit rule) and 5e (the F1 documentation rows).
 
 **Work items.**
 

@@ -736,3 +736,28 @@ fn test_module_ffi_return_contract_reaches_the_merged_module() {
     "the FFI return contract must survive the module merge; IR was:\n{stderr}"
   );
 }
+
+#[test]
+fn test_module_ffi_return_call_is_materialised() {
+  // The call site inside a non-root module builds the descriptor there, so the
+  // generated code (not just the extern declaration) must survive the merge.
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("ffiwrap.lale"),
+    "import fn signature malloc(n as u64) returns ref of array of i8 of n elements\n\n\
+     export fn fetch(n as u64) returns u64\n    var r as ref of array of i8 = malloc(n)\n    return r.elements\nend fn\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use fetch from local.ffiwrap\n\nwrite fetch(4 as u64)\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file_with(dir.path(), &["--roundtrip"]);
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(
+    stdout.contains('4'),
+    "the descriptor must be built at the module's call site; stdout: {stdout}"
+  );
+}

@@ -1406,6 +1406,71 @@ fn deep_copy_binary(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<d
 
 // ── Centralized extern dispatch helpers ──────────────────────────
 
+/// Byte length of the first `chars` UTF-8 code points in a foreign buffer,
+/// then require a NUL terminator exactly at that byte (LDP-0003 §3.3.2).
+///
+/// A code point is counted by its leading byte: every byte that is not a UTF-8
+/// continuation byte (`10xxxxxx`) starts one. No UTF-8 validation is performed;
+/// the binding author is responsible for the buffer's encoding. `chars == 0`
+/// returns zero without dereferencing the pointer, so an empty result may carry
+/// a null pointer.
+///
+/// A terminator before the declared count means the buffer holds fewer code
+/// points than declared, and a byte past the count without a terminator means
+/// the string is longer than declared. Both are contract violations and abort,
+/// as does an address outside the interpreter's known memory. Aborting (rather
+/// than returning an error) matches the trap instructions: an FFI contract
+/// violation is a fatal runtime error, not a value the program can continue
+/// from.
+fn ffi_text_scan_bytes(mem: &MemoryManager, base: i64, offset: i64, chars: u64) -> u64 {
+  let fail = |message: String| -> ! {
+    write_error_and_abort(&colorize_error(&format!("ERROR: {message}")));
+  };
+  if chars == 0 {
+    return 0;
+  }
+  if base == 0 {
+    fail(
+      "FFI text return: the foreign function returned a null pointer for a non-empty result \
+       (LDP-0003 §3.3.2)"
+        .to_string(),
+    );
+  }
+  let mut bytes: u64 = 0;
+  let mut seen: u64 = 0;
+  while seen < chars {
+    let Some(byte) = mem.read_byte(base, offset + bytes as i64) else {
+      fail(format!(
+        "FFI text return: the buffer ended after {bytes} byte(s), before the declared {chars} \
+         code point(s) (LDP-0003 §3.3.2)"
+      ));
+    };
+    if byte == 0 {
+      fail(format!(
+        "FFI text return: the buffer holds {seen} code point(s), fewer than the declared {chars} \
+         (LDP-0003 §3.3.2)"
+      ));
+    }
+    if byte & 0xC0 != 0x80 {
+      seen += 1;
+    }
+    bytes += 1;
+  }
+  let Some(terminator) = mem.read_byte(base, offset + bytes as i64) else {
+    fail(format!(
+      "FFI text return: no NUL terminator at byte {bytes}, past the declared {chars} code \
+       point(s) (LDP-0003 §3.3.2)"
+    ));
+  };
+  if terminator != 0 {
+    fail(format!(
+      "FFI text return: expected a NUL terminator at byte {bytes}, found {terminator:#04x} \
+       (LDP-0003 §3.3.2)"
+    ));
+  }
+  bytes
+}
+
 /// Extract an integer (i64) from a value argument.
 fn get_int_arg(
   args: &[ValueId],
@@ -2169,6 +2234,29 @@ fn call_extern(
           Value::Uint(input.chars().count() as u64),
         ],
       )))
+    }
+
+    // ── FFI text-return scan ──
+    // A contracted `text` return counts code points but carries no byte length
+    // (LDP-0003 §3.3.2). Return the byte length of the first `chars` code
+    // points, then require a NUL terminator exactly there. `chars == 0` reads no
+    // byte at all, so a null pointer is acceptable for an empty result.
+    "__lale_text_scan_bytes" => {
+      let (base, offset, owned) = get_ptr_arg(args, 0, values, mem)?;
+      let chars = get_int_arg(args, 1, values, 0).max(0) as u64;
+      let bytes = ffi_text_scan_bytes(mem, base, offset, chars);
+      if let Some(addr) = owned
+        && mem.release_owned(addr)
+      {
+        ALLOC_LOG.with(|log| {
+          #[allow(clippy::unwrap_used, clippy::expect_used)]
+          log
+            .lock()
+            .expect("mutex poisoned")
+            .dealloc_log(addr as usize as *mut u8);
+        });
+      }
+      Ok(Some(Value::Uint(bytes)))
     }
 
     // ── POSIX time (clock_gettime) ──
@@ -6400,5 +6488,25 @@ mod tests {
   fn test_checked_neg_value_ok() {
     let result = checked_neg_value(&IrType::I8, &Value::Int(5)).unwrap();
     assert!(matches!(result, Value::Int(-5)));
+  }
+
+  /// The FFI text scan counts code points by leading bytes and returns the
+  /// number of bytes they occupy, then requires a terminator there
+  /// (LDP-0003 §3.3.2). "héllo" is five code points in six bytes.
+  #[test]
+  fn ffi_text_scan_counts_leading_bytes() {
+    let mut mem = MemoryManager::new();
+    let base = mem
+      .alloc_bytes_copy(b"h\xC3\xA9llo\0")
+      .expect("allocate a terminated UTF-8 buffer");
+    assert_eq!(ffi_text_scan_bytes(&mem, base, 0, 5), 6);
+  }
+
+  /// A zero-count text return reads no byte, so a null pointer is acceptable
+  /// (the `n == 0` rule of LDP-0003 §3.3.2).
+  #[test]
+  fn ffi_text_scan_zero_count_dereferences_nothing() {
+    let mem = MemoryManager::new();
+    assert_eq!(ffi_text_scan_bytes(&mem, 0, 0, 0), 0);
   }
 }

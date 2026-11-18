@@ -12,6 +12,8 @@ use lale::ir_gen::IrGenerator;
 use lale::semantic_analysis::{AnalyzerResults, analyze_ast};
 use lale::{LaleParser, Rule};
 use pest::Parser;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 const ALL_FORMS: &str = r#"
 import fn signature lib_ints(n as u64) returns copy array of i32 of n elements
@@ -242,14 +244,280 @@ fn signature forward(n as u64) returns copy array of i32 of n elements
 }
 
 #[test]
-fn calling_a_contracted_import_is_gated_until_codegen_lands() {
-  // Phase 5a accepts the declaration but Phase 5b builds the descriptor at the
-  // call site. Until then the bare pointer must not be consumed as a value.
-  assert_error(
+fn copy_array_call_builds_a_descriptor_and_deep_copies() {
+  let module = compile_to_ir(
     r#"
-import fn signature lib_ints(n as u64) returns copy array of i32 of n elements
-var xs as array of i32 = lib_ints(3)
+import fn signature lib_ints(n as u64) returns copy array of i8 of n elements
+
+var xs as array of i8 = lib_ints(4 as u64)
 "#,
-    "must be built into an array, `text`, or `binary` descriptor at the call site",
+  );
+  let ir = print_module(&module);
+  assert!(
+    ir.contains("call @lib_ints("),
+    "the foreign symbol must be called for its bare pointer:\n{ir}"
+  );
+  assert!(
+    ir.contains("buildstruct %array<i8>"),
+    "the call site must build the array descriptor:\n{ir}"
+  );
+  assert!(
+    ir.contains("deepcopy"),
+    "`copy` must deep-copy the foreign buffer:\n{ir}"
+  );
+}
+
+#[test]
+fn ref_array_call_wraps_the_foreign_pointer() {
+  let module = compile_to_ir(
+    r#"
+import fn signature lib_ints(n as u64) returns ref of array of i8 of n elements
+
+fn check() returns nothing
+    var r as ref of array of i8 = lib_ints(4 as u64)
+    write r.elements
+end fn
+
+check()
+"#,
+  );
+  let ir = print_module(&module);
+  assert!(
+    ir.contains("bitcast") && ir.contains("ref<array<i8>>"),
+    "`ref` must yield a reference to a descriptor copy:\n{ir}"
+  );
+  assert!(
+    !ir.contains("deepcopy"),
+    "`ref` must not copy the foreign buffer:\n{ir}"
+  );
+}
+
+#[test]
+fn rectangular_call_binds_one_count_per_dimension() {
+  let module = compile_to_ir(
+    r#"
+import fn signature lib_mat(rows as u64, cols as u64) returns copy 2D array of i8 of rows by cols elements
+
+var m as 2D array of i8 = lib_mat(2 as u64, 3 as u64)
+"#,
+  );
+  let ir = print_module(&module);
+  let descriptor = ir
+    .lines()
+    .find(|line| line.contains("buildstruct %2D array<i8>"))
+    .unwrap_or_else(|| panic!("no rectangular descriptor built:\n{ir}"));
+  // The two extent arguments are the call's operands, in declaration order:
+  // `%0` is the row count and `%1` the column count, so the descriptor's last
+  // two words must be exactly those values.
+  assert!(
+    ir.contains("%0 = const u64 2u") && ir.contains("%1 = const u64 3u"),
+    "the call's extent arguments must be constant values:\n{ir}"
+  );
+  assert!(
+    descriptor.contains("%0, %1"),
+    "the row and column counts must both come from the call's arguments: {descriptor}"
+  );
+}
+
+#[test]
+fn text_call_asks_the_runtime_for_the_byte_length() {
+  let module = compile_to_ir(
+    r#"
+import fn signature lib_text(p as pointer, n as u64) returns copy text of n chars
+
+fn check() returns nothing
+    var x as i32 = 1
+    var p as pointer = pointer to x
+    var t as text = lib_text(p, 3 as u64)
+    write t.bytes
+end fn
+
+check()
+"#,
+  );
+  let ir = print_module(&module);
+  assert!(
+    ir.contains("call @__lale_text_scan_bytes("),
+    "a text return needs the code-point scan:\n{ir}"
+  );
+  assert!(
+    ir.contains("buildstruct %text"),
+    "the scan's byte length must fill the text descriptor:\n{ir}"
+  );
+}
+
+// ==================== End-to-end: the foreign side simulated by `malloc` ====================
+//
+// `malloc` is the only pointer-returning runtime entry the interpreter provides,
+// so it stands in for a library getter. The buffer it returns is the *library's*:
+// `ref` leaves it alone and `copy` duplicates it, so exactly that one allocation
+// remains outstanding at exit in both modes. That leak is the ownership rule
+// being visible, not a compiler defect.
+
+fn run_source(source: &str) -> (String, String, bool) {
+  let mut cmd = Command::new(env!("CARGO_BIN_EXE_lale"));
+  cmd
+    .current_dir(env!("CARGO_MANIFEST_DIR"))
+    .args(["run", "-", "--no-color"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+  let mut child = cmd.spawn().expect("failed to spawn lale");
+  child
+    .stdin
+    .take()
+    .expect("failed to open stdin")
+    .write_all(source.as_bytes())
+    .expect("failed to write source");
+  let output = child.wait_with_output().expect("failed to wait for lale");
+  (
+    String::from_utf8_lossy(&output.stdout).to_string(),
+    String::from_utf8_lossy(&output.stderr).to_string(),
+    output.status.success(),
+  )
+}
+
+#[test]
+fn copy_array_call_owns_a_deep_copy() {
+  let (stdout, stderr, ok) = run_source(
+    r#"
+import fn signature malloc(n as u64) returns copy array of i8 of n elements
+
+var xs as array of i8 = malloc(4 as u64)
+write xs.elements
+xs[1] = 7 as i8
+write xs[1]
+"#,
+  );
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert_eq!(stdout, "4\n7\n", "stderr: {stderr}");
+  // The copy is released; only the library's original remains outstanding.
+  assert!(
+    stderr.contains("HEAP LEAK: 1 allocation(s) not freed"),
+    "expected only the library's buffer to remain, got: {stderr}"
+  );
+}
+
+#[test]
+fn ref_array_call_wraps_without_copying() {
+  let (stdout, stderr, ok) = run_source(
+    r#"
+import fn signature malloc(n as u64) returns ref of array of i8 of n elements
+
+fn check() returns nothing
+    var r as ref of array of i8 = malloc(4 as u64)
+    write r.elements
+    r[1] = 7 as i8
+    write r[1]
+end fn
+
+check()
+"#,
+  );
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert_eq!(stdout, "4\n7\n", "stderr: {stderr}");
+  assert!(
+    stderr.contains("HEAP LEAK: 1 allocation(s) not freed"),
+    "the library's buffer must stay with the library, got: {stderr}"
+  );
+}
+
+#[test]
+fn readonly_ref_array_call_is_accepted() {
+  let (stdout, stderr, ok) = run_source(
+    r#"
+import fn signature malloc(n as u64) returns readonly ref of array of i8 of n elements
+
+fn check() returns nothing
+    var r as readonly ref of array of i8 = malloc(2 as u64)
+    write r.elements
+    write r[1]
+end fn
+
+check()
+"#,
+  );
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert_eq!(stdout, "2\n0\n", "stderr: {stderr}");
+}
+
+#[test]
+fn binary_copy_and_ref_report_the_declared_length() {
+  let (copy_stdout, copy_stderr, copy_ok) = run_source(
+    r#"
+import fn signature malloc(n as u64) returns copy binary of n bytes
+
+var b as binary = malloc(3 as u64)
+write b.bytes
+"#,
+  );
+  assert!(copy_ok, "copy run failed: {copy_stderr}");
+  assert_eq!(copy_stdout, "3\n", "stderr: {copy_stderr}");
+
+  let (ref_stdout, ref_stderr, ref_ok) = run_source(
+    r#"
+import fn signature malloc(n as u64) returns ref of binary of n bytes
+
+fn check() returns nothing
+    var b as ref of binary = malloc(3 as u64)
+    write b.bytes
+end fn
+
+check()
+"#,
+  );
+  assert!(ref_ok, "ref run failed: {ref_stderr}");
+  assert_eq!(ref_stdout, "3\n", "stderr: {ref_stderr}");
+}
+
+#[test]
+fn zero_count_text_return_builds_an_empty_text() {
+  let (stdout, stderr, ok) = run_source(
+    r#"
+import fn signature malloc(n as u64) returns copy text of n chars
+
+var t as text = malloc(0 as u64)
+write t.bytes
+write t.chars
+"#,
+  );
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert_eq!(stdout, "0\n0\n", "stderr: {stderr}");
+}
+
+#[test]
+fn ref_text_return_yields_a_reference_descriptor() {
+  let (stdout, stderr, ok) = run_source(
+    r#"
+import fn signature malloc(n as u64) returns ref of text of n chars
+
+fn check() returns nothing
+    var t as ref of text = malloc(0 as u64)
+    write t.chars
+    write t.bytes
+end fn
+
+check()
+"#,
+  );
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert_eq!(stdout, "0\n0\n", "stderr: {stderr}");
+}
+
+#[test]
+fn text_scan_rejects_a_buffer_shorter_than_declared() {
+  // The simulated buffer is zero-filled, so it holds no code point at all.
+  let (_stdout, stderr, ok) = run_source(
+    r#"
+import fn signature malloc(n as u64) returns copy text of n chars
+
+var t as text = malloc(4 as u64)
+write t.bytes
+"#,
+  );
+  assert!(!ok, "a short text buffer must abort; stderr: {stderr}");
+  assert!(
+    stderr.contains("fewer than the declared 4"),
+    "expected the code-point mismatch, got: {stderr}"
   );
 }

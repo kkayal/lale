@@ -133,7 +133,7 @@ use crate::ir::builder::IrBuilder;
 use crate::ir::function::Linkage;
 use crate::ir::types::IrType;
 use crate::ir::values::{BlockId, GlobalId, ValueId};
-use crate::ir::{Constant, Instruction, Module};
+use crate::ir::{Constant, FfiReturnMode, FfiReturnShape, FfiReturnSpec, Instruction, Module};
 use crate::semantic_analysis::SqliteSymbolManager;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -6227,7 +6227,15 @@ impl<'a> IrGenerator<'a> {
     let Some(spec) = spec else {
       return Ok(());
     };
-    if self.builder.module().has_extern_func(&signature.name.node) {
+    if let Some(existing) = self
+      .builder
+      .module_mut()
+      .extern_func_mut(&signature.name.node)
+    {
+      // A compiler-provided extern (for example `write`) keeps its ABI
+      // declaration; the source declaration contributes the return contract.
+      // Ignoring it would make a contracted call silently return a bare pointer.
+      existing.ffi_return = Some(spec);
       return Ok(());
     }
     let params = signature
@@ -10867,6 +10875,35 @@ impl<'a> IrGenerator<'a> {
       };
     }
 
+    // A contracted import (LDP-0003 §3.3.2) returns a bare C pointer. The Lale
+    // value is built here from that pointer and the extent arguments the
+    // declaration binds, so no marshalling layer exists at the boundary.
+    if let Some(contract) = self
+      .builder
+      .module()
+      .extern_func(&qualified_fn_name)
+      .and_then(|extern_func| extern_func.ffi_return.clone())
+    {
+      let raw_pointer = self.builder.call_named_at(
+        &qualified_fn_name,
+        final_args.clone(),
+        IrType::raw_ptr(),
+        &fn_call.location.source_file,
+        fn_call.location.line as i64,
+        fn_call.location.col as i64,
+      );
+      return Self::unwrap_or_panic(
+        self.materialize_ffi_return(
+          &contract,
+          raw_pointer,
+          &final_args,
+          &return_type,
+          &fn_call.location,
+        ),
+        "FFI return",
+      );
+    }
+
     // Emit the function call using qualified name
     // Always use the qualified name if it was successfully built from semantic context
     // (even if not yet in module - it will be there after stdlib is loaded)
@@ -10907,6 +10944,191 @@ impl<'a> IrGenerator<'a> {
         fn_call.location.col as i64,
       )
     }
+  }
+
+  /// Build the Lale value a contracted foreign call returns (LDP-0003 §3.3.2).
+  ///
+  /// The foreign symbol produced `raw`, a bare pointer. The declaration says how
+  /// to interpret it: `ref` / `readonly ref` wraps the buffer non-owningly,
+  /// `copy` deep-copies it into Lale-owned storage. The extent words are the
+  /// runtime values of the call arguments the declaration names (`of n
+  /// elements`, `of n bytes`, `of n chars`).
+  fn materialize_ffi_return(
+    &mut self,
+    contract: &FfiReturnSpec,
+    raw: ValueId,
+    args: &[ValueId],
+    declared_type: &IrType,
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    let bound_argument = |index: u32, what: &str| -> CompileResult<ValueId> {
+      args.get(index as usize).copied().ok_or_else(|| {
+        CompileError::Generic(format!(
+          "FFI return binds {what} to parameter {index}, but the call has {} argument(s)",
+          args.len()
+        ))
+      })
+    };
+
+    match &contract.shape {
+      FfiReturnShape::Array { rank, extents } => {
+        let (element, declared_rank) =
+          declared_type
+            .dynamic_array_element_and_rank()
+            .ok_or_else(|| {
+              CompileError::Generic(format!(
+                "an FFI array return must produce an array value, got '{declared_type}'"
+              ))
+            })?;
+        if declared_rank != *rank {
+          ice!(
+            "FFI return contract declares rank {rank} but the call's type '{declared_type}' \
+             has rank {declared_rank}"
+          );
+        }
+        let array_type = IrType::dynamic_array(element.clone(), *rank);
+        let extent_values = extents
+          .iter()
+          .map(|index| bound_argument(*index, "an extent"))
+          .collect::<CompileResult<Vec<_>>>()?;
+        let descriptor = self.build_foreign_array_descriptor(&array_type, raw, &extent_values)?;
+        match contract.mode {
+          // The library retains the original, so Lale owns an independent copy.
+          FfiReturnMode::Copy => Ok(self.emit_dynamic_array_deep_copy(descriptor, &array_type)),
+          // Non-owning: the program releases the buffer with the library's own
+          // deallocator, never `free` (§3.3.2).
+          FfiReturnMode::Ref { .. } => Ok(self.reference_to_descriptor(descriptor, array_type)),
+        }
+      }
+      FfiReturnShape::Text { chars } => {
+        let chars_value = bound_argument(*chars, "`chars`")?;
+        let bytes_value = self.emit_ffi_text_scan(raw, chars_value, location)?;
+        let target = IrType::struct_ref("text");
+        let descriptor = self
+          .builder
+          .build_struct_value("text", vec![raw, bytes_value, chars_value]);
+        Ok(self.ffi_owned_or_reference(contract.mode, descriptor, target))
+      }
+      FfiReturnShape::Binary { bytes } => {
+        let bytes_value = bound_argument(*bytes, "`bytes`")?;
+        let target = IrType::struct_ref("binary");
+        let descriptor = self
+          .builder
+          .build_struct_value("binary", vec![raw, bytes_value]);
+        Ok(self.ffi_owned_or_reference(contract.mode, descriptor, target))
+      }
+    }
+  }
+
+  /// `copy` hands the descriptor to Lale ownership; `ref` stores it in a frame
+  /// slot and yields a reference to that copy (LDP-0003 §3.3.2, §3.1.4).
+  fn ffi_owned_or_reference(
+    &mut self,
+    mode: FfiReturnMode,
+    descriptor: ValueId,
+    target: IrType,
+  ) -> ValueId {
+    match mode {
+      FfiReturnMode::Copy => self.builder.deep_copy(descriptor, target),
+      FfiReturnMode::Ref { .. } => self.reference_to_descriptor(descriptor, target),
+    }
+  }
+
+  /// Wrap a descriptor value in a non-owning reference: the reference is the
+  /// address of a frame copy, and the payload stays the origin's (LDP-0003
+  /// §3.1.4). Used for an FFI `ref` return, whose buffer is the library's.
+  fn reference_to_descriptor(&mut self, descriptor: ValueId, target: IrType) -> ValueId {
+    let slot = self.builder.alloca(target.clone());
+    self.builder.store(descriptor, slot);
+    self.builder.bitcast(slot, IrType::reference(target))
+  }
+
+  /// Build a dynamic-array descriptor value from a foreign pointer and the
+  /// call's extent arguments. No payload is allocated: the pointer names the
+  /// foreign buffer (LDP-0003 §3.3.2). Rank 1's spare `capacity` word equals the
+  /// count, because a foreign buffer has no room to grow in place.
+  fn build_foreign_array_descriptor(
+    &mut self,
+    array_type: &IrType,
+    ptr: ValueId,
+    extents: &[ValueId],
+  ) -> CompileResult<ValueId> {
+    let IrType::DynamicArray { rank, .. } = array_type else {
+      ice!("build_foreign_array_descriptor called with non-array type '{array_type}'");
+    };
+    let rank = *rank;
+    let fields = crate::ir::dynamic_array_descriptor_fields(rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    if extents.len() as u64 != rank {
+      ice!(
+        "FFI array return binds {} extent(s) for rank {rank}",
+        extents.len()
+      );
+    }
+    let first_extent = *extents
+      .first()
+      .ok_or_else(|| CompileError::Generic("an FFI array return binds no extent".to_string()))?;
+    let mut words = Vec::with_capacity(fields.len());
+    for field in fields {
+      let word = match field.name.as_str() {
+        "ptr" => ptr,
+        "rank" => self.builder.const_uint(IrType::U64, rank),
+        "count" => first_extent,
+        "capacity" => first_extent,
+        name if name.starts_with("count_") => {
+          let dimension = match name["count_".len()..].parse::<usize>() {
+            Ok(dimension) if dimension >= 1 => dimension,
+            _ => ice!("malformed dynamic-array descriptor field '{name}'"),
+          };
+          *extents.get(dimension - 1).ok_or_else(|| {
+            CompileError::Generic(format!(
+              "descriptor field '{name}' has no extent ({} supplied for rank {rank})",
+              extents.len()
+            ))
+          })?
+        }
+        name => ice!("unexpected dynamic-array descriptor field '{name}' for rank {rank}"),
+      };
+      words.push(word);
+    }
+    Ok(
+      self
+        .builder
+        .build_dynamic_array_value(array_type.clone(), words),
+    )
+  }
+
+  /// Declare the FFI text scan hook if needed and ask it for the byte length of
+  /// the first `chars` code points (LDP-0003 §3.3.2). The hook answers
+  /// `chars == 0` without dereferencing the pointer.
+  fn emit_ffi_text_scan(
+    &mut self,
+    ptr: ValueId,
+    chars: ValueId,
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    const HOOK: &str = "__lale_text_scan_bytes";
+    if !self.builder.module().has_extern_func(HOOK) {
+      self
+        .builder
+        .module_mut()
+        .add_extern_func(crate::ir::ExternFunc::new(
+          HOOK,
+          vec![IrType::raw_ptr(), IrType::U64],
+          IrType::U64,
+        ));
+    }
+    Ok(self.builder.call_named_at(
+      HOOK,
+      vec![ptr, chars],
+      IrType::U64,
+      &location.source_file,
+      location.line as i64,
+      location.col as i64,
+    ))
   }
 
   /// Whether an expression denotes existing array storage (an lvalue) rather than
