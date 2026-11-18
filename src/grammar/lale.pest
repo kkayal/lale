@@ -557,16 +557,32 @@ fn_def = {
 }
 
 // Function signature: declares function interface without implementation
-// Syntax: [import] fn signature identifier(...) returns type [in unit]
+// Syntax: [import] fn signature identifier(...) returns [`copy`] type [of N elements|bytes|chars] [in unit]
 // Example: import fn signature sqrt(x as f64) returns f64
 // Note: Function signatures cannot be exported. Export implementations with 'fn var' instead.
 fn_signature = {
   statement_comments ~
   (kw_import ~ ms_ln)? ~ "fn signature" ~ ms_ln ~ single_identifier ~ os_ln ~
   ("(" ~ os_ln ~ kw_nothing? ~ os_ln ~ ")" | "(" ~ os_ln ~ parameters ~ os_ln ~ ")") ~
-  ms_ln ~ kw_returns ~ ms_ln ~ return_type ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? ~
+  ms_ln ~ kw_returns ~ ms_ln ~ signature_return ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? ~
   (info)?
 }
+
+// The return of an imported signature (LDP-0003 §4.2.11): an optional `copy`
+// return-mode modifier before the type, then the extent clause that binds the
+// result's count to a parameter. An array written `array of T of n elements`
+// already carries its extent inside the type (`extent_clause` above); the
+// `text` / `binary` forms have no array type to attach it to, so they state it
+// after the whole return type (`of n bytes` / `of n chars`).
+signature_return = { (kw_copy ~ ms_ln)? ~ return_type ~ ffi_extent_clause? }
+
+ffi_extent_clause = {
+  ms_ln ~ "of" ~ ms_ln ~ expression ~ (ms_ln ~ "by" ~ ms_ln ~ expression)* ~
+  ms_ln ~ ffi_extent_word
+}
+// `bytes` counts a `binary`'s octets and `chars` a `text`'s code points
+// (§3.3.2); both need the same word-boundary guard as `elements`.
+ffi_extent_word = { ("elements" | "bytes" | "chars") ~ !identifier_continue }
 
 return_stmt = { statement_comments ~ kw_return ~ (ms ~ expression)? ~ (info)?}
 

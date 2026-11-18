@@ -68,6 +68,7 @@
 //! | `instructions` | All IR instruction types |
 //! | `blocks` | Basic block representation |
 //! | `function` | Function and parameter types |
+//! | `ffi` | FFI return contracts of imported functions |
 //! | `module` | Top-level module, globals, structs |
 //! | `builder` | Convenient IR construction API |
 //! | `printer` | Human-readable IR output |
@@ -85,10 +86,12 @@
 /// IR text-format major version. Increment on breaking changes.
 pub const IR_FORMAT_MAJOR: u32 = 1;
 /// IR text-format minor version. Increment on additive, backward-compatible changes.
-pub const IR_FORMAT_MINOR: u32 = 0;
+/// 1.1 adds the optional FFI return contract on an extern declaration.
+pub const IR_FORMAT_MINOR: u32 = 1;
 
 pub mod blocks;
 pub mod builder;
+pub mod ffi;
 pub mod function;
 pub mod instructions;
 pub mod module;
@@ -101,6 +104,7 @@ pub mod verifier;
 // Re-export commonly used types
 pub use blocks::BasicBlock;
 pub use builder::IrBuilder;
+pub use ffi::{FfiReturnMode, FfiReturnShape, FfiReturnSpec};
 pub use function::{ExternFunc, Function, Linkage, Parameter};
 pub use instructions::{FuncRef, Instruction, RenderPart};
 pub use module::{Constant, Global, Module, StructDef};

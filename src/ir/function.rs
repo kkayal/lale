@@ -4,6 +4,7 @@
 //! a signature, entry block, and zero or more additional blocks.
 
 use super::blocks::BasicBlock;
+use super::ffi::FfiReturnSpec;
 use super::types::IrType;
 use super::values::{BlockId, FuncId, ValueId, ValueInfo};
 use crate::types::NormalizedUnit;
@@ -206,6 +207,10 @@ pub struct ExternFunc {
   pub return_type: IrType,
   /// Whether this function is variadic
   pub variadic: bool,
+  /// How a returned pointer becomes a Lale array / `text` / `binary` value
+  /// (LDP-0003 §3.3.2). `None` for an ordinary scalar-returning extern, and for
+  /// a bare-pointer return with no extent binding.
+  pub ffi_return: Option<FfiReturnSpec>,
 }
 
 impl ExternFunc {
@@ -216,6 +221,7 @@ impl ExternFunc {
       params,
       return_type,
       variadic: false,
+      ffi_return: None,
     }
   }
 
@@ -226,6 +232,7 @@ impl ExternFunc {
       params,
       return_type,
       variadic: true,
+      ffi_return: None,
     }
   }
 }

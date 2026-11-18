@@ -174,6 +174,7 @@ pub mod builtins;
 pub mod config;
 pub mod error;
 pub mod exit_paths;
+pub mod ffi;
 pub mod interpreter;
 pub mod ir;
 pub mod ir_gen;

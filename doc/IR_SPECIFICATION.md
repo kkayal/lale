@@ -22,12 +22,13 @@ A serialized module is a plain-text, line-oriented file. Each construct occupies
 one line, except function bodies, which span multiple lines delimited by braces.
 
 ```text
-; ir-version: 1.0
+; ir-version: 1.1
 ; Module: example
 
 %text = type { ptr: ptr, bytes: u64, chars: u64 }
 
 declare @write(i32, ptr<i8>, i64) -> i64
+declare @lib_ints(u64) -> ptr [copy array 1 0]
 
 @answer: i64 = 42
 
@@ -67,7 +68,9 @@ Every serialized module begins with a version line:
   accept any minor version within a supported major version.
 
 The current major/minor are defined in `src/ir/mod.rs` as `IR_FORMAT_MAJOR` and
-`IR_FORMAT_MINOR`.
+`IR_FORMAT_MINOR`. Minor 1.1 adds the optional `ffi_contract` suffix on an
+extern declaration (§4); a 1.0 reader that ignores an unrecognised suffix and a
+1.1 reader of a 1.0 module both remain valid.
 
 ---
 
@@ -107,7 +110,12 @@ field          := name ": " type
 
 extern_section := ("; External functions" line)? extern_def*
 extern_def     := "declare @" name "(" params ")" "->" type
+                  (" [" ffi_contract "]")?
 params         := (type (", " type)* (", ...")?)?
+
+ffi_contract   := mode ("array " rank (" " index)* | "text " index | "binary " index)
+mode           := "ref" | "readonly ref" | "copy"
+index          := digit+          ; 0-based parameter index binding an extent
 
 global_section := ("; Global variables" line)? global_def*
 global_def     := linkage? "@" name ":" type (" = " constant)?
@@ -123,6 +131,11 @@ block          := name ":" instruction*
 ```
 
 `linkage` is one of `export`, `import`, or absent (internal).
+
+The optional `ffi_contract` on an extern declaration records how a foreign
+function's returned pointer becomes a Lale descriptor (LDP-0003 §3.3.2). It is
+absent for every scalar-returning extern. The `index` values are 0-based
+positions in `params` whose runtime values provide the result's extents.
 
 ---
 

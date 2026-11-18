@@ -649,6 +649,16 @@ pub struct FnSignatureStmt {
   pub parameters: Vec<Parameter>,
   /// Return type specification.
   pub return_type: ReturnType,
+  /// `returns copy T` (LDP-0003 §4.2.11): the foreign side keeps the buffer, so
+  /// Lale makes and owns a deep copy. `ref` / `readonly ref` are part of the
+  /// type itself (`TypeOwnership`), so only `copy` needs a separate marker.
+  pub is_copy_return: bool,
+  /// The extent clause stated after the whole return type (`of n bytes`,
+  /// `of n chars`; LDP-0003 §3.3.2). Empty when the return type carries its own
+  /// extents (an array) or states none.
+  pub return_extents: Vec<Expr>,
+  /// The noun of that clause: `elements`, `bytes`, or `chars`.
+  pub return_extent_word: Option<String>,
   /// Optional physical unit for the return value.
   pub return_unit: Option<Unit>,
   /// Location spanning the entire function signature.

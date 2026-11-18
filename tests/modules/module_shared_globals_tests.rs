@@ -709,3 +709,30 @@ check()
   );
   assert!(!rt_stderr.contains("HEAP LEAK"), "stderr: {rt_stderr}");
 }
+
+#[test]
+fn test_module_ffi_return_contract_reaches_the_merged_module() {
+  // The contract on an imported signature is data that code generation and IR
+  // serialisation need, unlike a contract-free extern declaration. It must
+  // survive the merge of a non-root module into the root module.
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("ffiwrap.lale"),
+    "import fn signature lib_ints(n as u64) returns copy array of i32 of n elements\n\n\
+     export var ready as u8 = 1\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use ready from local.ffiwrap\n\nwrite ready\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file_with(dir.path(), &["--print-ir"]);
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(stdout.contains('1'), "stdout: {stdout}");
+  assert!(
+    stderr.contains("declare @lib_ints(u64) -> ptr [copy array 1 0]"),
+    "the FFI return contract must survive the module merge; IR was:\n{stderr}"
+  );
+}

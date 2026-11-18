@@ -52,12 +52,12 @@ use crate::ast::definitions::{
   AddErrorStmt, AlertStmt, AllocateExpr, ArrayIndex, ArrayLiteral, AssertStmt, AssignStmt,
   AttachedComments, BaseType, BinaryOp, BoolLiteral, CharLiteral, CompilerConstKind,
   CompoundAssignStmt, CompoundOp, DebugStmt, EnumDefStmt, ExitProgramStmt, Expr, FloatLiteral,
-  FnCall, FnDefStmt, GrowStmt, HexLiteral, IdentifierExpr, IfStmt, IntLiteral, LogStmt, LoopStmt,
-  MatchStmt, MemberAccess, MissingCodeStmt, ParameterPassMode, Program, ReleaseStmt, ReturnStmt,
-  ReturnTypeKind, ShrinkStmt, SourceLocation, StderrStmt, StdinStmt, StdoutStmt, Stmt,
-  StringLiteral, StringPart, SwitchCase, SwitchPattern, SwitchPatternField, SwitchStmt,
-  TypeDefStmt, TypeName, TypeOwnership, UintLiteral, UnaryExpr, UnaryOp, ValueAtAssignStmt,
-  VarDefStmt, WhenStmt,
+  FnCall, FnDefStmt, FnSignatureStmt, GrowStmt, HexLiteral, IdentifierExpr, IfStmt, IntLiteral,
+  LogStmt, LoopStmt, MatchStmt, MemberAccess, MissingCodeStmt, ParameterPassMode, Program,
+  ReleaseStmt, ReturnStmt, ReturnTypeKind, ShrinkStmt, SourceLocation, StderrStmt, StdinStmt,
+  StdoutStmt, Stmt, StringLiteral, StringPart, SwitchCase, SwitchPattern, SwitchPatternField,
+  SwitchStmt, TypeDefStmt, TypeName, TypeOwnership, UintLiteral, UnaryExpr, UnaryOp,
+  ValueAtAssignStmt, VarDefStmt, WhenStmt,
 };
 use crate::error::{CompileError, CompileResult, IrGenError};
 use crate::semantic_analysis::ConstValue;
@@ -2821,6 +2821,17 @@ impl<'a> IrGenerator<'a> {
   fn copy_module_to_target(target_module: &mut Module, src_module: &Module) {
     use crate::ir::instructions::Instruction;
 
+    // Extern declarations are informational, with one exception: an FFI return
+    // contract (LDP-0003 §3.3.2) is data that code generation and IR
+    // serialisation must preserve. A module's contracted externs therefore
+    // travel with it; a contract-free extern stays implicit (calls resolve by
+    // name), which keeps the merged IR in its historical form.
+    for ext in &src_module.extern_funcs {
+      if ext.ffi_return.is_some() && !target_module.has_extern_func(&ext.name) {
+        target_module.add_extern_func(ext.clone());
+      }
+    }
+
     // Copy struct definitions (e.g. `str` from builtins.lale) into the target.
     // Skip structs that already exist by name so a struct is never duplicated.
     for struct_def in &src_module.structs {
@@ -3356,9 +3367,7 @@ impl<'a> IrGenerator<'a> {
         }
       }
       Stmt::FnDef(fn_def) => self.try_generate_fn_def(fn_def)?,
-      Stmt::FnSignature(_) => {
-        // Function signatures are declarations only; code is in FnDef
-      }
+      Stmt::FnSignature(fn_signature) => self.try_generate_fn_signature(fn_signature)?,
       Stmt::FnCall(fn_call) => {
         // In lib mode, skip top-level function calls (require main context)
         if self.builder.get_current_func().is_some() || self.mode == "main" {
@@ -6192,6 +6201,47 @@ impl<'a> IrGenerator<'a> {
         compound.location.col as i64,
       );
     }
+  }
+
+  /// Materialise an imported signature's FFI return contract (LDP-0003 §3.3.2).
+  ///
+  /// The contract lives on an [`ExternFunc`](crate::ir::ExternFunc) so that code
+  /// generation can look it up by name at every call site and so that IR
+  /// serialisation preserves it. Only a signature that actually binds a foreign
+  /// buffer declares an extern: an ordinary import keeps its historical
+  /// behaviour (the call itself resolves by name).
+  fn try_generate_fn_signature(&mut self, signature: &FnSignatureStmt) -> CompileResult<()> {
+    if !signature.is_import {
+      return Ok(());
+    }
+    let (spec, errors) = crate::ffi::resolve_ffi_return(signature);
+    if let Some((message, location)) = errors.first() {
+      ice!(
+        "invalid FFI return contract on '{}' reached IR generation: {message} ({}:{}) — \
+         semantic analysis must reject it first",
+        signature.name.node,
+        location.source_file,
+        location.line
+      );
+    }
+    let Some(spec) = spec else {
+      return Ok(());
+    };
+    if self.builder.module().has_extern_func(&signature.name.node) {
+      return Ok(());
+    }
+    let params = signature
+      .parameters
+      .iter()
+      .map(|param| self.type_name_to_ir_type(&param.type_annotation))
+      .collect();
+    // The foreign symbol returns a bare pointer; the descriptor is built after
+    // the call, which is why no marshalling layer exists at the boundary.
+    let mut extern_func =
+      crate::ir::ExternFunc::new(&signature.name.node, params, IrType::raw_ptr());
+    extern_func.ffi_return = Some(spec);
+    self.builder.module_mut().add_extern_func(extern_func);
+    Ok(())
   }
 
   /// Generate code for a function definition, returning Result on failure.

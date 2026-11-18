@@ -1919,12 +1919,13 @@ run to end of line; they are ignored by parsers.
 Example:
 
 ```text
-; ir-version: 1.0
+; ir-version: 1.1
 ; Module: example
 
 %text = type { ptr: Ptr, bytes: I64, chars: I64 }
 
 declare @puts(Ptr) -> I32
+declare @lib_ints(U64) -> Ptr [copy array 1 0]
 
 @answer: I64 = 42
 
@@ -1958,7 +1959,10 @@ struct_section:= ("; Struct definitions" NEWLINE)? struct_def*
 struct_def    := "%" name " = type { " field (", " field)* " }"
 field         := name ": " ir_type
 extern_section:= ("; External functions" NEWLINE)? extern_def*
-extern_def    := "declare @" name "(" params ")" "->" ir_type
+extern_def    := "declare @" name "(" params ")" "->" ir_type (" [" ffi_contract "]")?
+ffi_contract  := ffi_mode ("array " rank (" " index)* | "text " index | "binary " index)
+ffi_mode      := "ref" | "readonly ref" | "copy"
+index         := digit+   ; 0-based parameter position binding an extent
 global_section:= ("; Global variables" NEWLINE)? global_def*
 global_def    := linkage? "@" name ":" ir_type (" = " constant)? (" ; unit: <" unit ">")?
 function      := linkage? "func @" name "(" params ")" "->" ir_type unit? "{" block* "}"
@@ -1971,6 +1975,11 @@ Key points:
 - The first line is `; ir-version: <major>.<minor>`. A parser must reject an
   unsupported **major** version; a **minor** version bump is a backward-compatible
   addition.
+- The optional `[contract]` suffix on an `extern_def` records how a foreign
+  function's returned pointer becomes an array / `text` / `binary` descriptor
+  (LDP-0003 §3.3.2). Its indices are 0-based positions in the parameter list
+  whose runtime values carry the result's extents; the suffix is absent for every
+  scalar-returning extern.
 - `ir_type` is the `IrType` `Display` form, e.g. `i64`, `ptr`, `ptr<i32>`,
   `[10 x i32]`, `%Point`, `f64?`, `vec3<f64>`.
 - SSA values are written `%N`; block references are written `%block-name`.

@@ -1159,12 +1159,15 @@ fn build_fn_signature(pair: Pair<Rule>) -> Result<FnSignatureStmt, String> {
   let location = location_from_pair(&pair);
   let (comments, remaining, _content_location) = extract_comments(pair);
   let mut is_import = false;
+  let mut is_copy_return = false;
   let mut name: Option<Spanned<String>> = None;
   let mut parameters = Vec::new();
   let mut return_type = ReturnType {
     kind: ReturnTypeKind::Nothing,
     location: location.clone(),
   };
+  let mut return_extents = Vec::new();
+  let mut return_extent_word = None;
   let mut return_unit = None;
 
   for inner in remaining {
@@ -1179,7 +1182,28 @@ fn build_fn_signature(pair: Pair<Rule>) -> Result<FnSignatureStmt, String> {
         }
       }
       Rule::parameters => parameters = build_parameters(inner)?,
-      Rule::return_type => return_type = build_return_type(inner)?,
+      Rule::signature_return => {
+        for part in inner.into_inner() {
+          match part.as_rule() {
+            Rule::kw_copy => is_copy_return = true,
+            Rule::return_type => return_type = build_return_type(part)?,
+            Rule::ffi_extent_clause => {
+              for clause_part in part.into_inner() {
+                match clause_part.as_rule() {
+                  Rule::expression => {
+                    return_extents.push(expr_parser::build_expression(clause_part)?)
+                  }
+                  Rule::ffi_extent_word => {
+                    return_extent_word = Some(clause_part.as_str().to_string())
+                  }
+                  _ => unexpected!(clause_part, "build_fn_signature", &location),
+                }
+              }
+            }
+            _ => unexpected!(part, "build_fn_signature", &location),
+          }
+        }
+      }
       Rule::unit => return_unit = Some(build_unit(inner)),
       _ => unexpected!(inner, "build_fn_signature", &location),
     }
@@ -1190,6 +1214,9 @@ fn build_fn_signature(pair: Pair<Rule>) -> Result<FnSignatureStmt, String> {
     name: name.ok_or("Function signature requires a name")?,
     parameters,
     return_type,
+    is_copy_return,
+    return_extents,
+    return_extent_word,
     return_unit,
     location,
     comments,

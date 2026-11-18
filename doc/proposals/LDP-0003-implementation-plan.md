@@ -1873,6 +1873,38 @@ inline fields stay out of Phase 4 (§6.2).
 **Goal.** Implement the C→Lale direction — imported signatures and return
 handling — without depending on the `export C fn` work scheduled for Phase 7.
 
+**Status (2026-11-18): phase 5a landed; 5b–5e remain.**
+
+- **Done (5a): the declaration form and one resolution.** `signature_return`
+  accepts an optional `copy` before the type and an `ffi_extent_clause` after it;
+  `FnSignatureStmt` carries `is_copy_return`, `return_extents`, and
+  `return_extent_word`. `resolve_ffi_return` (`src/ffi.rs`) is the single
+  resolution used by semantic analysis and IR generation: it enforces one
+  ownership mode, the array-inside-the-type / `text`-`binary`-after-the-type
+  extent placement, the extent count against the rank, the noun (`elements` /
+  `chars` / `bytes`), and that every extent is a bare `u64` parameter of the
+  declaration. The contract types live in `src/ir/ffi.rs`; the analyzer
+  re-exports them, so the two layers cannot drift.
+- **Done (5a): the contract reaches code generation and survives IR.**
+  `ExternFunc` carries `ffi_return: Option<FfiReturnSpec>`; an imported signature
+  that binds a buffer materialises an extern declaration, printed as a trailing
+  `[copy array 1 0]` / `[readonly ref text 1]` and read back by the IR parser.
+  Contract-free externs keep their historical spelling (calls resolve by name,
+  no declaration is added), so the existing IR is byte-identical. A non-root
+  module's contracted externs survive `copy_module_to_target`; contract-free
+  externs stay implicit.
+- **Done (5a): the semantic gate.** A valid `ref` / `readonly ref` / `copy`
+  array / `text` / `binary` return is accepted; a plain array return is rejected
+  with an ownership message; the markers on a non-imported `fn signature` are
+  rejected. Calling a contracted import is rejected with a Phase 5b message, so
+  the bare pointer can never be consumed as if it were a descriptor before the
+  call-site code exists. Foreign parameters stay as declared (no array
+  parameter; the caller passes `.ptr` and `.elements` explicitly).
+- **Next (5b): code generation at the call site** — build the descriptor from the
+  returned pointer and the extent arguments, deep-copying for `copy` and wrapping
+  non-owningly for `ref`, and remove the interim call gate above. Then 5c (the two
+  zero rules), 5d (the FFI unit rule), and 5e (the F1 documentation rows).
+
 **Work items.**
 
 - Add the import **return-type ownership grammar** (§4.2.11): an optional `ref` /

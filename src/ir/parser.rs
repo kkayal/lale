@@ -7,6 +7,7 @@
 //! Serialisation Format").
 
 use super::blocks::BasicBlock;
+use super::ffi::FfiReturnSpec;
 use super::function::{ExternFunc, Linkage, Parameter};
 use super::instructions::{FuncRef, Instruction, RenderPart};
 use super::module::{Constant, Module, StructDef};
@@ -626,11 +627,46 @@ fn parse_extern(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
   }
   let ret = parse_type(&mut cursor)?;
 
+  // An optional trailing `[mode shape ...]` records the FFI return contract
+  // (LDP-0003 §3.3.2). The tokenizer splits `[`/`]` as punctuation and keeps
+  // each contract word as an identifier, so rejoin them for the parser.
+  let ffi_return = if matches!(cursor.peek(), Some(Tok::Punct('['))) {
+    cursor.next();
+    let mut words: Vec<String> = Vec::new();
+    loop {
+      match cursor.peek() {
+        Some(Tok::Punct(']')) => {
+          cursor.next();
+          break;
+        }
+        Some(Tok::Ident(word)) => {
+          words.push(word.clone());
+          cursor.next();
+        }
+        other => {
+          return Err(format!(
+            "expected an FFI return contract word or ']' in extern '{name}', found {other:?}"
+          ));
+        }
+      }
+    }
+    if words.is_empty() {
+      return Err(format!("empty FFI return contract for extern '{name}'"));
+    }
+    Some(
+      FfiReturnSpec::parse(&words.join(" "))
+        .map_err(|e| format!("invalid FFI return contract for extern '{name}': {e}"))?,
+    )
+  } else {
+    None
+  };
+
   module.add_extern_func(ExternFunc {
     name,
     params,
     return_type: ret,
     variadic,
+    ffi_return,
   });
   Ok(())
 }

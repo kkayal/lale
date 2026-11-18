@@ -819,6 +819,12 @@ pub struct SemanticAnalyzer<'a> {
   /// reads as a `ref of ND array of T` over its own bytes (LDP-0003 §3.2.2).
   inline_array_fields:
     std::collections::HashMap<String, std::collections::HashMap<String, Vec<u64>>>,
+  /// Imported signatures whose FFI return contract binds a foreign buffer
+  /// (LDP-0003 §3.3.2). Calling one requires building the array / `text` /
+  /// `binary` descriptor at the call site, which Phase 5b implements. Until
+  /// then a call is rejected rather than letting the bare pointer be used as a
+  /// descriptor.
+  ffi_contracted_fns: std::collections::HashSet<String>,
 }
 
 /// Moved-from and reachability state along one linear path (LDP-0003 §3.1.2).
@@ -1001,6 +1007,7 @@ impl<'a> SemanticAnalyzer<'a> {
       flow_entry_stack: Vec::new(),
       flow_exits_stack: Vec::new(),
       inline_array_fields: std::collections::HashMap::new(),
+      ffi_contracted_fns: std::collections::HashSet::new(),
     }
   }
 
@@ -2959,6 +2966,27 @@ impl<'a> SemanticAnalyzer<'a> {
     unit
   }
 
+  /// Reject a call to an imported function whose FFI return contract binds a
+  /// foreign buffer (LDP-0003 §3.3.2) until Phase 5b builds the descriptor at
+  /// the call site. Without this gate the foreign pointer would be consumed as
+  /// if it were already an array / `text` / `binary` value.
+  fn reject_unimplemented_ffi_return_call(&mut self, fn_call: &FnCall) {
+    let Some(name) = fn_call.target.node.last() else {
+      return;
+    };
+    if !self.ffi_contracted_fns.contains(name.as_str()) {
+      return;
+    }
+    self.add_error(
+      format!(
+        "calling imported function '{name}' is not implemented yet: its `ref` / `copy` return \
+         must be built into an array, `text`, or `binary` descriptor at the call site \
+         (LDP-0003 Phase 5b)"
+      ),
+      &fn_call.location,
+    );
+  }
+
   /// Check that argument units match declared parameter units.
   fn check_fn_call_param_units(&mut self, fn_call: &FnCall) {
     let fn_name = fn_call.target.node.last().map(|s| s.as_str()).unwrap_or("");
@@ -4492,6 +4520,18 @@ impl<'a> SemanticAnalyzer<'a> {
 impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// Analyze all top-level statements.
   fn visit_program(&mut self, program: &Program) {
+    // Collect FFI-contracted imports before walking the program, so that a call
+    // is gated even when it precedes the declaration in the file. The contract
+    // itself is validated in `visit_fn_signature`.
+    for stmt in &program.statements {
+      if let Stmt::FnSignature(signature) = stmt
+        && signature.is_import
+        && crate::ffi::resolve_ffi_return(signature).0.is_some()
+      {
+        self.ffi_contracted_fns.insert(signature.name.node.clone());
+      }
+    }
+
     // Track whether we've seen non-use statements to warn about misplaced use statements
     let mut seen_non_use_stmt = false;
     // Track the first test suite's location to enforce "test suite last".
@@ -6646,6 +6686,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   fn visit_fn_signature(&mut self, fn_signature: &FnSignatureStmt) {
     // Only process imported signatures; regular signatures are forward declarations
     if !fn_signature.is_import {
+      // The FFI return markers (`copy`, ownership `ref`, an extent clause) are
+      // import-only syntax (LDP-0003 §4.2.11). A forward declaration cannot
+      // promise a foreign buffer, and a Lale reference never escapes its
+      // function, so report the mismatch instead of ignoring it.
+      let carries_ffi_return = fn_signature.is_copy_return
+        || !fn_signature.return_extents.is_empty()
+        || matches!(
+          &fn_signature.return_type.kind,
+          ReturnTypeKind::Type(t) if matches!(t.ownership, TypeOwnership::Ref { .. })
+        );
+      if carries_ffi_return {
+        self.add_error(
+          "a `copy` return, a `ref` return type, and an extent clause are only valid on an \
+           `import fn signature` declaration (LDP-0003 §4.2.11)",
+          &fn_signature.return_type.location,
+        );
+      }
       return;
     }
 
@@ -6659,13 +6716,30 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_type_name(&param.type_annotation);
     }
 
+    // Resolve the FFI return contract first (LDP-0003 §3.3.2). Its diagnostics
+    // are authoritative for this declaration, so the generic "array return is
+    // not implemented" gate below must not fire on top of them.
+    let (ffi_return, ffi_errors) = crate::ffi::resolve_ffi_return(fn_signature);
+    let ffi_resolution_failed = !ffi_errors.is_empty();
+    for (message, location) in ffi_errors {
+      self.add_error(message, &location);
+    }
+    let has_contract = ffi_return.is_some();
+
     // Check return type for backend restrictions
     if let ReturnTypeKind::Type(return_type_name) = &fn_signature.return_type.kind {
       self.visit_type_name(return_type_name);
-      self.reject_dynamic_array_in_position(
-        return_type_name,
-        "dynamic array return types (use a `ref` parameter or a struct field)",
-      );
+      if !has_contract && !ffi_resolution_failed && return_type_name.is_array() {
+        // The type itself is valid; what is missing is ownership. A foreign
+        // function hands back a bare pointer, so the declaration must say
+        // whether Lale owns a copy or merely describes the library's buffer.
+        self.add_error(
+          "an imported array return must state its ownership: `returns ref of array of T of \
+           n elements` (non-owning) or `returns copy array of T of n elements` (Lale owns a \
+           deep copy; LDP-0003 §3.3.2)",
+          &return_type_name.location,
+        );
+      }
     }
     for param in &fn_signature.parameters {
       self.reject_dynamic_array_in_position(&param.type_annotation, "dynamic array parameters");
@@ -6720,6 +6794,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     for arg in &fn_call.arguments {
       self.visit_expr(arg);
     }
+    self.reject_unimplemented_ffi_return_call(fn_call);
     self.check_fn_call_param_units(fn_call);
     self.check_inline_field_constructor_args(fn_call);
     self.invalidate_ref_passed_vars(fn_call);
@@ -8055,6 +8130,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     for arg in &fn_call.arguments {
       self.visit_expr(arg);
     }
+    self.reject_unimplemented_ffi_return_call(fn_call);
     self.check_fn_call_param_units(fn_call);
     self.check_inline_field_constructor_args(fn_call);
     self.invalidate_ref_passed_vars(fn_call);

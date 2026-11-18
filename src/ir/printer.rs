@@ -161,12 +161,19 @@ impl IrPrinter {
   fn print_extern_func(&mut self, ext: &ExternFunc) {
     let params: Vec<String> = ext.params.iter().map(|t| format!("{}", t)).collect();
     let variadic = if ext.variadic { ", ..." } else { "" };
+    // The contract is printed only when present, so existing externs keep their
+    // exact historical spelling (and therefore their round-trip hashes).
+    let contract = match &ext.ffi_return {
+      Some(spec) => format!(" [{}]", spec.render()),
+      None => String::new(),
+    };
     self.line(&format!(
-      "declare @{}({}{}) -> {}",
+      "declare @{}({}{}) -> {}{}",
       ext.name,
       params.join(", "),
       variadic,
-      ext.return_type
+      ext.return_type,
+      contract
     ));
   }
 
