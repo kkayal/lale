@@ -105,16 +105,17 @@ impl<'a> UnitComputer<'a> {
             _ => ExprUnit::Unitless,
           };
         }
-        // `text.bytes` and `text.chars` carry their units (defined in
-        // builtins.lale). Resolve them directly, since the `text` type may not
-        // be resolvable through the type registry in every analysis path.
+        // `text.bytes` / `text.chars` and `binary.bytes` carry their units
+        // (defined in builtins.lale). Resolve them directly, since these types
+        // may not be resolvable through the type registry in every analysis
+        // path.
         if let Expr::Identifier(obj) = &*acc.object
           && let Some(obj_type) = self.symbols.lookup_var_type(obj.name())
-          && obj_type == "text"
+          && (obj_type == "text" || obj_type == "binary")
         {
           return match acc.member.node.as_str() {
             "bytes" => ExprUnit::from_string("bytes"),
-            "chars" => ExprUnit::from_string("chars"),
+            "chars" if obj_type == "text" => ExprUnit::from_string("chars"),
             _ => ExprUnit::Unitless, // ptr (pointer) has no unit
           };
         }

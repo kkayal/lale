@@ -1873,7 +1873,7 @@ inline fields stay out of Phase 4 (§6.2).
 **Goal.** Implement the C→Lale direction — imported signatures and return
 handling — without depending on the `export C fn` work scheduled for Phase 7.
 
-**Status (2026-11-18): phases 5a–5c landed; 5d–5e remain.**
+**Status (2026-11-18): phases 5a–5d landed; 5e remains.**
 
 - **Done (5a): the declaration form and one resolution.** `signature_return`
   accepts an optional `copy` before the type and an `ffi_extent_clause` after it;
@@ -1920,9 +1920,17 @@ handling — without depending on the `export C fn` work scheduled for Phase 7.
   `copy` instead selects a null `ptr` (the copy owns nothing and must not adopt
   the library's buffer). `text` with `chars == 0` builds an empty descriptor and
   reads no terminator.
-- **Next (5d): the FFI unit rule** — a mismatch against a declared unit is an
-  error; a unit-carrying value passed to a unitless foreign parameter warns.
-  Then 5e (the F1 documentation rows).
+- **Done (5d): the FFI unit rule.** A mismatch against a **declared** unit is
+  an error for imported and Lale functions alike (unchanged). A unit-carrying
+  value (`xs.elements` in `<elements>`, `text.bytes` / `binary.bytes` in
+  `<bytes>`, `t.chars` in `<chars>`) passed to a **unitless foreign** parameter
+  now warns, naming the argument, its unit, and the declaration fix
+  (`count as u64 in <elements>`); declaring the unit turns the case into a
+  checked error. `binary.bytes` now carries `<bytes>` in `UnitComputer` (it was
+  unitless); `text.bytes` already did. Passing an array where two foreign
+  parameters are declared stays an arity error, with no hidden expansion.
+- **Next (5e): the F1 documentation rows** in `doc/lale.md`,
+  `ARCHITECTURE.md`, and `ABI_SPECIFICATION.md`.
 
 **Work items.**
 

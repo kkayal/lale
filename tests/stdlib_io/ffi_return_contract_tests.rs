@@ -346,6 +346,149 @@ check()
   );
 }
 
+// ==================== The FFI unit rule (5d) ====================
+
+fn warnings_of(code: &str) -> Vec<String> {
+  analyze(code)
+    .get_warnings()
+    .iter()
+    .map(|warning| warning.message.clone())
+    .collect()
+}
+
+#[test]
+fn element_count_passed_to_a_unitless_foreign_parameter_warns() {
+  let code = r#"
+import fn signature c_sum(data as pointer, count as u64) returns i32
+
+var xs as array of i32 = [1, 2, 3]
+c_sum(xs.ptr, xs.elements)
+"#;
+  let analyzer = analyze(code);
+  assert!(
+    analyzer.is_valid(),
+    "a unitless foreign parameter is a warning, not an error: {:?}",
+    analyzer.get_errors()
+  );
+  let warnings = warnings_of(code);
+  assert!(
+    warnings.iter().any(|warning| warning
+      .contains("unit-carrying value passed to a unitless foreign parameter")),
+    "expected the FFI unit warning, got: {warnings:?}"
+  );
+  assert!(
+    warnings
+      .iter()
+      .any(|warning| warning.contains("`xs.elements` has unit <elements>")),
+    "the warning must name the argument's unit: {warnings:?}"
+  );
+  assert!(
+    warnings
+      .iter()
+      .any(|warning| warning.contains("count as u64 in <elements>")),
+    "the warning must show the declared-unit fix: {warnings:?}"
+  );
+}
+
+#[test]
+fn byte_counts_passed_to_a_unitless_foreign_parameter_warn() {
+  let text_warnings = warnings_of(
+    r#"
+import fn signature c_write(buf as pointer, count as u64) returns i32
+
+var t as text = "abc"
+c_write(t.ptr, t.bytes)
+"#,
+  );
+  assert!(
+    text_warnings
+      .iter()
+      .any(|warning| warning.contains("`t.bytes` has unit <bytes>")),
+    "text.bytes carries <bytes>: {text_warnings:?}"
+  );
+
+  let binary_warnings = warnings_of(
+    r#"
+import fn signature c_write(buf as pointer, count as u64) returns i32
+
+var b as binary = binary(allocate(3 as u64), 3 as u64)
+c_write(b.ptr, b.bytes)
+"#,
+  );
+  assert!(
+    binary_warnings
+      .iter()
+      .any(|warning| warning.contains("`b.bytes` has unit <bytes>")),
+    "binary.bytes carries <bytes>: {binary_warnings:?}"
+  );
+}
+
+#[test]
+fn a_declared_foreign_unit_turns_the_mismatch_into_an_error() {
+  assert_error(
+    r#"
+import fn signature c_sum(data as pointer, count as u64 in <bytes>) returns i32
+
+var xs as array of i32 = [1, 2, 3]
+c_sum(xs.ptr, xs.elements)
+"#,
+    "Argument 2 unit mismatch for parameter 'count': expected <bytes> but got <elements>",
+  );
+}
+
+#[test]
+fn a_matching_declared_foreign_unit_is_silent() {
+  let code = r#"
+import fn signature c_sum(data as pointer, count as u64 in <elements>) returns i32
+
+var xs as array of i32 = [1, 2, 3]
+c_sum(xs.ptr, xs.elements)
+"#;
+  let analyzer = analyze(code);
+  assert!(analyzer.is_valid(), "errors: {:?}", analyzer.get_errors());
+  assert!(
+    !warnings_of(code)
+      .iter()
+      .any(|warning| warning.contains("unitless foreign parameter")),
+    "a matching declared unit needs no warning: {:?}",
+    warnings_of(code)
+  );
+}
+
+#[test]
+fn a_unitless_lale_parameter_does_not_warn() {
+  let code = r#"
+fn takes_count(count as u64) returns nothing
+    write count
+end fn
+
+var xs as array of i32 = [1, 2, 3]
+takes_count(xs.elements)
+"#;
+  assert!(
+    !warnings_of(code)
+      .iter()
+      .any(|warning| warning.contains("unitless foreign parameter")),
+    "the warning is FFI-only: {:?}",
+    warnings_of(code)
+  );
+}
+
+#[test]
+fn passing_an_array_in_place_of_two_foreign_parameters_is_an_arity_error() {
+  // The boundary has two layers and no marshalling: the programmer passes
+  // `xs.ptr, xs.elements` explicitly (LDP-0003 §4.2.5).
+  assert_error(
+    r#"
+import fn signature c_sum(data as pointer, count as u64) returns i32
+
+var xs as array of i32 = [1, 2, 3]
+c_sum(xs)
+"#,
+    "expects 2 argument(s) but got 1",
+  );
+}
+
 // ==================== End-to-end: the foreign side simulated by `malloc` ====================
 //
 // `malloc` is the only pointer-returning runtime entry the interpreter provides,

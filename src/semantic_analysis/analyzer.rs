@@ -3044,6 +3044,16 @@ impl<'a> SemanticAnalyzer<'a> {
       }
     };
 
+    // The FFI unit rule distinguishes imported (foreign) parameters from Lale
+    // ones (LDP-0003 §4.2.5). A declared unit is checked for both; the
+    // "unitless foreign parameter" warning applies only at the boundary.
+    let is_foreign = matches!(
+      self
+        .symbols
+        .lookup_function_qualified_name_and_linkage(&self.resolve_fn_name(fn_name)),
+      Ok(Some((_, linkage))) if linkage == "import"
+    );
+
     if fn_call.arguments.len() != fn_info.parameters.len() {
       self.add_error(
         format!(
@@ -3145,9 +3155,9 @@ impl<'a> SemanticAnalyzer<'a> {
           );
         }
       }
+      let arg_unit = self.expr_unit(arg);
       if let Some(ref declared_unit) = param.unit {
         let declared = ExprUnit::from_string(&declared_unit.raw);
-        let arg_unit = self.expr_unit(arg);
 
         if !ExprUnit::same_unit(&declared, &arg_unit) {
           self.add_error(
@@ -3161,6 +3171,24 @@ impl<'a> SemanticAnalyzer<'a> {
             &fn_call.location,
           );
         }
+      } else if is_foreign && let ExprUnit::Unit(unit) = &arg_unit {
+        // The foreign side cannot check a unit, so a count such as
+        // `xs.elements` (<elements>) or `t.bytes` (<bytes>) would silently cross
+        // the boundary unverified. The binding author can declare the unit in
+        // the import signature to turn this into a checked contract.
+        let argument = ExpressionAnalyzer::expr_to_string(arg);
+        let param_type = TypeInference::type_name_to_string(&param.type_annotation);
+        self.add_warning(
+          format!(
+            "unit-carrying value passed to a unitless foreign parameter\n  \
+             `{argument}` has unit <{unit}>; parameter `{}` of `{fn_name}` declares no unit\n  \
+             The foreign side cannot check a unit, so this mismatch is not enforced.\n  \
+             To enforce it, declare the unit on the parameter in the import signature:\n    \
+             {} as {param_type} in <{unit}>",
+            param.name.node, param.name.node,
+          ),
+          &fn_call.location,
+        );
       }
     }
   }
