@@ -1456,17 +1456,19 @@ generation for them is described in §4.7.10.
 
 **What is defined.**
 
-| Form                               | Operands                                                                              | Result                                                                  |
-| ---------------------------------- | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `a + b`, `a - b`, `a / b`, `a % b` | Two rectangular arrays, same rank and identical element type                          | Same shape; each element uses the scalar operator's type and unit rules |
-| `s * a`, `a * s`                   | A scalar and an array of any rank                                                     | Same shape as `a`; the scalar must have the element type                |
-| `u ⋅ v`, `u dot v`                 | Two rank-1 numeric arrays with equal element counts                                   | A scalar of the element type; the product of the operand units          |
-| `u ⨯ v`, `u cross v`               | Two rank-1 numeric arrays, exactly 3 elements each                                    | A rank-1 array of 3 elements; the units multiply                        |
-| `m * n` (rank 2 × 2)               | Two rank-2 numeric rectangular arrays; left columns = right rows                      | Rank 2, `(left rows) × (right columns)`; element units multiply         |
-| `m * v` (rank 2 × 1)               | A rank-2 numeric rectangular array and a rank-1 array; matrix columns = vector length | Rank 1, the matrix's row extent                                         |
-| `transpose(m)`                     | A rank-2 rectangular array                                                            | Rank 2 with the two extents swapped; element type and unit unchanged    |
-| `-a`, `not a`, `invert a`          | One array whose element type supports the scalar unary                                | Same shape                                                              |
-| `a == b`, `a != b`                 | Two arrays of the same rank and element type                                          | `bool`; deep comparison (see below)                                     |
+| Form                               | Operands                                                                              | Result                                                                                              |
+| ---------------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `a + b`, `a - b`, `a / b`, `a % b` | Two rectangular arrays, same rank and identical element type                          | Same shape; each element uses the scalar operator's type and unit rules                             |
+| `s * a`, `a * s`                   | A scalar and an array of any rank                                                     | Same shape as `a`; the scalar must have the element type                                            |
+| `u ⋅ v`, `u dot v`                 | Two rank-1 numeric arrays with equal element counts                                   | A scalar of the element type; the product of the operand units                                      |
+| `u ⨯ v`, `u cross v`               | Two rank-1 numeric arrays, exactly 3 elements each                                    | A rank-1 array of 3 elements; the units multiply                                                    |
+| `m * n` (rank 2 × 2)               | Two rank-2 numeric rectangular arrays; left columns = right rows                      | Rank 2, `(left rows) × (right columns)`; element units multiply                                     |
+| `m * v` (rank 2 × 1)               | A rank-2 numeric rectangular array and a rank-1 array; matrix columns = vector length | Rank 1, the matrix's row extent                                                                     |
+| `transpose(m)`                     | A rank-2 rectangular array                                                            | Rank 2 with the two extents swapped; element type and unit unchanged                                |
+| `determinant(m)`                   | A **square** rank-2 array of `f16`, `f32`, or `f64` elements                          | A scalar of the element type; the element unit raised to the square extent                          |
+| `inverse(m)`                       | A **square** rank-2 array of `f16`, `f32`, or `f64` elements                          | The optional matrix; present with the reciprocal, absent when singular; the reciprocal element unit |
+| `-a`, `not a`, `invert a`          | One array whose element type supports the scalar unary                                | Same shape                                                                                          |
+| `a == b`, `a != b`                 | Two arrays of the same rank and element type                                          | `bool`; deep comparison (see below)                                                                 |
 
 Everything else keeps a named diagnostic: `~`, the bitwise and shift
 operators, and `**` are not defined on arrays; plain `*` between two arrays is
@@ -1500,6 +1502,41 @@ row-major payload has no strides, so the extents cannot simply be swapped), the
 source is preserved, and an owning element type is deep-copied rather than
 aliased. The unit is unchanged. A bare nested literal has no element type of its
 own, so the argument must be a typed 2D array value.
+
+**`determinant` and `inverse` are built-in calls like `transpose`.** Both take
+exactly one **square** rank-2 array of `f16`, `f32`, or `f64` elements — an
+integer matrix has no implicit conversion, so the operand's declaration must be
+floating point (M2.04). A shape that is statically known to be non-square is a
+compile error; a runtime shape is checked before any element is read, and a
+failed check is a fatal runtime failure (Annex B).
+
+`determinant` returns the scalar whose value is the product of the pivots of
+the canonical elimination of LDP-0003 §3.7. `inverse` returns the **optional**
+matrix: present when every pivot is non-zero, absent when one is exactly zero
+(the singularity test). The elimination is the operation the IR instruction
+defines (§4.7.10), not an implementation detail a backend may choose: the pivot
+rule (lowest NaN row, otherwise largest magnitude, ties to the lowest row), the
+elimination order (ascending `k`, ascending `i`, ascending `j`), and the
+substitution order are all fixed, so every backend produces the same bits. Two
+consequences are worth stating because they are easy to get wrong:
+
+- **Zero pivot, not zero determinant, is singularity.** A matrix whose pivots
+  are tiny but non-zero is invertible even when the determinant underflows to
+  `0`, and a nearly singular matrix inverts instead of being rejected — there is
+  no epsilon tolerance.
+- **Non-finite entries do not trap.** The float non-finite trap of §4.7.10
+  applies to the scalar operators, not to this elimination: `+∞` and `NaN` are
+  legitimate pivot values, and the result is whatever IEEE 754 produces. Only an
+  exactly-zero pivot makes the inverse absent.
+
+The determinant's unit is the element unit raised to the square extent, so a
+`3 × 3` matrix of `<K>` has a `<K³>` determinant and its inverse carries `<1/K>`.
+A unit that is raised to a runtime extent is not a static Lale unit, so a
+unit-bearing operand with a runtime shape is rejected and the diagnostic names
+both fixes (make the elements dimensionless, or state the extent as a
+compile-time constant; M2.05). A zero-extent `0 × 0` matrix is square: its
+determinant is the empty product `1` and its inverse is a present `0 × 0`
+matrix (M1.10, M1.11).
 
 **Why element-wise operations are restricted to rectangular arrays.** A jagged
 `array of array of T` is a rank-1 array whose elements are themselves arrays;
@@ -2152,6 +2189,21 @@ To guarantee that backend independence is real and not just syntactic, the IR de
   runtime extent checks are `FailUnless` instructions emitted before the first
   element is read, which makes a shape mismatch a fatal failure rather than a
   partial result (LDP-0003 §3.7).
+- **`Determinant` and `Inverse` are dedicated instructions.** The canonical
+  partial-pivoting elimination of LDP-0003 §3.7 is the operation the instruction
+  _defines_, not a compiler strategy: `Determinant { dst, src, element }` reads
+  the rank-2 descriptor at `src` and writes the scalar product of the pivots,
+  and `Inverse { dst, src, element }` writes the optional form of the rank-2
+  array (absent when a pivot is exactly zero). The pivot rule (lowest row
+  containing NaN wins; otherwise the largest magnitude, ties to the lowest row),
+  the update order (ascending `k`, then `i`, then `j`), and the forward/back
+  substitution order are fixed, and the arithmetic is plain round-to-nearest-even
+  `f64` with no fused multiply-add and no tolerance. A backend that implements
+  the instruction with a different elimination — partial pivoting by a different
+  rule, an epsilon test, or a library call — is not conforming, because the zero
+  pivot classification and the sign of the result depend on it. Unlike the
+  scalar float instructions, a non-finite intermediate is not trapped: §3.7
+  defines the result as whatever IEEE 754 produces.
 - **Future optimisation passes** must be proven correct against the IR’s own semantics, not LLVM’s. Any transformation that would be valid under LLVM’s UB rules but invalid under our deterministic rules must be rejected.
 
 These rules ensure that the interpreter is the single, golden reference. Any backend that matches its output for all inputs is correct. There is no “it’s UB so anything can happen” escape hatch.

@@ -1,16 +1,18 @@
-//! Array operators (LDP-0003 Phase 6a–6c, §3.7).
+//! Array operators (LDP-0003 Phase 6a–6d, §3.7).
 //!
 //! A rank-1 array is the vector representation and a rank-2 rectangular array
 //! the matrix representation, so the component-wise operations, the dot and
-//! cross products, the matrix products, `transpose`, and the deep equality
-//! contract all live on arrays. This suite covers element-wise `+`, `-`, `/`,
-//! `%`, scalar × array and array × scalar, component-wise unary `-`, `not`, and
-//! `invert`, `dot` and `cross` (integer and float, with the empty-operand
-//! rules), matrix × matrix and matrix × vector including zero inner extents,
-//! `transpose` of rectangular, zero-extent, and owning-element matrices, deep
-//! `==` / `!=` (including `text` elements and empty operands), units, the
-//! runtime extent checks, integer overflow through the scalar operation's
-//! checked arithmetic, and leak-freedom.
+//! cross products, the matrix products, `transpose`, `determinant` and
+//! `inverse`, and the deep equality contract all live on arrays. This suite
+//! covers element-wise `+`, `-`, `/`, `%`, scalar × array and array × scalar,
+//! component-wise unary `-`, `not`, and `invert`, `dot` and `cross` (integer
+//! and float, with the empty-operand rules), matrix × matrix and matrix ×
+//! vector including zero inner extents, `transpose` of rectangular,
+//! zero-extent, and owning-element matrices, the canonical determinant /
+//! inverse elimination with its pivot and singularity rules (P1), deep `==` /
+//! `!=` (including `text` elements and empty operands), units, the runtime
+//! extent checks, integer overflow through the scalar operation's checked
+//! arithmetic, and leak-freedom.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -838,6 +840,315 @@ write transposed
   assert_no_leak(&stderr);
 }
 
+// ==================== DETERMINANT AND INVERSE ====================
+
+/// The canonical elimination of LDP-0003 §3.7 gives the mathematical
+/// determinant: a 2×2, a singular 2×2 (exactly zero), a 1×1, the empty product
+/// of a 0×0 matrix (M1.10), a 3-cycle permutation (sign parity, P1.05), and the
+/// 4×4 fixture of P1.11.
+#[test]
+fn determinant_of_small_matrices() {
+  let code = r#"
+fn check() returns nothing
+    var two as 2D array of f64 = [[1.0, 2.0], [3.0, 4.0]]
+    write determinant(two)
+    var singular as 2D array of f64 = [[1.0, 2.0], [2.0, 4.0]]
+    write determinant(singular)
+    var one as 2D array of f64 = [[7.5]]
+    write determinant(one)
+    var empty as 2D array of f64 of 0 by 0 elements
+    write determinant(empty)
+    var cycle as 2D array of f64 = [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]
+    write determinant(cycle)
+    var four as 2D array of f64 = [[1.0, 2.0, -1.0, 0.0], [-1.0, 0.0, 2.0, -1.0], [1.0, 2.0, 1.0, 1.0], [0.0, -1.0, -2.0, 2.0]]
+    write determinant(four)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "-2\n0\n7.5\n1\n1\n9", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// `inverse` returns the optional matrix: present for an invertible operand
+/// with the exact reciprocal, absent for a singular one, and present with a
+/// zero-extent payload for a 0×0 matrix (M1.11).
+#[test]
+fn inverse_returns_the_optional_matrix() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of f64 = [[2.0, 0.0], [0.0, 4.0]]
+    var inv as 2D array of f64? = inverse(m)
+    var present as bool = inv has value
+    write present
+    when inv has value
+        write value of inv
+    end when
+
+    var singular as 2D array of f64 = [[1.0, 2.0], [2.0, 4.0]]
+    var absent_inverse as 2D array of f64? = inverse(singular)
+    var absent as bool = absent_inverse has no value
+    write absent
+
+    var empty as 2D array of f64 of 0 by 0 elements
+    var empty_inverse as 2D array of f64? = inverse(empty)
+    var empty_present as bool = empty_inverse has value
+    write empty_present
+    when empty_inverse has value
+        write (value of empty_inverse).elements
+        write (value of empty_inverse).dimensions
+    end when
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "true\n[[0.5, 0], [0, 0.25]]\ntrue\ntrue\n0\n[0, 0]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// The determinant of a stored optional payload can be written and then used
+/// again: reading `value of` does not release a payload the optional owns.
+#[test]
+fn optional_payload_reads_do_not_release_the_origin() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of f64 = [[2.0, 0.0], [0.0, 4.0]]
+    var inv as 2D array of f64? = inverse(m)
+    when inv has value
+        write value of inv
+        write (value of inv) * m
+    end when
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "[[0.5, 0], [0, 0.25]]\n[[1, 0], [0, 1]]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// Underflow is not singularity (P1.02): `diag(1e-308, 1e-308)` has non-zero
+/// pivots, so its inverse exists, while the determinant underflows to `0`.
+#[test]
+fn determinant_underflow_is_not_singularity() {
+  let code = r#"
+fn check() returns nothing
+    var tiny as 2D array of f64 = [[1e-308, 0.0], [0.0, 1e-308]]
+    write determinant(tiny)
+    var inv as 2D array of f64? = inverse(tiny)
+    var present as bool = inv has value
+    write present
+    when inv has value
+        write value of inv
+        write (value of inv) * tiny
+    end when
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "0\ntrue\n[[1e308, 0], [0, 1e308]]\n[[0.9999999999999999, 0], [0, 0.9999999999999999]]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// There is no epsilon tolerance (P1.08): a tiny but non-zero pivot still
+/// inverts, and the determinant keeps its exact value.
+#[test]
+fn determinant_uses_no_tolerance() {
+  let code = r#"
+fn check() returns nothing
+    var near as 2D array of f64 = [[1.0, 1.0], [1.0, 1.0 + 1e-15]]
+    write determinant(near)
+    var inv as 2D array of f64? = inverse(near)
+    var present as bool = inv has value
+    write present
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "1.1102230246251565e-15\ntrue",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// A non-finite entry is not a zero pivot (P1.06, P1.07, P1.13, P1.14), and an
+/// exactly-zero pivot still means singular (P1.15). Results follow IEEE 754.
+#[test]
+fn determinant_and_inverse_accept_non_finite_entries() {
+  let code = r#"
+fn check() returns nothing
+    var inf_bits as u64 = 9218868437227405312
+    var inf as f64 = unsafe bitcast inf_bits as f64
+    var nan_bits as u64 = 9221120237041090560
+    var nan as f64 = unsafe bitcast nan_bits as f64
+
+    var inf_matrix as 2D array of f64 = [[inf, 1.0], [1.0, 1.0]]
+    var inf_inverse as 2D array of f64? = inverse(inf_matrix)
+    var inf_present as bool = inf_inverse has value
+    write inf_present
+    write determinant(inf_matrix)
+
+    var nan_matrix as 2D array of f64 = [[nan, 1.0], [1.0, 1.0]]
+    var nan_inverse as 2D array of f64? = inverse(nan_matrix)
+    var nan_present as bool = nan_inverse has value
+    write nan_present
+    write determinant(nan_matrix)
+
+    var nan_tie as 2D array of f64 = [[nan, 1.0], [nan, 1.0]]
+    var tie_inverse as 2D array of f64? = inverse(nan_tie)
+    var tie_present as bool = tie_inverse has value
+    write tie_present
+    write determinant(nan_tie)
+
+    var diag_inf as 2D array of f64 = [[inf, 0.0], [0.0, 0.0]]
+    var diag_inverse as 2D array of f64? = inverse(diag_inf)
+    var diag_present as bool = diag_inverse has value
+    write diag_present
+    write determinant(diag_inf)
+
+    var inf_identity as 2D array of f64 = [[inf, 0.0], [0.0, 1.0]]
+    var identity_inverse as 2D array of f64? = inverse(inf_identity)
+    var identity_present as bool = identity_inverse has value
+    write identity_present
+    when identity_inverse has value
+        write value of identity_inverse
+    end when
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "true\nInfinity\ntrue\nNaN\ntrue\nNaN\nfalse\n0\ntrue\n[[0, 0], [0, 1]]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// A runtime extent that is not square aborts before any element is read: the
+/// static rule rejects the shapes it can see, so this needs a parameter.
+#[test]
+fn determinant_runtime_shape_must_be_square() {
+  let code = r#"
+fn determinant_of(copy m as 2D array of f64) returns f64
+    return determinant(m)
+end fn
+
+fn check() returns nothing
+    var square as 2D array of f64 = [[1.0, 0.0], [0.0, 2.0]]
+    write determinant_of(square)
+    var wide as 2D array of f64 = [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]]
+    write determinant_of(wide)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(!success, "a non-square runtime shape must abort");
+  assert_eq!(stdout.trim(), "2", "only the square result is written");
+  assert!(
+    stderr.contains("requires a square matrix"),
+    "the error names the rule: {stderr}"
+  );
+}
+
+/// `determinant` raises the element unit to the square extent and `inverse`
+/// takes its reciprocal (P1.10 and its inverse analogue). The declared types
+/// are the check: a wrong unit fails to compile, so this must simply run.
+#[test]
+fn determinant_and_inverse_follow_the_unit_rule() {
+  let code = r#"
+fn check() returns nothing
+    var k3 as 2D array of f64 in <K> = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    var determinant_unit as f64 in <K*K*K> = determinant(k3)
+    write determinant_unit
+
+    var k2 as 2D array of f64 in <K> = [[2.0, 0.0], [0.0, 4.0]]
+    var square_unit as f64 in <K*K> = determinant(k2)
+    write square_unit
+
+    var inv as 2D array of f64? = inverse(k2)
+    when inv has value
+        var reciprocal as f64 = k2[1][1] * (value of inv)[1][1]
+        write reciprocal
+    end when
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "1\n8\n1", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// Every shape a matrix value takes reaches the operation: a reference, a copy,
+/// a partial index of a stored 3D array field, and a function returning the
+/// optional inverse.
+#[test]
+fn determinant_accepts_references_copies_and_fields() {
+  let code = r#"
+type Grid
+    cells as 3D array of f64
+end type
+
+fn returns_inverse(copy m as 2D array of f64) returns 2D array of f64?
+    return inverse(m)
+end fn
+
+fn check() returns nothing
+    var m as 2D array of f64 = [[2.0, 1.0], [1.0, 2.0]]
+    write determinant(ref to m)
+    write determinant(copy of m)
+
+    var grid as Grid = Grid([[[1.0, 0.0], [0.0, 1.0]], [[2.0, 1.0], [1.0, 2.0]]])
+    write determinant(grid.cells[1])
+    write determinant(grid.cells[2])
+
+    var inv as 2D array of f64? = returns_inverse(m)
+    when inv has value
+        write value of inv
+    end when
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "3\n3\n1\n3\n[[0.6666666666666666, -0.3333333333333333], \
+     [-0.3333333333333333, 0.6666666666666666]]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
 // ==================== IR ROUND TRIP ====================
 
 /// The generated code uses only existing instructions, so a serialise /
@@ -857,6 +1168,12 @@ fn check() returns nothing
     write m * m
     write m * [1, 2]
     write transpose(m)
+    var f as 2D array of f64 = [[2.0, 0.0], [0.0, 4.0]]
+    write determinant(f)
+    var inverse_f as 2D array of f64? = inverse(f)
+    when inverse_f has value
+        write value of inverse_f
+    end when
 end fn
 
 check()
@@ -869,4 +1186,28 @@ check()
     plain_stdout, roundtrip_stdout,
     "the roundtrip changed the output"
   );
+}
+
+/// A global float array constant keeps its element values across a serialise /
+/// deserialise cycle: the printer writes a float-exact spelling (`2.0`, not
+/// `2`), so the parser rebuilds `f64` elements instead of integers.
+#[test]
+fn global_float_array_constants_survive_ir_roundtrip() {
+  let code = r#"
+var flat as array of f64 = [2.0, 0.0, -3.5]
+var matrix as 2D array of f64 = [[2.0, 0.0], [0.0, 3.0]]
+
+write flat
+write matrix
+write determinant(matrix)
+"#;
+  let (plain_stdout, plain_stderr, plain_success) = run_lale(code);
+  assert!(plain_success, "program failed: {plain_stderr}");
+  let (roundtrip_stdout, roundtrip_stderr, roundtrip_success) = run_lale_roundtrip(code);
+  assert!(roundtrip_success, "roundtrip failed: {roundtrip_stderr}");
+  assert_eq!(
+    plain_stdout, roundtrip_stdout,
+    "a global float array changed across the roundtrip"
+  );
+  assert_eq!(plain_stdout.trim(), "[2, 0, -3.5]\n[[2, 0], [0, 3]]\n6");
 }

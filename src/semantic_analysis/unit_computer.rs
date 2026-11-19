@@ -25,6 +25,7 @@
 use super::error_types::SemanticError;
 use super::sqlite_symbol_management::SqliteSymbolManager;
 use crate::ast::*;
+use crate::types::Rational;
 use crate::unit_analysis::UnitAnalyzer as UtilityAnalyzer;
 use std::collections::HashMap;
 
@@ -35,14 +36,26 @@ use std::collections::HashMap;
 pub struct UnitComputer<'a> {
   /// Reference to symbol manager for variable unit lookup
   symbols: &'a SqliteSymbolManager,
+  /// Statically known array extents, keyed by variable name. `determinant`
+  /// raises the element unit to the square extent (LDP-0003 §3.7), so it needs
+  /// the same shape knowledge the analyzer records at each declaration.
+  array_extents: &'a HashMap<String, Option<Vec<u64>>>,
   /// Error callback for unit validation failures
   errors: &'a mut Vec<SemanticError>,
 }
 
 impl<'a> UnitComputer<'a> {
-  /// Create a new unit computer with symbol and error references.
-  pub fn new(symbols: &'a SqliteSymbolManager, errors: &'a mut Vec<SemanticError>) -> Self {
-    Self { symbols, errors }
+  /// Create a new unit computer with symbol, shape, and error references.
+  pub fn new(
+    symbols: &'a SqliteSymbolManager,
+    array_extents: &'a HashMap<String, Option<Vec<u64>>>,
+    errors: &'a mut Vec<SemanticError>,
+  ) -> Self {
+    Self {
+      symbols,
+      array_extents,
+      errors,
+    }
   }
 
   /// Add an error for unit violations.
@@ -395,6 +408,32 @@ impl<'a> UnitComputer<'a> {
       };
     }
 
+    // `determinant` raises the element unit to the square extent and `inverse`
+    // takes its reciprocal (LDP-0003 §3.7). A unit-bearing determinant whose
+    // extent is not a compile-time constant was already rejected by semantic
+    // analysis (M2.05); an extent that cannot be resolved here therefore yields
+    // `Unknown` instead of an invented unit.
+    if fn_name == "determinant" || fn_name == "inverse" {
+      let argument = match fn_call.arguments.first() {
+        Some(argument) => argument,
+        None => return ExprUnit::Unknown,
+      };
+      let unit = self.expr_unit(argument);
+      return match unit {
+        ExprUnit::Unit(_) if fn_name == "inverse" => ExprUnit::power(&unit, Rational::from_int(-1)),
+        ExprUnit::Unit(_) => match self.static_square_extent(argument) {
+          Some(extent) => match i64::try_from(extent) {
+            Ok(exponent) => ExprUnit::power(&unit, Rational::from_int(exponent)),
+            Err(_) => ExprUnit::Unknown,
+          },
+          None => ExprUnit::Unknown,
+        },
+        // Unitless elements give a unitless result, and an already-unknown
+        // unit carries its own diagnostic elsewhere.
+        other => other,
+      };
+    }
+
     let fn_info = match self.symbols.lookup_function(fn_name) {
       Some(info) => info.clone(),
       None => return ExprUnit::Unknown,
@@ -427,6 +466,64 @@ impl<'a> UnitComputer<'a> {
       Some(expr) => self.expr_unit_with_substitution(&expr, &unit_map),
       None => ExprUnit::Unitless,
     }
+  }
+
+  /// The statically known shape of an array value expression: a tracked
+  /// variable, or a nested array literal (LDP-0003 §3.7).
+  fn static_shape(&self, expr: &Expr) -> Option<Vec<u64>> {
+    let mut expr = expr;
+    while let Expr::Grouped(grouped) = expr {
+      expr = grouped;
+    }
+    match expr {
+      Expr::Identifier(id) => self.array_extents.get(id.name()).cloned().flatten(),
+      Expr::ArrayLiteral(literal) => Self::literal_shape(literal),
+      _ => None,
+    }
+  }
+
+  /// The compile-time square extent of a matrix value expression, when one is
+  /// known. `determinant`'s unit rule needs it (LDP-0003 §3.7).
+  fn static_square_extent(&self, expr: &Expr) -> Option<u64> {
+    let shape = self.static_shape(expr)?;
+    if shape.len() == 2 && shape[0] == shape[1] {
+      Some(shape[0])
+    } else {
+      None
+    }
+  }
+
+  /// The shape of a nested array literal. The `[fill N elements with v]` form
+  /// is rank 1 by construction, so it can never describe a matrix operand and
+  /// yields `None`.
+  fn literal_shape(literal: &ArrayLiteral) -> Option<Vec<u64>> {
+    if literal.fill.is_some() {
+      return None;
+    }
+    let extent = literal.elements.len() as u64;
+    let mut first = true;
+    let mut inner: Option<Vec<u64>> = None;
+    for element in &literal.elements {
+      let mut element = element;
+      while let Expr::Grouped(grouped) = element {
+        element = grouped;
+      }
+      let shape = match element {
+        Expr::ArrayLiteral(nested) => Some(Self::literal_shape(nested)?),
+        _ => None,
+      };
+      if first {
+        inner = shape;
+        first = false;
+      } else if shape != inner {
+        return None;
+      }
+    }
+    let mut shape = vec![extent];
+    if let Some(inner) = inner {
+      shape.extend(inner);
+    }
+    Some(shape)
   }
 
   /// Compute expression unit with parameter substitution.

@@ -113,6 +113,24 @@ pub enum Instruction {
     lhs: ValueId,
     rhs: ValueId,
   },
+  /// Determinant of a square rank-2 rectangular array of floating-point
+  /// elements (LDP-0003 §3.7). `src` is the descriptor value and `dst` receives
+  /// the scalar result. The elimination is the canonical partial-pivoting LU
+  /// (§3.7), so every backend that implements this instruction produces the same
+  /// bits.
+  Determinant {
+    dst: ValueId,
+    src: ValueId,
+    element: IrType,
+  },
+  /// Inverse of a square rank-2 rectangular floating-point array (LDP-0003
+  /// §3.7). `dst` receives the optional form of the rank-2 array: absent when a
+  /// pivot is exactly zero (the singularity test).
+  Inverse {
+    dst: ValueId,
+    src: ValueId,
+    element: IrType,
+  },
   /// Build a 2-component vector from element values
   BuildVec2 {
     dst: ValueId,
@@ -583,7 +601,9 @@ impl Instruction {
       | Instruction::PtrDiff { dst, .. }
       | Instruction::Pow { dst, .. }
       | Instruction::Cross { dst, .. }
-      | Instruction::Dot { dst, .. } => Some(*dst),
+      | Instruction::Dot { dst, .. }
+      | Instruction::Determinant { dst, .. }
+      | Instruction::Inverse { dst, .. } => Some(*dst),
 
       // Bitwise
       Instruction::BitAnd { dst, .. }
@@ -728,6 +748,7 @@ impl Instruction {
       Instruction::DeepCopy { src, .. } => vec![*src],
       Instruction::Move { src, .. } => vec![*src],
       Instruction::Destroy { value, .. } => vec![*value],
+      Instruction::Determinant { src, .. } | Instruction::Inverse { src, .. } => vec![*src],
 
       // Unary ops
       Instruction::Neg { src, .. }

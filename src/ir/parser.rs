@@ -1014,6 +1014,18 @@ fn parse_value_instruction(
       let ty = parse_type(cursor)?;
       Ok(Instruction::Alloca { dst, ty })
     }
+    "determinant" => {
+      let src = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let element = parse_type(cursor)?;
+      Ok(Instruction::Determinant { dst, src, element })
+    }
+    "inverse" => {
+      let src = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let element = parse_type(cursor)?;
+      Ok(Instruction::Inverse { dst, src, element })
+    }
     "load" => {
       let ty = parse_type(cursor)?;
       let ptr = parse_value_id(&cursor.expect_ident()?)?;

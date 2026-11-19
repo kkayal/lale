@@ -2859,6 +2859,24 @@ impl<'a> SemanticAnalyzer<'a> {
           }
           return "unknown".to_string();
         }
+        // `determinant` gives the element type; `inverse` gives the optional
+        // form of the rank-2 array (LDP-0003 §3.7).
+        if fn_name == "determinant" || fn_name == "inverse" {
+          let argument_type = match fn_call.arguments.first() {
+            Some(argument) => self.expr_type_with_context(argument, None),
+            None => "unknown".to_string(),
+          };
+          if TypeInference::dynamic_array_rank(&argument_type) == Some(2)
+            && let Some(element) = TypeInference::dynamic_array_element_type(&argument_type)
+          {
+            return if fn_name == "determinant" {
+              element.to_string()
+            } else {
+              format!("{}?", TypeInference::render_array_type(2, element))
+            };
+          }
+          return "unknown".to_string();
+        }
         // Otherwise look up as a function (resolving a suite function name first).
         let resolved_fn_name = self.resolve_fn_name(fn_name);
         self
@@ -3005,7 +3023,7 @@ impl<'a> SemanticAnalyzer<'a> {
   /// Compute the resulting unit of an expression.
   pub fn expr_unit(&mut self, expr: &Expr) -> ExprUnit {
     let mut unit_errors = Vec::new();
-    let mut computer = UnitComputer::new(self.symbols, &mut unit_errors);
+    let mut computer = UnitComputer::new(self.symbols, &self.array_var_extents, &mut unit_errors);
     let unit = computer.expr_unit(expr);
 
     // Add collected unit errors to the analyzer's error list
@@ -3026,6 +3044,12 @@ impl<'a> SemanticAnalyzer<'a> {
     // `transpose` is a built-in array operation: it has no function symbol to
     // look up, and its result carries its argument's unit (LDP-0003 §3.7).
     if fn_name == "transpose" {
+      return;
+    }
+
+    // `determinant` / `inverse` are built-in array operations too; their units
+    // are computed from the argument in `UnitComputer`.
+    if fn_name == "determinant" || fn_name == "inverse" {
       return;
     }
 
@@ -3770,6 +3794,59 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::Identifier(id) => self.array_var_extents.get(id.name()).cloned().flatten(),
       Expr::ArrayLiteral(literal) => self.literal_array_shape(literal),
       _ => None,
+    }
+  }
+
+  /// Whether an expression is an array literal, possibly grouped. An untyped
+  /// literal has no 2D array type of its own, so a matrix operation needs it
+  /// bound to a declared array variable first (`transpose` and `determinant`
+  /// share this diagnostic, LDP-0003 §3.7).
+  fn is_array_literal_expr(expr: &Expr) -> bool {
+    match expr {
+      Expr::ArrayLiteral(_) => true,
+      Expr::Grouped(inner) => Self::is_array_literal_expr(inner),
+      _ => false,
+    }
+  }
+
+  /// The compile-time square extent of a matrix operand, when one is known.
+  /// `determinant`'s unit rule needs it (LDP-0003 §3.7).
+  fn static_square_extent(&mut self, expr: &Expr) -> Option<u64> {
+    let shape = self.static_array_shape(expr)?;
+    if shape.len() == 2 && shape[0] == shape[1] {
+      Some(shape[0])
+    } else {
+      None
+    }
+  }
+
+  /// The `determinant` unit rule of LDP-0003 §3.7: the result unit is the
+  /// element unit raised to the square extent, which is only a static Lale unit
+  /// when that extent is a compile-time constant. Dimensionless elements are
+  /// always fine.
+  fn check_determinant_unit_rule(
+    &mut self,
+    argument: &Expr,
+    argument_type: &str,
+    location: &SourceLocation,
+  ) {
+    let element_unit = self.expr_unit(argument);
+    if !matches!(element_unit, ExprUnit::Unit(_)) {
+      // Unitless elements give a unitless result whatever the extent; a unit
+      // that is already unknown carries its own diagnostic elsewhere.
+      return;
+    }
+    if self.static_square_extent(argument).is_none() {
+      self.add_error(
+        format!(
+          "determinant of a unit-bearing matrix with a runtime extent: '{argument_type}' has \
+           element unit {} and a square extent that is not a compile-time constant, so the \
+           result unit would not be a static Lale unit. Fixes: make the elements \
+           dimensionless, or state the extent as a compile-time constant (LDP-0003 §3.7)",
+          element_unit.display()
+        ),
+        location,
+      );
     }
   }
 
@@ -8387,6 +8464,84 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
               None => self.add_error(
                 format!(
                   "transpose requires a 2D array; got '{argument_type}'. Bind an untyped \
+                   literal to a 2D array variable first (LDP-0003 §3.7)"
+                ),
+                &fn_call.location,
+              ),
+            }
+          }
+        }
+        "determinant" | "inverse" => {
+          // Built-in array operations (LDP-0003 §3.7): one square rank-2
+          // matrix with floating-point elements.
+          let operation = fn_name.as_str();
+          if fn_call.arguments.len() != 1 {
+            self.add_error(
+              format!(
+                "{operation} expects 1 argument (a square 2D array) but got {}",
+                fn_call.arguments.len()
+              ),
+              &fn_call.location,
+            );
+          } else {
+            let argument = &fn_call.arguments[0];
+            let argument_type = self.expr_type(argument);
+            match TypeInference::dynamic_array_rank(&argument_type) {
+              Some(2) => {
+                // A rank-2 spelling always carries an element type; only a
+                // non-dynamic spelling returns `None`.
+                let element = match TypeInference::dynamic_array_element_type(&argument_type) {
+                  Some(element) => element,
+                  None => ice!(
+                    "rank-2 array type '{argument_type}' has no element type — \
+                     split_dynamic_array is inconsistent"
+                  ),
+                };
+                if !matches!(element, "f16" | "f32" | "f64") {
+                  self.add_error(
+                    format!(
+                      "{operation} requires a floating-point element type; '{argument_type}' \
+                       has elements of type '{element}'. Lale performs no implicit numeric \
+                       conversion (LDP-0003 §3.7)"
+                    ),
+                    &fn_call.location,
+                  );
+                } else {
+                  if let Some(shape) = self.static_array_shape(argument)
+                    && shape.len() == 2
+                    && shape[0] != shape[1]
+                  {
+                    self.add_error(
+                      format!(
+                        "{operation} requires a square matrix; '{argument_type}' is {} \
+                         (LDP-0003 §3.7)",
+                        render_shape(&shape)
+                      ),
+                      &fn_call.location,
+                    );
+                  }
+                  if operation == "determinant" {
+                    self.check_determinant_unit_rule(argument, &argument_type, &fn_call.location);
+                  }
+                }
+              }
+              Some(_rank) if Self::is_array_literal_expr(argument) => self.add_error(
+                format!(
+                  "{operation} requires a 2D array; got '{argument_type}'. Bind an untyped \
+                   literal to a 2D array variable first (LDP-0003 §3.7)"
+                ),
+                &fn_call.location,
+              ),
+              Some(rank) => self.add_error(
+                format!(
+                  "{operation} requires a 2D array; '{argument_type}' has rank {rank} \
+                   (LDP-0003 §3.7)"
+                ),
+                &fn_call.location,
+              ),
+              None => self.add_error(
+                format!(
+                  "{operation} requires a 2D array; got '{argument_type}'. Bind an untyped \
                    literal to a 2D array variable first (LDP-0003 §3.7)"
                 ),
                 &fn_call.location,

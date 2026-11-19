@@ -1819,6 +1819,13 @@ impl<'a> IrGenerator<'a> {
           array_type.clone()
         };
         let value = self.try_generate_expr_with_resolved_type(expr, Some(&hint))?;
+        if borrowed {
+          // A reference value is the address of a descriptor copy — the same
+          // representation a `ref of array` variable holds — so it *is* the
+          // descriptor address. Loading it would yield the descriptor value,
+          // which has no address to walk the payload from (LDP-0003 §3.1.4).
+          return Ok(Some((value, array_type)));
+        }
         let descriptor_value = if matches!(
           self.get_value_type(value),
           IrType::Ptr(_) | IrType::Reference { .. }
@@ -1827,12 +1834,13 @@ impl<'a> IrGenerator<'a> {
         } else {
           value
         };
-        if borrowed {
-          return Ok(Some((descriptor_value, array_type)));
-        }
         let slot = self.builder.alloca(array_type.clone());
         self.builder.store(descriptor_value, slot);
-        if !self.is_statement_temp(descriptor_value) {
+        // A `value of` a stored optional reads a payload the optional owns, so
+        // the descriptor is only copied into a slot for addressing; releasing it
+        // here would free the origin's buffer (LDP-0003 §3.1.2).
+        if !Self::expr_reads_stored_owning_value(expr) && !self.is_statement_temp(descriptor_value)
+        {
           self.register_owned_temp(descriptor_value);
         }
         Ok(Some((slot, array_type)))
@@ -2242,6 +2250,27 @@ impl<'a> IrGenerator<'a> {
       }
       return "unknown".to_string();
     }
+    // `determinant` gives the element type; `inverse` gives the optional form of
+    // the rank-2 array (LDP-0003 §3.7).
+    if let Expr::FnCallExpr(fc) = expr
+      && let Some(operation) = fc.target.node.last().map(|name| name.as_str())
+      && matches!(operation, "determinant" | "inverse")
+    {
+      let argument_type = match fc.arguments.first() {
+        Some(argument) => self.lookup_expr_type(argument),
+        None => "unknown".to_string(),
+      };
+      if TypeInference::dynamic_array_rank(&argument_type) == Some(2)
+        && let Some(element) = TypeInference::dynamic_array_element_type(&argument_type)
+      {
+        return if operation == "determinant" {
+          element.to_string()
+        } else {
+          format!("{}?", TypeInference::render_array_type(2, element))
+        };
+      }
+      return "unknown".to_string();
+    }
     // Handle function calls: look up the function's return type
     if let Expr::FnCallExpr(fc) = expr
       && let Some(fn_name) = fc.target.node.first()
@@ -2547,8 +2576,15 @@ impl<'a> IrGenerator<'a> {
     // Falls back to searching all function scopes via lookup_var_unit when needed.
     if let Some(manager) = self.symbol_manager {
       use crate::semantic_analysis::unit_computer::UnitComputer;
+      use std::collections::HashMap;
       let mut errors = Vec::new();
-      let mut computer = UnitComputer::new(manager, &mut errors);
+      // IR generation has no shape map: extents are values, not part of the
+      // symbol table. A shape-dependent unit (`determinant` of a unit-bearing
+      // matrix) therefore resolves to `Unknown` here and the unit is omitted;
+      // `debug` prints the type alone. Every other expression unit is
+      // unaffected.
+      let no_extents: HashMap<String, Option<Vec<u64>>> = HashMap::new();
+      let mut computer = UnitComputer::new(manager, &no_extents, &mut errors);
       let unit = computer.expr_unit(expr);
       return match unit {
         crate::ast::definitions::ExprUnit::Unit(u) => u.to_string(),
@@ -8212,7 +8248,11 @@ impl<'a> IrGenerator<'a> {
     // A dynamic-array rvalue (a call result, say) has no storage. Materialise
     // its descriptor in a slot, render it, then release the payload — the
     // operand owns it and nothing else will (LDP-0003 §3.1.2). A reference
-    // (`ref to x`) points at a borrowed descriptor copy and is not released.
+    // (`ref to x`) points at a borrowed descriptor copy and is not released,
+    // and neither is a payload read out of stored storage (`value of` a stored
+    // optional): the storage keeps it, so the descriptor is only copied into a
+    // slot for rendering. `expr_reads_stored_owning_value` is the same rule a
+    // binding uses before it deep-copies.
     let output_type_str = self.lookup_expr_type(expr);
     if is_array_type_str(&output_type_str) {
       let output_type = self.type_string_to_ir_type(&output_type_str);
@@ -8225,11 +8265,17 @@ impl<'a> IrGenerator<'a> {
           self.try_generate_expr_with_resolved_type(expr, Some(&output_type)),
           "outputting an array value",
         );
-        let owns_payload = !matches!(
+        // A descriptor *value* has no address to walk the payload from, so it is
+        // copied into a slot for rendering. Only a payload this statement owns is
+        // released afterwards; a `value of` a stored optional borrows its
+        // payload (see the comment above), so its descriptor copy is left
+        // alone.
+        let needs_slot = !matches!(
           self.get_value_type(value),
           IrType::Ptr(_) | IrType::Reference { .. }
         );
-        let slot = if owns_payload {
+        let owns_payload = needs_slot && !Self::expr_reads_stored_owning_value(expr);
+        let slot = if needs_slot {
           let slot = self.builder.alloca(array_type.clone());
           self.builder.store(value, slot);
           slot
@@ -10460,6 +10506,87 @@ impl<'a> IrGenerator<'a> {
     Ok(result)
   }
 
+  /// `determinant(m)`: the determinant of a square rank-2 floating-point
+  /// matrix (LDP-0003 §3.7).
+  ///
+  /// The elimination itself is the `Determinant` instruction, so every backend
+  /// produces the same bits. Squareness is checked here because a runtime
+  /// extent is only known once the descriptor exists; a statically known
+  /// non-square shape has already been rejected by semantic analysis.
+  fn try_generate_array_determinant(&mut self, fn_call: &FnCall) -> CompileResult<ValueId> {
+    let (descriptor, element) = self.matrix_operand(fn_call, "determinant")?;
+    Ok(self.builder.determinant(descriptor, element))
+  }
+
+  /// `inverse(m)`: the inverse of a square rank-2 floating-point matrix, as an
+  /// optional that is absent when a pivot is exactly zero (LDP-0003 §3.7).
+  fn try_generate_array_inverse(&mut self, fn_call: &FnCall) -> CompileResult<ValueId> {
+    let (descriptor, element) = self.matrix_operand(fn_call, "inverse")?;
+    let result_type = IrType::optional(IrType::dynamic_array(element.clone(), 2));
+    let result = self
+      .builder
+      .inverse(descriptor, element, result_type.clone());
+    // A present result owns a fresh descriptor, so the statement releases it
+    // unless a consumer claims it (`register_owned_temp_as` skips the absent
+    // case through the tag branch).
+    self.register_owned_temp_as(result, result_type);
+    Ok(result)
+  }
+
+  /// Resolve the single matrix operand of `determinant` / `inverse`: a rank-2
+  /// array of floating-point elements whose runtime shape is square.
+  ///
+  /// Returns the descriptor's address and the element type, positioned in a
+  /// block that runs only when the squareness check passed.
+  fn matrix_operand(
+    &mut self,
+    fn_call: &FnCall,
+    operation: &str,
+  ) -> CompileResult<(ValueId, IrType)> {
+    let Some(operand) = fn_call.arguments.first() else {
+      return Err(CompileError::Generic(format!(
+        "`{operation}` needs exactly one argument"
+      )));
+    };
+    let type_str = self.lookup_expr_type(operand);
+    let Some((descriptor, array_type)) = self.dynamic_array_storage(operand)? else {
+      return Err(CompileError::Generic(format!(
+        "`{operation}` needs a 2D array value; got '{type_str}'"
+      )));
+    };
+    let (element, rank) = match array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{array_type}'"),
+    };
+    if rank != 2 {
+      return Err(CompileError::Generic(format!(
+        "`{operation}` needs a rank-2 array; '{type_str}' has rank {rank}"
+      )));
+    }
+    if !matches!(element, IrType::F16 | IrType::F32 | IrType::F64) {
+      return Err(CompileError::Generic(format!(
+        "`{operation}` needs floating-point elements; '{element}' is not one \
+         (LDP-0003 §3.7)"
+      )));
+    }
+
+    let extents = self.load_descriptor_extents(descriptor, 2);
+    let square = self.builder.eq(extents[0], extents[1]);
+    let fail_block = self.builder.create_block("matrix.square.fail");
+    let ok_block = self.builder.create_block("matrix.square.ok");
+    self.builder.cond_br(square, ok_block, fail_block);
+
+    self.builder.position_at(fail_block);
+    self.emit_runtime_abort(&format!(
+      "ERROR at {}:{}:{}: `{operation}` requires a square matrix, but the runtime shape is \
+       not square (LDP-0003 §3.7)",
+      fn_call.location.source_file, fn_call.location.line, fn_call.location.col
+    ));
+
+    self.builder.position_at(ok_block);
+    Ok((descriptor, element))
+  }
+
   /// The inner reduction `Σ_k left[row, k] · right[k]` of a matrix product.
   ///
   /// `right_columns` is `Some` for a rank-2 right operand (row-major stride) and
@@ -12000,6 +12127,18 @@ impl<'a> IrGenerator<'a> {
     // `transpose` is a built-in array operation with no function symbol.
     if fn_name == "transpose" {
       return Self::unwrap_or_panic(self.try_generate_array_transpose(fn_call), "`transpose`");
+    }
+
+    // `determinant` / `inverse` are built-in matrix operations with no function
+    // symbol (LDP-0003 §3.7).
+    if fn_name == "determinant" {
+      return Self::unwrap_or_panic(
+        self.try_generate_array_determinant(fn_call),
+        "`determinant`",
+      );
+    }
+    if fn_name == "inverse" {
+      return Self::unwrap_or_panic(self.try_generate_array_inverse(fn_call), "`inverse`");
     }
 
     // Pre-lookup: try to find parameter types before generating arguments,

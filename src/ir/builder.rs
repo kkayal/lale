@@ -682,6 +682,22 @@ impl IrBuilder {
     dst
   }
 
+  /// Emit the determinant of a square rank-2 array (LDP-0003 §3.7). `src` is the
+  /// descriptor value; the result is a scalar of the element type.
+  pub fn determinant(&mut self, src: ValueId, element: IrType) -> ValueId {
+    let dst = self.alloc_value(element.clone());
+    self.emit(Instruction::Determinant { dst, src, element });
+    dst
+  }
+
+  /// Emit the inverse of a square rank-2 array (LDP-0003 §3.7). `src` is the
+  /// descriptor value; the result is the optional form of the array.
+  pub fn inverse(&mut self, src: ValueId, element: IrType, result: IrType) -> ValueId {
+    let dst = self.alloc_value(result);
+    self.emit(Instruction::Inverse { dst, src, element });
+    dst
+  }
+
   // ========== Bitwise Instructions ==========
 
   /// Emit a bitwise AND instruction.

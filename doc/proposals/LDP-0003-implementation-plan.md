@@ -2360,6 +2360,131 @@ f64 = [1.5, 2.0] dot [2.0, 4.0]` types both literals as `array of f64` from
   in the interpreter, including the NaN exception; P1.01, P1.02, P1.14, and
   P1.15 pass. Cross-backend Tier C verification is deferred to when AOT exists.
 
+### 6d — `determinant` and `inverse` (implemented)
+
+**What landed.**
+
+- **Two dedicated IR instructions.** `Determinant { dst, src, element }` and
+  `Inverse { dst, src, element }` (src/ir/instructions.rs), with their printer
+  forms (`{dst} = determinant {src}, {element}`) and parser arms. `src` is the
+  rank-2 descriptor **address** — the same convention `Destroy` uses — so the
+  interpreter reads the four ABI words (`ptr`, `rank`, `count_1`, `count_2`)
+  from memory instead of receiving a descriptor value.
+- **The interpreter implements the canonical elimination** (§3.7) directly:
+  `read_square_matrix`, `factorize_matrix`, `solve_inverse`, and
+  `build_matrix_value`. Pivot selection is lowest NaN row, otherwise largest
+  magnitude, ties to the lowest row; singularity is an **exactly zero** pivot;
+  elimination runs `k`, then `i`, then `j` ascending and substitution ascending
+  in the forward and descending in the back pass. The arithmetic is plain `f64`
+  (round-to-nearest-even, no fused multiply-add, no tolerance) and deliberately
+  does **not** call the scalar non-finite trap: §3.7 defines the result as
+  whatever IEEE 754 produces.
+- **The optional result.** `Inverse` writes `Value::Optional { is_some: false }`
+  when singular and, when present, the named struct `optional_<rank-2 array>`
+  with `{is_present: true, value}` — exactly the shapes `build_optional_none`
+  and `build_optional_wrap` produce, so `has value`, `value of`, `Store`, and
+  the optional-array destructor already understand the value. A `0 × 0` operand
+  yields a present empty descriptor (M1.11).
+- **Semantic rules** (`visit_fn_call_expr`). Exactly one argument; rank 2;
+  element type `f16`/`f32`/`f64`; a statically known non-square shape is
+  rejected; `determinant` additionally applies the unit rule. An untyped
+  literal gets the same "bind it to a 2D array variable first" wording as
+  `transpose`. Typing lives in `expr_type_with_context` and `lookup_expr_type`
+  (`determinant` → element type, `inverse` → `<rank-2 spelling>?`).
+- **The unit rule** is in `compute_fn_call_unit`: `determinant` raises the
+  element unit to the _static square extent_ and `inverse` takes the
+  reciprocal. `UnitComputer` now takes the analyzer's `array_var_extents` map
+  (the only shape source it has), so the exponent matches what semantic
+  analysis verified. M2.05 is enforced by `check_determinant_unit_rule`, which
+  rejects a unit-bearing operand whose extent is not a compile-time constant
+  and names both fixes.
+- **IR generation.** `try_generate_array_determinant` /
+  `try_generate_array_inverse` share `matrix_operand`, which resolves the
+  operand through `dynamic_array_storage` (so references, copies, partial
+  indexes of stored 3D fields, and stored optionals all work) and emits the
+  runtime squareness check as a `cond_br` to `emit_runtime_abort` before any
+  element is read. The inverse's owning result is registered as a statement
+  temporary, so it is released unless a consumer claims it.
+- **Pre-existing defects fixed in passing** (each blocked a 6d verification
+  step, and each has a regression test):
+  1. **Global float array constants lost their element type across
+     `--roundtrip`:** the printer wrote `2` for `2.0` and the parser rebuilt an
+     integer, so a `[2.0, 0.0]` global read back as denormals. `format_constant`
+     now prints floats with `{:?}` (`2.0`, `inf`, `NaN`), which round-trips.
+  2. **`value of` a stored optional released the origin's payload:** the output
+     path and the rvalue-materialisation path of
+     `dynamic_array_operand_storage` registered a borrowed descriptor as an
+     owned temporary, so a second read saw zeros. Both now consult
+     `expr_reads_stored_owning_value`, the same predicate bindings use.
+  3. **`transpose(ref to m)` aborted:** the borrowed branch of
+     `dynamic_array_operand_storage` returned the _loaded descriptor value_ where
+     an address is expected. It now returns the reference value itself (the
+     address of the descriptor copy), which also fixes `determinant(ref to m)`.
+
+**Decisions taken inside 6d.**
+
+1. **The elimination is an instruction, not generated loops.** Bit-determinism
+   is the contract (§3.7, §4.7.10): a loop lowering would put the algorithm in
+   each backend's code generator and invite divergence in the pivot rule and the
+   update order. The instruction makes the algorithm the semantics.
+2. **`src` is an address, not a descriptor value.** Descriptors are stored as
+   four separate words, so a value operand would have to be reconstructed by a
+   load that the memory model does not define for descriptors; `Destroy` already
+   takes the address, and IR generation resolves storage anyway.
+3. **The squareness check is always emitted.** A statically known square shape
+   makes the check redundant, not wrong, and skipping it would make the IR shape
+   depend on analyzer state that IR generation does not have.
+4. **The unit exponent comes from the analyzer's shape table.** Extents are
+   values, not part of a type, so `UnitComputer` cannot derive them from the
+   symbol table alone. Passing the map keeps one source of truth; a shape the
+   map does not know yields `Unknown`, which is exactly the case M2.05 already
+   rejects for unit-bearing operands.
+5. **`#unit of determinant(m)` is not expressible.** `UnitOf` resolves
+   identifiers and member fields only (pre-existing). P1.10's compile-time check
+   is therefore written as the equivalent declaration (`var d as f64 in <K*K*K>
+= determinant(k3)`), and the negative case is a semantic-error test.
+
+**Known limits of 6d.**
+
+- **`--dump-pivots` (P1.12) is deferred by decision, not dropped.** The hook is
+  test-only (§7.8), so it is not part of the language or an implementation
+  obligation; the numeric results and pivot decisions are already the tested
+  contract (P1.01–P1.15). It will be added **before an AOT backend exists**, so
+  the cross-backend trace diff is available when it first becomes meaningful:
+  an interpreter flag that prints the elimination trace — each pivot selection
+  `(column, pivot_row, pivot_value)` and each elimination update
+  `(i, j, new_value)`.
+- **Reciprocal units cannot be written.** `<1/K>` is rejected by the unit
+  grammar (pre-existing), so `inverse`'s unit is verified through arithmetic
+  (`k[i][j] * inv[i][j]` is dimensionless) rather than a declaration.
+- **`#unit of` a function-local variable ICEs** (pre-existing; globals work), so
+  the unit tests use declared types and globals.
+- **A `ref` parameter whose argument is a struct field loses the descriptor**
+  (`plane_count(grid.cells)` sees zero elements; pre-existing, behind 6d).
+- **A function returning an element-wise array as an optional leaks one
+  payload** (pre-existing 6a return path; `return inverse(m)` is leak-free).
+- **The shape side table is keyed by variable name**, so two same-named locals
+  in different functions degrade to "unknown". This is conservative: only the
+  static diagnostic is lost, and the runtime check still fires.
+
+**Verification.** `cargo clippy --workspace --all-targets -- -D warnings` is
+clean; `cargo build --workspace` then `cargo nextest run --workspace` pass
+(3917 tests, 0 failed); `cargo test --workspace --doc` passes; `examples/
+complex.lale` is byte-identical plain and under `--roundtrip`
+(`76dfd17c…a30b`); `lale-validate` is unchanged at **0 HIGH / 11 MEDIUM /
+150 LOW (161)**. The new fixtures live in `tests/runtime/
+array_operator_tests.rs` (`determinant_of_small_matrices`,
+`inverse_returns_the_optional_matrix`,
+`optional_payload_reads_do_not_release_the_origin`,
+`determinant_underflow_is_not_singularity`, `determinant_uses_no_tolerance`,
+`determinant_and_inverse_accept_non_finite_entries`,
+`determinant_runtime_shape_must_be_square`,
+`determinant_and_inverse_follow_the_unit_rule`,
+`determinant_accepts_references_copies_and_fields`,
+`global_float_array_constants_survive_ir_roundtrip`) and in `tests/semantics/
+semantic_error_coverage_tests.rs` (M2.04 twice, M2.05, static non-square, rank
+1, rank 3, untyped literal, unit mismatch).
+
 ## Phase 7 — The `C` modifier and integration
 
 **Goal.** Complete the export side, without blocking the Phase 5 import work.

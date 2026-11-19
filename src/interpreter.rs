@@ -1377,8 +1377,223 @@ fn deep_copy_descriptor(
   Ok(Value::Struct(name.to_string(), copied))
 }
 
-/// Deep-copy a `binary` value by copying its raw byte buffer (no null
-/// terminator, no code-point scan).
+// ── Determinant and inverse (LDP-0003 §3.7) ──────────────────────
+
+/// Read the elements of a square rank-2 descriptor in row-major order.
+///
+/// `address` is the descriptor's ABI address, so the words are read exactly as
+/// the code generator laid them out: `ptr` at +0, `rank` at +8, and the two
+/// extents at +16 and +24 (LDP-0003 §4.2.4). The determinant and inverse are
+/// defined only for square floating-point matrices (§3.7); a malformed
+/// descriptor is an error rather than a silent zero.
+fn read_square_matrix(
+  address: i64,
+  element: &IrType,
+  mem: &MemoryManager,
+) -> Result<(usize, Vec<f64>), Box<dyn Error>> {
+  let rank = matrix_extent(&mem.load(address + 8), "rank")?;
+  if rank != 2 {
+    return Err(format!("matrix operation: descriptor rank {rank} is not a matrix").into());
+  }
+  let rows = matrix_extent(&mem.load(address + 16), "count_1")?;
+  let columns = matrix_extent(&mem.load(address + 24), "count_2")?;
+  if rows != columns {
+    return Err(format!("matrix operation requires a square matrix; got {rows}×{columns}").into());
+  }
+  let n = usize::try_from(rows)
+    .map_err(|_| format!("matrix operation: a {rows}×{rows} matrix is too large"))?;
+  let count = n
+    .checked_mul(n)
+    .ok_or_else(|| format!("matrix operation: a {n}×{n} matrix is too large"))?;
+  if count == 0 {
+    // A zero-product matrix owns no payload, so its null `ptr` is the value.
+    return Ok((0, Vec::new()));
+  }
+  let base = match mem.load(address) {
+    Value::Pointer(addr) => addr as i64,
+    other => {
+      return Err(format!("matrix operation: descriptor 'ptr' word is {other:?}").into());
+    }
+  };
+  if base == 0 {
+    return Err("matrix operation: a non-empty matrix has a null payload".into());
+  }
+  let element_size = element
+    .size_bytes()
+    .ok_or_else(|| format!("matrix operation: element type '{element}' has no fixed size"))?
+    as i64;
+  if element_size <= 0 {
+    return Err(format!("matrix operation: element size {element_size} is not positive").into());
+  }
+  let mut matrix = Vec::with_capacity(count);
+  for index in 0..count {
+    let at = base + index as i64 * element_size;
+    matrix.push(match mem.load(at) {
+      Value::Float(value) => value,
+      other => {
+        return Err(
+          format!("matrix operation: element {index} is not a float, got {other:?}").into(),
+        );
+      }
+    });
+  }
+  Ok((n, matrix))
+}
+
+/// One extent word of a descriptor.
+fn matrix_extent(word: &Value, field: &str) -> Result<u64, Box<dyn Error>> {
+  match word {
+    Value::Uint(extent) => Ok(*extent),
+    Value::Int(extent) if *extent >= 0 => Ok(*extent as u64),
+    other => Err(format!("matrix operation: descriptor '{field}' word is {other:?}").into()),
+  }
+}
+
+/// The descriptor address held by a matrix instruction's source operand.
+fn matrix_descriptor_address(
+  value: Option<&Value>,
+  operation: &str,
+) -> Result<i64, Box<dyn Error>> {
+  match value {
+    Some(Value::Pointer(address)) => Ok(*address as i64),
+    Some(Value::Int(address)) => Ok(*address),
+    other => Err(format!("{operation}: expected a descriptor address, got {other:?}").into()),
+  }
+}
+
+/// Gaussian elimination with partial pivoting: the canonical factorization of
+/// LDP-0003 §3.7.
+///
+/// The multipliers are stored in the subdiagonal and the upper triangle holds
+/// `U`. Pivot selection is "largest magnitude, ties to the lowest row", except
+/// that the **lowest row containing NaN** wins when the active column has a NaN
+/// (IEEE comparisons with NaN are false, so a plain magnitude scan would skip
+/// it). Singularity is an **exactly-zero** pivot — no tolerance — and a NaN or
+/// infinite pivot is not zero.
+///
+/// Returns the recorded row swaps in the order they happened, or `None` when the
+/// matrix is singular.
+fn factorize_matrix(matrix: &mut [f64], n: usize) -> Option<Vec<(usize, usize)>> {
+  let mut swaps = Vec::new();
+  for k in 0..n {
+    let mut pivot = k;
+    let mut found_nan = false;
+    for i in k..n {
+      if matrix[i * n + k].is_nan() {
+        pivot = i;
+        found_nan = true;
+        break;
+      }
+    }
+    if !found_nan {
+      for i in (k + 1)..n {
+        if matrix[i * n + k].abs() > matrix[pivot * n + k].abs() {
+          pivot = i;
+        }
+      }
+    }
+    if matrix[pivot * n + k] == 0.0 {
+      return None;
+    }
+    if pivot != k {
+      for column in 0..n {
+        matrix.swap(k * n + column, pivot * n + column);
+      }
+      swaps.push((k, pivot));
+    }
+    for i in (k + 1)..n {
+      matrix[i * n + k] /= matrix[k * n + k];
+      for j in (k + 1)..n {
+        matrix[i * n + j] -= matrix[i * n + k] * matrix[k * n + j];
+      }
+    }
+  }
+  Some(swaps)
+}
+
+/// Solve `A·X = I` column by column from the factorization (LDP-0003 §3.7).
+///
+/// Column `j` of the result is `x`. The recorded row swaps are applied to the
+/// unit vector `b` in the order they happened, then `L·y = b` is solved forward
+/// and `U·x = y` backward, both accumulating in ascending index order so the
+/// operation sequence is fixed.
+fn solve_inverse(matrix: &[f64], swaps: &[(usize, usize)], n: usize) -> Vec<f64> {
+  let mut result = vec![0.0; n * n];
+  for column in 0..n {
+    let mut b = vec![0.0; n];
+    b[column] = 1.0;
+    for (k, p) in swaps {
+      b.swap(*k, *p);
+    }
+    let mut y = vec![0.0; n];
+    for i in 0..n {
+      let mut sum = 0.0;
+      for k in 0..i {
+        sum += matrix[i * n + k] * y[k];
+      }
+      y[i] = b[i] - sum;
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+      let mut sum = 0.0;
+      for k in (i + 1)..n {
+        sum += matrix[i * n + k] * x[k];
+      }
+      x[i] = (y[i] - sum) / matrix[i * n + i];
+    }
+    for i in 0..n {
+      result[i * n + column] = x[i];
+    }
+  }
+  result
+}
+
+/// Build a fresh rank-2 descriptor whose payload holds `values` in row-major
+/// order (`n × n`). A zero-product shape keeps a null pointer and allocates
+/// nothing (LDP-0003 §2.1.8).
+fn build_matrix_value(
+  element: &IrType,
+  n: usize,
+  values: &[f64],
+  mem: &mut MemoryManager,
+) -> Result<Value, Box<dyn Error>> {
+  let ty = IrType::dynamic_array(element.clone(), 2);
+  let name = ty.to_string();
+  if n == 0 {
+    return Ok(Value::Struct(
+      name,
+      vec![
+        Value::Int(0),
+        Value::Uint(2),
+        Value::Uint(0),
+        Value::Uint(0),
+      ],
+    ));
+  }
+  let element_size = element
+    .size_bytes()
+    .ok_or_else(|| format!("matrix operation: element type '{element}' has no fixed size"))?
+    as usize;
+  let bytes = n
+    .checked_mul(n)
+    .and_then(|count| count.checked_mul(element_size))
+    .ok_or_else(|| format!("matrix operation: a {n}×{n} result is too large"))?;
+  let base = mem.alloc_raw(bytes);
+  for (index, value) in values.iter().enumerate() {
+    mem.store(base + (index * element_size) as i64, Value::Float(*value))?;
+  }
+  Ok(Value::Struct(
+    name,
+    vec![
+      Value::Pointer(base as u64),
+      Value::Uint(2),
+      Value::Uint(n as u64),
+      Value::Uint(n as u64),
+    ],
+  ))
+}
+
+/// Deep-copy a `binary` value.
 fn deep_copy_binary(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dyn Error>> {
   let (base, len) = match val {
     Value::Struct(name, fields) if name == "binary" => {
@@ -4351,6 +4566,57 @@ fn execute_instruction_with_memory(
           );
         }
       }
+      Ok(())
+    }
+    Instruction::Determinant { dst, src, element } => {
+      // The canonical partial-pivoting LU of LDP-0003 §3.7. The elimination
+      // runs on f64 values and does not trap on a non-finite intermediate: the
+      // spec defines the result as whatever IEEE 754 produces, including infinity
+      // and NaN, and decides singularity by an exactly-zero pivot only.
+      let address = matrix_descriptor_address(values.get(src), "Determinant")?;
+      let (n, mut matrix) = read_square_matrix(address, element, mem_manager)?;
+      let determinant = match factorize_matrix(&mut matrix, n) {
+        // An exactly-zero pivot: singular, so the determinant is zero.
+        None => 0.0,
+        Some(swaps) => {
+          let mut determinant = 1.0;
+          for k in 0..n {
+            determinant *= matrix[k * n + k];
+          }
+          if swaps.len() % 2 == 1 {
+            determinant = -determinant;
+          }
+          determinant
+        }
+      };
+      values.insert(*dst, Value::Float(determinant));
+      Ok(())
+    }
+    Instruction::Inverse { dst, src, element } => {
+      let address = matrix_descriptor_address(values.get(src), "Inverse")?;
+      let (n, mut matrix) = read_square_matrix(address, element, mem_manager)?;
+      let value = match factorize_matrix(&mut matrix, n) {
+        // Singular: the optional is absent (no trap, LDP-0003 §3.7). This is
+        // the same shape `None` produces, so `has value` and `ExtractField`
+        // read it identically.
+        None => Value::Optional {
+          is_some: false,
+          value: Box::new(Value::Int(0)),
+        },
+        Some(swaps) => {
+          let solved = solve_inverse(&matrix, &swaps, n);
+          let array = build_matrix_value(element, n, &solved, mem_manager)?;
+          // A present result is the named struct `{is_present: true, value}`
+          // that `build_optional_wrap` produces, so a store lays the payload
+          // out at the descriptor's ABI offset.
+          let inner = IrType::dynamic_array(element.clone(), 2);
+          Value::Struct(
+            crate::ir::optional_struct_name(&inner),
+            vec![Value::Bool(true), array],
+          )
+        }
+      };
+      values.insert(*dst, value);
       Ok(())
     }
     Instruction::Div { dst, lhs, rhs } => {

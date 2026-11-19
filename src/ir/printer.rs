@@ -206,7 +206,10 @@ impl IrPrinter {
     match c {
       Constant::Int(v) => format!("{}", v),
       Constant::Uint(v) => format!("{}u", v),
-      Constant::Float(v) => format!("{}", v),
+      // `{:?}` keeps the value a float on the way back: an integral float prints
+      // as `2.0` instead of `2`, and `inf` / `NaN` are spellings `f64` parsing
+      // accepts, so a deserialised global keeps its element type.
+      Constant::Float(v) => format!("{:?}", v),
       Constant::Bool(v) => format!("{}", v),
       Constant::String(s) => format!("\"{}\"", s.escape_default()),
       Constant::Null => "null".to_string(),
@@ -405,6 +408,14 @@ impl IrPrinter {
 
       Instruction::Dot { dst, lhs, rhs } => {
         format!("{} = dot {}, {}", dst, lhs, rhs)
+      }
+
+      Instruction::Determinant { dst, src, element } => {
+        format!("{} = determinant {}, {}", dst, src, element)
+      }
+
+      Instruction::Inverse { dst, src, element } => {
+        format!("{} = inverse {}, {}", dst, src, element)
       }
 
       // Bitwise

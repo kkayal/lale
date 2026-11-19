@@ -3303,3 +3303,122 @@ end fn
     "is an `inline` field: its bytes are fixed by the declared extents",
   );
 }
+
+// ==================== MATRIX OPERATIONS (LDP-0003 §3.7) ====================
+
+/// M2.04: `determinant` and `inverse` need floating-point elements, and Lale
+/// performs no implicit numeric conversion.
+#[test]
+fn test_determinant_rejects_integer_elements() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var m as 2D array of i32 = [[1, 2], [3, 4]]
+  var d as i32 = determinant(m)
+  write d
+end fn
+"#,
+    "requires a floating-point element type",
+  );
+}
+
+#[test]
+fn test_inverse_rejects_integer_elements() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var m as 2D array of i32 = [[1, 2], [3, 4]]
+  var inv as 2D array of i32? = inverse(m)
+end fn
+"#,
+    "inverse requires a floating-point element type",
+  );
+}
+
+/// M2.05: a unit-bearing matrix whose square extent is not a compile-time
+/// constant has no static result unit, so the diagnostic names both fixes.
+#[test]
+fn test_determinant_rejects_unit_bearing_runtime_extent() {
+  assert_error(
+    r#"
+fn determinant_of(copy m as 2D array of f64 in <K>) returns f64
+  return determinant(m)
+end fn
+"#,
+    "square extent that is not a compile-time constant",
+  );
+}
+
+/// A statically known non-square shape is rejected without running.
+#[test]
+fn test_determinant_rejects_a_static_non_square_shape() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var m as 2D array of f64 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+  var d as f64 = determinant(m)
+  write d
+end fn
+"#,
+    "requires a square matrix",
+  );
+}
+
+/// Only a rank-2 operand is a matrix.
+#[test]
+fn test_determinant_rejects_a_rank_one_operand() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var v as array of f64 = [1.0, 2.0]
+  var d as f64 = determinant(v)
+  write d
+end fn
+"#,
+    "has rank 1",
+  );
+}
+
+#[test]
+fn test_inverse_rejects_a_rank_three_operand() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var cube as 3D array of f64 of 0 by 0 by 0 elements
+  var inv as 2D array of f64? = inverse(cube)
+end fn
+"#,
+    "has rank 3",
+  );
+}
+
+/// An untyped literal has no 2D array type of its own; the diagnostic points at
+/// the fix (`transpose` uses the same wording).
+#[test]
+fn test_determinant_rejects_an_untyped_literal() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var d as f64 = determinant([[1.0, 2.0], [3.0, 4.0]])
+  write d
+end fn
+"#,
+    "Bind an untyped literal to a 2D array variable first",
+  );
+}
+
+/// The determinant's unit is the element unit raised to the square extent, so a
+/// 3×3 `<K>` matrix has a `<K³>` determinant, not `<K²>`.
+#[test]
+fn test_determinant_unit_mismatch_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var k3 as 2D array of f64 in <K> = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+  var d as f64 in <K*K> = determinant(k3)
+  write d
+end fn
+"#,
+    "declared 'K²' but initializer has 'K³'",
+  );
+}

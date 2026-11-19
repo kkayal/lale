@@ -880,6 +880,45 @@ write transpose(n).dimensions     // [3, 2]
 first. The element type and unit are unchanged; an element that owns memory,
 such as `text`, is copied so that source and result never share it.
 
+`determinant(m)` turns a **square** matrix into one number, and `inverse(m)`
+produces the matrix that undoes its multiplication:
+
+```lale
+var m as 2D array of f64 = [[1.0, 2.0], [3.0, 4.0]]
+write determinant(m)                       // -2
+
+var undoing as 2D array of f64? = inverse(m)
+when undoing has value
+    write value of undoing                 // [[-2, 1], [1.5, -0.5]]
+    write m * (value of undoing)           // [[1, 0], [0, 1]] — up to rounding
+end when
+```
+
+Both take a square matrix whose elements are floating-point numbers (`f16`,
+`f32`, or `f64`); an integer matrix must be declared with a floating-point
+element type, because Lale never converts numbers implicitly. A shape that is
+known while compiling to be non-square is a compile error, and a shape that
+becomes known only while running is checked before anything is read.
+
+`inverse` returns an **optional** because not every matrix can be inverted. A
+matrix is _singular_ when its rows are not independent — then it is `nothing`.
+The test is exact: elimination must reach an exactly zero number to divide by.
+So a matrix whose elements are tiny but non-zero is still inverted, even when
+its determinant rounds to `0`; there is no tolerance that would reject a
+nearly singular matrix by mistake. Very large values behave by the ordinary
+floating-point rules: an infinity or a NaN in the input gives infinities or
+NaNs in the output instead of stopping the program.
+
+The empty `0 × 0` matrix is square too: its determinant is `1` (the product of
+no numbers) and its inverse is an empty matrix rather than `nothing`.
+
+The determinant of a matrix whose elements carry a unit is that unit raised to
+the number of rows: a `3 × 3` matrix of `<K>` gives a `<K³>` number, and the
+inverse carries the reciprocal unit. Because a unit raised to a count that is
+only known while running is not a fixed unit, a unit-bearing matrix with a
+runtime shape is rejected — make the elements dimensionless, or state the
+extent while compiling.
+
 Arrays compare **deeply**. `==` first compares the shape, then the elements
 with their own `==`; `!=` is the opposite:
 

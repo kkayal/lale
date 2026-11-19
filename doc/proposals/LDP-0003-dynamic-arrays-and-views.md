@@ -4384,6 +4384,14 @@ nothing is implemented (§4.1).
   use-after-release by definite assignment --- is a candidate future
   enhancement for FFI buffers; 1.0.0 uses the warning-based contract of
   §3.3.2.
+- **The elimination trace hook (`--dump-pivots`, §7.8 P1.12).** A test-only
+  interpreter flag that prints the full elimination trace: each pivot
+  selection `(column, pivot_row, pivot_value)` and each elimination update
+  `(i, j, new_value)`. It makes the pivot rule directly assertable (NaN and
+  tie cases are not observable from the result) and, once an AOT backend
+  exists, lets the harness diff the backend's trace against the interpreter's
+  bit-for-bit. **Decided: implement before AOT exists.** It is a test facility,
+  not a language or implementation obligation.
 
 (The owned / reference operation matrix is now written down as §3.1.5, and
 the IR spelling of the dynamic array is settled as `array<i32>` in
