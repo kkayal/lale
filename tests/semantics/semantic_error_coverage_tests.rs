@@ -747,19 +747,97 @@ var n as u64 = xs.elements
   );
 }
 
-// ==================== NO OPERATORS ON DYNAMIC ARRAYS (LDP-0003 §3.7) ====================
+// ==================== ARRAY OPERATORS (LDP-0003 §3.7) ====================
 
-/// No binary operator is defined on a dynamic array in 1.0.0. Accepting `a + b`
-/// used to produce a descriptor "addition" that failed at run time.
+/// Element-wise `+` requires identical dimensions when both shapes are
+/// statically known (M2.06).
 #[test]
-fn test_array_addition_rejected() {
+fn test_array_elementwise_shape_mismatch_rejected() {
+  assert_error(
+    r#"
+var a as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+var b as 2D array of i32 = [[1, 2], [3, 4], [5, 6]]
+var c as 2D array of i32 = a + b
+"#,
+    "identical dimensions",
+  );
+}
+
+/// Element-wise operators need the same element type: Lale performs no implicit
+/// numeric conversion.
+#[test]
+fn test_array_elementwise_element_type_mismatch_rejected() {
+  assert_error(
+    r#"
+var a as array of i32 = [1, 2, 3]
+var b as array of i64 = [4, 5, 6]
+var c as array of i32 = a + b
+"#,
+    "requires the same element type",
+  );
+}
+
+/// The scalar operator decides applicability per element, so a `bool` element
+/// has no `+` even though the scalar compatibility check would let it through.
+#[test]
+fn test_array_elementwise_unlisted_element_operator_rejected() {
+  assert_error(
+    r#"
+var a as array of bool = [true, false]
+var b as array of bool = [false, true]
+var c as array of bool = a + b
+"#,
+    "not defined on the element type 'bool'",
+  );
+}
+
+/// A jagged array never satisfies a rectangular operand contract (M2.01).
+#[test]
+fn test_array_operation_on_jagged_rejected() {
+  assert_error(
+    r#"
+var rows as array of array of i32 = [[1, 2], [3]]
+var c as array of array of i32 = rows * rows
+"#,
+    "is jagged, not '2D array of i32'",
+  );
+}
+
+/// A scalar combines with an array only through `*` (§3.7).
+#[test]
+fn test_array_plus_scalar_rejected() {
+  assert_error(
+    r#"
+var a as array of i32 = [1, 2, 3]
+var c as array of i32 = a + 2
+"#,
+    "only `*` combines a scalar with an array",
+  );
+}
+
+/// Two rank-1 operands of `*` are rejected and the fix is named (M2.03).
+#[test]
+fn test_vector_times_vector_rejected() {
   assert_error(
     r#"
 var a as array of i32 = [1, 2, 3]
 var b as array of i32 = [4, 5, 6]
-var c as array of i32 = a + b
+var c as array of i32 = a * b
 "#,
-    "not defined on a dynamic array",
+    "use `dot` for the dot product or `cross` for the cross product",
+  );
+}
+
+/// `vector * matrix` has no implicit row-vector meaning (M2.02).
+#[test]
+fn test_vector_times_matrix_rejected() {
+  assert_error(
+    r#"
+var v as array of i32 = [1, 2]
+var m as 2D array of i32 = [[1, 2], [3, 4]]
+var c as array of i32 = v * m
+"#,
+    "`vector * matrix` is not defined",
   );
 }
 

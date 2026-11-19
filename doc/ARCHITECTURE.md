@@ -42,6 +42,7 @@ This document describes the internal architecture of the Lale compiler for devel
      - [4.5.7d Definite Assignment Across Branches](#457d-definite-assignment-across-branches)
      - [4.5.8 SQLite‑Backed Symbol Table](#458-sqlitebacked-symbol-table)
      - [4.5.9 Database Infrastructure for Path Names](#459-database-infrastructure-for-path-names)
+     - [4.5.10 Array Operators](#4510-array-operators)
    - 4.6 [Module System](#46-module-system)
      - [`use` vs. `import`](#use-vs-import)
      - [Module Resolution](#module-resolution)
@@ -1446,6 +1447,60 @@ CREATE TABLE metadata (
 
 Additional types (`QualifiedFunctionName`, `VariableKey`, `QualifiedTypeName`) and a `SymbolTableAdapter` trait have been implemented (240+ tests passing) to support path names in future phases.
 
+#### 4.5.10 Array Operators
+
+A dynamic array is the only container type, so the operations that used to
+belong to the built-in vector and matrix types are defined on array operands
+(LDP-0003 §3.7, Phase 6). The rules below are the semantic contracts; code
+generation for them is described in §4.7.10.
+
+**What is defined.**
+
+| Form                               | Operands                                                     | Result                                                                  |
+| ---------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------- |
+| `a + b`, `a - b`, `a / b`, `a % b` | Two rectangular arrays, same rank and identical element type | Same shape; each element uses the scalar operator's type and unit rules |
+| `s * a`, `a * s`                   | A scalar and an array of any rank                            | Same shape as `a`; the scalar must have the element type                |
+| `-a`, `not a`, `invert a`          | One array whose element type supports the scalar unary       | Same shape                                                              |
+| `a == b`, `a != b`                 | Two arrays of the same rank and element type                 | `bool`; deep comparison (see below)                                     |
+
+Everything else keeps a named diagnostic: `~`, the bitwise and shift
+operators, and `**` are not defined on arrays; plain `*` between two arrays is
+**matrix multiplication**, not an element-wise product, so the rank
+combination decides whether it is available (`vector * vector` and
+`vector * matrix` are rejected with the fix named).
+
+**Why element-wise operations are restricted to rectangular arrays.** A jagged
+`array of array of T` is a rank-1 array whose elements are themselves arrays;
+its outer shape is not a rectangular shape, so it cannot satisfy a contract
+that names per-dimension extents. Rejecting it statically (naming the
+rectangular spelling and the example fix) is the §3.7 rule.
+
+**Static shape checking.** Extents are values, not part of a type, so the
+type string alone cannot answer "are these shapes equal?". The analyzer keeps a
+side table of the declared extents of array variables: it records them when a
+declaration states constant extents or when the initialiser is a literal whose
+shape is evident, and it **forgets** them on any operation that can change an
+extent — a whole-variable assignment, a `grow`, or a `shrink` — and on a
+conflicting second declaration of the same name. A shape recorded as unknown
+is simply not used. This makes the check sound in one direction only: a
+reported mismatch is real, while a match may still need the runtime check.
+
+Whenever a shape is not statically known, code generation emits the runtime
+check before reading any element. A failed check is a fatal runtime failure
+(Annex B), never a partially computed result.
+
+**Deep equality.** `a == b` compares the counts first, then the elements
+pairwise with their own `==`; `!=` is its negation (LDP-0003 §3.1.2). A float
+element follows the ordinary float rule, a nested `text` element compares by
+content, and an element type without a defined `==` makes the array comparison
+a compile error rather than a silent pointer comparison. The operator rules are
+those of the scalar type: a `bool` element has no `+`, and an unsigned element
+has no unary `-`.
+
+**Units.** Because the rule is "the scalar operation applies per element", the
+existing unit rules already cover arrays: `+` and `-` require equal units and
+keep them, `/` divides them, and scalar `*` multiplies them.
+
 ### 4.6 Module System
 
 Lale’s module system enforces a **directed acyclic graph** (DAG) of imports – circular imports are forbidden.
@@ -2051,6 +2106,17 @@ To guarantee that backend independence is real and not just syntactic, the IR de
 - **No LLVM undefined behaviour (UB).** _Undefined behaviour_ means the language does not define what the program should do — anything could happen. Integer arithmetic traps on overflow by default: the IR emits `CheckedAdd`/`CheckedSub`/`CheckedMul`/`CheckedNeg` instructions that abort (write a message to stderr and abort the process) when a result does not fit its declared width. Under `--unchecked-overflow` the compiler emits the wrapping `Add`/`Sub`/`Mul`/`Neg` variants instead, whose semantics are two’s complement wrapping — the standard way signed integers are represented in binary — (like Rust’s `wrapping_add`, `wrapping_mul`, etc.). The choice is made at IR generation time, so every backend consumes identical IR in both modes. Shift by an amount greater than or equal to the bit width produces zero (or traps — we choose zero for consistency with the interpreter). Division by zero and remainder by zero always trap via the runtime-error path (stderr + abort). Floating‑point operations follow IEEE 754 (the standard that defines how floating-point numbers behave); the interpreter uses Rust’s `f32`/`f64` semantics, which are deterministic. A floating‑point result of `NaN` or `±Inf` traps (aborts) rather than propagating: `NaN` is IEEE 754’s silent‑error vector — every comparison with it returns false and it silently corrupts results — so Lale treats it as an error, mirroring the integer‑overflow trap. `±Inf` (overflow to infinity) traps for the same reason: it is a silent loss of precision.
 - **No LLVM memory attributes.** `Alloca`, `Load`, and `Store` have simple, classic semantics. There are no `noalias`, `readonly`, or `dereferenceable` annotations. The memory model (the rules for how reads and writes to memory behave) is defined solely by the interpreter's behaviour: loads and stores operate on real host heap memory (via `libc::malloc`) using the Lale _application binary interface (ABI)_ layout — the low-level convention for how data is laid out in memory and how code exchanges values — described in §4.8.
 - **`StructFieldPtr` instruction.** Instead of relying on LLVM’s `getelementptr` with indices, the IR provides `StructFieldPtr(struct_ptr, field_name)`. The byte offset is computed from the struct’s definition stored in the module. This completely hides backend‑specific struct layout. Backends can lower this using their own layout calculation, ensuring consistent behaviour regardless of ABI details.
+- **Array operators lower to ordinary instructions.** An element-wise array
+  operation, a scalar × array product, a component-wise unary operation, and a
+  deep array comparison are generated by the compiler, not by a dedicated IR
+  instruction: a loop walks the payload and applies the _scalar_ instruction
+  (`CheckedAdd`, `Div`, `Eq`, …) to each element, so checked overflow, the
+  division-by-zero trap, and the float non-finite policy are shared with the
+  scalar path by construction. The loop and the descriptor construction use only
+  `Load`/`Store`/`Branch`/`FailUnless`, so every backend that implements the
+  instruction set executes array operators identically. The runtime extent check
+  is a `FailUnless` emitted before the first element is read, which makes a shape
+  mismatch a fatal failure rather than a partial result (LDP-0003 §3.7).
 - **Future optimisation passes** must be proven correct against the IR’s own semantics, not LLVM’s. Any transformation that would be valid under LLVM’s UB rules but invalid under our deterministic rules must be rejected.
 
 These rules ensure that the interpreter is the single, golden reference. Any backend that matches its output for all inputs is correct. There is no “it’s UB so anything can happen” escape hatch.

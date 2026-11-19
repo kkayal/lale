@@ -3,6 +3,7 @@
 mod allocate_release_tests;
 mod array_bounds_checking_tests;
 mod array_indexing_phase2_5_tests;
+mod array_operator_tests;
 mod assert_tests;
 mod assign_tests;
 mod compound_assign_tests;

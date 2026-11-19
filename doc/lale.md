@@ -747,6 +747,83 @@ write rows[2][1]    // 3
 The two forms are different types, not two spellings of one: the rectangular form
 has one buffer and one set of extents; the jagged form has a descriptor per row.
 
+##### Array Operations
+
+A rank-1 array is Lale's **vector** and a rank-2 rectangular array is its
+**matrix**; there are no separate vector or matrix types. The arithmetic below
+applies to the array itself, **element by element**.
+
+`+`, `-`, `/`, and `%` combine two arrays of the same shape:
+
+```lale
+var a as array of i32 = [10, 20, 30]
+var b as array of i32 = [1, 2, 3]
+
+write a + b           // [11, 22, 33]
+write a - b           // [9, 18, 27]
+write a / [2, 2, 2]   // [5, 10, 15]
+write a % [7, 7, 7]   // [3, 6, 2]
+```
+
+`*` with a **scalar** scales every element; the scalar may be written on either
+side:
+
+```lale
+write a * 2     // [20, 40, 60]
+write 2 * a     // [20, 40, 60]
+```
+
+`*` between **two** arrays is _not_ an element-wise product: it is reserved for
+matrix multiplication, so `vector * vector` and `vector * matrix` are rejected
+with a message naming the fix.
+
+Each element follows the scalar rule for its type. Adding two arrays of `bool`
+is therefore an error, and so is negating an array of an unsigned type:
+
+```lale
+var flags as array of bool = [true, false]
+// write flags + flags     // ❌ no `+` on `bool`
+write not flags            // [false, true]
+
+var counts as array of u32 = [1, 2]
+// var neg as array of u32 = -counts   // ❌ an unsigned type has no negative values
+var numbers as array of i32 = [1, 2]
+write -numbers             // [-1, -2]
+```
+
+The **shapes must match**, dimension by dimension. When both shapes are known
+while compiling, a mismatch is a compile error:
+
+```lale
+var m as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]    // 2 × 3
+var n as 2D array of i32 = [[1, 2], [3, 4], [5, 6]] // 3 × 2
+// var sum as 2D array of i32 = m + n   ❌ identical dimensions required
+```
+
+When a count is known only while the program runs — it came from a `grow`, a
+function parameter, or a read — the check happens at run time, before any
+element is touched. A mismatch stops the program with a clear message instead of
+producing a half-built result.
+
+Arrays compare **deeply**. `==` first compares the shape, then the elements
+with their own `==`; `!=` is the opposite:
+
+```lale
+var same as array of i32 = [10, 20, 30]
+write a == same      // true
+write a == b         // false
+write a != b         // true
+
+var words as array of text = ["ab", "cd"]
+write words == ["ab", "cd"]   // true — `text` compares by content
+```
+
+The physical unit follows the scalar rule too: `+` and `-` need the same unit
+and keep it, `/` divides the units, and a scalar factor multiplies them.
+
+A whole-array compound assignment (`a += b`) is not defined; write the
+operation out (`a = a + b`) or update the elements one at a time.
+
 ##### Array Bounds Checking
 
 All array accesses are **automatically checked at runtime** to prevent out-of-bounds access. If you attempt to access an invalid index, the program terminates with a clear error message:

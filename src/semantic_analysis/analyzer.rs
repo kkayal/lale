@@ -819,6 +819,13 @@ pub struct SemanticAnalyzer<'a> {
   /// reads as a `ref of ND array of T` over its own bytes (LDP-0003 §3.2.2).
   inline_array_fields:
     std::collections::HashMap<String, std::collections::HashMap<String, Vec<u64>>>,
+  /// Declared extents of array variables, whose shape the element-wise array
+  /// operators check statically (LDP-0003 §3.7). `Some(extents)` means every
+  /// extent folded to a compile-time constant; `None` records that the name
+  /// denotes an array whose shape is *not* statically known here (a shadowing
+  /// declaration, or a later whole-variable write, a `grow`, or a `shrink`).
+  /// A name that is absent from the map is never an array operand.
+  array_var_extents: std::collections::HashMap<String, Option<Vec<u64>>>,
 }
 
 /// Moved-from and reachability state along one linear path (LDP-0003 §3.1.2).
@@ -1001,6 +1008,7 @@ impl<'a> SemanticAnalyzer<'a> {
       flow_entry_stack: Vec::new(),
       flow_exits_stack: Vec::new(),
       inline_array_fields: std::collections::HashMap::new(),
+      array_var_extents: std::collections::HashMap::new(),
     }
   }
 
@@ -2566,6 +2574,21 @@ impl<'a> SemanticAnalyzer<'a> {
               left_type
             }
           }
+          BinaryOp::Mul => {
+            // Scalar × array yields the array's type (LDP-0003 §3.7): with a
+            // literal on the left (`2 * xs`) the result is still the array, not
+            // the literal's own type.
+            if TypeInference::dynamic_array_rank(&left_type).is_some() {
+              left_type
+            } else {
+              let right_type = self.expr_type_with_context(&bin.right, None);
+              if TypeInference::dynamic_array_rank(&right_type).is_some() {
+                right_type
+              } else {
+                left_type
+              }
+            }
+          }
           _ => {
             // Dot product: vecN<T> · vecN<T> → T, scalar · scalar → scalar
             if bin.operator == BinaryOp::Dot {
@@ -2587,7 +2610,16 @@ impl<'a> SemanticAnalyzer<'a> {
         }
       }
       Expr::Unary(un) => match un.operator {
-        UnaryOp::Not => "bool".to_string(),
+        UnaryOp::Not => {
+          // `not` on an array is the component-wise negation of its boolean
+          // elements, so its result is the array (LDP-0003 §3.7).
+          let operand_type = self.expr_type_with_context(&un.operand, context);
+          if TypeInference::dynamic_array_rank(&operand_type).is_some() {
+            operand_type
+          } else {
+            "bool".to_string()
+          }
+        }
         UnaryOp::TypeOf | UnaryOp::UnitOf => "text".to_string(),
         UnaryOp::SizeOf => "u64".to_string(),
         UnaryOp::PointerTo => "pointer".to_string(),
@@ -3614,6 +3646,102 @@ impl<'a> SemanticAnalyzer<'a> {
       extents.push(value);
     }
     Some(extents)
+  }
+
+  /// Fold an array type's extent clause to constant extents without reporting.
+  ///
+  /// Returns `None` as soon as one extent is not a compile-time constant. The
+  /// element-wise operator rules (LDP-0003 §3.7) use this to decide whether a
+  /// shape mismatch is statically knowable; anything else is left to the
+  /// generated runtime extent check.
+  fn try_constant_array_extents(&mut self, type_name: &TypeName) -> Option<Vec<u64>> {
+    let mut extents = Vec::with_capacity(type_name.array_dimensions.len());
+    for extent in &type_name.array_dimensions {
+      let value = match self.expr_const_value_typed(extent, Some("u64")) {
+        EvalResult::Value(ConstValue::Int(value)) if value >= 0 => value as u64,
+        EvalResult::Value(ConstValue::Uint(value)) => value,
+        _ => return None,
+      };
+      extents.push(value);
+    }
+    Some(extents)
+  }
+
+  /// Record (or forget) the static shape of an array variable.
+  ///
+  /// A second declaration of the same name — a shadowing one, or a sibling
+  /// branch's join — that disagrees with the recorded shape makes the shape
+  /// unknown rather than trusting either declaration: a wrong shape could
+  /// reject a valid program (LDP-0003 §3.7).
+  fn record_array_shape(&mut self, name: &str, shape: Option<Vec<u64>>) {
+    if let Some(previous) = self
+      .array_var_extents
+      .insert(name.to_string(), shape.clone())
+      && previous != shape
+    {
+      self.array_var_extents.insert(name.to_string(), None);
+    }
+  }
+
+  /// Forget a variable's static shape after an operation that can change it.
+  fn invalidate_array_shape(&mut self, name: &str) {
+    if self.array_var_extents.contains_key(name) {
+      self.array_var_extents.insert(name.to_string(), None);
+    }
+  }
+
+  /// The shape of an array literal when it is statically evident: the extent of
+  /// each nested level, outermost first. `None` for a fill literal whose count
+  /// is a runtime value, a ragged literal, or a non-literal expression.
+  fn literal_array_shape(&mut self, literal: &ArrayLiteral) -> Option<Vec<u64>> {
+    if literal.fill.is_some() {
+      let count = literal.fill_count.as_deref()?;
+      return match self.expr_const_value_typed(count, Some("u64")) {
+        EvalResult::Value(ConstValue::Int(value)) if value >= 0 => Some(vec![value as u64]),
+        EvalResult::Value(ConstValue::Uint(value)) => Some(vec![value]),
+        _ => None,
+      };
+    }
+    let extent = literal.elements.len() as u64;
+    // The first element decides the nesting level; every sibling must agree,
+    // otherwise the literal is ragged and its shape is a runtime fact.
+    let mut first = true;
+    let mut inner: Option<Vec<u64>> = None;
+    for element in &literal.elements {
+      let mut element = element;
+      while let Expr::Grouped(grouped) = element {
+        element = grouped;
+      }
+      let shape = match element {
+        Expr::ArrayLiteral(nested) => Some(self.literal_array_shape(nested)?),
+        _ => None,
+      };
+      if first {
+        inner = shape;
+        first = false;
+      } else if shape != inner {
+        return None;
+      }
+    }
+    let mut shape = vec![extent];
+    if let Some(inner) = inner {
+      shape.extend(inner);
+    }
+    Some(shape)
+  }
+
+  /// The statically known shape of an array *value* expression, when there is
+  /// one: a tracked variable, or an array literal (LDP-0003 §3.7).
+  fn static_array_shape(&mut self, expr: &Expr) -> Option<Vec<u64>> {
+    let mut expr = expr;
+    while let Expr::Grouped(grouped) = expr {
+      expr = grouped;
+    }
+    match expr {
+      Expr::Identifier(id) => self.array_var_extents.get(id.name()).cloned().flatten(),
+      Expr::ArrayLiteral(literal) => self.literal_array_shape(literal),
+      _ => None,
+    }
   }
 
   /// Validate that an array type used by a declaration without an element value
@@ -5493,6 +5621,26 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       );
     }
 
+    // Record the declared shape when it is statically evident, so the
+    // element-wise array operators can reject a mismatch at compile time
+    // (LDP-0003 §3.7). A reference and an optional array have no operand shape
+    // of their own; anything not recorded is checked at run time instead.
+    if let Some(annotation) = &final_type_annotation
+      && annotation.array_element.is_some()
+      && !annotation.is_reference()
+      && !annotation.is_optional
+    {
+      let shape = if annotation.array_dimensions.is_empty() {
+        match value_expr {
+          Expr::ArrayLiteral(literal) => self.literal_array_shape(literal),
+          _ => None,
+        }
+      } else {
+        self.try_constant_array_extents(annotation)
+      };
+      self.record_array_shape(&def.name.node, shape);
+    }
+
     // Track pointer provenance for escape checking: a local pointer variable
     // initialized from `pointer to <local>`.
     if let Some(source) = self.pointer_to_local_source(value_expr) {
@@ -5652,6 +5800,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           &assign.location,
         );
       }
+    }
+
+    // A whole-variable assignment replaces the descriptor, and the extents are
+    // runtime values, so the declared shape is no longer a fact about the value
+    // the later operators see (LDP-0003 §3.7).
+    if assign.indices.is_empty() && assign.target.node.len() == 1 {
+      self.invalidate_array_shape(target_name);
     }
 
     // Reference rules (LDP-0003 §3.1.4). A `readonly` reference denies writes
@@ -6105,6 +6260,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_expr(index);
     }
 
+    // A resize changes an extent, so a previously recorded static shape no
+    // longer describes the value (LDP-0003 §3.7).
+    if grow.indices.is_empty()
+      && grow.target.node.len() == 1
+      && let Some(name) = grow.target.node.first()
+    {
+      self.invalidate_array_shape(name);
+    }
+
     let Some(target_type) = self.check_resize_target(&grow.target, &grow.indices, &grow.location)
     else {
       return;
@@ -6179,6 +6343,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.visit_expr(&shrink.amount);
     for index in &shrink.indices {
       self.visit_expr(index);
+    }
+
+    // A resize changes an extent, so a previously recorded static shape no
+    // longer describes the value (LDP-0003 §3.7).
+    if shrink.indices.is_empty()
+      && shrink.target.node.len() == 1
+      && let Some(name) = shrink.target.node.first()
+    {
+      self.invalidate_array_shape(name);
     }
 
     let Some(target_type) =
@@ -6339,8 +6512,8 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         self.add_error(
           format!(
             "no compound operator is defined on a dynamic array ('{reached}'); \
-             assign the whole value or update the elements individually \
-             (LDP-0003 §3.7)"
+             assign the whole value (for example `xs = xs + ys`) or update the elements \
+             individually (LDP-0003 §3.7)"
           ),
           &compound.location,
         );
@@ -7569,8 +7742,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.visit_expr(&bin.right);
     self.check_binary_operand_types(bin);
 
-    // Division-by-zero guard check
-    if matches!(bin.operator, BinaryOp::Div | BinaryOp::Mod) && !self.is_guarded_nonzero(&bin.right)
+    // Division-by-zero guard check. An array divisor is checked element by
+    // element at run time (each element's scalar operation carries its own zero
+    // check, LDP-0003 §3.7), so the scalar "is the whole divisor provably
+    // non-zero" heuristic does not apply to an array operand.
+    let array_operand = TypeInference::dynamic_array_rank(&self.expr_type(&bin.left)).is_some()
+      || TypeInference::dynamic_array_rank(&self.expr_type(&bin.right)).is_some();
+    if !array_operand
+      && matches!(bin.operator, BinaryOp::Div | BinaryOp::Mod)
+      && !self.is_guarded_nonzero(&bin.right)
     {
       let op_name = if matches!(bin.operator, BinaryOp::Div) {
         "division"
@@ -7769,6 +7949,45 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     } else {
       // Other unary operators (Neg, Not, Invert, etc.)
       self.visit_expr(&un.operand);
+      // A component-wise unary operation follows the scalar operator's rules
+      // for the element type (LDP-0003 §3.7). The scalar path leaves many
+      // invalid combinations to run time; the array rule reports them here
+      // because the generated loop cannot see the element type.
+      let operand_type = self.expr_type(&un.operand);
+      if let Some(element) = TypeInference::dynamic_array_element_type(&operand_type) {
+        let supported = if TypeInference::dynamic_array_rank(element).is_some() {
+          false
+        } else {
+          match un.operator {
+            // Scalar negation is defined for signed integers and floats only:
+            // an unsigned element has no negative representation (the runtime's
+            // `Neg` rejects an unsigned operand).
+            UnaryOp::Neg => {
+              matches!(
+                element,
+                "i8" | "i16" | "i32" | "i64" | "f16" | "f32" | "f64"
+              )
+            }
+            UnaryOp::Not => element == "bool",
+            // `Bool` is excluded: the runtime's `BitNot` accepts integer
+            // operands only, and `not` is the boolean spelling.
+            UnaryOp::Invert => matches!(
+              element,
+              "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "byte"
+            ),
+            _ => false,
+          }
+        };
+        if !supported {
+          self.add_error(
+            format!(
+              "a component-wise unary operation needs an element type that supports it; \
+               '{operand_type}' has element type '{element}' (LDP-0003 §3.7)"
+            ),
+            &un.location,
+          );
+        }
+      }
     }
   }
 
@@ -8482,15 +8701,23 @@ fn check_binary_operand_types_impl(analyzer: &mut SemanticAnalyzer, bin: &Binary
     .map(|ctx| analyzer.expr_type_with_context(&bin.right, Some(ctx)))
     .unwrap_or_else(|| analyzer.expr_type(&bin.right));
 
-  // Check for untyped literals in expressions (they return "unknown")
-  let left_is_untyped_literal = matches!(
-    &*bin.left,
-    Expr::IntLiteral(_) | Expr::UintLiteral(_) | Expr::FloatLiteral(_) | Expr::HexLiteral(_)
-  ) && left_type == "unknown";
-  let right_is_untyped_literal = matches!(
-    &*bin.right,
-    Expr::IntLiteral(_) | Expr::UintLiteral(_) | Expr::FloatLiteral(_) | Expr::HexLiteral(_)
-  ) && right_type == "unknown";
+  // Check for untyped literals in expressions (they return "unknown"). An
+  // array literal is untyped when its element type could not be inferred
+  // (`array of unknown`) or it lists no elements (`[]`): the other operand's
+  // array type supplies both (LDP-0003 §3.7).
+  let is_untyped_literal = |expr: &Expr, ty: &str| {
+    let scalar_literal = matches!(
+      expr,
+      Expr::IntLiteral(_) | Expr::UintLiteral(_) | Expr::FloatLiteral(_) | Expr::HexLiteral(_)
+    ) && ty == "unknown";
+    let array_literal =
+      matches!(expr, Expr::ArrayLiteral(_)) && (ty == "[]" || ty.contains("unknown"));
+    scalar_literal || array_literal
+  };
+  let left_is_untyped_literal = is_untyped_literal(&bin.left, &left_type);
+  let right_is_untyped_literal = is_untyped_literal(&bin.right, &right_type);
+  let left_is_array_literal = matches!(&*bin.left, Expr::ArrayLiteral(_));
+  let right_is_array_literal = matches!(&*bin.right, Expr::ArrayLiteral(_));
 
   // Both operands are untyped literals - reject (must have explicit types)
   if left_is_untyped_literal && right_is_untyped_literal {
@@ -8509,6 +8736,13 @@ fn check_binary_operand_types_impl(analyzer: &mut SemanticAnalyzer, bin: &Binary
   // If only one operand is an untyped literal, we can infer its type from the other operand
   // Try to do context-aware type inference
   if left_is_untyped_literal && right_type != "unknown" {
+    // An array literal takes the other operand's array type whole; a scalar
+    // literal takes its element type.
+    let context = if left_is_array_literal {
+      right_type.clone()
+    } else {
+      literal_inference_context(&right_type).to_string()
+    };
     // Special case: pointer arithmetic with literal offset
     // For `ptr + literal` or `ptr - literal`, the literal should infer as u64 (offset), not pointer
     if left_type == "unknown"
@@ -8521,12 +8755,17 @@ fn check_binary_operand_types_impl(analyzer: &mut SemanticAnalyzer, bin: &Binary
       return check_binary_type_compatibility(analyzer, bin, "u64", &right_type);
     }
     // Try to re-evaluate left with right's type as context
-    let inferred_left_type = analyzer.expr_type_with_context(&bin.left, Some(&right_type));
+    let inferred_left_type = analyzer.expr_type_with_context(&bin.left, Some(&context));
     if inferred_left_type != "unknown" {
       // Successfully inferred type from context, use it
       return check_binary_type_compatibility(analyzer, bin, &inferred_left_type, &right_type);
     }
   } else if right_is_untyped_literal && left_type != "unknown" {
+    let context = if right_is_array_literal {
+      left_type.clone()
+    } else {
+      literal_inference_context(&left_type).to_string()
+    };
     // Special case: pointer arithmetic with literal offset
     // For `ptr + literal` or `ptr - literal`, the literal should infer as u64 (offset), not pointer
     if right_type == "unknown"
@@ -8540,7 +8779,7 @@ fn check_binary_operand_types_impl(analyzer: &mut SemanticAnalyzer, bin: &Binary
       }
     }
     // Try to re-evaluate right with left's type as context
-    let inferred_right_type = analyzer.expr_type_with_context(&bin.right, Some(&left_type));
+    let inferred_right_type = analyzer.expr_type_with_context(&bin.right, Some(&context));
     if inferred_right_type != "unknown" {
       // Successfully inferred type from context, use it
       return check_binary_type_compatibility(analyzer, bin, &left_type, &inferred_right_type);
@@ -8571,26 +8810,16 @@ fn check_binary_type_compatibility(
   left_type: &str,
   right_type: &str,
 ) {
-  // No binary operator is defined on a dynamic array. The proposal defines
-  // component-wise and matrix operations only for the arrays that replace the
-  // vector/matrix types (LDP-0003 §3.7, the vector/matrix migration), and no
-  // array operator exists in 1.0.0. Without this check `a + b` passed the
-  // "types match exactly" rule and reached the runtime, where descriptor
-  // operands failed with an operand-type error.
-  if let Some(array_type) = [left_type, right_type]
-    .into_iter()
-    .find(|ty| TypeInference::dynamic_array_rank(ty).is_some())
+  // An array operand selects the array rules of LDP-0003 §3.7: element-wise
+  // arithmetic, scalar × array, and deep equality. Every other operator keeps a
+  // named rejection instead of reaching the runtime, where descriptor operands
+  // would fail with an operand-type error.
+  if TypeInference::dynamic_array_rank(left_type).is_some()
+    || TypeInference::dynamic_array_rank(right_type).is_some()
   {
-    analyzer.add_error(
-      format!(
-        "'{}' is not defined on a dynamic array ('{array_type}'); \
-         combine the elements explicitly (a loop, `grow`, or `copy of`) — \
-         component-wise array and matrix operations arrive with the \
-         vector/matrix migration (LDP-0003 §3.7)",
-        TypeChecker::operator_name(&bin.operator)
-      ),
-      &bin.location,
-    );
+    if let Err(msg) = check_array_binary_operation(analyzer, bin, left_type, right_type) {
+      analyzer.add_error(msg, &bin.location);
+    }
     return;
   }
 
@@ -8682,6 +8911,266 @@ fn check_binary_type_compatibility(
   {
     analyzer.check_integer_overflow(&Expr::Binary(bin.clone()), left_type, &bin.location);
   }
+}
+
+/// The type a bare literal infers from the other operand: that operand's own
+/// type, or — when the operand is a dynamic array — its element type, so
+/// `2 * xs` checks the literal against the elements (LDP-0003 §3.7).
+fn literal_inference_context(other_type: &str) -> &str {
+  match TypeInference::dynamic_array_element_type(other_type) {
+    Some(element) => element,
+    // A non-array operand is its own element type.
+    None => other_type,
+  }
+}
+
+/// The array operator rules of LDP-0003 §3.7.
+///
+/// Two arrays of the same rank and element type combine element-wise for the
+/// arithmetic operators; `*` between two arrays is *not* an element-wise
+/// product (it is matrix multiplication, and only for the rank combinations
+/// §3.7 names); a scalar multiplies an array of any rank; `==` / `!=` compare
+/// deeply (§3.1.2). Every statically knowable precondition is checked here, and
+/// a failed check is a diagnostic; the extents that are not statically known
+/// are checked by the generated code at run time.
+fn check_array_binary_operation(
+  analyzer: &mut SemanticAnalyzer,
+  bin: &BinaryExpr,
+  left_type: &str,
+  right_type: &str,
+) -> Result<(), String> {
+  let operator = TypeChecker::operator_name(&bin.operator);
+  let left_rank = TypeInference::dynamic_array_rank(left_type);
+  let right_rank = TypeInference::dynamic_array_rank(right_type);
+
+  let (Some(left_rank), Some(right_rank)) = (left_rank, right_rank) else {
+    // Scalar on one side: only `*` combines a scalar with an array.
+    let array_is_left = left_rank.is_some();
+    let array_type = if array_is_left { left_type } else { right_type };
+    let scalar_type = if array_is_left { right_type } else { left_type };
+    if bin.operator != BinaryOp::Mul {
+      return Err(format!(
+        "{operator} is not defined between an array ('{array_type}') and a scalar \
+         ('{scalar_type}'); only `*` combines a scalar with an array (LDP-0003 §3.7)"
+      ));
+    }
+    let Some(element) = TypeInference::dynamic_array_element_type(array_type) else {
+      return Err(format!(
+        "{operator} needs an array operand, got '{array_type}' (LDP-0003 §3.7)"
+      ));
+    };
+    if TypeInference::dynamic_array_rank(element).is_some() {
+      return Err(jagged_array_error(operator, array_type));
+    }
+    if !scalar_operator_defined(element, bin.operator) {
+      return Err(format!(
+        "{operator} is not defined on the element type '{element}' of '{array_type}'; \
+         Lale performs no implicit numeric conversion (LDP-0003 §3.7)"
+      ));
+    }
+    if scalar_type != "unknown" && scalar_type != element {
+      return Err(format!(
+        "{operator} between a scalar and an array requires the scalar's type to equal the \
+         element type; got '{scalar_type}' and '{array_type}' (element type '{element}'). \
+         Convert the scalar explicitly with `as` (LDP-0003 §3.7)"
+      ));
+    }
+    return Ok(());
+  };
+
+  let left_element = TypeInference::dynamic_array_element_type(left_type).unwrap_or_default();
+  let right_element = TypeInference::dynamic_array_element_type(right_type).unwrap_or_default();
+
+  // A jagged array is a rank-1 array of arrays: its outer shape is not a
+  // rectangular shape, so it never satisfies a rectangular operand contract
+  // (LDP-0003 §3.7, §4.2.12).
+  if TypeInference::dynamic_array_rank(left_element).is_some() {
+    return Err(jagged_array_error(operator, left_type));
+  }
+  if TypeInference::dynamic_array_rank(right_element).is_some() {
+    return Err(jagged_array_error(operator, right_type));
+  }
+
+  // `*` between two arrays is matrix multiplication, never an element-wise
+  // product; the rank combinations decide whether it is defined at all.
+  if bin.operator == BinaryOp::Mul {
+    return match (left_rank, right_rank) {
+      (1, 1) => Err(
+        "`*` between two rank-1 arrays (vectors) is not defined; use `dot` for the dot \
+         product or `cross` for the cross product (LDP-0003 §3.7)"
+          .to_string(),
+      ),
+      (1, _) => Err(
+        "`vector * matrix` is not defined: a rank-1 left operand of `*` has no implicit \
+         row-vector meaning. Use `dot`, `cross`, or an explicit `transpose` (LDP-0003 §3.7)"
+          .to_string(),
+      ),
+      (2, 2) => Err(
+        "matrix multiplication of two rank-2 arrays is not implemented yet \
+         (LDP-0003 §3.7)"
+          .to_string(),
+      ),
+      _ => Err(format!(
+        "`*` is defined between two arrays only as matrix multiplication of two rank-2 \
+         arrays, or matrix × vector; got rank {left_rank} and rank {right_rank} \
+         (LDP-0003 §3.7)"
+      )),
+    };
+  }
+
+  // Deep equality compares the counts, then the elements with their own `==`
+  // (LDP-0003 §3.1.2). Different element types are a static error.
+  if matches!(bin.operator, BinaryOp::Eq | BinaryOp::NotEq) {
+    if left_rank != right_rank {
+      return Err(format!(
+        "{operator} requires operands of the same rank; '{left_type}' has rank {left_rank} \
+         and '{right_type}' has rank {right_rank} (LDP-0003 §3.7)"
+      ));
+    }
+    if left_element != right_element {
+      return Err(format!(
+        "{operator} requires the same element type on both sides; got '{left_type}' and \
+         '{right_type}' (LDP-0003 §3.7)"
+      ));
+    }
+    if !type_supports_equality(left_element) {
+      return Err(format!(
+        "array {operator} needs an element type with a defined `==`; '{left_element}' has \
+         none, so compare the elements explicitly (LDP-0003 §3.1.2)"
+      ));
+    }
+    return Ok(());
+  }
+
+  // The remaining element-wise operators: same rank, identical element type,
+  // and the scalar operator must be defined on that element type.
+  if !matches!(
+    bin.operator,
+    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Div | BinaryOp::Mod
+  ) {
+    return Err(format!(
+      "{operator} is not defined on a dynamic array ('{left_type}'); the array operators \
+       are element-wise `+`, `-`, `/`, `%`, scalar `*`, and `==` / `!=` (LDP-0003 §3.7)"
+    ));
+  }
+  if left_rank != right_rank {
+    return Err(format!(
+      "element-wise {operator} requires operands of the same rank; '{left_type}' has rank \
+       {left_rank} and '{right_type}' has rank {right_rank} (LDP-0003 §3.7)"
+    ));
+  }
+  if left_element != right_element {
+    return Err(format!(
+      "element-wise {operator} requires the same element type; got '{left_element}' and \
+       '{right_element}' (LDP-0003 §3.7)"
+    ));
+  }
+  if !scalar_operator_defined(left_element, bin.operator) {
+    return Err(format!(
+      "{operator} is not defined on the element type '{left_element}'; Lale performs no \
+       implicit numeric conversion (LDP-0003 §3.7)"
+    ));
+  }
+
+  // Mismatched shapes are rejected when both are statically known; otherwise
+  // the generated code compares the extents at run time.
+  if let Some(left_shape) = analyzer.static_array_shape(&bin.left)
+    && let Some(right_shape) = analyzer.static_array_shape(&bin.right)
+    && left_shape != right_shape
+  {
+    return Err(format!(
+      "element-wise {operator} requires identical dimensions; '{left_type}' is {} and \
+       '{right_type}' is {} (the identical-dimensions rule, LDP-0003 §3.7)",
+      render_shape(&left_shape),
+      render_shape(&right_shape)
+    ));
+  }
+
+  Ok(())
+}
+
+/// The rectangular spelling a jagged operand would need, e.g.
+/// `array of array of i32` → `2D array of i32`.
+fn rectangular_spelling(type_str: &str) -> String {
+  let mut rank = 0usize;
+  let mut current = type_str.to_string();
+  while let Some(step) = TypeInference::dynamic_array_rank(&current) {
+    let Some(element) = TypeInference::dynamic_array_element_type(&current) else {
+      break;
+    };
+    if element == current {
+      break;
+    }
+    rank += step as usize;
+    current = element.to_string();
+  }
+  TypeInference::render_array_type(rank, &current)
+}
+
+/// The diagnostic for a jagged operand, naming the rectangular form and the fix
+/// (LDP-0003 §3.7, §4.2.12).
+fn jagged_array_error(operator: &str, operand_type: &str) -> String {
+  let rectangular = rectangular_spelling(operand_type);
+  format!(
+    "rectangular array expected for {operator}: '{operand_type}' is jagged, not \
+     '{rectangular}'; the array operations apply to rectangular arrays only, so declare the \
+     operand as `{rectangular}` (e.g. `var m as {rectangular} = [[1, 2], [3, 4]]`) \
+     (LDP-0003 §3.7)"
+  )
+}
+
+/// Render a shape as `2×3` for a diagnostic.
+fn render_shape(shape: &[u64]) -> String {
+  shape
+    .iter()
+    .map(|extent| extent.to_string())
+    .collect::<Vec<_>>()
+    .join("×")
+}
+
+/// Whether the scalar operator `op` is defined on `ty` for the element-wise
+/// array rules (LDP-0003 §3.7).
+///
+/// The scalar path leaves some invalid combinations to run time; the array rule
+/// cannot, because the element type is not visible in the generated loop, so it
+/// names the supported element types explicitly.
+fn scalar_operator_defined(ty: &str, op: BinaryOp) -> bool {
+  let numeric = matches!(
+    ty,
+    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
+  );
+  match op {
+    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => numeric,
+    BinaryOp::Eq | BinaryOp::NotEq => type_supports_equality(ty),
+    _ => false,
+  }
+}
+
+/// Whether the scalar `==` is defined on `ty` for the deep-equality contract
+/// (LDP-0003 §3.1.2): the numeric types, `bool`, `char`, `byte`, `pointer`, and
+/// `text` compare by value or by content. An aggregate without a defined `==`
+/// makes the array comparison a static error rather than a silent pointer
+/// comparison.
+fn type_supports_equality(ty: &str) -> bool {
+  matches!(
+    ty,
+    "i8"
+      | "i16"
+      | "i32"
+      | "i64"
+      | "u8"
+      | "u16"
+      | "u32"
+      | "u64"
+      | "f16"
+      | "f32"
+      | "f64"
+      | "bool"
+      | "char"
+      | "byte"
+      | "pointer"
+      | "text"
+  )
 }
 
 /// The smallest signed integer type that can represent every value of the given

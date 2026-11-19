@@ -1982,6 +1982,223 @@ xs.elements)`), and passing the array in place of both parameters is an arity
 
 ## Phase 6 — Vector/matrix operator migration
 
+**Migration audit (2026-11-18).** Per §4.2.8, the audit runs before any removal and
+records the surface as it actually behaves. "Works" means verified by running a
+probe program, not read off the documentation.
+
+| Surface                   | Documented as                          | Actual behaviour today                                                                  | Array replacement                                                           |
+| ------------------------- | -------------------------------------- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `vecN of T` (N = 2, 3, 4) | primitive vector type                  | works as parameter, return, field, optional, and array element; any element type parses | `array of T` / `2D array of T`; a fixed length comes from the extent clause |
+| `vecN(a, …)` constructor  | vector literal                         | works, with contextual element typing                                                   | `[…]`, `[fill N elements with v]`, or a declaration extent                  |
+| `debug v`                 | type and unit                          | works: `vec3(1, 2, 3) as vec3<f64> in <m>`                                              | array debug JSON (`type`, `unit`, `dimensions`, `values`)                   |
+| `write v`                 | output                                 | **ICE** (`unsupported value type for output`)                                           | `write xs` prints `[1, 2, 3]`                                               |
+| `v[i]`, `v.x`             | — (never documented)                   | no component access; `v[i]` reaches IR and **ICEs**                                     | `xs[i]` (1-based) works                                                     |
+| `a ⋅ b` / `dot`           | all N, same inner type, units multiply | float works; **integer elements fail at runtime** (`SExt` on a float)                   | rank-1 arrays, any numeric element via scalar rules                         |
+| `a ⨯ b` / `cross`         | `vec3` only, units multiply            | float works; **integer elements fail at runtime**                                       | rank-1 numeric arrays of length 3                                           |
+| `s * v`, `v * s`          | supported (ARCHITECTURE and `lale.md`) | **rejected by semantic analysis**                                                       | scalar × array, array × scalar (new)                                        |
+| `a + b`, `a − b`          | "existing component-wise" (§3.7)       | **runtime error**, followed by an ICE in `debug`                                        | same-rank, equal-extent element-wise (new)                                  |
+| `v * v`                   | rejected                               | rejected with a helpful message                                                         | rank-1 × rank-1 rejected                                                    |
+| `v == w`, `v != w`        | — (never documented)                   | semantic accept, **runtime error**                                                      | deep equality: counts, then elements with their own `==` (§3.1.2)           |
+| `size of v`               | bytes                                  | **8** for `vec3<f64>` (wrong; 24 expected)                                              | `size of xs` reports bytes (24)                                             |
+| `#type of v`              | type string                            | works (`vec3<f64>`)                                                                     | `array of f64`                                                              |
+| `vecN of vecM`            | matrix                                 | broken: the inner type is lost (`vec3<vec3>`)                                           | `2D array of T` / jagged `array of array of T`                              |
+| `array of vec3`           | —                                      | works: construction, indexing, element dot                                              | `array of array of T` (jagged) or `2D array of T`                           |
+
+Implementation surface to remove or migrate:
+
+| Area          | Files                                                                                                                         | Sites (approx.)                                            |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Grammar       | `lale.pest`                                                                                                                   | `vector_kind`, `vector_type`; `⋅`/`dot`/`⨯`/`cross` tokens |
+| AST           | `ast/definitions.rs`, `ast/expr_parser.rs`                                                                                    | 9                                                          |
+| IR            | `ir/types.rs`, `ir/instructions.rs`, `ir/module.rs`, `ir/printer.rs`, `ir/parser.rs`, `ir/builder.rs`                         | 37                                                         |
+| Semantic      | `analyzer.rs`, `type_compatibility.rs`, `unit_analysis/mod.rs`, `unit_computer.rs`, `expression_analysis.rs`, `const_eval.rs` | 50                                                         |
+| IR generation | `ir_gen.rs`                                                                                                                   | 40                                                         |
+| Interpreter   | `interpreter.rs`                                                                                                              | 70                                                         |
+| Tests         | 9 files                                                                                                                       | ~155 lines                                                 |
+| Example       | `examples/complex.lale`                                                                                                       | 3 declarations, 2 `debug`                                  |
+| Docs          | `ARCHITECTURE.md §5.20`/§5.21, `lale.md`, `ABI_SPECIFICATION.md §2`, `IR_SPECIFICATION.md`                                    | —                                                          |
+
+**Findings that change what "migrate" means.**
+
+1. Three surfaces documented as working never did: scalar × vector, component-wise
+   `+` / `−`, and `write` of a vector. The array versions are **new
+   implementations**, not migrations of working behaviour.
+2. Integer dot and cross are broken today; §3.7 requires each element operation to
+   follow the scalar rules. The array version must therefore be **correct**, not
+   bug-compatible, and needs integer tests.
+3. Vector equality and `v[i]` are accepted and then fail at runtime. Arrays must
+   implement the deep-equality contract of §3.1.2 (counts, then elements with
+   their own `==`; `NaN` follows the float rule; an element type without `==`
+   makes the array comparison an error). Nothing working is lost; equality is a
+   new implementation.
+4. Non-numeric vectors (`vec3 of text`, `vec3 of pointer`) are constructible today.
+   Arrays of those element types preserve construction, printing, and indexing,
+   but a fixed length is no longer part of the type.
+5. `size of` on a vector is wrong (8 instead of 24); arrays already report bytes.
+6. Migrating `examples/complex.lale` changes the `debug` form on stderr. The
+   recorded regression hash is over stdout, so it is expected to stay unchanged.
+
+**Decisions resolved by the proposal.**
+
+- **D1 — integer elements (answered, §3.7).** "The operation uses the
+  corresponding scalar operation's type and unit rules for each element, with no
+  implicit numeric conversion" (lines 2363–2368). The table says "same supported
+  numeric element type" for dot, cross, and the matrix operations. Only
+  `determinant` and `inverse` are floating-point-only, explicitly because "an
+  integer matrix has no closed inverse in general" (lines 2410–2414). Implement
+  all numeric element types through the scalar rules; checked arithmetic applies.
+- **D2 — array equality (answered, §3.1.2).** "Array equality is deep, like
+  assignment. `a == b` compares the counts, then the elements pairwise; `a != b`
+  is its negation… Elements are compared with their own `==` — a nested array
+  compares deeply, a `text` element compares as `text`, and a float element
+  follows the ordinary float rule, `NaN` behaviour included… If the element type
+  has no `==`, the array comparison is rejected" (lines 970–982). Implement it;
+  do not reject it.
+- **D3 — element-wise shape rule (answered, §3.7).** "Same rank and identical
+  dimensions; element types must satisfy the corresponding scalar operator…
+  mismatched shapes are rejected" (line 2377). The matrix and component-wise
+  contracts apply to **rectangular** arrays only; a statically typed jagged
+  operand is always rejected at compile time (lines 2620–2627).
+- **D4 — runtime extents (answered, §3.7).** The analyser checks every statically
+  knowable precondition; otherwise the generated operation checks runtime extents
+  "before accessing payload elements or committing a result; a failed check is a
+  fatal runtime failure in 1.0.0 (Annex B), not a partially completed result"
+  (lines 2391–2397). Cross: "Length other than 3 is rejected statically when
+  known, otherwise at runtime" (line 2380).
+- **D6 — removal order (answered, §4.2.8, §3.7, §5.3).** The audit runs before
+  removal; "migrate every supported operation to array operands; do not silently
+  drop an existing operation"; the specialised forms "are removed with this
+  design's array implementation; their supported operations are migrated"
+  (lines 3096–3114, 2651–2653). Implement the array operators first, migrate
+  in-repo users, then delete the vector types.
+
+**D5 — version bumps at removal (decided: option a).** The two version axes are
+independent:
+
+- **Runtime ABI: 2.0** (`doc/ABI_SPECIFICATION.md`, changelog dated 2026-11-13,
+  snapshot Lale v0.2.0). Its §1 says "any change to a layout rule or extern
+  signature is a breaking change and requires a major-version bump". §2 lists
+  `vec2<T>`, `vec3<T>`, and `vec4<T>` layout rows, so removing those types is a
+  layout change → **ABI 3.0** by the letter of the rule.
+- **IR text format: 1.1** (`IR_FORMAT_MAJOR = 1`, `IR_FORMAT_MINOR = 1`). §4.2.6
+  of the proposal specifies the IR spelling but no version. Removing the
+  `vec<T>` types and `buildvec*` / `extractvec*` instructions is breaking →
+  **IR major 2.0**.
+
+Decision: **option (a)** — bump both at 6e, following the written rules. When
+6e lands, `doc/ABI_SPECIFICATION.md` moves to **3.0** and the IR constants become
+`IR_FORMAT_MAJOR = 2`, `IR_FORMAT_MINOR = 0`. The alternative (folding the
+removal into the existing 2.0 / 1.x records because the array redesign is
+unreleased) was rejected: the ABI document's own rule is unconditional, and a
+consumer of the v0.2.0 ABI is entitled to see a major bump when the vector
+layouts disappear.
+
+**Proposed increments.**
+
+1. **6a:** element-wise unary and binary operations on arrays, scalar × array and
+   array × scalar, and deep array equality, with static rank/shape/unit checks.
+2. **6b:** `dot` and `cross` on rank-1 arrays, including integer elements, unit
+   multiplication, and the empty-operand rules.
+3. **6c:** matrix × matrix, matrix × vector, and `transpose`; `vector * matrix`
+   and rank-1 × rank-1 rejection.
+4. **6d:** `determinant` and `inverse` with the canonical §3.7 elimination,
+   the optional result, and the P1.01/P1.02/P1.14/P1.15 cases.
+5. **6e:** migrate tests and the example, remove the vector types everywhere, bump
+   the IR format, update the docs, and re-adapt `roadmap.md` / `TODO.md`.
+
+### 6a — Element-wise operations, scalar × array, deep equality (implemented)
+
+**What landed.**
+
+- **Semantic rules** (`check_array_binary_operation`, `analyzer.rs`). `+`, `-`,
+  `/`, and `%` between two rectangular arrays of the same rank and element type;
+  `s * a` and `a * s` for a scalar of the element type; component-wise `-`,
+  `not`, and `invert` (`visit_unary`); deep `==` / `!=`. Every other operator on
+  an array keeps a named diagnostic; two arrays of `*` are still rejected
+  (`vector * vector` names `dot`/`cross`, `vector * matrix` names the missing
+  row-vector operation).
+- **Element-type rule.** The array rule is stricter than the scalar
+  compatibility check on purpose: the element type is not visible inside the
+  generated loop, so `scalar_operator_defined` names the supported element types
+  (numeric for `+ - * / %`, the value-comparable set for `==`). A `bool` element
+  has no `+`; an unsigned element has no unary `-` (the runtime's `Neg` rejects
+  it); a struct or enum element has no array `==` (compare the elements
+  explicitly).
+- **Static shape check.** Extents are values, so the type string cannot answer
+  "same shape?". The analyzer keeps `array_var_extents` (a name →
+  `Option<Vec<u64>>` side table), records the declared extents or the literal's
+  shape at a declaration, and **forgets** the shape on a whole-variable
+  assignment, a `grow`, a `shrink`, or a conflicting re-declaration of the same
+  name. A statically known mismatch is the M2.06 diagnostic ("requires identical
+  dimensions; '2D array of i32' is 2×3 and … is 3×2"). A shape recorded as
+  unknown is simply not used, so the check can only reject, never accept wrongly.
+- **Runtime check.** When a shape is not statically known, code generation emits
+  one `FailUnless` per dimension before reading any element; a failed check is a
+  fatal runtime failure (Annex B), not a partial result.
+- **IR generation.** A new array path (`try_generate_array_binary`,
+  `try_generate_array_unary`) builds a fresh, zero-product-aware result payload
+  and walks it in a loop, applying the _scalar_ instruction per element
+  (`emit_scalar_element_operation` → `emit_int_add`/`_sub`/`_mul`, the scalar
+  `zero_check` for `/` and `%`, `div`/`rem`), so checked overflow, the
+  division-by-zero trap, and the float non-finite policy are shared with the
+  scalar path by construction. No new IR instruction was introduced.
+- **Operands.** A variable, global, partial index, field, or rvalue resolves
+  through `dynamic_array_storage`; an array **literal** takes the other
+  operand's array type (or the declaration's hint when both are literals), and a
+  scalar **literal** takes the element type, so `a + [10, 20, 30]`, `2 * a`, and
+  `a == [1, 2, 3]` all work.
+- **Units** needed no change: the scalar rule per element means the existing
+  `UnitComputer` rules (`+`/`-` equal units, `/` divides, `*` multiplies)
+  already cover arrays.
+- **Docs.** `doc/lale.md` gains an "Array Operations" subsection (element-wise,
+  scalar × array, unary, shape rule, deep equality, units);
+  `doc/ARCHITECTURE.md` gains §4.5.10 (the contracts and the static-shape side
+  table) and a §4.7.10 bullet describing how the operations lower to ordinary
+  instructions.
+- **Tests.** `tests/runtime/array_operator_tests.rs` (16 tests: arithmetic on
+  rank 1 and rank 2, scalar × array in both orders, floats, unary, deep
+  equality including `text` and empty operands, per-dimension comparison, units,
+  zero extents, the runtime extent check, `grow` invalidation, checked overflow,
+  division by zero, and an IR round trip);
+  `tests/semantics/semantic_error_coverage_tests.rs` gains M2.01/M2.02/M2.03/M2.06
+  plus element-type and scalar-operand rejections (replacing the old blanket
+  "no operator on a dynamic array" test).
+
+**Decisions taken inside 6a (all consistent with §3.7).**
+
+1. **The element-wise binary set is `+ - / %`.** §3.7 names component-wise `+` /
+   `-` "for example" and delegates type and unit rules to the scalar operation;
+   `/` and `%` are the same arithmetic family and are defined here so the set is
+   closed and documented. `*` is deliberately **not** in it: §3.7 reserves `*`
+   between two arrays for matrix multiplication.
+2. **Matrix multiplication is not available yet.** Two rank-2 operands of `*`
+   are rejected with "matrix multiplication of two rank-2 arrays is not
+   implemented yet". This is a temporary diagnostic: 6c replaces it with the real
+   operation, and the message names no workaround that 6a does not provide.
+   `vector * vector` and `vector * matrix` keep their final (§3.7) messages; the
+   `dot` / `cross` they name arrive in 6b.
+3. **Array equality accepts the value-comparable element types only** (numeric,
+   `bool`, `char`, `byte`, `pointer`, `text`). Enum and struct elements are
+   rejected rather than compared by field identity: the interpreter's struct
+   comparison is structural only for scalar fields, so accepting them would risk
+   a silently wrong answer.
+4. **The static-shape table is a side channel, not part of a type.** Extents
+   remain values (2.1.10); the table only feeds the _rejection_ direction and is
+   invalidated by every extent-changing operation.
+5. **A literal operand takes its type from the other operand** (or from the
+   declaration when both are literals). This mirrors the scalar literal rule and
+   avoids a second, array-only spelling for literals.
+
+**Known limits of 6a (carried into later increments).**
+
+- `dot`, `cross`, matrix × matrix, matrix × vector, `transpose`, `determinant`,
+  and `inverse` are 6b–6d; until they land, the operator diagnostics name them
+  as the fix.
+- A whole-array compound assignment (`a += b`) stays rejected; the message now
+  names `a = a + b`, which works.
+- The user guide documents the operators that exist now; the matrix-operation
+  text lands with 6e, together with the vector-type removal.
+
 **Work items.**
 
 - Run the migration audit (§4.2.8) before removing anything: inventory every

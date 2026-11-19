@@ -50,7 +50,7 @@
 use crate::ast::Spanned;
 use crate::ast::definitions::{
   AddErrorStmt, AlertStmt, AllocateExpr, ArrayIndex, ArrayLiteral, AssertStmt, AssignStmt,
-  AttachedComments, BaseType, BinaryOp, BoolLiteral, CharLiteral, CompilerConstKind,
+  AttachedComments, BaseType, BinaryExpr, BinaryOp, BoolLiteral, CharLiteral, CompilerConstKind,
   CompoundAssignStmt, CompoundOp, DebugStmt, EnumDefStmt, ExitProgramStmt, Expr, FloatLiteral,
   FnCall, FnDefStmt, FnSignatureStmt, GrowStmt, HexLiteral, IdentifierExpr, IfStmt, IntLiteral,
   LogStmt, LoopStmt, MatchStmt, MemberAccess, MissingCodeStmt, ParameterPassMode, Program,
@@ -66,7 +66,7 @@ use crate::semantic_analysis::const_eval::{
   EvalResult, NumericFoldOp, fold_binary, fold_cmp, fold_neg, numeric_fold_op,
 };
 use crate::semantic_analysis::expression_analysis::ExpressionAnalyzer;
-use crate::semantic_analysis::type_compatibility::{TypeInference, is_array_type_str};
+use crate::semantic_analysis::type_compatibility::{TypeChecker, TypeInference, is_array_type_str};
 use crate::semantic_analysis::{TypeCategory, TypeValidator};
 use pest::Parser;
 
@@ -129,6 +129,17 @@ enum ResizeInitializer {
   Skip,
   Present { slot: ValueId, array_type: IrType },
 }
+
+/// Where an element-wise array operation takes one operand per iteration
+/// (LDP-0003 §3.7).
+#[derive(Debug, Clone, Copy)]
+enum ElementSource {
+  /// The payload pointer of an array operand: one element per iteration.
+  Array(ValueId),
+  /// A loop-invariant scalar (scalar × array).
+  Scalar(ValueId),
+}
+
 use crate::ir::builder::IrBuilder;
 use crate::ir::function::Linkage;
 use crate::ir::types::IrType;
@@ -2249,7 +2260,15 @@ impl<'a> IrGenerator<'a> {
       match un.operator {
         UnaryOp::SizeOf => return "u64".to_string(),
         UnaryOp::TypeOf | UnaryOp::UnitOf => return "text".to_string(),
-        UnaryOp::Not => return "bool".to_string(),
+        UnaryOp::Not => {
+          // Component-wise `not` on an array keeps the array type (§3.7).
+          let operand = self.lookup_expr_type(&un.operand);
+          return if TypeInference::dynamic_array_rank(&operand).is_some() {
+            operand
+          } else {
+            "bool".to_string()
+          };
+        }
         UnaryOp::PointerTo => return "pointer".to_string(),
         UnaryOp::RefTo => {
           let operand = self.lookup_expr_type(&un.operand);
@@ -8498,6 +8517,13 @@ impl<'a> IrGenerator<'a> {
   ) -> CompileResult<ValueId> {
     Ok(match expr {
       Expr::Binary(binary) => {
+        // An array operand selects the array rules of LDP-0003 §3.7. The
+        // operands are resolved through their *storage*, so an array value is
+        // never handed to the scalar binary path (where a descriptor would be
+        // read as a number).
+        if self.is_array_binary_expression(binary, type_hint) {
+          return self.try_generate_array_binary(binary, type_hint);
+        }
         // For binary operations, the left operand usually determines the type hint
         // for the right operand (e.g., `j > 2` where j is i32 → 2 should be i32).
         // But when the left operand is an untyped numeric literal and no type hint
@@ -9251,6 +9277,634 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// Whether `binary` is one of the array operations of LDP-0003 §3.7 and has at
+  /// least one dynamic-array operand.
+  ///
+  /// The array path resolves its operands through their storage, so it must be
+  /// selected before the scalar operands are generated (a descriptor address is
+  /// not a number). An array *literal* has no type of its own; it takes the
+  /// other operand's array type (or the declaration's, when both are literals).
+  fn is_array_binary_expression(&self, binary: &BinaryExpr, type_hint: Option<&IrType>) -> bool {
+    if !matches!(
+      binary.operator,
+      BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::Mul
+        | BinaryOp::Div
+        | BinaryOp::Mod
+        | BinaryOp::Eq
+        | BinaryOp::NotEq
+    ) {
+      return false;
+    }
+    let left_type = self.lookup_expr_type(&binary.left);
+    let right_type = self.lookup_expr_type(&binary.right);
+    if TypeInference::dynamic_array_rank(&left_type).is_some()
+      || TypeInference::dynamic_array_rank(&right_type).is_some()
+    {
+      return true;
+    }
+    // Both operands are literals: only a declared array type can give them one.
+    Self::is_array_literal(&binary.left)
+      && Self::is_array_literal(&binary.right)
+      && matches!(type_hint, Some(IrType::DynamicArray { .. }))
+  }
+
+  /// Whether an expression is an array literal (possibly grouped).
+  fn is_array_literal(expr: &Expr) -> bool {
+    match expr {
+      Expr::ArrayLiteral(_) => true,
+      Expr::Grouped(inner) => Self::is_array_literal(inner),
+      _ => false,
+    }
+  }
+
+  /// Resolve one operand of an array operation to its descriptor address and
+  /// array type. A literal takes `hint` (the other operand's array type, or the
+  /// declaration's) and is materialised as an owned statement temporary.
+  fn resolve_array_operand(
+    &mut self,
+    expr: &Expr,
+    hint: Option<&IrType>,
+  ) -> CompileResult<Option<(ValueId, IrType)>> {
+    if let Some(storage) = self.dynamic_array_storage(expr)? {
+      return Ok(Some(storage));
+    }
+    if !Self::is_array_literal(expr) {
+      return Ok(None);
+    }
+    let Some(array_type) = hint.cloned() else {
+      return Ok(None);
+    };
+    if !matches!(array_type, IrType::DynamicArray { .. }) {
+      return Ok(None);
+    }
+    let value = self.try_generate_expr_with_resolved_type(expr, Some(&array_type))?;
+    let slot = self.builder.alloca(array_type.clone());
+    self.builder.store(value, slot);
+    self.register_owned_temp_as(value, array_type.clone());
+    Ok(Some((slot, array_type)))
+  }
+
+  /// Generate an element-wise array operation, a scalar × array product, or a
+  /// deep array comparison (LDP-0003 §3.7, §3.1.2).
+  ///
+  /// The result is a fresh descriptor whose payload this statement owns until a
+  /// binding or a container claims it.
+  fn try_generate_array_binary(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+  ) -> CompileResult<ValueId> {
+    if matches!(bin.operator, BinaryOp::Eq | BinaryOp::NotEq) {
+      return self.emit_array_equality(bin, type_hint);
+    }
+
+    let left_type_str = self.lookup_expr_type(&bin.left);
+    let right_type_str = self.lookup_expr_type(&bin.right);
+
+    // Resolve the typed side first: it supplies the array type a literal
+    // operand needs.
+    let mut left_operand = self.resolve_array_operand(&bin.left, type_hint)?;
+    let mut right_operand = self.resolve_array_operand(&bin.right, type_hint)?;
+    let resolved_hint = left_operand
+      .as_ref()
+      .map(|(_, array_type)| array_type.clone())
+      .or_else(|| {
+        right_operand
+          .as_ref()
+          .map(|(_, array_type)| array_type.clone())
+      });
+    if left_operand.is_none() {
+      left_operand = self.resolve_array_operand(&bin.left, resolved_hint.as_ref())?;
+    }
+    if right_operand.is_none() {
+      right_operand = self.resolve_array_operand(&bin.right, resolved_hint.as_ref())?;
+    }
+    let left_is_array = left_operand.is_some();
+    let right_is_array = right_operand.is_some();
+    if !left_is_array && !right_is_array {
+      return Err(CompileError::Generic(format!(
+        "{} has no array operand to operate on",
+        TypeChecker::operator_name(&bin.operator)
+      )));
+    }
+
+    // The array operand supplies the result's element type, rank, and shape.
+    let (array_descriptor, array_type) = if left_is_array {
+      match &left_operand {
+        Some(storage) => storage.clone(),
+        None => ice!("left operand was resolved as an array above"),
+      }
+    } else {
+      match &right_operand {
+        Some(storage) => storage.clone(),
+        None => ice!("right operand was resolved as an array above"),
+      }
+    };
+    let (element, rank) = match array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{array_type}'"),
+    };
+    if rank == 0 {
+      return Err(CompileError::Generic(
+        "an array result needs a rank of at least 1".to_string(),
+      ));
+    }
+    let array_pointer = self.load_descriptor_word(array_descriptor, rank, "ptr", IrType::raw_ptr());
+    let extents = self.load_descriptor_extents(array_descriptor, rank);
+
+    // Element-wise operations pair the operands element by element, so the
+    // shapes must be equal. The analyzer rejects every statically knowable
+    // mismatch; a runtime extent is checked here, before any element is read
+    // (LDP-0003 §3.7).
+    let (left_source, right_source): (ElementSource, ElementSource) =
+      if left_is_array && right_is_array {
+        // `*` between two arrays is matrix multiplication, which this increment
+        // does not implement; semantic analysis rejects it with the §3.7 rule.
+        if bin.operator == BinaryOp::Mul {
+          return Err(CompileError::Generic(
+            "`*` between two arrays is not an element-wise product (LDP-0003 §3.7)".to_string(),
+          ));
+        }
+        let (right_descriptor, right_array_type) = match &right_operand {
+          Some(storage) => storage.clone(),
+          None => ice!("right operand was resolved as an array above"),
+        };
+        let (right_element, right_rank) = match right_array_type.dynamic_array_element_and_rank() {
+          Some((element, rank)) => (element.clone(), rank),
+          None => ice!("array operand has the non-array type '{right_array_type}'"),
+        };
+        if right_rank != rank || right_element != element {
+          return Err(CompileError::Generic(format!(
+            "element-wise array operands must share a rank and element type; got \
+             '{array_type}' and '{right_array_type}'"
+          )));
+        }
+        let right_extents = self.load_descriptor_extents(right_descriptor, right_rank);
+        for (left_extent, right_extent) in extents.iter().zip(right_extents.iter()) {
+          let equal = self.builder.eq(*left_extent, *right_extent);
+          self.builder.fail_unless(
+            equal,
+            format!(
+              "element-wise {} requires identical dimensions ({left_type_str} vs \
+               {right_type_str})",
+              TypeChecker::operator_name(&bin.operator)
+            ),
+            bin.location.source_file.clone(),
+            bin.location.line as i64,
+            bin.location.col as i64,
+          );
+        }
+        let right_pointer =
+          self.load_descriptor_word(right_descriptor, right_rank, "ptr", IrType::raw_ptr());
+        (
+          ElementSource::Array(array_pointer),
+          ElementSource::Array(right_pointer),
+        )
+      } else if bin.operator == BinaryOp::Mul {
+        // Scalar × array: the scalar is loop-invariant and follows the element
+        // type (no implicit conversion, LDP-0003 §3.7).
+        let scalar_expr = if left_is_array { &bin.right } else { &bin.left };
+        let scalar = self.try_generate_expr_with_resolved_type(scalar_expr, Some(&element))?;
+        let scalar_type = self.get_value_type(scalar);
+        if scalar_type != element {
+          return Err(CompileError::Generic(format!(
+            "scalar × array needs the scalar's type to equal the element type; got \
+             '{scalar_type}' and '{element}'"
+          )));
+        }
+        if left_is_array {
+          (
+            ElementSource::Array(array_pointer),
+            ElementSource::Scalar(scalar),
+          )
+        } else {
+          (
+            ElementSource::Scalar(scalar),
+            ElementSource::Array(array_pointer),
+          )
+        }
+      } else {
+        return Err(CompileError::Generic(format!(
+          "{} is not an array operation with these operands",
+          TypeChecker::operator_name(&bin.operator)
+        )));
+      };
+
+    let (pointer_slot, count) = self.allocate_array_result(&extents, &element, &bin.location)?;
+    let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    self.emit_element_operation_loop(
+      left_source,
+      right_source,
+      result_pointer,
+      count,
+      &element,
+      &bin.operator,
+      &bin.location,
+    )?;
+    let result =
+      self.build_array_result_descriptor(pointer_slot, &extents, count, rank, &array_type);
+    self.register_owned_temp_as(result, array_type);
+    Ok(result)
+  }
+
+  /// Allocate a zero-product-aware payload for an array result.
+  ///
+  /// Returns the slot that holds the payload pointer and the total element
+  /// count. A zero count allocates nothing and keeps a null pointer, which is
+  /// the zero-product rule (LDP-0003 §2.1.8).
+  fn allocate_array_result(
+    &mut self,
+    extents: &[ValueId],
+    element: &IrType,
+    location: &SourceLocation,
+  ) -> CompileResult<(ValueId, ValueId)> {
+    let count = self.emit_product(extents, location);
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot build an array result whose element type '{element}' has size {element_size}"
+      )));
+    }
+    let pointer_slot = self.builder.alloca(IrType::raw_ptr());
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_empty = self.builder.eq(count, zero);
+    let empty_block = self.builder.create_block("array.op.empty");
+    let alloc_block = self.builder.create_block("array.op.alloc");
+    let merge_block = self.builder.create_block("array.op.payload");
+    self.builder.cond_br(is_empty, empty_block, alloc_block);
+
+    self.builder.position_at(empty_block);
+    let null = self.builder.const_null();
+    self.builder.store(null, pointer_slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(alloc_block);
+    let element_size_value = self.builder.const_uint(IrType::U64, element_size as u64);
+    let bytes = self.builder.checked_mul(
+      count,
+      element_size_value,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let allocation = self.emit_checked_alloc(bytes, "building an array result", location)?;
+    self.builder.store(allocation, pointer_slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(merge_block);
+    Ok((pointer_slot, count))
+  }
+
+  /// The loop that applies one scalar operation to each element pair.
+  ///
+  /// An array source supplies one element per iteration; a scalar source is
+  /// loop-invariant (scalar × array), which is the only mixed form §3.7 defines.
+  #[allow(clippy::too_many_arguments)]
+  fn emit_element_operation_loop(
+    &mut self,
+    left: ElementSource,
+    right: ElementSource,
+    result_pointer: ValueId,
+    count: ValueId,
+    element: &IrType,
+    operator: &BinaryOp,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot operate element-wise on '{element}': element size {element_size} is not positive"
+      )));
+    }
+    let cursor = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    let count = self.builder.bitcast(count, IrType::I64);
+    self.builder.store(zero_index, cursor);
+
+    let condition_block = self.builder.create_block("array.op.cond");
+    let body_block = self.builder.create_block("array.op.body");
+    let exit_block = self.builder.create_block("array.op.exit");
+    self.builder.br(condition_block);
+
+    self.builder.position_at(condition_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let more = self.builder.lt(index, count);
+    self.builder.cond_br(more, body_block, exit_block);
+
+    self.builder.position_at(body_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let left_value = self.element_operand_value(left, offset, element);
+    let right_value = self.element_operand_value(right, offset, element);
+    let result =
+      self.emit_scalar_element_operation(left_value, right_value, operator, element, location)?;
+    let result_address = self.builder.add(result_pointer, offset, IrType::raw_ptr());
+    self.builder.store(result, result_address);
+    let index = self.builder.load(cursor, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, cursor);
+    self.builder.br(condition_block);
+
+    self.builder.position_at(exit_block);
+    Ok(())
+  }
+
+  /// One operand's value for an element at `offset` bytes into the payload.
+  fn element_operand_value(
+    &mut self,
+    source: ElementSource,
+    offset: ValueId,
+    element: &IrType,
+  ) -> ValueId {
+    match source {
+      ElementSource::Array(payload) => {
+        let address = self.builder.add(payload, offset, IrType::raw_ptr());
+        self.builder.load(address, element.clone())
+      }
+      ElementSource::Scalar(value) => value,
+    }
+  }
+
+  /// One element's arithmetic, with the scalar operator's own checks.
+  fn emit_scalar_element_operation(
+    &mut self,
+    left: ValueId,
+    right: ValueId,
+    operator: &BinaryOp,
+    element: &IrType,
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    Ok(match operator {
+      BinaryOp::Add => self.emit_int_add(left, right, element.clone(), location),
+      BinaryOp::Sub => self.emit_int_sub(left, right, element.clone(), location),
+      BinaryOp::Mul => self.emit_int_mul(left, right, element.clone(), location),
+      BinaryOp::Div => {
+        self.emit_element_zero_check(right, "division by zero", location);
+        self.builder.div(left, right, element.clone())
+      }
+      BinaryOp::Mod => {
+        self.emit_element_zero_check(right, "modulo by zero", location);
+        self.builder.rem(left, right, element.clone())
+      }
+      other => {
+        return Err(CompileError::Generic(format!(
+          "{} is not an element-wise array operator",
+          TypeChecker::operator_name(other)
+        )));
+      }
+    })
+  }
+
+  /// The scalar path's zero check, applied to one element of the divisor.
+  fn emit_element_zero_check(
+    &mut self,
+    divisor: ValueId,
+    message: &str,
+    location: &SourceLocation,
+  ) {
+    self.builder.zero_check(
+      divisor,
+      message,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+  }
+
+  /// Build the result descriptor value from the payload pointer and the operand's
+  /// extents. A rank-1 result is compact, so its capacity equals its count.
+  fn build_array_result_descriptor(
+    &mut self,
+    pointer_slot: ValueId,
+    extents: &[ValueId],
+    count: ValueId,
+    rank: u64,
+    array_type: &IrType,
+  ) -> ValueId {
+    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank {rank}"),
+    };
+    let pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    let mut words = Vec::with_capacity(fields.len());
+    for field in &fields {
+      match field.name.as_str() {
+        "ptr" => words.push(pointer),
+        "rank" => {
+          let rank_value = self.builder.const_uint(IrType::U64, rank);
+          words.push(rank_value);
+        }
+        "capacity" => words.push(count),
+        "count" => words.push(extents[0]),
+        name => {
+          // `count_<dimension>` (1-based, LDP-0003 §4.2.4). Every other field
+          // name would mean the descriptor layout and this builder disagree.
+          let digits = match name.strip_prefix("count_") {
+            Some(digits) => digits,
+            None => ice!("rank-{rank} descriptor has an unexpected field '{name}'"),
+          };
+          let dimension: usize = match digits.parse() {
+            Ok(dimension) => dimension,
+            Err(_) => ice!("rank-{rank} descriptor field '{name}' is not a count"),
+          };
+          match extents.get(dimension.saturating_sub(1)) {
+            Some(extent) => words.push(*extent),
+            None => ice!("rank-{rank} descriptor has no extent for '{name}'"),
+          }
+        }
+      }
+    }
+    self
+      .builder
+      .build_dynamic_array_value(array_type.clone(), words)
+  }
+
+  /// Deep array equality: the counts, then the elements with their own `==`
+  /// (LDP-0003 §3.1.2). `!=` is the negation.
+  fn emit_array_equality(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+  ) -> CompileResult<ValueId> {
+    let left_operand = self.resolve_array_operand(&bin.left, type_hint)?;
+    let resolved_hint = left_operand
+      .as_ref()
+      .map(|(_, array_type)| array_type.clone())
+      .or_else(|| type_hint.cloned());
+    let right_operand = self.resolve_array_operand(&bin.right, resolved_hint.as_ref())?;
+    let (Some((left_descriptor, left_array_type)), Some((right_descriptor, right_array_type))) =
+      (left_operand, right_operand)
+    else {
+      return Err(CompileError::Generic(format!(
+        "array equality needs two array operands; got '{}' and '{}'",
+        self.lookup_expr_type(&bin.left),
+        self.lookup_expr_type(&bin.right)
+      )));
+    };
+    let (element, rank) = match left_array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{left_array_type}'"),
+    };
+    if let Some((right_element, right_rank)) = right_array_type.dynamic_array_element_and_rank()
+      && (right_element != &element || right_rank != rank)
+    {
+      return Err(CompileError::Generic(format!(
+        "array equality needs the same element type and rank; got '{left_array_type}' and \
+         '{right_array_type}'"
+      )));
+    }
+
+    let left_extents = self.load_descriptor_extents(left_descriptor, rank);
+    let right_extents = self.load_descriptor_extents(right_descriptor, rank);
+    let count = self.emit_product(&left_extents, &bin.location);
+
+    // The extents are compared first; the element walk runs only when they are
+    // equal, so a shape mismatch never reads past either payload.
+    let mut same_shape = self.builder.const_bool(true);
+    for (left_extent, right_extent) in left_extents.iter().zip(right_extents.iter()) {
+      let equal = self.builder.eq(*left_extent, *right_extent);
+      same_shape = self.builder.and(same_shape, equal);
+    }
+
+    let result_slot = self.builder.alloca(IrType::Bool);
+    let initially_false = self.builder.const_bool(false);
+    self.builder.store(initially_false, result_slot);
+
+    let compare_block = self.builder.create_block("array.eq.compare");
+    let done_block = self.builder.create_block("array.eq.done");
+    self.builder.cond_br(same_shape, compare_block, done_block);
+
+    self.builder.position_at(compare_block);
+    let left_pointer = self.load_descriptor_word(left_descriptor, rank, "ptr", IrType::raw_ptr());
+    let right_pointer = self.load_descriptor_word(right_descriptor, rank, "ptr", IrType::raw_ptr());
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot compare arrays of '{element}': element size {element_size} is not positive"
+      )));
+    }
+    let all_equal_slot = self.builder.alloca(IrType::Bool);
+    let initially_equal = self.builder.const_bool(true);
+    self.builder.store(initially_equal, all_equal_slot);
+    let cursor = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    let count_index = self.builder.bitcast(count, IrType::I64);
+    self.builder.store(zero_index, cursor);
+
+    let condition_block = self.builder.create_block("array.eq.cond");
+    let body_block = self.builder.create_block("array.eq.body");
+    let exit_block = self.builder.create_block("array.eq.exit");
+    self.builder.br(condition_block);
+
+    self.builder.position_at(condition_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let more = self.builder.lt(index, count_index);
+    self.builder.cond_br(more, body_block, exit_block);
+
+    self.builder.position_at(body_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let left_address = self.builder.add(left_pointer, offset, IrType::raw_ptr());
+    let right_address = self.builder.add(right_pointer, offset, IrType::raw_ptr());
+    let left_value = self.builder.load(left_address, element.clone());
+    let right_value = self.builder.load(right_address, element.clone());
+    let elements_equal = self.builder.eq(left_value, right_value);
+    let so_far = self.builder.load(all_equal_slot, IrType::Bool);
+    let all_equal = self.builder.and(so_far, elements_equal);
+    self.builder.store(all_equal, all_equal_slot);
+    let index = self.builder.load(cursor, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, cursor);
+    self.builder.br(condition_block);
+
+    self.builder.position_at(exit_block);
+    let all_equal = self.builder.load(all_equal_slot, IrType::Bool);
+    self.builder.store(all_equal, result_slot);
+    self.builder.br(done_block);
+
+    self.builder.position_at(done_block);
+    let equal = self.builder.load(result_slot, IrType::Bool);
+    Ok(match bin.operator {
+      BinaryOp::NotEq => self.builder.not(equal),
+      _ => equal,
+    })
+  }
+
+  /// Component-wise unary operation on an array (LDP-0003 §3.7).
+  fn try_generate_array_unary(&mut self, unary: &UnaryExpr) -> CompileResult<ValueId> {
+    let type_str = self.lookup_expr_type(&unary.operand);
+    let (descriptor, array_type) = match self.dynamic_array_storage(&unary.operand)? {
+      Some(storage) => storage,
+      None => ice!("array operand with type '{type_str}' has no storage to read"),
+    };
+    let (element, rank) = match array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{array_type}'"),
+    };
+    let array_pointer = self.load_descriptor_word(descriptor, rank, "ptr", IrType::raw_ptr());
+    let extents = self.load_descriptor_extents(descriptor, rank);
+
+    let (pointer_slot, count) = self.allocate_array_result(&extents, &element, &unary.location)?;
+    let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot apply a unary operation element-wise to '{element}'"
+      )));
+    }
+    let cursor = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    let count_index = self.builder.bitcast(count, IrType::I64);
+    self.builder.store(zero_index, cursor);
+
+    let condition_block = self.builder.create_block("array.unary.cond");
+    let body_block = self.builder.create_block("array.unary.body");
+    let exit_block = self.builder.create_block("array.unary.exit");
+    self.builder.br(condition_block);
+
+    self.builder.position_at(condition_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let more = self.builder.lt(index, count_index);
+    self.builder.cond_br(more, body_block, exit_block);
+
+    self.builder.position_at(body_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let source_address = self.builder.add(array_pointer, offset, IrType::raw_ptr());
+    let value = self.builder.load(source_address, element.clone());
+    let result = match &unary.operator {
+      UnaryOp::Neg => self.emit_int_neg(value, element.clone(), &unary.location),
+      UnaryOp::Not => self.builder.not(value),
+      UnaryOp::Invert => self.builder.bit_not(value, element.clone()),
+      other => {
+        return Err(CompileError::Generic(format!(
+          "'{other:?}' is not a component-wise array operator"
+        )));
+      }
+    };
+    let result_address = self.builder.add(result_pointer, offset, IrType::raw_ptr());
+    self.builder.store(result, result_address);
+    let index = self.builder.load(cursor, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, cursor);
+    self.builder.br(condition_block);
+
+    self.builder.position_at(exit_block);
+    let result =
+      self.build_array_result_descriptor(pointer_slot, &extents, count, rank, &array_type);
+    self.register_owned_temp_as(result, array_type);
+    Ok(result)
+  }
+
   /// The declared unit of the field a member access denotes, or `None` when the
   /// operand is not a struct-field access or the field is not registered.
   ///
@@ -9447,6 +10101,17 @@ impl<'a> IrGenerator<'a> {
       }
       // For other unary operators, generate operand and apply operation
       op => {
+        // A component-wise unary operation on an array (LDP-0003 §3.7) is
+        // resolved through the operand's storage, not as a scalar value.
+        if matches!(op, UnaryOp::Neg | UnaryOp::Not | UnaryOp::Invert) {
+          let operand_type = self.lookup_expr_type(&unary.operand);
+          if TypeInference::dynamic_array_rank(&operand_type).is_some() {
+            return Self::unwrap_or_panic(
+              self.try_generate_array_unary(unary),
+              "array unary operation",
+            );
+          }
+        }
         // Pass the resolved type down to the operand so a negated literal
         // (`-5`) infers its bit width from context instead of tripping the
         // bare-literal `ice!` (a literal alone has no self-evident width).

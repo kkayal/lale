@@ -1,0 +1,459 @@
+//! Array operators (LDP-0003 Phase 6a, §3.7).
+//!
+//! A rank-1 array is the vector representation and a rank-2 rectangular array
+//! the matrix representation, so the component-wise operations and the deep
+//! equality contract live on arrays. This suite covers element-wise `+`, `-`,
+//! `/`, `%`, scalar × array and array × scalar, component-wise unary `-`,
+//! `not`, and `invert`, deep `==` / `!=` (including `text` elements and empty
+//! operands), units, zero extents, the runtime extent check, integer overflow
+//! through the scalar operation's checked arithmetic, and leak-freedom.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+/// Run Lale code through the interpreter and capture `(stdout, stderr, success)`.
+fn run_lale(code: &str) -> (String, String, bool) {
+  run_lale_with(code, &["run", "--no-color", "-"])
+}
+
+/// Run Lale code with `--roundtrip` (serialise, deserialise, execute).
+fn run_lale_roundtrip(code: &str) -> (String, String, bool) {
+  run_lale_with(code, &["run", "--no-color", "--roundtrip", "-"])
+}
+
+fn run_lale_with(code: &str, args: &[&str]) -> (String, String, bool) {
+  let mut child = Command::new(env!("CARGO_BIN_EXE_lale"))
+    .current_dir(env!("CARGO_MANIFEST_DIR"))
+    .args(args)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("failed to spawn lale");
+
+  {
+    let mut stdin = child.stdin.take().expect("failed to open stdin");
+    stdin
+      .write_all(code.as_bytes())
+      .expect("failed to write to stdin");
+  }
+
+  let output = child.wait_with_output().expect("failed to wait for lale");
+  (
+    String::from_utf8_lossy(&output.stdout).to_string(),
+    String::from_utf8_lossy(&output.stderr).to_string(),
+    output.status.success(),
+  )
+}
+
+fn assert_no_leak(stderr: &str) {
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "an array operator must not leak heap memory: {stderr}"
+  );
+}
+
+// ==================== ELEMENT-WISE BINARY OPERATORS ====================
+
+/// `+`, `-`, `/`, `%` apply the scalar rule to each element, in order.
+#[test]
+fn elementwise_arithmetic_on_rank_one_arrays() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of i32 = [10, 20, 30]
+    var b as array of i32 = [3, 5, 7]
+    var sum as array of i32 = a + b
+    write sum
+    var difference as array of i32 = a - b
+    write difference
+    var quotient as array of i32 = a / b
+    write quotient
+    var remainder as array of i32 = a % b
+    write remainder
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "[13, 25, 37]\n[7, 15, 23]\n[3, 4, 4]\n[1, 0, 2]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// A rank-2 rectangular operand combines element-wise and keeps its shape.
+#[test]
+fn elementwise_arithmetic_on_rectangular_arrays() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of i32 = [[1, 2], [3, 4]]
+    var n as 2D array of i32 = [[10, 20], [30, 40]]
+    var sum as 2D array of i32 = m + n
+    write sum
+    write sum.dimensions
+    write sum.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "[[11, 22], [33, 44]]\n[2, 2]\n4",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+// ==================== SCALAR × ARRAY ====================
+
+/// `s * a` and `a * s` are both defined; the scalar follows the element type.
+#[test]
+fn scalar_times_array_in_both_orders() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of i32 = [1, 2, 3]
+    var left as array of i32 = 4 * a
+    write left
+    var right as array of i32 = a * 4
+    write right
+    var m as 2D array of i32 = [[1, 2], [3, 4]]
+    var scaled as 2D array of i32 = 2 * m
+    write scaled
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "[4, 8, 12]\n[4, 8, 12]\n[[2, 4], [6, 8]]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// A float scalar and float elements keep working, including the `f64` literal
+/// inferred from the element type.
+#[test]
+fn scalar_times_float_array() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of f64 = [1.5, 2.5]
+    var scaled as array of f64 = a * 2.0
+    write scaled
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "[3, 5]", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+// ==================== COMPONENT-WISE UNARY OPERATORS ====================
+
+#[test]
+fn componentwise_negation_not_and_invert() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of i32 = [1, -2, 3]
+    var negated as array of i32 = -a
+    write negated
+    var flags as array of bool = [true, false]
+    var flipped as array of bool = not flags
+    write flipped
+    var bits as array of i64 = [0, 1]
+    var inverted as array of i64 = invert bits
+    write inverted
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "[-1, 2, -3]\n[false, true]\n[-1, -2]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+// ==================== DEEP EQUALITY ====================
+
+/// Equality compares the counts, then the elements with their own `==`; `!=`
+/// is its negation (LDP-0003 §3.1.2).
+#[test]
+fn deep_equality_compares_counts_then_elements() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of i32 = [1, 2, 3]
+    var same as array of i32 = [1, 2, 3]
+    var different as array of i32 = [1, 2, 4]
+    var shorter as array of i32 = [1, 2]
+    write a == same
+    write a == different
+    write a != different
+    write a == shorter
+    write shorter != a
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "true\nfalse\ntrue\nfalse\ntrue",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// A `text` element compares as `text`; an empty array equals only an empty one.
+#[test]
+fn deep_equality_of_text_and_empty_arrays() {
+  let code = r#"
+fn check() returns nothing
+    var left as array of text = ["ab", "cd"]
+    var same as array of text = ["ab", "cd"]
+    var other as array of text = ["ab", "ce"]
+    write left == same
+    write left == other
+    var empty as array of i32 = []
+    var also_empty as array of i32 = []
+    write empty == also_empty
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "true\nfalse\ntrue", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// A rectangular comparison compares every extent, so `2×3` and `3×2` are not
+/// equal even though their element counts match.
+#[test]
+fn deep_equality_compares_each_extent() {
+  let code = r#"
+fn check() returns nothing
+    var a as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+    var b as 2D array of i32 = [[1, 2], [3, 4], [5, 6]]
+    write a == b
+    write a.elements == b.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "false\ntrue", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+// ==================== UNITS ====================
+
+/// The scalar operator's unit rules apply per element: `+` keeps the common
+/// unit, `/` divides them, and scalar `*` multiplies.
+#[test]
+fn units_follow_the_scalar_rules() {
+  let code = r#"
+var a as array of f64 in <m> = [1.0, 2.0]
+var b as array of f64 in <m> = [3.0, 4.0]
+var sum as array of f64 in <m> = a + b
+write sum
+write #unit of sum
+var ratio as array of f64 = a / b
+write #unit of ratio
+var scaled as array of f64 in <m> = 2.0 * a
+write #unit of scaled
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "[4, 6]\n<m>\n1\n<m>", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+// ==================== ZERO EXTENTS ====================
+
+/// A zero-product operand yields a zero-product result with a null payload and
+/// no allocation (LDP-0003 §2.1.8).
+#[test]
+fn zero_extent_operands_produce_zero_extent_results() {
+  let code = r#"
+fn check() returns nothing
+    var empty as array of i32 = []
+    var doubled as array of i32 = empty + empty
+    write doubled.elements
+    write doubled
+    var m as 2D array of i32 = [[], []]
+    var shifted as 2D array of i32 = m + m
+    write shifted.dimensions
+    write shifted.elements
+    write m == shifted
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "0\n[]\n[2, 0]\n0\ntrue", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+// ==================== RUNTIME EXTENT CHECK ====================
+
+/// When an extent is only known at run time, the operation checks it before
+/// reading any element and aborts with the shape rule named (LDP-0003 §3.7).
+#[test]
+fn runtime_extent_mismatch_aborts_before_reading_elements() {
+  let code = r#"
+fn add(left as array of i32, right as array of i32) returns array of i32
+    return left + right
+end fn
+
+fn check() returns nothing
+    var a as array of i32 = [1, 2, 3]
+    var b as array of i32 = [4, 5]
+    var sum as array of i32 = add(a, b)
+    write sum
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(!success, "the extent mismatch must abort");
+  assert!(
+    stderr.contains("element-wise addition requires identical dimensions"),
+    "stderr: {stderr}"
+  );
+  assert!(
+    !stdout.contains('['),
+    "no result may be observed after the abort: {stdout}"
+  );
+}
+
+/// The runtime check accepts equal extents that the declarations state
+/// separately.
+#[test]
+fn runtime_extent_check_accepts_equal_shapes() {
+  let code = r#"
+fn add(left as array of i32, right as array of i32) returns array of i32
+    return left + right
+end fn
+
+fn check() returns nothing
+    var a as array of i32 = [1, 2, 3]
+    var b as array of i32 = [4, 5, 6]
+    write add(a, b)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "[5, 7, 9]", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// A `grow` changes an extent, so the shape recorded at the declaration is not
+/// trusted afterwards; the runtime check sees the live counts.
+#[test]
+fn grown_array_shape_is_checked_at_run_time() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of i32 of 2 elements = [1, 2]
+    grow a by 1 = [3]
+    var b as array of i32 of 3 elements = [4, 5, 6]
+    write a + b
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "[5, 7, 9]", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+// ==================== CHECKED ELEMENT ARITHMETIC ====================
+
+/// Each element goes through the scalar operation, so integer overflow traps
+/// exactly as `a + b` would for the scalar.
+#[test]
+fn elementwise_integer_overflow_traps() {
+  let code = r#"
+fn check() returns nothing
+    var big as array of i64 = [9223372036854775807]
+    var sum as array of i64 = big + [1]
+    write sum
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(!success, "overflow must trap");
+  assert!(
+    stderr.to_lowercase().contains("overflow"),
+    "the trap must name overflow: {stderr}"
+  );
+  assert!(!stdout.contains('['), "no result after the trap: {stdout}");
+}
+
+/// Division by zero is checked per element, with the scalar diagnostic.
+#[test]
+fn elementwise_division_by_zero_traps() {
+  let code = r#"
+fn check() returns nothing
+    var numerator as array of i32 = [4, 5]
+    var denominator as array of i32 = [2, 0]
+    var quotient as array of i32 = numerator / denominator
+    write quotient
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(!success, "division by zero must trap");
+  assert!(
+    stderr.contains("division by zero"),
+    "the trap must name division by zero: {stderr}"
+  );
+  assert!(!stdout.contains('['), "no result after the trap: {stdout}");
+}
+
+// ==================== IR ROUND TRIP ====================
+
+/// The generated code uses only existing instructions, so a serialise /
+/// deserialise cycle must not change the result.
+#[test]
+fn array_operators_survive_ir_roundtrip() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of i32 = [1, 2, 3]
+    var b as array of i32 = [10, 20, 30]
+    write a + b
+    write a * 3
+    write a == b
+end fn
+
+check()
+"#;
+  let (plain_stdout, plain_stderr, plain_success) = run_lale(code);
+  assert!(plain_success, "program failed: {plain_stderr}");
+  let (roundtrip_stdout, roundtrip_stderr, roundtrip_success) = run_lale_roundtrip(code);
+  assert!(roundtrip_success, "roundtrip failed: {roundtrip_stderr}");
+  assert_eq!(
+    plain_stdout, roundtrip_stdout,
+    "the roundtrip changed the output"
+  );
+}
