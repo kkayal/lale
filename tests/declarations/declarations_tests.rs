@@ -450,60 +450,32 @@ fn test_def_symbol_requires_space_around_keywords() {
   );
 }
 
-// ==================== VECTOR TYPE DECLARATIONS ====================
+// ==================== ARRAY TYPE DECLARATIONS ====================
 
 #[test]
-fn test_def_symbol_vec2_of_f64() {
-  let result = LaleParser::parse(Rule::var_symbol, "var v as vec2 of f64");
-  assert!(result.is_ok(), "var v as vec2 of f64 should parse");
+fn test_def_symbol_array_of_f64() {
+  let result = LaleParser::parse(Rule::var_symbol, "var v as array of f64");
+  assert!(result.is_ok(), "var v as array of f64 should parse");
 }
 
 #[test]
-fn test_def_symbol_vec3_of_f64() {
-  let result = LaleParser::parse(Rule::var_symbol, "var v as vec3 of f64");
-  assert!(result.is_ok(), "var v as vec3 of f64 should parse");
+fn test_def_symbol_2d_array_of_f64() {
+  let result = LaleParser::parse(Rule::var_symbol, "var v as 2D array of f64");
+  assert!(result.is_ok(), "var v as 2D array of f64 should parse");
 }
 
 #[test]
-fn test_def_symbol_vec4_of_f64() {
-  let result = LaleParser::parse(Rule::var_symbol, "var v as vec4 of f64");
-  assert!(result.is_ok(), "var v as vec4 of f64 should parse");
+fn test_def_symbol_array_of_f64_with_unit() {
+  let result = LaleParser::parse(Rule::var_symbol, "var v as array of f64 in <m>");
+  assert!(result.is_ok(), "var v as array of f64 in <m> should parse");
 }
 
 #[test]
-fn test_def_symbol_vec3_of_f64_with_unit() {
-  let result = LaleParser::parse(Rule::var_symbol, "var v as vec3 of f64 in <m>");
-  assert!(result.is_ok(), "var v as vec3 of f64 in <m> should parse");
-}
-
-#[test]
-fn test_def_vec2_with_constructor() {
-  // vec2(1.0, 2.0) parses as a function call
-  let result = LaleParser::parse(Rule::r#var, "var v as vec2 of f64 = vec2(1.0, 2.0)");
+fn test_def_array_with_literal() {
+  let result = LaleParser::parse(Rule::r#var, "var v as array of f64 = [1.0, 2.0]");
   assert!(
     result.is_ok(),
-    "var v as vec2 of f64 = vec2(1.0, 2.0) should parse"
-  );
-}
-
-#[test]
-fn test_def_vec3_with_constructor() {
-  let result = LaleParser::parse(Rule::r#var, "var v as vec3 of f64 = vec3(1.0, 2.0, 3.0)");
-  assert!(
-    result.is_ok(),
-    "var v as vec3 of f64 = vec3(1.0, 2.0, 3.0) should parse"
-  );
-}
-
-#[test]
-fn test_def_vec4_with_constructor() {
-  let result = LaleParser::parse(
-    Rule::r#var,
-    "var v as vec4 of f64 = vec4(1.0, 2.0, 3.0, 4.0)",
-  );
-  assert!(
-    result.is_ok(),
-    "var v as vec4 of f64 = vec4(...) should parse"
+    "var v as array of f64 = [1.0, 2.0] should parse"
   );
 }
 
@@ -515,27 +487,24 @@ fn test_def_dot_product_result() {
 
 #[test]
 fn test_def_cross_product_result() {
-  let result = LaleParser::parse(Rule::r#var, "var c as vec3 of f64 = a cross b");
+  let result = LaleParser::parse(Rule::r#var, "var c as array of f64 = a cross b");
   assert!(
     result.is_ok(),
-    "var c as vec3 of f64 = a cross b should parse"
+    "var c as array of f64 = a cross b should parse"
   );
 }
 
 #[test]
-fn test_unsafe_decl_vec2() {
-  let result = LaleParser::parse(Rule::unsafe_decl, "unsafe decl v as vec2 of f64");
-  assert!(result.is_ok(), "unsafe decl v as vec2 of f64 should parse");
+fn test_unsafe_decl_array() {
+  let result = LaleParser::parse(Rule::unsafe_decl, "unsafe decl v as array of f64");
+  assert!(result.is_ok(), "unsafe decl v as array of f64 should parse");
 }
 
 #[test]
-fn test_unsafe_decl_vec3() {
-  let result = LaleParser::parse(Rule::unsafe_decl, "unsafe decl v as vec3 of f64");
-  assert!(result.is_ok(), "unsafe decl v as vec3 of f64 should parse");
-}
-
-#[test]
-fn test_unsafe_decl_vec4() {
-  let result = LaleParser::parse(Rule::unsafe_decl, "unsafe decl v as vec4 of f64");
-  assert!(result.is_ok(), "unsafe decl v as vec4 of f64 should parse");
+fn test_unsafe_decl_2d_array() {
+  let result = LaleParser::parse(Rule::unsafe_decl, "unsafe decl v as 2D array of f64");
+  assert!(
+    result.is_ok(),
+    "unsafe decl v as 2D array of f64 should parse"
+  );
 }

@@ -7,9 +7,12 @@
 //! Note: This is a pure Rust interpreter that walks the IR and executes each instruction.
 //!
 //! Quick navigation:
-//!   line   24 — Value enum (String, Int, Uint, Float, Bool, Null, Pointer, Struct, Optional, Vec2/3/4)
+//!   line   24 — Value enum (String, Int, Uint, Float, Bool, Null, Pointer, Struct, Optional)
+//!
+//! The line numbers below are a rough index into `execute_instruction_with_memory`;
+//! they shift, so treat them as hints, not references.
 //!   line   55 — MemoryRegion / MemoryManager types (static memory for globals, heap allocator)
-//!   line  315 — Value::to_c_string / Value::extract_float
+//!   line  315 — Value::to_c_string
 //!   line  350 — extract_value_string helper
 //!   line  511 — ControlFlow enum (Continue, Jump, Return)
 //!   line  600 — write_error_and_abort / render_parts_and_abort helpers
@@ -29,7 +32,7 @@
 //!   line 2251   ├─ Type Conversions (SExt, ZExt, SiToFp, UiToFp, FpToSi, FpToUi, Trunc, FpTrunc, FpExt, IntToPtr)
 //!   line 2407   ├─ Function Calls — CallVoid (puts, exit)
 //!   line 2451   ├─ Function Calls — Call with return (write, malloc, to_str, pow, open, read, write, close, parse, read_line, Lale function dispatch)
-//!   line 3095   ├─ Struct ops (BuildStruct, BuildVec2/3/4, ExtractField, InsertField, StructFieldPtr)
+//!   line 3095   ├─ Struct ops (BuildStruct, ExtractField, InsertField, StructFieldPtr)
 //!   line 3287   ├─ Optional ops (Some, None, UnwrapOptional)
 //!   line 3346   ├─ Bitcast
 //!   line 3386   ├─ Error Stack (PushError, PopError, ErrorCount, DrainErrors)
@@ -93,12 +96,6 @@ enum Value {
     is_some: bool,
     value: Box<Value>,
   },
-  /// 2-component vector value.
-  Vec2(Box<Value>, Box<Value>),
-  /// 3-component vector value.
-  Vec3(Box<Value>, Box<Value>, Box<Value>),
-  /// 4-component vector value.
-  Vec4(Box<Value>, Box<Value>, Box<Value>, Box<Value>),
 }
 
 impl Value {
@@ -370,9 +367,6 @@ impl MemoryManager {
           ty
         ),
       },
-      IrType::Vec2(inner) => Self::compute_type_size(inner, module) * 2,
-      IrType::Vec3(inner) => Self::compute_type_size(inner, module) * 3,
-      IrType::Vec4(inner) => Self::compute_type_size(inner, module) * 4,
       IrType::DynamicArray { rank, .. } => {
         // The value is the fixed-size descriptor; the element payload is heap
         // allocated and owned by it (LDP-0003 §4.2.4). A rank of 0 or an
@@ -1015,23 +1009,6 @@ impl Value {
       _ => None,
     }
   }
-
-  /// Extract a float from a Value, converting integers as needed.
-  /// Should only be called on numeric vector components.
-  #[allow(clippy::boxed_local)]
-  fn extract_float(v: Box<Value>) -> f64 {
-    match *v {
-      Value::Float(f) => f,
-      Value::Int(i) => i as f64,
-      Value::Uint(u) => u as f64,
-      other => {
-        ice!(
-          "extract_float called on non-numeric value {:?} — vector IR generation should only produce numeric components",
-          other
-        );
-      }
-    }
-  }
 }
 
 /// Extract a human-readable string representation from a Value.
@@ -1165,30 +1142,12 @@ fn extract_value_string(val: &Value, mm: &MemoryManager) -> String {
         .collect();
       format!("[{}]", rendered.join(", "))
     }
-    Value::Vec2(x, y) => format!(
-      "vec2({}, {})",
-      extract_value_string(x, mm),
-      extract_value_string(y, mm)
-    ),
-    Value::Vec3(x, y, z) => format!(
-      "vec3({}, {}, {})",
-      extract_value_string(x, mm),
-      extract_value_string(y, mm),
-      extract_value_string(z, mm)
-    ),
-    Value::Vec4(x, y, z, w) => format!(
-      "vec4({}, {}, {}, {})",
-      extract_value_string(x, mm),
-      extract_value_string(y, mm),
-      extract_value_string(z, mm),
-      extract_value_string(w, mm)
-    ),
   }
 }
 
 /// Recursively deep-copy a `Value`. Nested `str` buffers are freshly allocated;
-/// primitives and pointers are cloned (shallow). Structs, optionals, and vectors
-/// recurse into their fields/components.
+/// primitives and pointers are cloned (shallow). Structs, optionals, and inline
+/// arrays recurse into their fields/components.
 fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dyn Error>> {
   match val {
     Value::Struct(name, fields) if Value::is_descriptor_struct(name) => {
@@ -1232,21 +1191,6 @@ fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dy
       }
       Ok(Value::Array(copied))
     }
-    Value::Vec2(x, y) => Ok(Value::Vec2(
-      Box::new(deep_copy_value(x, mem)?),
-      Box::new(deep_copy_value(y, mem)?),
-    )),
-    Value::Vec3(x, y, z) => Ok(Value::Vec3(
-      Box::new(deep_copy_value(x, mem)?),
-      Box::new(deep_copy_value(y, mem)?),
-      Box::new(deep_copy_value(z, mem)?),
-    )),
-    Value::Vec4(x, y, z, w) => Ok(Value::Vec4(
-      Box::new(deep_copy_value(x, mem)?),
-      Box::new(deep_copy_value(y, mem)?),
-      Box::new(deep_copy_value(z, mem)?),
-      Box::new(deep_copy_value(w, mem)?),
-    )),
     other => Ok(other.clone()),
   }
 }
@@ -2850,25 +2794,8 @@ fn destroy_value(val: &Value, mm: &mut MemoryManager) {
         destroy_value(element, mm);
       }
     }
-    Value::Optional { is_some, value } => {
-      if *is_some {
-        destroy_value(value, mm);
-      }
-    }
-    Value::Vec2(a, b) => {
-      destroy_value(a, mm);
-      destroy_value(b, mm);
-    }
-    Value::Vec3(a, b, c) => {
-      destroy_value(a, mm);
-      destroy_value(b, mm);
-      destroy_value(c, mm);
-    }
-    Value::Vec4(a, b, c, d) => {
-      destroy_value(a, mm);
-      destroy_value(b, mm);
-      destroy_value(c, mm);
-      destroy_value(d, mm);
+    Value::Optional { is_some, value } if *is_some => {
+      destroy_value(value, mm);
     }
     _ => {}
   }
@@ -4483,69 +4410,13 @@ fn execute_instruction_with_memory(
       }
       Ok(())
     }
-    Instruction::Cross { dst, lhs, rhs } => {
-      // Cross product: vec3 × vec3 → vec3
-      let lv = values.get(lhs).cloned();
-      let rv = values.get(rhs).cloned();
-      match (lv, rv) {
-        (Some(Value::Vec3(lx, ly, lz)), Some(Value::Vec3(rx, ry, rz))) => {
-          let x1 = Value::extract_float(lx);
-          let y1 = Value::extract_float(ly);
-          let z1 = Value::extract_float(lz);
-          let x2 = Value::extract_float(rx);
-          let y2 = Value::extract_float(ry);
-          let z2 = Value::extract_float(rz);
-          // v1 × v2 = (y1*z2 - z1*y2, z1*x2 - x1*z2, x1*y2 - y1*x2)
-          let cx = y1 * z2 - z1 * y2;
-          let cy = z1 * x2 - x1 * z2;
-          let cz = x1 * y2 - y1 * x2;
-          values.insert(
-            *dst,
-            Value::Vec3(
-              Box::new(Value::Float(reject_non_finite(cx, "cross product"))),
-              Box::new(Value::Float(reject_non_finite(cy, "cross product"))),
-              Box::new(Value::Float(reject_non_finite(cz, "cross product"))),
-            ),
-          );
-        }
-        _ => {
-          return Err(
-            format!(
-              "Cross product requires two vec3 operands, got {:?} and {:?}",
-              values.get(lhs),
-              values.get(rhs)
-            )
-            .into(),
-          );
-        }
-      }
-      Ok(())
-    }
     Instruction::Dot { dst, lhs, rhs } => {
-      // Dot product: vecN · vecN → scalar, or scalar · scalar → scalar
+      // Scalar dot product: `a ⋅ b` on two numbers is their product. Array dot
+      // products are generated as loops (LDP-0003 §3.7, §4.7.10), so the
+      // instruction only sees scalars.
       let lv = values.get(lhs).cloned();
       let rv = values.get(rhs).cloned();
       match (lv, rv) {
-        // Vector dot products
-        (Some(Value::Vec2(lx, ly)), Some(Value::Vec2(rx, ry))) => {
-          let result = Value::extract_float(lx) * Value::extract_float(rx)
-            + Value::extract_float(ly) * Value::extract_float(ry);
-          values.insert(*dst, Value::Float(reject_non_finite(result, "dot product")));
-        }
-        (Some(Value::Vec3(lx, ly, lz)), Some(Value::Vec3(rx, ry, rz))) => {
-          let result = Value::extract_float(lx) * Value::extract_float(rx)
-            + Value::extract_float(ly) * Value::extract_float(ry)
-            + Value::extract_float(lz) * Value::extract_float(rz);
-          values.insert(*dst, Value::Float(reject_non_finite(result, "dot product")));
-        }
-        (Some(Value::Vec4(lx, ly, lz, lw)), Some(Value::Vec4(rx, ry, rz, rw))) => {
-          let result = Value::extract_float(lx) * Value::extract_float(rx)
-            + Value::extract_float(ly) * Value::extract_float(ry)
-            + Value::extract_float(lz) * Value::extract_float(rz)
-            + Value::extract_float(lw) * Value::extract_float(rw);
-          values.insert(*dst, Value::Float(reject_non_finite(result, "dot product")));
-        }
-        // Scalar dot products
         (Some(Value::Int(l)), Some(Value::Int(r))) => {
           values.insert(*dst, Value::Int(l.wrapping_mul(r)));
         }
@@ -5649,114 +5520,6 @@ fn execute_instruction_with_memory(
       Ok(())
     }
 
-    Instruction::BuildVec2 {
-      dst,
-      elements: [x, y],
-    } => {
-      let vx = values.get(x).cloned().unwrap_or_else(|| {
-        ice!("BuildVec2: x component value not found");
-      });
-      let vy = values.get(y).cloned().unwrap_or_else(|| {
-        ice!("BuildVec2: y component value not found");
-      });
-      values.insert(*dst, Value::Vec2(Box::new(vx), Box::new(vy)));
-      Ok(())
-    }
-
-    Instruction::BuildVec3 {
-      dst,
-      elements: [x, y, z],
-    } => {
-      let vx = values.get(x).cloned().unwrap_or_else(|| {
-        ice!("BuildVec3: x component value not found");
-      });
-      let vy = values.get(y).cloned().unwrap_or_else(|| {
-        ice!("BuildVec3: y component value not found");
-      });
-      let vz = values.get(z).cloned().unwrap_or_else(|| {
-        ice!("BuildVec3: z component value not found");
-      });
-      values.insert(*dst, Value::Vec3(Box::new(vx), Box::new(vy), Box::new(vz)));
-      Ok(())
-    }
-
-    Instruction::BuildVec4 {
-      dst,
-      elements: [x, y, z, w],
-    } => {
-      let vx = values.get(x).cloned().unwrap_or_else(|| {
-        ice!("BuildVec4: x component value not found");
-      });
-      let vy = values.get(y).cloned().unwrap_or_else(|| {
-        ice!("BuildVec4: y component value not found");
-      });
-      let vz = values.get(z).cloned().unwrap_or_else(|| {
-        ice!("BuildVec4: z component value not found");
-      });
-      let vw = values.get(w).cloned().unwrap_or_else(|| {
-        ice!("BuildVec4: w component value not found");
-      });
-      values.insert(
-        *dst,
-        Value::Vec4(Box::new(vx), Box::new(vy), Box::new(vz), Box::new(vw)),
-      );
-      Ok(())
-    }
-
-    Instruction::ExtractVecElement {
-      dst,
-      src,
-      index,
-      inner_ty: _,
-    } => {
-      let vec_val = values.get(src).cloned().unwrap_or_else(|| {
-        ice!("ExtractVecElement: source value not found");
-      });
-      let element = match vec_val {
-        Value::Vec2(x, y) => {
-          if *index == 0 {
-            x
-          } else {
-            y
-          }
-        }
-        Value::Vec3(x, y, z) => {
-          if *index == 0 {
-            x
-          } else if *index == 1 {
-            y
-          } else {
-            z
-          }
-        }
-        Value::Vec4(x, y, z, w) => {
-          if *index == 0 {
-            x
-          } else if *index == 1 {
-            y
-          } else if *index == 2 {
-            z
-          } else {
-            w
-          }
-        }
-        // Uninitialized slots (e.g. a mode-guarded body in the other mode) hold
-        // `Int(0)`; treat them like `ExtractField` does — as nothing to extract.
-        Value::Int(0) | Value::Uint(0) => Box::new(Value::Int(0)),
-        _ => {
-          return Err(
-            format!(
-              "ExtractVecElement: expected vector value, got {:?}",
-              vec_val
-            )
-            .into(),
-          );
-        }
-      };
-      values.insert(*dst, *element);
-      Ok(())
-    }
-
     Instruction::ExtractArrayElement {
       dst,
       src,
@@ -6216,11 +5979,6 @@ mod tests {
   use super::*;
   use crate::ir::{IrBuilder, Linkage};
 
-  /// Helper: construct a Float value.
-  fn f(v: f64) -> Value {
-    Value::Float(v)
-  }
-
   /// A static payload belongs to the program, not to any value that copied it.
   /// Releasing it would destroy a global's initialiser (LDP-0003 §3.1.2).
   #[test]
@@ -6489,205 +6247,6 @@ mod tests {
     assert_eq!(eval_round(-1400), -1);
     assert_eq!(eval_round(-1500), -2);
     assert_eq!(eval_round(-2000), -2);
-  }
-
-  #[test]
-  fn test_vec2_construction_and_dot() {
-    let v = Value::Vec2(Box::new(f(1.0)), Box::new(f(2.0)));
-    assert!(matches!(v, Value::Vec2(..)));
-  }
-
-  #[test]
-  fn test_vec3_construction_and_cross() {
-    let v = Value::Vec3(Box::new(f(1.0)), Box::new(f(2.0)), Box::new(f(3.0)));
-    assert!(matches!(v, Value::Vec3(..)));
-  }
-
-  #[test]
-  fn test_vec4_construction() {
-    let v = Value::Vec4(
-      Box::new(f(1.0)),
-      Box::new(f(2.0)),
-      Box::new(f(3.0)),
-      Box::new(f(4.0)),
-    );
-    assert!(matches!(v, Value::Vec4(..)));
-  }
-
-  #[test]
-  fn test_extract_float_from_int() {
-    let v = Box::new(Value::Int(42));
-    assert!((Value::extract_float(v) - 42.0).abs() < 1e-10);
-  }
-
-  #[test]
-  fn test_extract_float_from_uint() {
-    let v = Box::new(Value::Uint(7));
-    assert!((Value::extract_float(v) - 7.0).abs() < 1e-10);
-  }
-
-  #[test]
-  fn test_vec_dot_product_values() {
-    // Manual dot product computation using extract_float
-    let a = Value::Vec2(Box::new(f(1.0)), Box::new(f(2.0)));
-    let b = Value::Vec2(Box::new(f(3.0)), Box::new(f(4.0)));
-    // a · b = 1*3 + 2*4 = 11
-    if let (Value::Vec2(ax, ay), Value::Vec2(bx, by)) = (a, b) {
-      let result = Value::extract_float(ax) * Value::extract_float(bx)
-        + Value::extract_float(ay) * Value::extract_float(by);
-      assert!((result - 11.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec3_cross_product_values() {
-    // Cross product: (1,0,0) × (0,1,0) = (0,0,1)
-    let a = Value::Vec3(Box::new(f(1.0)), Box::new(f(0.0)), Box::new(f(0.0)));
-    let b = Value::Vec3(Box::new(f(0.0)), Box::new(f(1.0)), Box::new(f(0.0)));
-    if let (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) = (a, b) {
-      let x1 = Value::extract_float(ax);
-      let y1 = Value::extract_float(ay);
-      let z1 = Value::extract_float(az);
-      let x2 = Value::extract_float(bx);
-      let y2 = Value::extract_float(by);
-      let z2 = Value::extract_float(bz);
-      let cx = y1 * z2 - z1 * y2;
-      let cy = z1 * x2 - x1 * z2;
-      let cz = x1 * y2 - y1 * x2;
-      assert!((cx - 0.0).abs() < 1e-10);
-      assert!((cy - 0.0).abs() < 1e-10);
-      assert!((cz - 1.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec4_dot_product() {
-    // (1,2,3,4) · (5,6,7,8) = 1*5 + 2*6 + 3*7 + 4*8 = 70
-    let a = Value::Vec4(
-      Box::new(f(1.0)),
-      Box::new(f(2.0)),
-      Box::new(f(3.0)),
-      Box::new(f(4.0)),
-    );
-    let b = Value::Vec4(
-      Box::new(f(5.0)),
-      Box::new(f(6.0)),
-      Box::new(f(7.0)),
-      Box::new(f(8.0)),
-    );
-    if let (Value::Vec4(ax, ay, az, aw), Value::Vec4(bx, by, bz, bw)) = (a, b) {
-      let result = Value::extract_float(ax) * Value::extract_float(bx)
-        + Value::extract_float(ay) * Value::extract_float(by)
-        + Value::extract_float(az) * Value::extract_float(bz)
-        + Value::extract_float(aw) * Value::extract_float(bw);
-      assert!((result - 70.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec2_dot_negative() {
-    // (-1,-2) · (3,4) = -1*3 + -2*4 = -11
-    let a = Value::Vec2(Box::new(f(-1.0)), Box::new(f(-2.0)));
-    let b = Value::Vec2(Box::new(f(3.0)), Box::new(f(4.0)));
-    if let (Value::Vec2(ax, ay), Value::Vec2(bx, by)) = (a, b) {
-      let result = Value::extract_float(ax) * Value::extract_float(bx)
-        + Value::extract_float(ay) * Value::extract_float(by);
-      assert!((result - (-11.0)).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec3_dot_zero() {
-    // (0,0,0) · (1,2,3) = 0
-    let a = Value::Vec3(Box::new(f(0.0)), Box::new(f(0.0)), Box::new(f(0.0)));
-    let b = Value::Vec3(Box::new(f(1.0)), Box::new(f(2.0)), Box::new(f(3.0)));
-    if let (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) = (a, b) {
-      let result = Value::extract_float(ax) * Value::extract_float(bx)
-        + Value::extract_float(ay) * Value::extract_float(by)
-        + Value::extract_float(az) * Value::extract_float(bz);
-      assert!((result - 0.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_scalar_dot_int() {
-    // Int(3) dot Int(4) = 12
-    let a = Box::new(Value::Int(3));
-    let b = Box::new(Value::Int(4));
-    let result = Value::extract_float(a) * Value::extract_float(b);
-    assert!((result - 12.0).abs() < 1e-10);
-  }
-
-  #[test]
-  fn test_scalar_dot_uint() {
-    // Uint(3) dot Uint(4) = 12
-    let a = Box::new(Value::Uint(3));
-    let b = Box::new(Value::Uint(4));
-    let result = Value::extract_float(a) * Value::extract_float(b);
-    assert!((result - 12.0).abs() < 1e-10);
-  }
-
-  #[test]
-  fn test_vec3_cross_parallel() {
-    // (1,2,3) × (2,4,6) = (0,0,0) — parallel vectors
-    let a = Value::Vec3(Box::new(f(1.0)), Box::new(f(2.0)), Box::new(f(3.0)));
-    let b = Value::Vec3(Box::new(f(2.0)), Box::new(f(4.0)), Box::new(f(6.0)));
-    if let (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) = (a, b) {
-      let x1 = Value::extract_float(ax);
-      let y1 = Value::extract_float(ay);
-      let z1 = Value::extract_float(az);
-      let x2 = Value::extract_float(bx);
-      let y2 = Value::extract_float(by);
-      let z2 = Value::extract_float(bz);
-      let cx = y1 * z2 - z1 * y2;
-      let cy = z1 * x2 - x1 * z2;
-      let cz = x1 * y2 - y1 * x2;
-      assert!((cx - 0.0).abs() < 1e-10);
-      assert!((cy - 0.0).abs() < 1e-10);
-      assert!((cz - 0.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec3_cross_same_vector() {
-    // v × v = (0,0,0): (1,2,3) × (1,2,3)
-    let a = Value::Vec3(Box::new(f(1.0)), Box::new(f(2.0)), Box::new(f(3.0)));
-    let b = Value::Vec3(Box::new(f(1.0)), Box::new(f(2.0)), Box::new(f(3.0)));
-    if let (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) = (a, b) {
-      let x1 = Value::extract_float(ax);
-      let y1 = Value::extract_float(ay);
-      let z1 = Value::extract_float(az);
-      let x2 = Value::extract_float(bx);
-      let y2 = Value::extract_float(by);
-      let z2 = Value::extract_float(bz);
-      let cx = y1 * z2 - z1 * y2;
-      let cy = z1 * x2 - x1 * z2;
-      let cz = x1 * y2 - y1 * x2;
-      assert!((cx - 0.0).abs() < 1e-10);
-      assert!((cy - 0.0).abs() < 1e-10);
-      assert!((cz - 0.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec3_cross_negative() {
-    // (-1,2,-3) × (4,-5,6) = (-3,-6,-3)
-    let a = Value::Vec3(Box::new(f(-1.0)), Box::new(f(2.0)), Box::new(f(-3.0)));
-    let b = Value::Vec3(Box::new(f(4.0)), Box::new(f(-5.0)), Box::new(f(6.0)));
-    if let (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) = (a, b) {
-      let x1 = Value::extract_float(ax);
-      let y1 = Value::extract_float(ay);
-      let z1 = Value::extract_float(az);
-      let x2 = Value::extract_float(bx);
-      let y2 = Value::extract_float(by);
-      let z2 = Value::extract_float(bz);
-      let cx = y1 * z2 - z1 * y2;
-      let cy = z1 * x2 - x1 * z2;
-      let cz = x1 * y2 - y1 * x2;
-      assert!((cx - (-3.0)).abs() < 1e-10);
-      assert!((cy - (-6.0)).abs() < 1e-10);
-      assert!((cz - (-3.0)).abs() < 1e-10);
-    }
   }
 
   // ==================== Checked arithmetic helpers ====================

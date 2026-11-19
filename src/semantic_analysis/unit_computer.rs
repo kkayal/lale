@@ -97,7 +97,7 @@ impl<'a> UnitComputer<'a> {
         }
       }
       Expr::FnCallExpr(fn_call) => {
-        // If the call has a direct unit annotation (e.g., vec3(1,2,3)<m>), use it
+        // If the call has a direct unit annotation (e.g., `sample(1, 2)<m>`), use it
         if let Some(ref unit) = fn_call.unit {
           ExprUnit::from_string(&unit.raw)
         } else {

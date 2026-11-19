@@ -84,10 +84,11 @@
 //! See `doc/IR_SPECIFICATION.md` for the full specification.
 
 /// IR text-format major version. Increment on breaking changes.
-pub const IR_FORMAT_MAJOR: u32 = 1;
+/// 2.0 removes the `vec<T>` type spelling and the `buildvec*` /
+/// `extractvecelement` instructions (LDP-0003 Phase 6e).
+pub const IR_FORMAT_MAJOR: u32 = 2;
 /// IR text-format minor version. Increment on additive, backward-compatible changes.
-/// 1.1 adds the optional FFI return contract on an extern declaration.
-pub const IR_FORMAT_MINOR: u32 = 1;
+pub const IR_FORMAT_MINOR: u32 = 0;
 
 pub mod blocks;
 pub mod builder;

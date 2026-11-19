@@ -400,7 +400,7 @@ impl<'a> Cursor<'a> {
 fn parse_type(cursor: &mut Cursor) -> Result<IrType, String> {
   let base = parse_base_type(cursor)?;
   // The optional marker may arrive as its own token after a composite spelling
-  // (`vec3<f64>?`, `array<i32>?`, `ptr<u8>?`, `%Pair?` fused) because `>`/an
+  // (`array<i32>?`, `ptr<u8>?`, `%Pair?` fused) because `>`/an
   // identifier ends the previous token. A scalar marker is fused into the
   // identifier (`i32?`) and `parse_base_type` already applied it.
   match cursor.peek() {
@@ -479,17 +479,6 @@ fn parse_base_type(cursor: &mut Cursor) -> Result<IrType, String> {
       let target = parse_type(cursor)?;
       cursor.expect_punct('>')?;
       Ok(IrType::reference(target))
-    }
-    "vec2" | "vec3" | "vec4" => {
-      cursor.expect_punct('<')?;
-      let inner = parse_type(cursor)?;
-      cursor.expect_punct('>')?;
-      match ident.as_str() {
-        "vec2" => Ok(IrType::vec2(inner)),
-        "vec3" => Ok(IrType::vec3(inner)),
-        "vec4" => Ok(IrType::vec4(inner)),
-        _ => unreachable!(),
-      }
     }
     _ if parse_rank_prefix(&ident).is_some() => {
       // Rank-prefixed dynamic array (LDP-0003 §4.2.6): `2D array<T>`.
@@ -954,9 +943,9 @@ fn parse_value_instruction(
   _builder: &FnBuilder,
 ) -> Result<Instruction, String> {
   match op {
-    "add" | "sub" | "mul" | "div" | "rem" | "ptrdiff" | "pow" | "cross" | "dot" | "bitand"
-    | "bitor" | "bitxor" | "shl" | "shr" | "ushr" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
-    | "and" | "or" | "xor" => {
+    "add" | "sub" | "mul" | "div" | "rem" | "ptrdiff" | "pow" | "dot" | "bitand" | "bitor"
+    | "bitxor" | "shl" | "shr" | "ushr" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "and"
+    | "or" | "xor" => {
       let lhs = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let rhs = parse_value_id(&cursor.expect_ident()?)?;
@@ -1103,43 +1092,6 @@ fn parse_value_instruction(
         dst,
         struct_name,
         fields,
-      })
-    }
-    "buildvec2" | "buildvec3" | "buildvec4" => {
-      let mut elems = Vec::new();
-      while !cursor.at_end() {
-        elems.push(parse_value_id(&cursor.expect_ident()?)?);
-        if matches!(cursor.peek(), Some(Tok::Punct(','))) {
-          cursor.next();
-        }
-      }
-      match op {
-        "buildvec2" => Ok(Instruction::BuildVec2 {
-          dst,
-          elements: [elems[0], elems[1]],
-        }),
-        "buildvec3" => Ok(Instruction::BuildVec3 {
-          dst,
-          elements: [elems[0], elems[1], elems[2]],
-        }),
-        "buildvec4" => Ok(Instruction::BuildVec4 {
-          dst,
-          elements: [elems[0], elems[1], elems[2], elems[3]],
-        }),
-        _ => unreachable!(),
-      }
-    }
-    "extractvecelem" => {
-      let src = parse_value_id(&cursor.expect_ident()?)?;
-      cursor.expect_punct(',')?;
-      let index = parse_u32_ident(&cursor.expect_ident()?)?;
-      cursor.expect_punct(',')?;
-      let inner_ty = parse_type(cursor)?;
-      Ok(Instruction::ExtractVecElement {
-        dst,
-        src,
-        index,
-        inner_ty,
       })
     }
     "extractarrayelem" => {
@@ -1404,7 +1356,6 @@ fn binary_instruction(op: &str, dst: ValueId, lhs: ValueId, rhs: ValueId) -> Ins
       base: lhs,
       exp: rhs,
     },
-    "cross" => Instruction::Cross { dst, lhs, rhs },
     "dot" => Instruction::Dot { dst, lhs, rhs },
     "bitand" => Instruction::BitAnd { dst, lhs, rhs },
     "bitor" => Instruction::BitOr { dst, lhs, rhs },
@@ -1459,7 +1410,7 @@ fn parse_const(dst: ValueId, cursor: &mut Cursor) -> Result<Instruction, String>
     return Ok(Instruction::ConstString { dst, val });
   }
   // Every other constant names its type in full. That type may be composite
-  // (`vec3<f64>`, `ptr<u8>`, `i32?`, `%Pair`), so it goes through the type
+  // (`2D array<f64>`, `ptr<u8>`, `i32?`, `%Pair`), so it goes through the type
   // parser rather than being read as a single identifier.
   let ty = parse_type(cursor)?;
   if matches!(ty, IrType::Bool) {

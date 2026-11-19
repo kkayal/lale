@@ -1571,67 +1571,92 @@ In such cases, **Lale generates runtime assertions** to verify unit compatibilit
 
 ---
 
-### Vectors and Dot/Cross Product
+### Vectors and Matrices
 
-Lale supports primitive vector types (`vec2 of T`, `vec3 of T`, `vec4 of T`) with built‑in dot and cross product operators. The `of` keyword separates storage composition from physical dimensions (`in <unit>`), avoiding bracket ambiguity with the unit system. This combines first‑class physical units with vector algebra in a way no other language offers.
-
-#### Vector Types
+Lale has no separate vector or matrix types. A **rank-1 array** is a vector and
+a **rank-2 rectangular array** is a matrix; the operations below are defined on
+ordinary arrays (see [Array Operations](#array-operations) for the element-wise
+rules).
 
 ```lale
-var position as vec3 of f64 = vec3(1.0, 2.0, 3.0)
-var velocity as vec3 of f64 in <m/s> = vec3(5.0, 0.0, 0.0)
+var position as array of f64 = [1.0, 2.0, 3.0]
+var velocity as array of f64 in <m/s> = [5.0, 0.0, 0.0]
+var grid as 2D array of f64 = [[1.0, 2.0], [3.0, 4.0]]
 ```
+
+An element count is a **value**, not part of the type: a function that takes
+`array of f64` accepts any length, and the operations that need a particular
+length check it while compiling when they can, and at run time otherwise.
 
 #### Unicode Vector Notation
 
-Lale supports the combining right arrow above (U+20D7) as a valid identifier character, enabling the standard mathematical notation for vectors:
+Lale supports the combining right arrow above (U+20D7) as a valid identifier
+character, enabling the standard mathematical notation for vectors:
 
 ```lale
-var F⃗ as vec3 of f64 in <N>  = vec3(10.0, 0.0, 0.0)
-var d⃗ as vec3 of f64 in <m>  = vec3(2.0, 3.0, 0.0)
-var τ⃗ as vec3 of f64 in <N*m> = d⃗ cross F⃗
-var W  as f64 in <J>          = F⃗ dot d⃗
+var F⃗ as array of f64 in <N>  = [10.0, 0.0, 0.0]
+var d⃗ as array of f64 in <m>  = [2.0, 3.0, 0.0]
+var τ⃗ as array of f64 in <N*m> = d⃗ cross F⃗
+var W  as f64 in <J>           = F⃗ dot d⃗
 ```
-
-Scalar-to-vector assignment is rejected — `var v as vec3 of f64 = 500` is a compile error. Use `vec3(500, 500, 500)` or `[500, 500, 500]` for explicit initialization.
 
 #### Dot Product
 
-(`u ⋅ v` or `u dot v`): Produces a scalar. Valid for vectors of the same dimension and inner type. The 1D dot product is ordinary scalar multiplication. Units multiply:
+(`u ⋅ v` or `u dot v`): Produces a scalar. Both operands must be rank-1 arrays
+with the same numeric element type; their element counts must be equal. The
+units multiply:
 
 ```lale
-var force as vec3 of f64 in <N> = vec3(10.0, 0.0, 0.0)
-var displacement as vec3 of f64 in <m> = vec3(2.0, 3.0, 0.0)
+var force as array of f64 in <N> = [10.0, 0.0, 0.0]
+var displacement as array of f64 in <m> = [2.0, 3.0, 0.0]
 var work as f64 in <J> = force ⋅ displacement     // <N⋅m> = <J>
 ```
 
+Two empty arrays are valid: a sum of no terms is `0`.
+
 #### Cross Product
 
-(`u ⨯ v` or `u cross v`): Produces a vector perpendicular to both inputs. Defined only for `vec3 of T`. The compiler rejects cross product on `vec2 of T` and `vec4 of T`.
+(`u ⨯ v` or `u cross v`): Produces a rank-1 array of three elements,
+perpendicular to both inputs. Both operands must have exactly three elements and
+the same numeric element type; a length other than three is a compile error when
+it is known and a run-time failure otherwise.
 
-**Important**: The dedicated cross‑product symbol `⨯` (U+2A2F VECTOR OR CROSS PRODUCT) is valid only in expressions, not in unit syntax (cross product of scalar units is meaningless). The generic multiplication sign `×` (U+00D7) and middle dot `·` (U+00B7) are **completely excluded from Lale**. Use `⋅` (U+22C5 DOT OPERATOR) for dot product and unit multiplication (`<kg⋅m/s²>`). `*` between two vectors is also rejected (no "plain multiplication" between vectors).
+**Important**: The dedicated cross‑product symbol `⨯` (U+2A2F VECTOR OR CROSS
+PRODUCT) is valid only in expressions, not in unit syntax (a cross product of
+scalar units is meaningless). The generic multiplication sign `×` (U+00D7) and
+the middle dot `·` (U+00B7) are **completely excluded from Lale**. Use `⋅`
+(U+22C5 DOT OPERATOR) for the dot product and unit multiplication
+(`<kg⋅m/s²>`). `*` between two rank-1 arrays is rejected (there is no "plain
+multiplication" between vectors; use `dot`, `cross`, or `transpose(m) * v`).
 
 ```lale
-var torque as vec3 of f64 in <N⋅m> = displacement ⨯ force
+var torque as array of f64 in <N⋅m> = displacement ⨯ force
 ```
-
-#### Compile-Time Safety
-
-The compiler validates operand types, dimensions, and units:
-
-| Operation | Signature                           | Compile check                                       |
-| --------- | ----------------------------------- | --------------------------------------------------- |
-| `u ⋅ v`   | `vecN of T ⋅ vecN of T → T`         | Same N and inner type T. Valid for all N.           |
-| `s ⋅ t`   | `T ⋅ T → T` (scalar dot)            | Both scalars of same type T. Equivalent to `s * t`. |
-| `u ⨯ v`   | `vec3 of T ⨯ vec3 of T → vec3 of T` | Both must be `vec3 of T`. `vec2`/`vec4` rejected.   |
 
 #### Scalar–Vector Multiplication
 
-Use `*` (`s * v` or `v * s`), not `⋅`. The dot operator is reserved for the dot product.
+Use `*` (`s * a` or `a * s`), not `⋅`. The dot operator is reserved for the dot
+product. The scalar must have the array's element type — Lale never converts
+numbers implicitly.
 
-**2D cross product — rejected**: The cross product is a 3D vector‑valued operation. `⨯` on `vec2 of T` is a compile error. Users needing a 2D signed area should compute `a.x * b.y − a.y * b.x` explicitly. Rationale: correctness over convenience.
+```lale
+var doubled as array of f64 = 2.0 * velocity
+```
 
----
+Scalar-to-vector _assignment_ is rejected: `var v as array of f64 = 500` is a
+compile error, because there is no implicit splatting. Write the elements out.
+
+#### Matrix Multiplication
+
+Plain `*` between two rank-2 arrays is matrix multiplication; `m * v` multiplies
+a matrix by a vector. A vector on the left is rejected (see
+[Array Operations](#array-operations)).
+
+#### Matrices: Determinant and Inverse
+
+`determinant(m)` and `inverse(m)` are covered under
+[Array Operations](#array-operations), where their square-matrix rule, optional
+result, exact singularity test, and unit rule are described.
 
 ### Operators
 
@@ -1646,17 +1671,16 @@ Use `*` (`s * v` or `v * s`), not `⋅`. The dot operator is reserved for the do
 | `%`                  | Modulo                                            |
 | `^`                  | Power (right-associative)                         |
 | `²`, `³`, `⁻¹`, etc. | Power via superscript digits (`v²` means `v ^ 2`) |
-| `dot`, `⋅`           | Dot product (scalar/vector)                       |
-| `cross`, `⨯`         | Cross product (vec3 only)                         |
+| `dot`, `⋅`           | Dot product (scalars; rank-1 arrays)              |
+| `cross`, `⨯`         | Cross product (two three-element arrays)          |
 
 For integer operands, `/` truncates toward zero (`-7 / 2` is `-3`), while `%`
 uses the **Euclidean remainder**, which is always non-negative. For example,
 `-5 % 3` is `1` and `5 % -3` is `2`. This follows the mathematical convention
 that a remainder is never negative (useful for number theory and cyclic logic).
 
-Operands are scalars or vectors. A dynamic array has no binary operator at all —
-combine the elements explicitly with a loop, `grow`, or `copy of` (see
-[Resizing](#resizing-with-grow-and-shrink)).
+Operands are scalars, or arrays for the operations listed in
+[Array Operations](#array-operations).
 
 #### Comparison
 
@@ -1797,7 +1821,6 @@ What "copy" means, by type:
 | `text`                                        | deep copy — allocate a fresh buffer, copy the UTF-8 bytes, new `{ptr, bytes, chars}`; auto-freed |
 | array                                         | deep copy — allocate and copy every element (recursively for nested arrays)                      |
 | struct                                        | deep copy — recursively copy every field                                                         |
-| `vec2`/`vec3`/`vec4`                          | copy every element — bitwise for primitive elements (O(1)); deep for `text`/struct elements      |
 | enum                                          | copy the discriminant and payload (deep-copy aggregate payload)                                  |
 | `T?` (optional)                               | copy the inner `T` (deep if aggregate); `nothing` copies to `nothing`                            |
 

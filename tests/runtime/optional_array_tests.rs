@@ -248,3 +248,130 @@ end when
   assert_no_leak(&plain.1);
   assert_no_leak(&roundtrip.1);
 }
+
+/// A returned array literal transfers its payload into the optional result
+/// instead of being deep-copied and left behind: the literal is an owned rvalue,
+/// so the return moves it (LDP-0003 §3.1.2).
+#[test]
+fn returning_an_array_literal_through_an_optional_moves_the_payload() {
+  let code = r#"
+fn maybe(flag as bool) returns array of i32?
+    if flag
+        return [1, 2, 3]
+    else
+        return nothing
+    end if
+end fn
+
+fn maybe_grid(flag as bool) returns 2D array of f64?
+    if flag
+        return [[1.5, 2.5], [3.5, 4.5]]
+    else
+        return nothing
+    end if
+end fn
+
+fn check() returns nothing
+    var present as array of i32? = maybe(true)
+    when present has value
+        var xs as array of i32 = value of present
+        write xs.elements
+    end when
+    var absent as array of i32? = maybe(false)
+    write (absent has no value)
+    var grid as 2D array of f64? = maybe_grid(true)
+    when grid has value
+        var m as 2D array of f64 = value of grid
+        write m[2][2]
+    end when
+end fn
+
+check()
+"#;
+  let plain = run_lale(code);
+  let roundtrip = run_lale_roundtrip(code);
+  assert!(plain.2, "plain run failed: {}", plain.1);
+  assert!(roundtrip.2, "roundtrip run failed: {}", roundtrip.1);
+  assert_eq!(plain.0.trim(), "3\ntrue\n4.5", "stderr: {}", plain.1);
+  assert_eq!(
+    plain.0, roundtrip.0,
+    "round-trip output must match the plain run"
+  );
+  assert_no_leak(&plain.1);
+  assert_no_leak(&roundtrip.1);
+}
+
+/// A by-value optional-array parameter is handed to the callee, which returns
+/// it again: the payload crosses two boundaries without an extra copy or a
+/// double release.
+#[test]
+fn an_optional_array_parameter_can_be_returned() {
+  let code = r#"
+fn identity(o as array of i32?) returns array of i32?
+    return o
+end fn
+
+fn count(o as array of i32?) returns u64
+    when o has value
+        var xs as array of i32 = value of o
+        return xs.elements
+    end when
+    return 0 as u64
+end fn
+
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var back as array of i32? = identity(xs)
+    write count(back)
+    write count(xs)
+    write count(identity(xs))
+end fn
+
+check()
+"#;
+  let plain = run_lale(code);
+  let roundtrip = run_lale_roundtrip(code);
+  assert!(plain.2, "plain run failed: {}", plain.1);
+  assert!(roundtrip.2, "roundtrip run failed: {}", roundtrip.1);
+  assert_eq!(plain.0.trim(), "3\n3\n3", "stderr: {}", plain.1);
+  assert_eq!(
+    plain.0, roundtrip.0,
+    "round-trip output must match the plain run"
+  );
+  assert_no_leak(&plain.1);
+  assert_no_leak(&roundtrip.1);
+}
+
+/// Reassigning an optional array from a call moves the call's payload. The
+/// stored descriptor used to point at a buffer the statement-end release had
+/// already freed, so the next read failed at run time.
+#[test]
+fn reassigning_from_a_call_moves_the_payload() {
+  let code = r#"
+fn make() returns array of i32
+    return [1, 2, 3]
+end fn
+
+fn check() returns nothing
+    var o as array of i32? = [9]
+    o = make()
+    when o has value
+        var xs as array of i32 = value of o
+        write xs[2]
+    end when
+end fn
+
+check()
+"#;
+  let plain = run_lale(code);
+  let roundtrip = run_lale_roundtrip(code);
+  assert!(plain.2, "plain run failed: {}", plain.1);
+  assert!(roundtrip.2, "roundtrip run failed: {}", roundtrip.1);
+  assert_eq!(plain.0.trim(), "2", "stderr: {}", plain.1);
+  assert_eq!(
+    plain.0, roundtrip.0,
+    "round-trip output must match the plain run"
+  );
+  assert_no_leak(&plain.1);
+  assert_no_leak(&roundtrip.1);
+}

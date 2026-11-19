@@ -198,25 +198,7 @@ pub fn base_type_to_ir_type_free(base_type: &BaseType) -> IrType {
     BaseType::Byte => IrType::Byte,
     BaseType::Char => IrType::U32,
     BaseType::Pointer => IrType::raw_ptr(),
-    // Vec2/3/4 need the TypeName's `inner_type`; use `type_name_to_ir_type_free`.
-    BaseType::Vec2 => {
-      ice!("bare vec2 reached base_type_to_ir_type — use type_name_to_ir_type instead")
-    }
-    BaseType::Vec3 => {
-      ice!("bare vec3 reached base_type_to_ir_type — use type_name_to_ir_type instead")
-    }
-    BaseType::Vec4 => {
-      ice!("bare vec4 reached base_type_to_ir_type — use type_name_to_ir_type instead")
-    }
     BaseType::Custom(name) => IrType::struct_ref(name),
-  }
-}
-
-/// Element type of a `vecN of T`, taken from the `TypeName.inner_type`.
-fn vec_inner(kind: &str, type_name: &TypeName) -> IrType {
-  match type_name.inner_type.as_ref() {
-    Some(t) => base_type_to_ir_type_free(t),
-    None => ice!("{kind} type missing inner_type — incomplete type definition"),
   }
 }
 
@@ -233,12 +215,7 @@ pub fn type_name_to_ir_type_free(type_name: &TypeName) -> IrType {
     let element_ir = type_name_to_ir_type_free(element);
     IrType::dynamic_array(element_ir, type_name.rank.max(1))
   } else {
-    match &type_name.base_type {
-      BaseType::Vec2 => IrType::vec2(vec_inner("vec2", type_name)),
-      BaseType::Vec3 => IrType::vec3(vec_inner("vec3", type_name)),
-      BaseType::Vec4 => IrType::vec4(vec_inner("vec4", type_name)),
-      other => base_type_to_ir_type_free(other),
-    }
+    base_type_to_ir_type_free(&type_name.base_type)
   };
 
   if type_name.is_optional {
@@ -971,31 +948,32 @@ impl<'a> IrGenerator<'a> {
           .any(|(_, field_ty)| self.type_owns_dynamic_array(field_ty))
       }),
       IrType::Array { element, .. } => self.type_owns_dynamic_array(element),
-      IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
-        self.type_owns_dynamic_array(inner)
-      }
+      _ => false,
+    }
+  }
+
+  /// True for a by-value parameter that already arrives owning its array
+  /// payload — a bare descriptor or an optional descriptor — so the callee
+  /// adopts it instead of copying again (LDP-0003 §3.1.2).
+  fn is_owning_array_parameter(ty: &IrType) -> bool {
+    match ty {
+      IrType::DynamicArray { .. } => true,
+      IrType::Optional(inner) => matches!(inner.as_ref(), IrType::DynamicArray { .. }),
       _ => false,
     }
   }
 
   /// Whether a value of this type is loaded (rather than treated as a pointer)
-  /// before its nested `str` data is collected for auto-free. Structs,
-  /// optionals, and vectors are in-register values once loaded; arrays stay
-  /// pointer-like in the IR.
+  /// before its nested `str` data is collected for auto-free. Structs and
+  /// optionals are in-register values once loaded; arrays stay pointer-like in
+  /// the IR.
   fn collects_text_by_value(ty: &IrType) -> bool {
-    matches!(
-      ty,
-      IrType::Struct { .. }
-        | IrType::Optional(_)
-        | IrType::Vec2(_)
-        | IrType::Vec3(_)
-        | IrType::Vec4(_)
-    )
+    matches!(ty, IrType::Struct { .. } | IrType::Optional(_))
   }
 
   /// Recursively collect the `.ptr` values of text data owned by an aggregate
-  /// value (a struct, enum, optional, vector, or array). For a `str`, extracts
-  /// the `.ptr` field directly. Structs, optionals, and vectors are in-register
+  /// value (a struct, enum, optional, or array). For a `str`, extracts
+  /// the `.ptr` field directly. Structs and optionals are in-register
   /// values; arrays are pointer-like, so their `value` is a pointer.
   fn collect_text_allocas(&mut self, value: ValueId, ty: &IrType, out: &mut Vec<ValueId>) {
     match ty {
@@ -1040,22 +1018,6 @@ impl<'a> IrGenerator<'a> {
           .extract_field(value, &struct_name, 1, (**inner).clone());
         if Self::collects_text_by_value(inner.as_ref()) {
           self.collect_text_allocas(inner_val, inner.as_ref(), out);
-        }
-      }
-      IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
-        let dim = match ty {
-          IrType::Vec2(_) => 2,
-          IrType::Vec3(_) => 3,
-          _ => 4,
-        };
-        if !Self::collects_text_by_value(inner.as_ref()) {
-          return;
-        }
-        for i in 0..dim {
-          let comp = self
-            .builder
-            .extract_vec_element(value, i, (**inner).clone());
-          self.collect_text_allocas(comp, inner.as_ref(), out);
         }
       }
       IrType::Array { .. } => {
@@ -2177,7 +2139,7 @@ impl<'a> IrGenerator<'a> {
         }
         return "unknown".to_string();
       }
-      // Cross product: vec3<T> ⨯ vec3<T> → vec3<T> (same type)
+      // Cross product keeps the operand type (LDP-0003 §3.7).
       if bin.operator == BinaryOp::Cross {
         return self.lookup_expr_type(&bin.left);
       }
@@ -2517,9 +2479,9 @@ impl<'a> IrGenerator<'a> {
   /// payloads, or a first-class `none` value for composite payloads.
   ///
   /// The IR constant set has typed zero constants only for scalars. A composite
-  /// payload (`vec3<f64>`, `text`, `%Pair`) has no such constant, so the absent
+  /// payload (`text`, `%Pair`, a descriptor) has no such constant, so the absent
   /// value is built with `none`: an absent optional's payload is never read, and
-  /// `none` carries no payload at all. Emitting `const vec3<f64> 0` instead would
+  /// `none` carries no payload at all. Emitting `const %Pair 0` instead would
   /// name a constant the interpreter cannot materialise.
   fn build_optional_none(&mut self, inner_type: &IrType) -> ValueId {
     if !Self::has_ir_zero_constant(inner_type) {
@@ -4613,12 +4575,19 @@ impl<'a> IrGenerator<'a> {
             self.builder.some(copied)
           }
           IrType::DynamicArray { .. } => {
-            let descriptor = if Self::expr_reads_stored_owning_value(value_expr) {
-              self.emit_dynamic_array_deep_copy(value, inner)
-            } else {
+            let moved = !Self::expr_reads_stored_owning_value(value_expr);
+            let descriptor = if moved {
               value
+            } else {
+              self.emit_dynamic_array_deep_copy(value, inner)
             };
-            self.builder.some(descriptor)
+            let wrapped = self.builder.some(descriptor);
+            if moved {
+              // The optional owns the payload now; the argument-site temporary
+              // must not release it as well (LDP-0003 §3.1.2).
+              self.take_statement_temp(descriptor);
+            }
+            wrapped
           }
           _ => value,
         }
@@ -6471,9 +6440,10 @@ impl<'a> IrGenerator<'a> {
         // pointers are already cheap bitwise/shallow copies. A by-value dynamic
         // array parameter already arrives as an owned descriptor: the caller
         // copies an lvalue argument and moves an rvalue one (LDP-0003 §3.1.2,
-        // "Passing by value — rvalue moves, lvalue copies"). The callee's frame
-        // cleanup releases it exactly once.
-        let bound_value = if matches!(param_type, IrType::DynamicArray { .. }) {
+        // "Passing by value — rvalue moves, lvalue copies"). The same holds for
+        // an optional array, whose descriptor the caller hands over inside the
+        // optional payload. The callee's frame cleanup releases it exactly once.
+        let bound_value = if Self::is_owning_array_parameter(&param_type) {
           param_value_id
         } else if self.type_owns_dynamic_array(&param_type) {
           self.emit_owned_value_copy(param_value_id, &param_type)
@@ -7259,16 +7229,7 @@ impl<'a> IrGenerator<'a> {
           && ident.path.len() == 1
           && let Some(var_info) = self.lookup_var(&ident.path[0])
         {
-          if matches!(
-            var_info.var_type,
-            IrType::Vec2(_) | IrType::Vec3(_) | IrType::Vec4(_)
-          ) {
-            // A vector component has no addressable slot in this traversal, so
-            // a returned vector keeps the compile-time transfer marker.
-            self.transferred_text_data.insert(var_info.allocation);
-          } else {
-            self.emit_ownership_clear(var_info.allocation, &var_info.var_type);
-          }
+          self.emit_ownership_clear(var_info.allocation, &var_info.var_type);
         }
         // A returned value that only borrows buffers owned elsewhere — an array
         // element, a struct field, or a global — gets an independent copy,
@@ -7358,7 +7319,18 @@ impl<'a> IrGenerator<'a> {
                 }
                 descriptor
               }
-              _ => self.emit_dynamic_array_deep_copy(descriptor, &array_type),
+              // A global and a borrowed value keep their payload, so the return
+              // materialises a heap copy (LDP-0003 §3.1.2).
+              DynamicArrayReturnSource::Global | DynamicArrayReturnSource::Borrowed => {
+                self.emit_dynamic_array_deep_copy(descriptor, &array_type)
+              }
+              // An rvalue — an array literal or `.dimensions` — is this frame's
+              // own payload and transfers to the caller as-is (mirroring the
+              // bare-array branch above). Copying here would leave the original
+              // allocation unreleased. The statement-temporary release already
+              // skipped it: a literal is not an owned place, so its descriptor
+              // was claimed at the return site.
+              DynamicArrayReturnSource::OwnedRvalue => descriptor,
             };
             self.build_optional_wrap(descriptor, &array_type)
           }
@@ -9297,14 +9269,9 @@ impl<'a> IrGenerator<'a> {
       return self.builder.ptr_diff(left, right);
     }
 
-    // Use the left operand's type as the result type (override for Dot/Cross)
-    let result_type = match op {
-      BinaryOp::Dot => match &left_type {
-        IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => *inner.clone(),
-        _ => left_type.clone(),
-      },
-      _ => left_type.clone(),
-    };
+    // Use the left operand's type as the result type. A scalar dot product keeps
+    // that type too: its result is a number of the same kind.
+    let result_type = left_type.clone();
 
     // Emit zero-check before division or modulo
     if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
@@ -9363,9 +9330,10 @@ impl<'a> IrGenerator<'a> {
         }
       }
       BinaryOp::Cross => {
-        // Cross product — emits a dedicated Cross IR instruction.
-        // The interpreter performs component-wise computation for vec3.
-        self.builder.cross(left, right, result_type)
+        // A cross product reaches IR generation only through the array path
+        // (`emit_array_cross`); on scalars semantic analysis has already
+        // rejected it.
+        unreachable!("scalar cross product reached IR generation — semantic analysis gates it")
       }
     }
   }
@@ -11168,16 +11136,13 @@ impl<'a> IrGenerator<'a> {
   }
 
   /// Whether a by-value value of this IR type needs a recursive deep copy.
-  /// `str`, structs, enums, optionals, and vectors with aggregate elements do;
-  /// primitives and pointers are already bitwise/shallow.
+  /// `str`, structs, enums, optionals, and descriptors do; primitives and
+  /// pointers are already bitwise/shallow.
   fn needs_deep_copy(ty: &IrType) -> bool {
-    match ty {
-      IrType::Struct { .. } | IrType::Optional(_) | IrType::DynamicArray { .. } => true,
-      IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
-        matches!(inner.as_ref(), IrType::Struct { .. } | IrType::Optional(_))
-      }
-      _ => false,
-    }
+    matches!(
+      ty,
+      IrType::Struct { .. } | IrType::Optional(_) | IrType::DynamicArray { .. }
+    )
   }
 
   /// Load the value a reference points at (LDP-0003 §3.1.4).
@@ -12160,10 +12125,6 @@ impl<'a> IrGenerator<'a> {
             .type_layouts
             .get(name)
             .map(|layout| layout.field_types.clone()),
-          // Vector constructors: vec2/vec3/vec4 take N x inner_type arguments
-          IrType::Vec2(inner) => Some(vec![inner.as_ref().clone(); 2]),
-          IrType::Vec3(inner) => Some(vec![inner.as_ref().clone(); 3]),
-          IrType::Vec4(inner) => Some(vec![inner.as_ref().clone(); 4]),
           _ => None,
         })
       })
@@ -12185,11 +12146,10 @@ impl<'a> IrGenerator<'a> {
     // `ref` parameters take the address of the caller's variable (or a temporary);
     // by-value array parameters take an owned descriptor value.
     //
-    // A type constructor (and the vecN constructors) builds its result directly
-    // from the incoming field values rather than deep-copying them, so an owning
-    // argument is moved into the constructed value.
-    let moves_arguments = self.type_layouts.contains_key(&fn_name)
-      || matches!(fn_name.as_str(), "vec2" | "vec3" | "vec4");
+    // A type constructor builds its result directly from the incoming field
+    // values rather than deep-copying them, so an owning argument is moved into
+    // the constructed value.
+    let moves_arguments = self.type_layouts.contains_key(&fn_name);
     let mut arg_values = Vec::new();
     for (i, arg) in fn_call.arguments.iter().enumerate() {
       let resolved = pre_param_types.as_ref().and_then(|pts| pts.get(i));
@@ -12199,6 +12159,21 @@ impl<'a> IrGenerator<'a> {
         .is_some_and(|mode| mode.is_ref());
       if is_ref {
         arg_values.push(self.generate_ref_arg_address(arg, resolved));
+      } else if let Some(IrType::Optional(inner)) = resolved
+        && matches!(inner.as_ref(), IrType::DynamicArray { .. })
+      {
+        // An optional-array parameter takes the descriptor inside the optional
+        // payload. Build that value under the same ownership rules as an
+        // `array of T?` binding: a literal is constructed in place, a stored
+        // value is copied, and an owned rvalue is moved (LDP-0003 §3.1.2).
+        let optional_type = IrType::Optional(inner.clone());
+        let value = Self::unwrap_or_panic(
+          self.build_optional_dynamic_array_value(&optional_type, inner, arg),
+          "optional-array argument",
+        );
+        // The callee owns the argument now; do not release it here.
+        self.take_statement_temp(value);
+        arg_values.push(value);
       } else if let Some(dynamic_type @ IrType::DynamicArray { .. }) = resolved {
         // By-value parameter: the callee takes ownership of the descriptor it
         // receives (its frame cleanup releases it). An lvalue argument is
@@ -12277,23 +12252,6 @@ impl<'a> IrGenerator<'a> {
         } else if fn_name == "binary" && fn_call.arguments.len() == 2 {
           // Special case: binary(ptr, bytes) constructor - return binary struct
           (IrType::struct_ref("binary"), None)
-        } else if fn_name == "vec2" || fn_name == "vec3" || fn_name == "vec4" {
-          // Built-in vector constructor — infer the inner type from the resolved
-          // context (e.g. `vec2 of str`), otherwise default to f64.
-          let inner = match resolved_type {
-            Some(IrType::Vec2(i)) | Some(IrType::Vec3(i)) | Some(IrType::Vec4(i)) => {
-              i.as_ref().clone()
-            }
-            _ => IrType::F64,
-          };
-          let vec_ty = if fn_name == "vec2" {
-            IrType::vec2(inner)
-          } else if fn_name == "vec3" {
-            IrType::vec3(inner)
-          } else {
-            IrType::vec4(inner)
-          };
-          (vec_ty, None)
         } else if fn_name == "__lale_timestamp" {
           // Runtime timestamp hook — an extern returning a text (declared in builtins).
           (IrType::struct_ref("text"), None)
@@ -12374,33 +12332,6 @@ impl<'a> IrGenerator<'a> {
           .build_struct_value("binary", vec![ptr_val, bytes_val]);
         return binary_struct;
       }
-    }
-
-    // Special handling for vec2/vec3/vec4 constructors
-    if ((fn_name == "vec2" && fn_call.arguments.len() == 2)
-      || (fn_name == "vec3" && fn_call.arguments.len() == 3)
-      || (fn_name == "vec4" && fn_call.arguments.len() == 4))
-      && final_args.len() == fn_call.arguments.len()
-    {
-      let inner = match &return_type {
-        IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => *inner.clone(),
-        _ => IrType::F64,
-      };
-
-      return match fn_name.as_str() {
-        "vec2" => self.builder.build_vec2(final_args[0], final_args[1], inner),
-        "vec3" => self
-          .builder
-          .build_vec3(final_args[0], final_args[1], final_args[2], inner),
-        "vec4" => self.builder.build_vec4(
-          final_args[0],
-          final_args[1],
-          final_args[2],
-          final_args[3],
-          inner,
-        ),
-        _ => unreachable!(),
-      };
     }
 
     // A contracted import (LDP-0003 §3.3.2) returns a bare C pointer. The Lale
@@ -12846,9 +12777,6 @@ impl<'a> IrGenerator<'a> {
       IrType::Void => "void".to_string(),
       IrType::Struct { name } => name.clone(),
       IrType::Optional(inner) => format!("{}?", self.ir_type_to_type_name_string(inner)),
-      IrType::Vec2(_) => "vec2".to_string(),
-      IrType::Vec3(_) => "vec3".to_string(),
-      IrType::Vec4(_) => "vec4".to_string(),
     }
   }
 
@@ -12891,15 +12819,6 @@ impl<'a> IrGenerator<'a> {
       }
       IrType::Reference { target } => {
         format!("ref of {}", self.ir_type_to_source_spelling(target))
-      }
-      IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
-        let dimension = match ir_type {
-          IrType::Vec2(_) => "vec2",
-          IrType::Vec3(_) => "vec3",
-          IrType::Vec4(_) => "vec4",
-          _ => unreachable!("vector arm matched above"),
-        };
-        format!("{dimension}<{}>", self.ir_type_to_source_spelling(inner))
       }
       other => self.ir_type_to_type_name_string(other),
     }
@@ -12987,9 +12906,6 @@ impl<'a> IrGenerator<'a> {
         Some(size) => size as i64,
         None => ice!("ir_type_size: optional layout unavailable for '{:?}'", ty),
       },
-      IrType::Vec2(inner) => self.ir_type_size(inner) * 2,
-      IrType::Vec3(inner) => self.ir_type_size(inner) * 3,
-      IrType::Vec4(inner) => self.ir_type_size(inner) * 4,
       IrType::DynamicArray { rank, .. } => match crate::ir::dynamic_array_descriptor_size(*rank) {
         Some(bytes) => bytes as i64,
         None => ice!("ir_type_size: invalid dynamic-array rank {rank}"),
@@ -13090,38 +13006,6 @@ impl<'a> IrGenerator<'a> {
         // Handle optional types: "f64?" → Optional(F64)
         if let Some(inner) = other.strip_suffix('?') {
           return IrType::Optional(Box::new(self.type_string_to_ir_type(inner)));
-        }
-        // Handle vector types: "vec3<f64>" → Vec3(F64)
-        if let Some(inner) = other.strip_prefix("vec2<")
-          && let Some(inner_type) = inner.strip_suffix('>')
-        {
-          return IrType::vec2(self.type_string_to_ir_type(inner_type));
-        }
-        if let Some(inner) = other.strip_prefix("vec3<")
-          && let Some(inner_type) = inner.strip_suffix('>')
-        {
-          return IrType::vec3(self.type_string_to_ir_type(inner_type));
-        }
-        if let Some(inner) = other.strip_prefix("vec4<")
-          && let Some(inner_type) = inner.strip_suffix('>')
-        {
-          return IrType::vec4(self.type_string_to_ir_type(inner_type));
-        }
-        // Bare vector types without inner type — semantic analysis should have inserted the inner type
-        if other == "vec2" {
-          ice!(
-            "Bare 'vec2' type string without inner type — semantic analysis should have resolved this"
-          );
-        }
-        if other == "vec3" {
-          ice!(
-            "Bare 'vec3' type string without inner type — semantic analysis should have resolved this"
-          );
-        }
-        if other == "vec4" {
-          ice!(
-            "Bare 'vec4' type string without inner type — semantic analysis should have resolved this"
-          );
         }
         // Handle array types: `array of T` / `ND array of T`, including the
         // nested jagged `array of array of T` (LDP-0003 §4.2).
@@ -13598,8 +13482,9 @@ impl<'a> IrGenerator<'a> {
 
       // Build the qualified constructor name (matching the name the analyzer
       // registered in the symbol table: source spellings, sanitised by the shared
-      // mangler). IR type names would spell a `vec3 of f64` field as `vec3`, which
-      // would never match the symbol-table key.
+      // mangler). An IR type name is not the symbol-table spelling — a
+      // `2D array of f64` field would render as `2D array<f64>` — so the source
+      // spelling has to come from the annotation itself.
       let param_type_names: Vec<String> = variant
         .fields
         .iter()
@@ -14097,48 +13982,6 @@ impl<'a> IrGenerator<'a> {
     self.builder.concat(result, close_alloc)
   }
 
-  /// Format a vector value (Vec2/Vec3/Vec4) as a string like "vec3(x, y, z)".
-  fn format_vec_value(&mut self, value: ValueId, dim: u32, inner: &IrType) -> ValueId {
-    // Extract vector components
-    let components: Vec<ValueId> = (0..dim)
-      .map(|i| self.builder.extract_vec_element(value, i, inner.clone()))
-      .collect();
-
-    // Build prefix like "vec2(" or "vec3("
-    let prefix_str = match dim {
-      2 => "vec2(".to_string(),
-      3 => "vec3(".to_string(),
-      4 => "vec4(".to_string(),
-      _ => "vec?(".to_string(),
-    };
-    let prefix = self.builder.const_string(&prefix_str);
-    let prefix_alloc = self.builder.alloca(IrType::struct_ref("text"));
-    self.builder.store(prefix, prefix_alloc);
-
-    let mut result = prefix_alloc;
-
-    // Format each component and join with ", "
-    for (i, comp) in components.iter().enumerate() {
-      if i > 0 {
-        let sep = self.builder.const_string(", ");
-        let sep_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(sep, sep_alloc);
-        result = self.builder.concat(result, sep_alloc);
-      }
-      let comp_str = self.value_to_text_ptr(*comp, inner, false);
-      result = self.builder.concat(result, comp_str);
-    }
-
-    // Closing paren
-    let close = self.builder.const_string(")");
-    let close_alloc = self.builder.alloca(IrType::struct_ref("text"));
-    self.builder.store(close, close_alloc);
-    result = self.builder.concat(result, close_alloc);
-
-    // Return as Ptr(str)
-    result
-  }
-
   /// Format an array (pointed to by `array_ptr`) as a bracketed, comma-separated
   /// list like `[1, 2, 3]`. Nested arrays are formatted recursively.
   fn format_array_value(&mut self, array_ptr: ValueId, array_type: &IrType) -> ValueId {
@@ -14554,10 +14397,8 @@ impl<'a> IrGenerator<'a> {
       self.concat_into(accumulator, close);
     } else {
       let value = self.load_flat_dynamic_array_element(descriptor, element, flat_index);
-      let quote = matches!(
-        element,
-        IrType::Char | IrType::Vec2(_) | IrType::Vec3(_) | IrType::Vec4(_)
-      ) || matches!(element, IrType::Struct { name } if name == "text");
+      let quote = matches!(element, IrType::Char)
+        || matches!(element, IrType::Struct { name } if name == "text");
       if quote {
         let open_quote = self.builder.const_string("\"");
         self.concat_into(accumulator, open_quote);
@@ -14898,16 +14739,6 @@ impl<'a> IrGenerator<'a> {
         self
           .builder
           .call_named(&dispatch_name, vec![enum_alloc], IrType::struct_ref("text"))
-      }
-      IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
-        // Format vector as vecN(x, y, [z, [w]])
-        let dim = match value_type {
-          IrType::Vec2(_) => 2,
-          IrType::Vec3(_) => 3,
-          IrType::Vec4(_) => 4,
-          _ => unreachable!(),
-        };
-        self.format_vec_value(value, dim, inner)
       }
       _ => {
         // Composite type: generate JSON representation
@@ -16011,7 +15842,7 @@ impl<'a> IrGenerator<'a> {
   /// owning optional, or a vector with an owning component. A returned local
   /// of such a type hands its buffers to the caller instead of letting the
   /// frame cleanup free them (LDP-0003 §3.1.2). A scalar-only struct, a scalar
-  /// optional, or a scalar vector owns nothing and is safe under a word-level
+  /// optional, or a scalar aggregate owns nothing and is safe under a word-level
   /// buffer copy/destroy.
   fn type_owns_heap_data(&self, ty: &IrType) -> bool {
     match ty {
@@ -16029,9 +15860,6 @@ impl<'a> IrGenerator<'a> {
       }
       IrType::Optional(inner) => self.type_owns_heap_data(inner),
       IrType::Array { element, .. } => self.type_owns_heap_data(element),
-      IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
-        self.type_owns_heap_data(inner)
-      }
       _ => false,
     }
   }

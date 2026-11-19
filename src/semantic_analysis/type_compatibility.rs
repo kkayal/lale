@@ -150,9 +150,6 @@ impl TypeInference {
       BaseType::Byte => "byte".to_string(),
       BaseType::Char => "char".to_string(),
       BaseType::Pointer => "pointer".to_string(),
-      BaseType::Vec2 => "vec2".to_string(),
-      BaseType::Vec3 => "vec3".to_string(),
-      BaseType::Vec4 => "vec4".to_string(),
       BaseType::Custom(name) => name.clone(),
     }
   }
@@ -177,21 +174,10 @@ impl TypeInference {
       BaseType::Byte => "byte".to_string(),
       BaseType::Char => "char".to_string(),
       BaseType::Pointer => "pointer".to_string(),
-      BaseType::Vec2 => Self::format_vec("vec2", type_name),
-      BaseType::Vec3 => Self::format_vec("vec3", type_name),
-      BaseType::Vec4 => Self::format_vec("vec4", type_name),
       BaseType::Custom(name) => name.clone(),
     };
 
     Self::type_name_to_string_with_dimensions(type_name)
-  }
-
-  /// Format a vector type string including its inner type.
-  fn format_vec(dim: &str, type_name: &TypeName) -> String {
-    match &type_name.inner_type {
-      Some(inner) => format!("{}<{}>", dim, Self::base_type_to_string(inner)),
-      None => dim.to_string(),
-    }
   }
 
   /// Convert a TypeName to its string representation with array information.
@@ -231,9 +217,6 @@ impl TypeInference {
         BaseType::Byte => "byte".to_string(),
         BaseType::Char => "char".to_string(),
         BaseType::Pointer => "pointer".to_string(),
-        BaseType::Vec2 => Self::format_vec("vec2", type_name),
-        BaseType::Vec3 => Self::format_vec("vec3", type_name),
-        BaseType::Vec4 => Self::format_vec("vec4", type_name),
         BaseType::Custom(name) => name.clone(),
       };
 
@@ -272,10 +255,8 @@ impl TypeInference {
   }
 
   /// Whether a `TypeName` is an aggregate that is deep-copied when passed by
-  /// value: `text`, an array, a user-defined struct/enum, or a vector whose
-  /// element type is itself aggregate. Primitive vectors and `pointer` are not
-  /// aggregate. Optionals classify by their inner type (`text?` is aggregate,
-  /// `i32?` is not).
+  /// value: `text`, an array, or a user-defined struct/enum. Optionals classify
+  /// by their inner type (`text?` is aggregate, `i32?` is not).
   pub fn is_aggregate(type_name: &TypeName) -> bool {
     // A reference is an 8-byte pointer to a descriptor copy (LDP-0003 §3.1.4),
     // so passing one by value copies nothing bulky and the aggregate warning
@@ -287,14 +268,7 @@ impl TypeInference {
     if type_name.is_array() {
       return true;
     }
-    match &type_name.base_type {
-      BaseType::Text | BaseType::Custom(_) => true,
-      BaseType::Vec2 | BaseType::Vec3 | BaseType::Vec4 => type_name
-        .inner_type
-        .as_deref()
-        .is_some_and(|inner| matches!(inner, BaseType::Text | BaseType::Custom(_))),
-      _ => false,
-    }
+    matches!(type_name.base_type, BaseType::Text | BaseType::Custom(_))
   }
 
   /// Get the inner type of an optional type by stripping the trailing `?`.

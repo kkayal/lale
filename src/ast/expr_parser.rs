@@ -616,9 +616,8 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
   let type_text = pair.as_str().to_string();
 
   let mut base_type = BaseType::I32;
-  let mut inner_type: Option<Box<BaseType>> = None;
   let array_dimensions = Vec::new();
-  let mut array_element: Option<Box<TypeName>> = None;
+  let array_element: Option<Box<TypeName>> = None;
   let rank: u64 = 0;
   let mut is_optional = false;
 
@@ -646,32 +645,6 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
       Rule::char => base_type = BaseType::Char,
       Rule::pointer => base_type = BaseType::Pointer,
       Rule::single_identifier => base_type = BaseType::Custom(inner.as_str().to_string()),
-      Rule::vector_type => {
-        for vinner in inner.into_inner() {
-          match vinner.as_rule() {
-            Rule::vector_kind => {
-              let kind = vinner.as_str();
-              base_type = match kind {
-                "vec2" => BaseType::Vec2,
-                "vec3" => BaseType::Vec3,
-                "vec4" => BaseType::Vec4,
-                _ => BaseType::Vec3,
-              };
-            }
-            Rule::type_name => {
-              let tn = build_type_name(vinner)?;
-              // A dynamic array as a vector's element type is not implemented either: carry the
-              // marker so that semantic analysis reports it rather than the array-ness being
-              // silently dropped.
-              if tn.array_element.is_some() {
-                array_element = tn.array_element.clone();
-              }
-              inner_type = Some(Box::new(tn.base_type));
-            }
-            _ => {}
-          }
-        }
-      }
       Rule::array_type => {
         // `array of T?`: the marker belongs to the **array**, not to the element
         // (see the grammar note on `array_type_core`).
@@ -709,7 +682,6 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
 
   Ok(TypeName {
     base_type,
-    inner_type,
     array_dimensions,
     array_element,
     rank,
@@ -763,7 +735,6 @@ fn build_array_type(pair: Pair<Rule>) -> Result<TypeName, String> {
   };
   Ok(TypeName {
     base_type: element.base_type.clone(),
-    inner_type: element.inner_type.clone(),
     array_dimensions: extents,
     array_element: Some(Box::new(element)),
     rank,

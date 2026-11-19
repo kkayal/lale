@@ -593,81 +593,87 @@ check()
   assert_eq!(output.trim(), "alice\n[alice, bob]", "got: {output}");
 }
 
-/// A vector parameter spells `vec3<f64>` in the source type, which embeds angle
-/// brackets in the qualified name.
+/// An array parameter spells `array of f64` in the source type; the mangled
+/// name must stay consistent between the caller and the callee.
 #[test]
-fn test_roundtrip_with_vector_parameter() {
+fn test_roundtrip_with_array_parameter() {
   let code = r#"
-fn dot_of(v as vec3 of f64) returns f64
+fn dot_of(copy v as array of f64) returns f64
     return v ⋅ v
 end fn
 
 fn check() returns nothing
-    var v as vec3 of f64 = vec3(1.5, 2.5, 3.0)
+    var v as array of f64 = [1.5, 2.5, 3.0]
     write dot_of(v)
 end fn
 
 check()
 "#;
   let output =
-    run_lale(code, &["--roundtrip"]).expect("roundtrip with a vector parameter must succeed");
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with an array parameter must succeed");
   assert_eq!(output.trim(), "17.5", "got: {output}");
 }
 
-/// An optional composite type spells `vec3<f64>?`. The `?` arrives as its own
-/// token after the closing `>`, and the helper struct must carry a tokenizable
-/// name. Both previously broke the IR round trip.
+/// An optional array type spells `2D array of f64?`. The `?` arrives as its own
+/// token after the type, and the helper struct must carry a tokenizable name.
+/// Both previously broke the IR round trip. The argument is an *owning* array:
+/// it converts into the optional payload on the way in.
 #[test]
-fn test_roundtrip_with_optional_vector_parameter() {
+fn test_roundtrip_with_optional_array_parameter() {
   let code = r#"
-fn magnitude2(v as vec3 of f64?) returns f64
+fn trace(v as 2D array of f64?) returns f64
     if v has value
-        var inner as vec3 of f64 = value of v
-        return inner ⋅ inner
+        var inner as 2D array of f64 = value of v
+        return inner[1][1] + inner[2][2]
     else
         return 0.0 as f64
     end if
 end fn
 
-var base as vec3 of f64 = vec3(1.0, 2.0, 2.0)
-write magnitude2(base)
+var base as 2D array of f64 = [[1.0, 2.0], [2.0, 5.0]]
+write trace(base)
 "#;
   let output = run_lale(code, &["--roundtrip"])
-    .expect("roundtrip with an optional vector parameter must succeed");
-  assert_eq!(output.trim(), "9", "got: {output}");
+    .expect("roundtrip with an optional array parameter must succeed");
+  assert_eq!(output.trim(), "6", "got: {output}");
 }
 
-/// Locals of optional composite type exercise the `alloca vec3<f64>?`,
-/// `store ... vec3<f64>?` and `none` instruction forms.
+/// Locals of optional aggregate type exercise the `alloca 2D array<f64>?`,
+/// `store ... 2D array<f64>?` and `none` instruction forms. The present value
+/// arrives from a call that returns an array literal through the optional.
 #[test]
-fn test_roundtrip_with_optional_vector_local() {
+fn test_roundtrip_with_optional_array_local() {
   let code = r#"
-fn maybe(flag as bool) returns vec3 of f64?
+fn build(flag as bool) returns 2D array of f64?
     if flag
-        return vec3(1.5, 2.5, 3.5)
+        return [[1.5, 2.5], [3.5, 4.5]]
     else
         return nothing
     end if
 end fn
 
-var present as vec3 of f64? = maybe(true)
-var absent as vec3 of f64? = nothing
-if present has value
-    var inner as vec3 of f64 = value of present
-    write "{inner}"
-else
-    write "missing"
-end if
-if absent has no value
-    write "absent"
-else
-    move on
-end if
+fn check() returns nothing
+    var present as 2D array of f64? = build(true)
+    var absent as 2D array of f64? = build(false)
+    if present has value
+        var inner as 2D array of f64 = value of present
+        write "{inner}"
+    else
+        write "missing"
+    end if
+    if absent has no value
+        write "absent"
+    else
+        move on
+    end if
+end fn
+
+check()
 "#;
   let output =
-    run_lale(code, &["--roundtrip"]).expect("roundtrip with an optional vector local must succeed");
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with an optional array local must succeed");
   assert!(
-    output.contains("vec3(1.5, 2.5, 3.5)"),
+    output.contains("[[1.5, 2.5], [3.5, 4.5]]"),
     "present optional must carry its value, got: {output}"
   );
   assert!(

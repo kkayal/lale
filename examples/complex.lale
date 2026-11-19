@@ -9,9 +9,9 @@
 // This file is named "complex" because it is the showcase example: it
 // deliberately exercises many language features at once — physical units,
 // Unicode identifiers, functions, a user-defined type, arrays, loops,
-// optional types, file I/O, vectors, enums, switch, bitwise operators, the
-// error stack, and the built-in test framework. Read traffic_light.lale
-// first, then come here.
+// optional types, file I/O, vector and matrix operations on arrays, enums,
+// switch, bitwise operators, the error stack, and the built-in test framework.
+// Read traffic_light.lale first, then come here.
 // ============================================================
 
 // Use (by importing) the functions openFile, writeFile, closeFile from the
@@ -150,14 +150,15 @@ match
     else: warn "Summary write failed"
 end match
 
-// Lale has built-in vector types. `vec3 of f64` is a 3-component vector of
-// 64-bit floats. Identifiers may use Unicode: the little arrow (⃗) is a
-// combining mark, so `p⃗` simply reads as "vector p". `cross` is the vector
-// cross product; crossing the launch direction with the vertical axis gives a
-// horizontal normal. `debug` prints to the error stream with type and unit.
-var p⃗ as vec3 of f64 in <m/s> = vec3(vx₀, 0.0, vy₀)
-var k⃗ as vec3 of f64 = vec3(0.0, 0.0, 1.0)
-var n⃗ as vec3 of f64 in <m/s> = p⃗ cross k⃗
+// Lale has no separate vector type: a **rank-1 array** is the vector, and a
+// **rank-2 array** is the matrix. Identifiers may use Unicode: the little arrow
+// (⃗) is a combining mark, so `p⃗` simply reads as "vector p". `cross` is the
+// cross product of two three-element arrays; crossing the launch direction with
+// the vertical axis gives a horizontal normal. `debug` prints to the error
+// stream with type and unit.
+var p⃗ as array of f64 in <m/s> = [vx₀, 0.0, vy₀]
+var k⃗ as array of f64 = [0.0, 0.0, 1.0]
+var n⃗ as array of f64 in <m/s> = p⃗ cross k⃗
 debug p⃗
 debug n⃗
 

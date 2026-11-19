@@ -424,15 +424,6 @@ fn type_name_equal(a: &TypeName, b: &TypeName) -> bool {
   if a.base_type != b.base_type || a.is_optional != b.is_optional {
     return false;
   }
-  match (&a.inner_type, &b.inner_type) {
-    (None, None) => {}
-    (Some(ia), Some(ib)) => {
-      if ia != ib {
-        return false;
-      }
-    }
-    _ => return false,
-  }
   if a.array_dimensions.len() != b.array_dimensions.len() {
     return false;
   }
@@ -1787,14 +1778,6 @@ impl<'a> SemanticAnalyzer<'a> {
     if TypeInference::dynamic_array_rank(ty).is_some() {
       return true;
     }
-    // `vec2<T>` / `vec3<T>` / `vec4<T>` own what their component owns.
-    for prefix in ["vec2<", "vec3<", "vec4<"] {
-      if let Some(rest) = ty.strip_prefix(prefix)
-        && let Some(inner) = rest.strip_suffix('>')
-      {
-        return self.type_owns_heap_data(inner);
-      }
-    }
     // A fixed array `T[N][M]` owns what its element type owns.
     if ty.ends_with(']')
       && let Some(open) = ty.find('[')
@@ -2594,25 +2577,19 @@ impl<'a> SemanticAnalyzer<'a> {
             }
           }
           _ => {
-            // Dot product: vecN<T> · vecN<T> → T, scalar · scalar → scalar
+            // Dot product: an array dot yields its element type (LDP-0003
+            // §3.7); a scalar dot is scalar × scalar.
             if bin.operator == BinaryOp::Dot {
-              // Array dot: two rank-1 arrays produce a scalar of the element
-              // type (LDP-0003 §3.7).
               if let Some(element) = TypeInference::dynamic_array_element_type(&left_type) {
                 return element.to_string();
               }
-              // Return the inner type (scalar result)
-              if let Some(inner) = left_type.find('<')
-                && left_type.ends_with('>')
-              {
-                return left_type[inner + 1..left_type.len() - 1].to_string();
-              }
-              // Scalar dot: return left_type (scalar × scalar = scalar)
               return left_type;
             }
-            // Cross product: vec3<T> ⨯ vec3<T> → vec3<T>
+            // A cross product keeps its operand type: a rank-1 array of three
+            // elements (§3.7). Scalar operands are rejected by semantic
+            // analysis.
             if bin.operator == BinaryOp::Cross {
-              return left_type; // result is same vec3 type
+              return left_type;
             }
             left_type
           }
@@ -2829,18 +2806,6 @@ impl<'a> SemanticAnalyzer<'a> {
         if fn_name == "binary" {
           return "binary".to_string();
         }
-        // Check if it's a built-in vector constructor — infer inner type from first argument
-        if fn_name == "vec2" || fn_name == "vec3" || fn_name == "vec4" {
-          let inner = fn_call
-            .arguments
-            .first()
-            .map(|arg| self.expr_type_with_context(arg, context))
-            .unwrap_or_else(|| {
-              // Should not reach here: visit_fn_call_expr already rejects wrong argument counts
-              "f64".to_string()
-            });
-          return format!("{}<{}>", fn_name, inner);
-        }
         // Check if it's a type constructor
         if let Some(type_def) = self.symbols.lookup_type(fn_name) {
           return type_def.name.clone();
@@ -3051,11 +3016,6 @@ impl<'a> SemanticAnalyzer<'a> {
     // are computed from the argument in `UnitComputer`.
     if fn_name == "determinant" || fn_name == "inverse" {
       return;
-    }
-
-    // Check if it's a built-in vector constructor (vec2/vec3/vec4)
-    if fn_name == "vec2" || fn_name == "vec3" || fn_name == "vec4" {
-      return; // Built-in vector constructors handled by IR gen
     }
 
     // Check if it's a type constructor — validate field units against argument units
@@ -3459,7 +3419,6 @@ impl<'a> SemanticAnalyzer<'a> {
 
     TypeName {
       base_type,
-      inner_type: None,
       array_element: None,
       rank: 0,
       array_dimensions: vec![], // Inferred types don't track array dimensions yet
@@ -3807,6 +3766,73 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::Grouped(inner) => Self::is_array_literal_expr(inner),
       _ => false,
     }
+  }
+
+  /// The type of a `return` expression, reconciled with the declared return
+  /// type when the expression is an array literal (LDP-0003 §4.2.13).
+  ///
+  /// A literal is one array layer per nesting level, so its own type renders as
+  /// the jagged spelling (`array of array of f64`). That spelling describes the
+  /// same value as the rectangular declaration when the rank and the element
+  /// type agree, so the literal is checked against the declaration — shape and
+  /// element type — and then typed *as* the declaration. When either check
+  /// fails, the literal's own spelling is returned so the ordinary mismatch is
+  /// reported.
+  fn returned_value_type(
+    &mut self,
+    value: &Expr,
+    declared: &str,
+    location: &SourceLocation,
+  ) -> String {
+    let contextual = self.expr_type_with_context(value, Some(declared));
+    let mut expr = value;
+    while let Expr::Grouped(grouped) = expr {
+      expr = grouped;
+    }
+    let Expr::ArrayLiteral(literal) = expr else {
+      return contextual;
+    };
+    // The array type the literal must produce: an optional return wraps the
+    // array, so the literal is checked against the inner spelling.
+    let inner = TypeInference::optional_inner_type(declared);
+    let (Some(rank), Some(element)) = (
+      TypeInference::dynamic_array_rank(inner),
+      TypeInference::dynamic_array_element_type(inner),
+    ) else {
+      return contextual;
+    };
+
+    // Shape: the same rules a declaration applies, including the ragged-row and
+    // shallow-nesting diagnostics.
+    let jagged = Self::jagged_spelling_for(rank, element);
+    if self.validate_rectangular_literal_shape(inner, rank, &jagged, literal, location) {
+      return contextual;
+    }
+
+    // Element type: peel one array layer per rank off the inferred spelling and
+    // compare what remains with the declared element.
+    let mut peeled = contextual.as_str();
+    for _ in 0..rank {
+      match TypeInference::dynamic_array_element_type(peeled) {
+        Some(next) => peeled = next,
+        None => return contextual,
+      }
+    }
+    if peeled == element {
+      inner.to_string()
+    } else {
+      contextual
+    }
+  }
+
+  /// The jagged spelling with the given rank: rank 2 of `f64` is
+  /// `array of array of f64` (LDP-0003 §4.2.12).
+  fn jagged_spelling_for(rank: u64, element: &str) -> String {
+    let mut spelling = element.to_string();
+    for _ in 0..rank.max(1) {
+      spelling = format!("array of {spelling}");
+    }
+    spelling
   }
 
   /// The compile-time square extent of a matrix operand, when one is known.
@@ -7447,8 +7473,12 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           );
         }
 
-        // Type checking for return value
-        let value_type = self.expr_type(value);
+        // Type checking for return value. An array literal is typed by the
+        // declared return type, not by its own nesting (`return [[1.0, 2.0]]`
+        // from a `2D array of f64` function is the rectangular literal for that
+        // declaration, exactly as in `var m as 2D array of f64 = [[…]]`,
+        // LDP-0003 §4.2.13); see `returned_value_type`.
+        let value_type = self.returned_value_type(value, expected_type, &ret.location);
         let is_nothing_expr = matches!(value, Expr::NothingExpr);
         if value_type != "unknown" && expected_type != "nothing" {
           // If returning optional T?, the value can be concrete T (auto-wrapped)
@@ -8409,37 +8439,6 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             );
           }
         }
-        "vec2" => {
-          if fn_call.arguments.len() != 2 {
-            self.add_error(
-              format!(
-                "vec2 constructor expects 2 arguments but got {}",
-                fn_call.arguments.len()
-              ),
-              &fn_call.location,
-            );
-          }
-        }
-        "vec3" => {
-          if fn_call.arguments.len() != 3 {
-            self.add_error(
-              format!(
-                "vec3 constructor expects 3 arguments but got {}",
-                fn_call.arguments.len()
-              ),
-              &fn_call.location,
-            );
-          }
-        }
-        "vec4" if fn_call.arguments.len() != 4 => {
-          self.add_error(
-            format!(
-              "vec4 constructor expects 4 arguments but got {}",
-              fn_call.arguments.len()
-            ),
-            &fn_call.location,
-          );
-        }
         "transpose" => {
           // A built-in array operation (LDP-0003 §3.7): one rank-2 operand.
           if fn_call.arguments.len() != 1 {
@@ -9046,46 +9045,19 @@ fn check_binary_type_compatibility(
   // Check for type mismatches
   if !UnitAnalyzer::check_binary_operand_types_ok(left_type, right_type, &bin.operator) {
     let msg = match bin.operator {
-      BinaryOp::Dot => {
-        let lv = left_type.starts_with("vec");
-        let rv = right_type.starts_with("vec");
-        if lv && rv {
-          format!(
-            "Type mismatch in dot product: '{}' and '{}' must be vectors of the same dimension and inner type",
-            left_type, right_type
-          )
-        } else if lv || rv {
-          format!(
-            "Cannot use dot operator between vector '{}' and scalar '{}'. Use * for scalar-vector multiplication",
-            left_type, right_type
-          )
-        } else {
-          format!(
-            "Type mismatch in dot product: '{}' and '{}' must be the same type",
-            left_type, right_type
-          )
-        }
-      }
-      BinaryOp::Cross => {
-        if left_type.starts_with("vec2") || right_type.starts_with("vec2") {
-          "Cross product is not defined for 2D vectors. Use explicit scalar computation: x1*y2 - y1*x2".to_string()
-        } else if left_type.starts_with("vec4") || right_type.starts_with("vec4") {
-          "Cross product is only defined for 3D vectors, not vec4".to_string()
-        } else if !left_type.starts_with("vec3") || !right_type.starts_with("vec3") {
-          format!(
-            "Cross product requires two vec3 operands, got '{}' and '{}'",
-            left_type, right_type
-          )
-        } else {
-          format!(
-            "Cross product operands must have the same inner type, got '{}' and '{}'",
-            left_type, right_type
-          )
-        }
-      }
-      BinaryOp::Mul if left_type.starts_with("vec") && right_type.starts_with("vec") => {
-        "Cannot multiply two vectors with '*'. Use 'dot' for dot product or 'cross' for cross product".to_string()
-      }
+      BinaryOp::Dot => format!(
+        "Type mismatch in dot product: '{}' and '{}' must be the same type. \
+         Two arrays use the array dot product (LDP-0003 §3.7); two scalars are \
+         multiplied element-wise",
+        left_type, right_type
+      ),
+      // An array operand never reaches this point (the array rules above
+      // return), so a cross product here has no array and therefore no meaning.
+      BinaryOp::Cross => format!(
+        "Cross product is defined for two rank-1 arrays of three elements, not \
+         for '{}' and '{}' (LDP-0003 §3.7)",
+        left_type, right_type
+      ),
       _ => {
         if left_type == "byte" || right_type == "byte" {
           format!(
@@ -9093,7 +9065,11 @@ fn check_binary_type_compatibility(
              It supports only bitwise operations (`bitwise and`, `bitwise or`, `bitwise xor`) \
              and equality. To use it as a number, convert it explicitly, e.g. `{} as u8`.",
             TypeChecker::operator_name(&bin.operator),
-            ExpressionAnalyzer::expr_to_string(if left_type == "byte" { &bin.left } else { &bin.right })
+            ExpressionAnalyzer::expr_to_string(if left_type == "byte" {
+              &bin.left
+            } else {
+              &bin.right
+            })
           )
         } else {
           format!(
@@ -10488,13 +10464,6 @@ impl<'a> SemanticAnalyzer<'a> {
       && let Some(open) = ty.find('[')
     {
       return self.reference_path_in(&ty[..open], stack);
-    }
-    for prefix in ["vec2<", "vec3<", "vec4<"] {
-      if let Some(rest) = ty.strip_prefix(prefix)
-        && let Some(inner) = rest.strip_suffix('>')
-      {
-        return self.reference_path_in(inner, stack);
-      }
     }
     // A named `type` or enum: any field of any variant may carry a reference.
     let simple = match ty.rsplit_once('.') {
@@ -11969,7 +11938,6 @@ mod tests {
       operand: Box::new(inner),
       target_type: TypeName {
         base_type,
-        inner_type: None,
         array_element: None,
         rank: 0,
         array_dimensions: Vec::new(),

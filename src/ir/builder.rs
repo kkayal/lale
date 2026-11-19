@@ -667,15 +667,7 @@ impl IrBuilder {
     dst
   }
 
-  /// Emit a cross product instruction (vector cross product).
-  pub fn cross(&mut self, lhs: ValueId, rhs: ValueId, ty: IrType) -> ValueId {
-    let dst = self.alloc_value(ty);
-    self.emit(Instruction::Cross { dst, lhs, rhs });
-    dst
-  }
-
-  /// Emit a vector dot product instruction.
-  /// Result type is the scalar element type of the vectors.
+  /// Emit a scalar dot product instruction (multiplication on numbers).
   pub fn dot(&mut self, lhs: ValueId, rhs: ValueId, ty: IrType) -> ValueId {
     let dst = self.alloc_value(ty);
     self.emit(Instruction::Dot { dst, lhs, rhs });
@@ -1454,55 +1446,6 @@ impl IrBuilder {
       dst,
       struct_name,
       fields,
-    });
-    dst
-  }
-
-  /// Build a 2-component vector value from element values.
-  pub fn build_vec2(&mut self, x: ValueId, y: ValueId, inner: IrType) -> ValueId {
-    let dst = self.alloc_value(IrType::vec2(inner));
-    self.emit(Instruction::BuildVec2 {
-      dst,
-      elements: [x, y],
-    });
-    dst
-  }
-
-  /// Build a 3-component vector value from element values.
-  pub fn build_vec3(&mut self, x: ValueId, y: ValueId, z: ValueId, inner: IrType) -> ValueId {
-    let dst = self.alloc_value(IrType::vec3(inner));
-    self.emit(Instruction::BuildVec3 {
-      dst,
-      elements: [x, y, z],
-    });
-    dst
-  }
-
-  /// Build a 4-component vector value from element values.
-  pub fn build_vec4(
-    &mut self,
-    x: ValueId,
-    y: ValueId,
-    z: ValueId,
-    w: ValueId,
-    inner: IrType,
-  ) -> ValueId {
-    let dst = self.alloc_value(IrType::vec4(inner));
-    self.emit(Instruction::BuildVec4 {
-      dst,
-      elements: [x, y, z, w],
-    });
-    dst
-  }
-
-  /// Extract an element from an in-register vector value.
-  pub fn extract_vec_element(&mut self, src: ValueId, index: u32, inner_ty: IrType) -> ValueId {
-    let dst = self.alloc_value(inner_ty.clone());
-    self.emit(Instruction::ExtractVecElement {
-      dst,
-      src,
-      index,
-      inner_ty,
     });
     dst
   }

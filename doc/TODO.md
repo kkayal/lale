@@ -345,56 +345,37 @@ None. Overlaps Additional stdlib functions [T-001].
 
    `roadmap.md` §3.2 item 1 (language semantics cleanup).
 
-9. **[T-009] Matrix types (built-in `matN` / `matNxM`)**
+9. **[T-009] Matrix operations — retired (matrices are rank-2 arrays)**
 
    #### Status
 
-   🔴 Not started — tracked in `roadmap.md` §3.2 item 11
+   ⚫ Retired — superseded by LDP-0003 §3.7 (dynamic arrays and views)
 
-   #### Design direction
+   #### Decision
 
-   Lale already has built-in vector types (`vec2`/`vec3`/`vec4`); the natural extension is
-   built-in matrix types, limited for 1.0.0 to at most 4 elements per dimension and exactly 2
-   dimensions (larger sizes are a non-breaking addition later). Both square and rectangular
-   shapes are allowed: `mat2`/`mat3`/`mat4` (square) and `mat2x3`/`mat2x4`/`mat3x2`/`mat3x4`/
-   `mat4x2`/`mat4x3` (rectangular).
+   No `matN` / `matNxM` type family is planned. A **rank-2 rectangular array** is the
+   matrix representation, and the vector/matrix operations are defined on array operands:
 
-   A matrix is a contiguous fixed-size value (a `mat3` is 9 contiguous elements), exactly like a
-   vector — not a pointer-chasing structure. The IR models every shape with one parameterised
-   type (`Mat { rows, cols, element }`), mirroring `vec2`/`vec3`/`vec4`. This supersedes the
-   earlier "nested `vecN of vecM of T`" idea. I.e., when the matrix type is introduced,
-   "nested `vecN of vecM of T`" shall be rejected. Preferably by semantic analysis instead of
-   the grammar for better error messages.
+   | Operation            | Array form                                              |
+   | -------------------- | ------------------------------------------------------- |
+   | matrix × matrix      | `m * n`, inner extents checked                          |
+   | matrix × vector      | `m * v`                                                 |
+   | transpose            | `transpose(m)`                                          |
+   | determinant          | `determinant(m)` — square, floating-point elements      |
+   | inverse              | `inverse(m)` — optional result, `nothing` when singular |
+   | element-wise `+`/`-` | `a + b`, identical shapes                               |
+   | scalar `*`           | `s * a` / `a * s`                                       |
 
-   Operations are language-level (as `dot`/`cross` are for vectors), with compile-time dimension
-   checking (`matNxK × matKxM → matNxM`, `matNxK × vecK → vecN`): matrix × matrix, matrix ×
-   vector, `transpose`, element-wise `+`/`-`, scalar `*`, and `determinant`.
-
-   **Open sub-point — `inverse`.** A singular matrix has no inverse, and Lale has no exceptions
-   (§5.11), so `inverse` must either return an optional (`mat3?`, §5.17) or trap. Needs a
-   decision. See also the `may fail` annotation, deferred for growing or shrinking arrays
-   (`doc/dynamic_arrays_and_views.md`).
-
-   **Deferred — per-element units.** Lale's units attach to a whole value, so `mat3 of f64 in
-  <m>` gives every element the same unit; real matrices often carry different units per column.
-   For 1.0.0 matrices are unitless (or all-one-unit).
-
-   #### Fix
-   - Add `Mat { rows, cols, element }` to the IR type enum.
-   - Add the `matN` / `matNxM` type names to the grammar (element type via `of T`, like
-     vectors).
-   - Add matrix × matrix / matrix × vector with compile-time dimension checking.
-   - Add `transpose`, `determinant`, and element-wise/scalar operators.
-   - Decide `inverse`'s singular-matrix behaviour (optional vs trap).
-
-   #### Effort
-
-   To estimate.
+   #### What the old design would have added that is not there now
+   - A compile-time element count in the type (`mat3` is a 9-element value). Arrays make
+     the count a **value** (LDP-0003 §2.1.10), checked statically where it is known and at
+     run time otherwise.
+   - Per-element units are still not expressible (units attach to the whole value), exactly
+     as the old entry already noted.
 
    #### Depends on
 
-   None — independent of the dynamic-array redesign (a `matN` is a separate built-in type, not
-   part of the `array of T` type; see `doc/dynamic_arrays_and_views.md`).
+   Nothing — implemented with LDP-0003 Phase 6.
 
 ### 🟡 Medium Priority: Blocking Future Work
 
@@ -2310,7 +2291,7 @@ obligation that must be resolved so a user's mental model matches the compiler's
 | 13  | Comment-attachment rules (blank line detaches, indentation tolerated) are invisible                                                                                                                                                                                              | docs        | Prominent documentation section                                                                                                                       |
 | 14  | Cosmetic: `kw_bitcast` alignment, keyword-as-literal vs `kw_*`, `to` vs `from`/`over`/`step`, `\u+XXXXXX` escapes, signed `exit program` code, `ms` vs `ms_ln`                                                                                                                   | cleanup     | Batch cleanup                                                                                                                                         |
 | 15  | Alphabetic infix operators (`or`, `and`, `xor`, `dot`, `cross`) match without a word boundary and sit between optional spaces, so an identifier beginning with one is split — `a oranges` parses as `a or anges`                                                                 | syntax      | Add a word-boundary lookahead (reject a following identifier character) after each alphabetic infix operator, mirroring `pointer`'s `!(ms_ln ~ "to")` |
-| 16  | ~~Array element types are a flat list (primitives + `pointer` + `single_identifier`) and `type_name` does not recurse, so `[vec3 of f32]` and `[[i32]]` are rejected~~                                                                                                           | syntax      | ✅ Resolved: the array element type is a full `type_name`, so `array of vec3 of f32` and the jagged `array of array of i32` parse                     |
+| 16  | ~~Array element types are a flat list (primitives + `pointer` + `single_identifier`) and `type_name` does not recurse, so `[vec3 of f32]` and `[[i32]]` are rejected~~                                                                                                           | syntax      | ✅ Resolved: the array element type is a full `type_name`, so `array of array of f32` (jagged) and `2D array of f32` (rectangular) parse              |
 | 17  | `a.b.c()` parses as one `fn_call`; `a[0].b()` / `get_a().b()` parse as `member_access` wrapping a `fn_call`, and the `member_access` builder keeps only the member name and drops call arguments                                                                                 | AST/syntax  | Unify qualified-call and postfix member-call into one AST shape that preserves arguments                                                              |
 | 18  | Runtime `when` parses a mock `else` for a clear error; `#when` (`ct_when`) has no mock `#else`, so a mistaken `#else` yields a cryptic parse error                                                                                                                               | syntax/UX   | Mirror `when_stmt`'s mock-`else` branch in `ct_when`                                                                                                  |
 | 19  | Grammar splits integer literals into `int` (`sign?`) and `u_int` (`"+"?`), but `build_number_literal` ignores which rule matched and re-derives `IntLiteral` vs `UintLiteral` from value and magnitude — grammar and builder disagree on what makes a literal signed vs unsigned | semantic    | Decide grammar-driven vs value-driven literal signedness, then align the grammar and builder                                                          |
@@ -2630,23 +2611,24 @@ assignable operators (`value at`, the array index `samples[i]`) use `at` or brac
 `of` spelling therefore does not by itself promise read-only; `real of` and `imaginary of`
 are the deliberate exceptions because they name a mutable component.
 
-`length of` is the one extraction operator that also applies to vectors. For a vector it is
-the straight-line distance from the origin to the point (the Euclidean norm),
-`√(x² + y² + z²)`, the same meaning it has for a complex number. It returns the element
-width (`length of (vec3 of f64)` → `f64`) and carries the element unit, and it composes
-with the dot product: `length of v = √(v ⋅ v)`. The operand must be a floating-point vector
-or a complex number; an integer vector is rejected until it is cast (`v as vec3 of f32`).
-Applying `length of` to an array is a semantic error whose message states that `length of`
-is reserved for vector and complex types, and that arrays use `.elements` (how many
-elements) and `size of` (bytes). Vector `length of` lands at the same milestone as complex
-types.
+`length of` is the one extraction operator that also applies to a rank-1 array. For a
+rank-1 array it is the straight-line distance from the origin to the point (the Euclidean
+norm), `√(x² + y² + z²)`, the same meaning it has for a complex number. It returns the
+element width (`length of (array of f64)` → `f64`) and carries the element unit, and it
+composes with the dot product: `length of v = √(v ⋅ v)`. The operand must be a rank-1 array
+of floating-point elements or a complex number; an integer element type is rejected until it
+is converted.
+Applying `length of` to an array of rank 2 or higher is a semantic error whose message
+states that the operator applies to a rank-1 array (the vector form) and to complex numbers,
+and that higher-rank arrays use `.elements` (how many elements) and `size of` (bytes).
+`length of` lands at the same milestone as complex types.
 
 #### Construction
 
 Literals cover literal values — `var z as c32 in <m> = 3.23 + 46.789i` works, and the `i`
 is a tight suffix (no space), which is what keeps `i` a usable identifier elsewhere. To
-combine two _computed_ reals there is a constructor mirroring the vector constructor
-`vec3(x, y, z)`: `c64(re, im)` builds a complex from two real components of the same width
+combine two _computed_ reals there is a constructor mirroring the array literal
+(`[1.0, 2.0, 3.0]`): `c64(re, im)` builds a complex from two real components of the same width
 and unit, yielding `cN in <unit>`. This is distinct from the cast `re as c64`, which widens
 a single real to a complex with a zero imaginary part.
 
@@ -2718,15 +2700,15 @@ AOT figure depends on the maturity of the still-future 1.0.0 AOT backend.
 
 ### [T-038] Dynamic arrays and whole-range references — implementation tracking
 
-This entry tracks the implementation of the approved dynamic-array design in
-`doc/dynamic_arrays_and_views.md`. The fine-grained task list, dependency order, and
-_test-churn_ analysis (the expected breakage in existing unit tests) live in
-`doc/dynamic_arrays_implementation_plan.md`; this entry is the stable pointer into `TODO.md`
-so the work is visible here rather than only in the plan.
+This entry tracks the implementation of the approved dynamic-array design. The design
+record is `doc/proposals/LDP-0003-dynamic-arrays-and-views.md`; the phase plan,
+acceptance matrix, and per-phase implementation notes are in
+`doc/proposals/LDP-0003-implementation-plan.md`. This entry is the stable pointer into
+`TODO.md` so the work is visible here rather than only in the plan.
 
 #### Status
 
-🔴 Not started — implementation tracked in `doc/dynamic_arrays_implementation_plan.md`
+🟢 Implemented through Phase 6e — Phase 7 (the `C` modifier) remains.
 
 #### Scope
 
@@ -2735,25 +2717,35 @@ so the work is visible here rather than only in the plan.
 (`ref`/`copy`/`readonly ref`). Ranged views (`view of T`, `xs[a to b]`) and `may fail` are
 deferred to a later version.
 
-#### Design
-
-Approved and internally consistent after three external review rounds; decisions are
-recorded in `doc/dynamic_arrays_and_views.md` §11.
-
 #### Progress
 
-- ✅ `roadmap.md` adapted (implementation plan Part 1).
-- ✅ `TODO.md` adapted (implementation plan Part 2 — this entry).
-- Specification documents (`lale.md`, `ARCHITECTURE.md`, `ABI_SPECIFICATION.md`) — deferred
-  (implementation plan Part 3).
-- Compiler implementation — not started (implementation plan Part 4).
+- ✅ Phases 1–3: grammar (`array of T`, `ND array of T`, extent clause), AST, semantic
+  analysis, descriptor IR type, interpreter memory model.
+- ✅ Phase 4: `ref of T` / `ref to x` / `readonly` / `copy of`, the escape rule, `inline`
+  fields, `grow` / `shrink`, optional initialisers.
+- ✅ Phase 5: FFI import side — `ref` / `copy` / `readonly ref` parameters and returns,
+  two-layer boundary, module globals and arrays across modules.
+- ✅ Phase 6a–6d: array operators — element-wise arithmetic, scalar × array, deep equality,
+  `dot`, `cross`, matrix × matrix, matrix × vector, `transpose`, `determinant`, `inverse`
+  (LDP-0003 §3.7).
+- ✅ Phase 6e: the specialised vector types are removed (`vec2`/`vec3`/`vec4`, their
+  constructors, IR type, and instructions); `examples/complex.lale` and the test suite use
+  arrays. ABI 3.0, IR format 2.0.
+- ⬜ Phase 7: the `C` export modifier.
+- ⬜ Deferred to 2.0.0: ranged views, `readonly view`, view rendering, the view freeze rule,
+  `may fail`, zero-copy + own at the FFI boundary.
+
+#### Design
+
+Approved; decisions and open points are recorded in
+`doc/proposals/LDP-0003-dynamic-arrays-and-views.md` (§8.1) and per phase in the
+implementation plan.
 
 #### Depends on
 
-Roadmap §3.2 deliverable 1 (language semantics cleanup) — the 1.0.0 freeze of dynamic-array
-semantics lands on the stable semantic foundation deliverable 1 establishes. The implementation
-work itself has no hard prerequisite (the design is complete).
+Nothing outstanding — the 1.0.0 freeze of dynamic-array semantics sits on the stable
+semantic foundation that roadmap §3.2 deliverable 1 provides.
 
 #### Effort
 
-See the phase breakdown in `doc/dynamic_arrays_implementation_plan.md` Part 4.
+See the phase breakdown in `doc/proposals/LDP-0003-implementation-plan.md`.

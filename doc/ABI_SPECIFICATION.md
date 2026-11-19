@@ -1,7 +1,7 @@
 # Lale Runtime ABI Specification
 
 **Status:** Authoritative reference for the Lale runtime ABI and FFI boundary
-**ABI version:** 2.0 (dynamic-array descriptors; supersedes 1.0)
+**ABI version:** 3.0 (vector types removed; supersedes 2.0)
 **Snapshot:** Lale v0.2.0
 
 This document freezes the runtime contract shared by the interpreter and future
@@ -20,6 +20,7 @@ requires a major-version bump with a changelog entry.
 
 | Version | Date       | Summary                                                                                                                                                                                                                                                                                                                                                                  |
 | ------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 3.0     | 2026-11-19 | The specialised vector types are removed: `vec2<T>`, `vec3<T>`, and `vec4<T>` no longer exist, so their three layout rows are gone. A rank-1 array is the vector representation and a rank-2 rectangular array the matrix representation (LDP-0003 §3.7, Phase 6e). Breaking for any consumer that stored or exchanged a vector value.                                   |
 | 2.0     | 2026-11-13 | Dynamic-array descriptors replace the fixed-size array type: `array of T` (rank 1, 32 bytes) and `rD array of T` (rank `r > 1`, `8 * (2 + r)` bytes); `inline` fields keep a contiguous fixed layout. Breaking: the array layout row is replaced and the legacy `T[n]` array type spelling is superseded by `array of T` / `inline array of T of n elements` (LDP-0003). |
 | 1.0     | 2026-08-16 | First authoritative freeze: AAPCS64 internal ABI + platform C ABI FFI. Supersedes the provisional conservative layout.                                                                                                                                                                                                                                                   |
 
@@ -56,9 +57,6 @@ Lale-to-Lale code. It is fixed and deterministic.
 | `array of T` (rank 1)             | 32 bytes: `{ ptr, rank, count, capacity }`, 8-byte aligned                |
 | `rD array of T` (rank r > 1)      | `8 * (2 + r)` bytes: `{ ptr, rank, count_1 ... count_r }`, 8-byte aligned |
 | `inline array of T of n elements` | `n * sizeof(T)` contiguous bytes, alignment of `T`                        |
-| `vec2<T>`                         | `2 * sizeof(T)`, alignment of `T`                                         |
-| `vec3<T>`                         | `3 * sizeof(T)`, alignment of `T`                                         |
-| `vec4<T>`                         | `4 * sizeof(T)`, alignment of `T`                                         |
 | struct                            | fields in declaration order, AAPCS64 padding/alignment                    |
 
 ### Optional type `T?`

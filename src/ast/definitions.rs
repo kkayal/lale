@@ -675,7 +675,7 @@ pub struct FnCall {
   pub target: Spanned<Vec<String>>,
   /// Function call arguments.
   pub arguments: Vec<Expr>,
-  /// Optional unit annotation (e.g., vec3(1,2,3)<m>).
+  /// Optional unit annotation (e.g., `sample(1, 2)<m>`).
   pub unit: Option<Unit>,
   /// Location spanning the entire function call.
   pub location: SourceLocation,
@@ -1278,16 +1278,14 @@ pub enum TypeOwnership {
 /// A fully-qualified type in the Lale type system.
 ///
 /// Represents a type annotation as written in source code, including the base
-/// primitive or user-defined type, the optional inner type for vectors
-/// (`vec3 of f64` stores `f64` in `inner_type`), the array element and rank
+/// primitive or user-defined type, the array element and rank
 /// (`2D array of i32` stores `i32` plus rank 2), and the optional marker (`T?`
 /// sets `is_optional`).
 ///
 /// # Examples
 ///
 /// ```text
-/// i32                 -> base_type = I32, no inner, no array element, not optional
-/// vec3 of f64         -> base_type = Vec3, inner_type = F64, not optional
+/// i32                 -> base_type = I32, no array element, not optional
 /// array of i32        -> base_type = I32, array_element = Some(<`i32`>), rank 1
 /// 2D array of i32     -> base_type = I32, array_element = Some(<`array of i32`>), rank 2
 /// array of array of i32 -> array_element = Some(<`array of i32`>), rank 1 (jagged)
@@ -1296,8 +1294,6 @@ pub enum TypeOwnership {
 pub struct TypeName {
   /// The base type.
   pub base_type: BaseType,
-  /// For Vec2/Vec3/Vec4 — the inner element type. None for other types.
-  pub inner_type: Option<Box<BaseType>>,
   /// For a dynamic array written `array of T` / `ND array of T` — the element type. `None` for
   /// every other spelling. The grammar also accepts a nested element type (`array of array of T`),
   /// which is the explicit **jagged** form (LDP-0003 §4.2.12).
@@ -1376,14 +1372,9 @@ pub enum BaseType {
   Byte,
   Char,
   /// Raw pointer type.
+  /// Pointer type.
   Pointer,
-  /// 2‑component vector (inner type stored on TypeName for now).
-  Vec2,
-  /// 3‑component vector (inner type stored on TypeName for now).
-  Vec3,
-  /// 4‑component vector (inner type stored on TypeName for now).
-  Vec4,
-  /// Custom type (for future class support).
+  /// User-defined type name.
   Custom(String),
 }
 

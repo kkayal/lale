@@ -181,20 +181,20 @@ use_ptr(q)
   }
 
   #[test]
-  fn test_primitive_vector_param_does_not_warn() {
+  fn test_array_param_warns_because_it_is_copied() {
     let code = r#"
-fn use_vec(v as vec3 of f64) returns nothing
-    write "vec"
+fn use_vec(copy v as array of f64) returns nothing
+    write "array"
 end fn
 
-var v as vec3 of f64 = vec3(1.0, 2.0, 3.0)
+var v as array of f64 = [1.0, 2.0, 3.0]
 use_vec(v)
 "#;
     let (_stdout, stderr, success) = run_lale(code);
     assert!(success);
     assert!(
       !stderr.contains("copied by value"),
-      "primitive vector should not warn, got: {stderr}"
+      "an explicit `copy` silences the warning, got: {stderr}"
     );
   }
 
@@ -296,6 +296,53 @@ write read2(a)
     );
   }
 
+  /// An owning array argument converts to an optional-array parameter. The
+  /// caller deep-copies an lvalue (the source keeps its payload) and moves an
+  /// rvalue; the callee adopts what it receives and its frame cleanup releases
+  /// it exactly once (LDP-0003 §3.1.2).
+  #[test]
+  fn test_optional_array_parameter_accepts_an_owning_array() {
+    let code = r#"
+fn count(o as array of i32?) returns u64
+    when o has value
+        var xs as array of i32 = value of o
+        return xs.elements
+    end when
+    return 0 as u64
+end fn
+
+fn make() returns array of i32
+    return [1, 2, 3]
+end fn
+
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    write count(xs)
+    write count(make())
+    write count([1, 2, 3])
+    write xs.elements
+    var empty as array of i32? = nothing
+    write count(empty)
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(
+      success,
+      "an owning array must convert to an optional parameter: {stderr}"
+    );
+    assert_eq!(
+      stdout.trim(),
+      "3\n3\n3\n3\n0",
+      "the argument and the source must stay usable; stderr: {stderr}"
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "the transferred argument must be released exactly once: {stderr}"
+    );
+  }
+
   #[test]
   fn test_struct_text_field_deep_copy_isolated() {
     let code = r#"
@@ -383,13 +430,13 @@ end when
   }
 
   #[test]
-  fn test_vec2_of_str_by_value_deep_copy_no_leak() {
+  fn test_array_of_text_by_value_deep_copy_no_leak() {
     let code = r#"
-fn take_vec(v as vec2 of text) returns nothing
+fn take_vec(copy v as array of text) returns nothing
     write "ok"
 end fn
 
-var v as vec2 of text = vec2("a", "b")
+var v as array of text = ["a", "b"]
 take_vec(v)
 "#;
     let (stdout, stderr, success) = run_lale(code);

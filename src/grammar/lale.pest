@@ -207,15 +207,14 @@ pointer = { "pointer" ~ !(ms_ln ~ "to") }
 
 // Composite types
 // Scalars and user type names: i32, text, pointer, MyType, ...
-// Vector types: vec2 of T, vec3 of T, vec4 of T
 // Array types: array of T, 2D array of T, array of i32 of 5 elements
 //   See doc/proposals/LDP-0003-dynamic-arrays-and-views.md §2.1.9–§2.1.13.
 //   The legacy bracketed array spellings were removed with the array
 //   implementation (LDP-0003 §4.2.15), so `type_name` has no bracket form.
+//   The specialised vector types (vec2/vec3/vec4) were removed with Phase 6e;
+//   rank-1 and rank-2 arrays replace them.
 //   `of` = what it's made of (storage), `in` = what it represents (physics)
 optional_marker = _{ "?" }
-vector_kind = { "vec2" | "vec3" | "vec4" }
-vector_type = { vector_kind ~ ms_ln ~ "of" ~ ms_ln ~ type_name }
 
 // Rank prefix for multi-dimensional arrays: 2D, 3D, 4D, ...
 // Digit-led, which no identifier can be, so it cannot be confused with a type name.
@@ -252,7 +251,6 @@ array_type_core = {
 array_element_type = {
   ownership_type |
   array_type_core |
-  vector_type |
   ((u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
     f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier))
 }
@@ -281,7 +279,6 @@ element_word = _{ "elements" ~ !identifier_continue }
 type_name = {
   ownership_type |
   array_type |
-  vector_type |
   ((u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
     f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier) ~ optional_marker?)
 }

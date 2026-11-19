@@ -25,7 +25,22 @@ fn type_name_rejects_a_partial_match() {
 fn type_name_accepts_a_full_match() {
   assert!(parse_fully(Rule::type_name, "i32").is_ok());
   assert!(parse_fully(Rule::type_name, "array of i32").is_ok());
-  assert!(parse_fully(Rule::type_name, "vec3 of f64").is_ok());
+  assert!(parse_fully(Rule::type_name, "2D array of f64").is_ok());
+}
+
+#[test]
+fn vector_type_spellings_were_removed() {
+  // `vecN of T` was removed with the array migration (LDP-0003 Phase 6e); a
+  // rank-N array replaces it, so the old spelling no longer parses as a type.
+  // The whole-input rule matters here: a prefix match would accept `vec3` as a
+  // user type name and silently ignore `of f64`.
+  for src in ["vec2 of f64", "vec3 of f64", "vec4 of u32"] {
+    let result = parse_fully(Rule::type_name, src);
+    assert!(
+      result.is_err(),
+      "`{src}` must no longer parse as a whole type"
+    );
+  }
 }
 
 // ==================== REFERENCES (LDP-0003 Phase 4a-i) ====================

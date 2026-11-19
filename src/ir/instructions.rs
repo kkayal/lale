@@ -101,57 +101,31 @@ pub enum Instruction {
     base: ValueId,
     exp: ValueId,
   },
-  /// Vector cross product: dst = lhs × rhs
-  Cross {
-    dst: ValueId,
-    lhs: ValueId,
-    rhs: ValueId,
-  },
-  /// Vector dot product: dst = lhs · rhs
+  /// Scalar dot product: dst = lhs ⋅ rhs. On numbers the operation is
+  /// multiplication; array dot products are generated as loops (LDP-0003 §3.7).
   Dot {
     dst: ValueId,
     lhs: ValueId,
     rhs: ValueId,
   },
   /// Determinant of a square rank-2 rectangular array of floating-point
-  /// elements (LDP-0003 §3.7). `src` is the descriptor value and `dst` receives
-  /// the scalar result. The elimination is the canonical partial-pivoting LU
-  /// (§3.7), so every backend that implements this instruction produces the same
-  /// bits.
+  /// elements (LDP-0003 §3.7). `src` is the descriptor **address** and `dst`
+  /// receives the scalar result. The elimination is the canonical
+  /// partial-pivoting LU (§3.7), so every backend that implements this
+  /// instruction produces the same bits.
   Determinant {
     dst: ValueId,
     src: ValueId,
     element: IrType,
   },
   /// Inverse of a square rank-2 rectangular floating-point array (LDP-0003
-  /// §3.7). `dst` receives the optional form of the rank-2 array: absent when a
-  /// pivot is exactly zero (the singularity test).
+  /// §3.7). `src` is the descriptor **address**; `dst` receives the optional
+  /// form of the rank-2 array: absent when a pivot is exactly zero (the
+  /// singularity test).
   Inverse {
     dst: ValueId,
     src: ValueId,
     element: IrType,
-  },
-  /// Build a 2-component vector from element values
-  BuildVec2 {
-    dst: ValueId,
-    elements: [ValueId; 2],
-  },
-  /// Build a 3-component vector from element values
-  BuildVec3 {
-    dst: ValueId,
-    elements: [ValueId; 3],
-  },
-  /// Build a 4-component vector from element values
-  BuildVec4 {
-    dst: ValueId,
-    elements: [ValueId; 4],
-  },
-  /// Extract an element from a vector value
-  ExtractVecElement {
-    dst: ValueId,
-    src: ValueId,
-    index: u32,
-    inner_ty: IrType,
   },
   /// Extract an element from a fixed-array value by a runtime linear index.
   ///
@@ -600,7 +574,6 @@ impl Instruction {
       | Instruction::CheckedNeg { dst, .. }
       | Instruction::PtrDiff { dst, .. }
       | Instruction::Pow { dst, .. }
-      | Instruction::Cross { dst, .. }
       | Instruction::Dot { dst, .. }
       | Instruction::Determinant { dst, .. }
       | Instruction::Inverse { dst, .. } => Some(*dst),
@@ -673,11 +646,6 @@ impl Instruction {
       | Instruction::ExtractField { dst, .. }
       | Instruction::InsertField { dst, .. }
       | Instruction::StructFieldPtr { dst, .. }
-      // Vector constructors
-      | Instruction::BuildVec2 { dst, .. }
-      | Instruction::BuildVec3 { dst, .. }
-      | Instruction::BuildVec4 { dst, .. }
-      | Instruction::ExtractVecElement { dst, .. }
       | Instruction::ExtractArrayElement { dst, .. } => Some(*dst),
 
       // Optional ops
@@ -720,7 +688,6 @@ impl Instruction {
       | Instruction::CheckedAdd { lhs, rhs, .. }
       | Instruction::CheckedSub { lhs, rhs, .. }
       | Instruction::CheckedMul { lhs, rhs, .. }
-      | Instruction::Cross { lhs, rhs, .. }
       | Instruction::Dot { lhs, rhs, .. }
       | Instruction::PtrDiff { lhs, rhs, .. }
       | Instruction::Pow {
@@ -801,12 +768,8 @@ impl Instruction {
 
       // Struct ops
       Instruction::BuildStruct { fields, .. } => fields.clone(),
-      Instruction::BuildVec2 { elements, .. } => elements.to_vec(),
-      Instruction::BuildVec3 { elements, .. } => elements.to_vec(),
-      Instruction::BuildVec4 { elements, .. } => elements.to_vec(),
       Instruction::ExtractField { src, .. } => vec![*src],
       Instruction::ExtractArrayElement { src, index, .. } => vec![*src, *index],
-      Instruction::ExtractVecElement { src, .. } => vec![*src],
       Instruction::InsertField { src, val, .. } => vec![*src, *val],
       Instruction::StructFieldPtr { struct_ptr, .. } => vec![*struct_ptr],
 

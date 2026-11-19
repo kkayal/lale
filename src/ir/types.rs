@@ -52,12 +52,6 @@ pub enum IrType {
   DynamicArray { element: Box<IrType>, rank: u64 },
   /// User-defined struct (type)
   Struct { name: String },
-  /// 2-component vector with inner element type
-  Vec2(Box<IrType>),
-  /// 3-component vector with inner element type
-  Vec3(Box<IrType>),
-  /// 4-component vector with inner element type
-  Vec4(Box<IrType>),
   /// Optional type (T?)
   Optional(Box<IrType>),
   /// Non-owning reference value (LDP-0003 §3.1.4): an 8-byte pointer to a
@@ -86,10 +80,11 @@ pub fn dynamic_array_descriptor_size(rank: u64) -> Option<u32> {
 ///
 /// The IR prints a struct name verbatim after `%`, so the name may not contain
 /// the tokenizer's punctuation. A composite inner type would otherwise leak its
-/// spelling into the name — `vec3<f64>` produced `%optional_vec3<f64>`, which
-/// broke struct-definition parsing and therefore `--roundtrip`. The inner type
-/// is rendered, its `%` prefixes are dropped (so `%Pair` stays `Pair`), and the
-/// result goes through the shared name sanitiser.
+/// spelling into the name — a descriptor such as `2D array<f64>` would produce
+/// `%optional_2D array<f64>`, which broke struct-definition parsing and
+/// therefore `--roundtrip`. The inner type is rendered, its `%` prefixes are
+/// dropped (so `%Pair` stays `Pair`), and the result goes through the shared
+/// name sanitiser.
 ///
 /// The definition (`ensure_optional_struct` in IR generation), the layout lookup
 /// (`optional_payload_offset` in the interpreter), and
@@ -223,10 +218,7 @@ impl IrType {
       IrType::Array { .. }
       | IrType::DynamicArray { .. }
       | IrType::Struct { .. }
-      | IrType::Optional(_)
-      | IrType::Vec2(_)
-      | IrType::Vec3(_)
-      | IrType::Vec4(_) => None,
+      | IrType::Optional(_) => None,
     }
   }
 
@@ -248,9 +240,6 @@ impl IrType {
         // 1 byte discriminant + inner type size
         inner.size_bytes().map(|s| 1 + s)
       }
-      IrType::Vec2(inner) => inner.size_bytes().map(|s| 2 * s),
-      IrType::Vec3(inner) => inner.size_bytes().map(|s| 3 * s),
-      IrType::Vec4(inner) => inner.size_bytes().map(|s| 4 * s),
     }
   }
 
@@ -312,21 +301,6 @@ impl IrType {
       _ => None,
     }
   }
-
-  /// Create a 2-component vector type.
-  pub fn vec2(inner: IrType) -> Self {
-    IrType::Vec2(Box::new(inner))
-  }
-
-  /// Create a 3-component vector type.
-  pub fn vec3(inner: IrType) -> Self {
-    IrType::Vec3(Box::new(inner))
-  }
-
-  /// Create a 4-component vector type.
-  pub fn vec4(inner: IrType) -> Self {
-    IrType::Vec4(Box::new(inner))
-  }
 }
 
 impl fmt::Display for IrType {
@@ -364,9 +338,6 @@ impl fmt::Display for IrType {
       }
       IrType::Struct { name } => write!(f, "%{}", name),
       IrType::Optional(inner) => write!(f, "{}?", inner),
-      IrType::Vec2(inner) => write!(f, "vec2<{}>", inner),
-      IrType::Vec3(inner) => write!(f, "vec3<{}>", inner),
-      IrType::Vec4(inner) => write!(f, "vec4<{}>", inner),
       IrType::Reference { target } => write!(f, "ref<{}>", target),
     }
   }
@@ -484,13 +455,13 @@ mod tests {
   }
 
   /// The optional helper-struct name is embedded in printed IR, so it must not
-  /// contain characters the IR tokenizer treats as punctuation. `vec3<f64>?`
-  /// would otherwise print as `%optional_vec3<f64>?`, which cannot be re-read
-  /// as a struct name.
+  /// contain characters the IR tokenizer treats as punctuation. `2D array<f64>?`
+  /// would otherwise print as `%optional_2D array<f64>?`, which cannot be
+  /// re-read as a struct name.
   #[test]
   fn optional_struct_name_is_ir_safe() {
-    let name = optional_struct_name(&IrType::vec3(IrType::F64));
-    assert_eq!(name, "optional_vec3_f64_");
+    let name = optional_struct_name(&IrType::dynamic_array(IrType::F64, 2));
+    assert_eq!(name, "optional_2D_array_f64_");
     for forbidden in [
       '<', '>', '?', ' ', '=', ':', ',', '(', ')', '{', '}', '[', ']', ';', '"', '%',
     ] {

@@ -104,9 +104,9 @@ fn test_array_of_user_type_parses_fully() {
 }
 
 #[test]
-fn test_array_of_vector_parses_fully() {
-  // The element type is a full type name, so a vector element is expressible.
-  assert!(parses_fully(Rule::type_name, "array of vec2 of f64"));
+fn test_array_of_array_parses_fully() {
+  // The element type is a full type name, so the jagged spelling nests.
+  assert!(parses_fully(Rule::type_name, "array of array of f64"));
 }
 
 #[test]
@@ -359,8 +359,8 @@ fn test_multi_dimensional_bracketed_form_is_not_a_type() {
 }
 
 #[test]
-fn test_plain_and_vector_types_still_parse_fully() {
-  for src in ["i32", "text", "pointer", "vec3 of f64", "MyType", "i32?"] {
+fn test_plain_types_still_parse_fully() {
+  for src in ["i32", "text", "pointer", "array of f64", "MyType", "i32?"] {
     assert!(
       parses_fully(Rule::type_name, src),
       "`{src}` should still parse as a type"
@@ -464,7 +464,7 @@ fn test_is_array_type_str_covers_array_spellings() {
   ] {
     assert!(is_array_type_str(src), "`{src}` should be an array");
   }
-  for src in ["i32", "text", "vec3 of f64"] {
+  for src in ["i32", "text", "f64"] {
     assert!(!is_array_type_str(src), "`{src}` should not be an array");
   }
 }

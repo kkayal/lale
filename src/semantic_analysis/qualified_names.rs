@@ -58,7 +58,7 @@ impl QualifiedFunctionName {
   /// Make a parameter type string safe to embed in a function name.
   ///
   /// The IR tokenizer splits on whitespace and on `= : , ( ) { } [ ] < > ; "`,
-  /// so a source spelling such as `array of i32` or `vec3<f64>`
+  /// so a source spelling such as `array of i32` or `2D array of f64`
   /// cannot appear verbatim in a printed function name: the IR would not parse
   /// back, which broke `--roundtrip` for any function taking such a parameter.
   /// Keep ASCII alphanumerics and `_`; replace every other character with `_`
@@ -278,7 +278,12 @@ mod tests {
   /// produce a tokenizer-safe component (LDP-0003 `--roundtrip` fix).
   #[test]
   fn test_sanitized_parameter_types_are_ir_safe() {
-    for ty in ["array of i32", "2D array of f64", "vec3<f64>", "ptr<text>"] {
+    for ty in [
+      "array of i32",
+      "2D array of f64",
+      "3D array of i32",
+      "ptr<text>",
+    ] {
       let mangled = QualifiedFunctionName::new("f", vec![ty]).0;
       assert!(
         !mangled.chars().any(|c| IR_UNSAFE_CHARS.contains(&c)),

@@ -357,7 +357,6 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
         name: Spanned::new(var_name.clone(), stdin.target.span.clone()),
         type_annotation: Some(TypeName {
           base_type: BaseType::Text,
-          inner_type: None,
           array_element: None,
           rank: 0,
           array_dimensions: vec![],

@@ -2485,6 +2485,110 @@ array_operator_tests.rs` (`determinant_of_small_matrices`,
 semantic_error_coverage_tests.rs` (M2.04 twice, M2.05, static non-square, rank
 1, rank 3, untyped literal, unit mismatch).
 
+### 6e — Vector-type removal, version bumps, migration (implemented)
+
+**What landed.**
+
+- **The vector surface is gone from the compiler.** Removed: the grammar rules
+  `vector_kind` / `vector_type`; `BaseType::Vec2/Vec3/Vec4` and
+  `TypeName.inner_type`; `IrType::Vec2/Vec3/Vec4`; the `Cross`,
+  `BuildVec2/3/4`, and `ExtractVecElement` instructions (with their builder,
+  printer, and parser arms); the interpreter's `Value::Vec2/3/4`, their
+  arithmetic/comparison/copy/format/destroy arms, and `Value::extract_float`;
+  the semantic vector rules in `type_compatibility.rs`, `unit_analysis`, the
+  analyzer (dot/cross messages, `vecN` constructor checks, heap-ownership and
+  reference-path walks), and IR generation (constructor handling, type
+  spellings, size, deep-copy and ownership predicates, `format_vec_value`).
+- **`Instruction::Cross` was removed with them.** A cross product reaches IR
+  generation only through the array path (generated loops); on scalars semantic
+  analysis rejects it and IR generation treats it as unreachable. `Dot` stays
+  for the scalar product.
+- **Version bumps (D5, option a).** `IR_FORMAT_MAJOR = 2`, `IR_FORMAT_MINOR = 0`;
+  `doc/ABI_SPECIFICATION.md` is **3.0** with a changelog entry and the three
+  vector layout rows deleted. `doc/IR_SPECIFICATION.md` documents 2.0 and the
+  `determinant` / `inverse` instructions (missing from the 1.1 text).
+- **Migration.** `examples/complex.lale` uses `array of f64` for its vector
+  section; its stdout hash is unchanged (`76dfd17c…a30b`) because `debug`
+  writes to stderr, where the vector rendering became the array JSON form.
+  Vector-specific tests were migrated (parser dot/cross execution, declaration
+  and parameter forms, IR round trip, unit-analysis dot rules) or replaced by
+  array equivalents; whole-input parser tests assert that `vecN of T` no longer
+  parses.
+- **Docs.** `ARCHITECTURE.md` §5.20 is rewritten as "Vectors and Matrices Are
+  Arrays" (decision, rationale, compile-time table, glyph rules, grammar);
+  the IR type/instruction tables, the ABI layout table, the by-value copy table,
+  and the aggregate-parameter warning note are updated. `doc/lale.md` replaces
+  the "Vectors and Dot/Cross Product" section with "Vectors and Matrices".
+  `roadmap.md` §3.2 item 11 and `TODO.md [T-009]` are retired (matrices are
+  rank-2 arrays); `TODO.md [T-038]` is refreshed to the actual phase status.
+
+**Decisions taken inside 6e.**
+
+1. **`vecN of T` is removed at the grammar, not kept as a parse-only shim.**
+   A reference to it is now a parse error; the alternative (parsing the old
+   spelling and rejecting it in semantic analysis, like `view of T`) would keep
+   the type family in the AST for a diagnostic only. The whole-input parser
+   test records the removal.
+2. **`Value::extract_float` is deleted rather than kept test-only.** Its only
+   remaining callers were the vector unit tests, so keeping it would have been
+   dead code with a `#[cfg(test)]` excuse.
+3. **The matrix operations are documented in the IR spec now.** 6d added
+   `Determinant` / `Inverse` to the printer and parser but not to
+   `IR_SPECIFICATION.md`; 6e's version bump is the natural point to record them.
+
+**Follow-up fixes (same increment).** 6e surfaced two pre-existing ownership
+failures in the optional-array paths; both are fixed, together with a third one
+the fix uncovered, and each has a regression test.
+
+1. **An owning array now converts to an optional-array parameter.** A call such
+   as `f(xs)` against `fn f(v as array of T?)` previously reached "Unsupported
+   type conversion from Ptr(...) to Optional(DynamicArray ...)", because only a
+   bare array parameter had an ownership-aware argument path. The argument loop
+   now builds the optional value under the same rules as an `array of T?`
+   binding — a literal is constructed in place, a stored value is copied, and an
+   owned rvalue is moved — and a by-value optional-array parameter adopts what
+   it receives instead of copying it a second time, so the callee's frame
+   cleanup releases exactly one payload. Test:
+   `test_optional_array_parameter_accepts_an_owning_array` (lvalue, call result,
+   literal, and a `nothing`-valued variable; plain run, no leak).
+2. **A returned array literal transfers its payload through the optional
+   result.** `return [1, 2, 3]` in a `returns array of T?` function used to
+   deep-copy the literal and leave the original allocation behind. The
+   optional-array return branch now follows the bare-array branch exactly: a
+   local is cleared and moved, a global or borrowed value is copied, and an
+   owned rvalue is wrapped as-is. Test:
+   `returning_an_array_literal_through_an_optional_moves_the_payload` (1D and
+   2D, plain and `--roundtrip`, no leak).
+3. **Reassignment from a call keeps the moved payload alive.** `o = make()` —
+   an optional target and a call result that owns its descriptor — released the
+   call's payload at statement end while the optional still pointed at it, so
+   the next `value of o` read freed memory. The wrap helper now claims the
+   descriptor temporary when it moves it. Test:
+   `reassigning_from_a_call_moves_the_payload`.
+
+Two round-trip tests that had been weakened around these defects are restored:
+`test_roundtrip_with_optional_array_parameter` passes an owning `2D array of
+f64` again, and `test_roundtrip_with_optional_array_local` calls a function
+that returns an array literal through the optional form.
+
+**Known limits (still open).**
+
+- Carried from 6d and unchanged: `#unit of` resolves only identifiers and
+  member fields; `<1/K>` is not writable; a `ref` parameter fed a struct field
+  loses the descriptor; an element-wise array returned as an optional leaks one
+  payload.
+
+**Verification.** `cargo clippy --workspace --all-targets -- -D warnings` is
+clean; `cargo build --workspace` then `cargo nextest run --workspace` pass
+(3867 tests, 0 failed); `cargo test --workspace --doc` passes (13 passed, 1
+ignored); `examples/complex.lale` is byte-identical plain and under
+`--roundtrip` (`76dfd17c…a30b`); `lale-validate` reports **0 HIGH / 11 MEDIUM /
+139 LOW (150)** — five fewer LOW findings than 6d, because the removed
+instructions and value variants carried five silent-`unwrap_or` sites — and its
+IR coverage is 100% over 86 instructions (was 91). The follow-up fixes add four
+tests (3863 → 3867) and change neither the example hash nor the validator
+counts.
+
 ## Phase 7 — The `C` modifier and integration
 
 **Goal.** Complete the export side, without blocking the Phase 5 import work.

@@ -1157,18 +1157,18 @@ mod vector_e2e_tests {
   }
 
   #[test]
-  fn test_vec3_dot_product_execution() {
+  fn test_dot_product_execution() {
     // a · b = 10·2 + 0·3 + 0·0 = 20
     let source = r#"
-var a as vec3 of f64 = vec3(10.0, 0.0, 0.0)
-var b as vec3 of f64 = vec3(2.0, 3.0, 0.0)
+var a as array of f64 = [10.0, 0.0, 0.0]
+var b as array of f64 = [2.0, 3.0, 0.0]
 var d as f64 = a dot b
 write d
 "#;
     let (success, stdout, stderr) = run_lale_program(source);
     assert!(
       success,
-      "vec3 dot product should compile and run. stderr: {}",
+      "the dot product should compile and run. stderr: {}",
       stderr
     );
     assert_eq!(
@@ -1181,14 +1181,14 @@ write d
   }
 
   #[test]
-  fn test_vec3_cross_product_execution() {
+  fn test_cross_product_execution() {
     // a × b = (10,0,0) × (2,3,0) = (0, 0, 30)
     // The cross product is perpendicular to both operands, so dotting it
     // against a and b yields 0; its squared length is 30² = 900.
     let source = r#"
-var a as vec3 of f64 = vec3(10.0, 0.0, 0.0)
-var b as vec3 of f64 = vec3(2.0, 3.0, 0.0)
-var c as vec3 of f64 = a cross b
+var a as array of f64 = [10.0, 0.0, 0.0]
+var b as array of f64 = [2.0, 3.0, 0.0]
+var c as array of f64 = a cross b
 var c_dot_a as f64 = c dot a
 var c_dot_b as f64 = c dot b
 var c_dot_c as f64 = c dot c
@@ -1199,7 +1199,7 @@ write c_dot_c
     let (success, stdout, stderr) = run_lale_program(source);
     assert!(
       success,
-      "vec3 cross product should compile and run. stderr: {}",
+      "the cross product should compile and run. stderr: {}",
       stderr
     );
     let lines: Vec<&str> = stdout.lines().collect();

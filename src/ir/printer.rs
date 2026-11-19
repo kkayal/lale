@@ -402,10 +402,6 @@ impl IrPrinter {
       Instruction::Pow { dst, base, exp } => {
         format!("{} = pow {}, {}", dst, base, exp)
       }
-      Instruction::Cross { dst, lhs, rhs } => {
-        format!("{} = cross {}, {}", dst, lhs, rhs)
-      }
-
       Instruction::Dot { dst, lhs, rhs } => {
         format!("{} = dot {}, {}", dst, lhs, rhs)
       }
@@ -699,32 +695,6 @@ impl IrPrinter {
         )
       }
 
-      Instruction::BuildVec2 {
-        dst,
-        elements: [x, y],
-      } => {
-        format!("{} = buildvec2 {}, {}", dst, x, y)
-      }
-      Instruction::BuildVec3 {
-        dst,
-        elements: [x, y, z],
-      } => {
-        format!("{} = buildvec3 {}, {}, {}", dst, x, y, z)
-      }
-      Instruction::BuildVec4 {
-        dst,
-        elements: [x, y, z, w],
-      } => {
-        format!("{} = buildvec4 {}, {}, {}, {}", dst, x, y, z, w)
-      }
-      Instruction::ExtractVecElement {
-        dst,
-        src,
-        index,
-        inner_ty,
-      } => {
-        format!("{} = extractvecelem {}, {}, {}", dst, src, index, inner_ty)
-      }
       Instruction::ExtractArrayElement {
         dst,
         src,

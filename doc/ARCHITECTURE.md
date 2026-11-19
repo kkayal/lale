@@ -108,7 +108,7 @@ This document describes the internal architecture of the Lale compiler for devel
    - 5.17 [Optional Types](#517-optional-types)
    - 5.18 [Error Stack](#518-error-stack)
    - 5.19 [Alert Statement](#519-alert-statement)
-   - 5.20 [Vector Types and Dot/Cross Product](#520-vector-types-and-dotcross-product)
+   - 5.20 [Vectors and Matrices Are Arrays](#520-vectors-and-matrices-are-arrays)
    - 5.21 [`×` (U+00D7 MULTIPLICATION SIGN) Excluded from Grammar](#521-u00d7-multiplication-sign-excluded-from-grammar)
    - 5.22 [Superscript Digits as Power Operators](#522-superscript-digits-as-power-operators)
    - 5.23 [Field Encapsulation via `private`](#523-field-encapsulation-via-private)
@@ -1083,7 +1083,7 @@ branches happen to assign the same value). Tracking the exact point where a join
 was judged not worth the complexity.
 
 **Type coverage.** All scalar kinds are tracked — `Bool`, `Int`, `Uint`, `Float`, and `Text`.
-Aggregate values (structs, enums, arrays, optionals, vectors) are intentionally **not** tracked:
+Aggregate values (structs, enums, arrays, optionals) are intentionally **not** tracked:
 no consumer needs aggregate constants today, and supporting them would require a recursive
 `ConstValue`, recursive literal folding, and a JSON-style encoding. This is a scoped, additive
 extension for if/when a consumer appears.
@@ -1128,7 +1128,7 @@ supports _typed_ binary folding, not just leaves. Two layers make this sound:
    `const_eval`. For a comparison it folds with the **operand** type (the expression's own result
    type would be `bool`); for a bare literal it honours the caller's `ty_hint`. `Trap` propagates
    from a subexpression, and `Unknown` is returned when any operand is unknown or the operator is
-   not a numeric fold (logical/bitwise/shift/pow/vector/string operations).
+   not a numeric fold (logical/bitwise/shift/pow/string operations).
 
 3. **`IrGenerator::eval_const` + dead-branch elimination** — the IR-generation consumer (in
    `src/ir_gen.rs`). `eval_const` is the IR-side counterpart of `expr_const_value_typed`: it folds
@@ -1155,7 +1155,7 @@ supports _typed_ binary folding, not just leaves. Two layers make this sound:
 
 **Still to be wired up.** The runtime `NaN` and `Inf` traps are done.
 Deeper chain folding — eliminating a later `match` arm once an earlier guard is proven
-`true`/`false` — is likewise deferred. Aggregate constants (structs/enums/arrays/optionals/vectors)
+`true`/`false` — is likewise deferred. Aggregate constants (structs/enums/arrays/optionals)
 are not tracked (see "Type coverage" above).
 
 **Guard matching (fallback).** When the constant proof does not apply, the analyzer falls back
@@ -1449,10 +1449,11 @@ Additional types (`QualifiedFunctionName`, `VariableKey`, `QualifiedTypeName`) a
 
 #### 4.5.10 Array Operators
 
-A dynamic array is the only container type, so the operations that used to
-belong to the built-in vector and matrix types are defined on array operands
-(LDP-0003 §3.7, Phase 6). The rules below are the semantic contracts; code
-generation for them is described in §4.7.10.
+A dynamic array is the only container type. A rank-1 array is the vector
+representation and a rank-2 rectangular array the matrix representation, so the
+operations a reader would expect from specialised vector and matrix types are
+defined on array operands (LDP-0003 §3.7, Phase 6). The rules below are the
+semantic contracts; code generation for them is described in §4.7.10.
 
 **What is defined.**
 
@@ -1855,9 +1856,10 @@ pub enum IrType {
     Char,
     Ptr(Box<IrType>),                 // Typed pointer with target type
     Array { element: Box<IrType>, size: u64 },
+    DynamicArray { element: Box<IrType>, rank: u64 },  // descriptor
     Struct { name: String },           // Struct name; field info stored in module
-    Vec2(Box<IrType>), Vec3(Box<IrType>), Vec4(Box<IrType>),
     Optional(Box<IrType>),
+    Reference { target: Box<IrType> }, // 8-byte pointer to a descriptor copy
 }
 ```
 
@@ -1940,12 +1942,15 @@ Instructions are grouped into categories. Every instruction produces zero or one
 `ValueId`. There are **no implicit conversions**; the IR generator must emit
 explicit conversion instructions where needed.
 
-##### Arithmetic, vectors, and bitwise
+##### Arithmetic and bitwise
 
 - Arithmetic: `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Pow`
 - Checked integer arithmetic: `CheckedAdd`, `CheckedSub`, `CheckedMul`, `CheckedNeg`
 - Pointer difference: `PtrDiff`
-- Vector ops: `Cross`, `Dot`, `BuildVec2`, `BuildVec3`, `BuildVec4`, `ExtractVecElement`
+- Scalar dot product: `Dot` (multiplication on numbers; array dot products are
+  generated as loops)
+- Matrix operations: `Determinant`, `Inverse` (the canonical elimination of
+  LDP-0003 §3.7 is the instruction's semantics; see §4.7.10)
 - Bitwise: `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `Shl`, `Shr`, `UShr`
 
 ##### Comparison & Logical
@@ -2016,7 +2021,7 @@ All explicit Lale conversions are encoded:
 
 - `Concat(lhs, rhs)` — string concatenation.
 - `TextCopy(src)` — deep-copy a `text`'s data without freeing the source.
-- `DeepCopy(src)` — recursively deep-copy an aggregate value (`text`, struct, enum, optional, vector).
+- `DeepCopy(src)` — recursively deep-copy an aggregate value (`text`, struct, enum, optional).
 - `BuildStruct`, `ExtractField`, `InsertField`, `StructFieldPtr`, `GetFieldPtr`.
 - `GlobalAddr(global)` — address of a global variable.
 - `Some`, `None`, `UnwrapOptional`.
@@ -2106,7 +2111,7 @@ Key points:
   whose runtime values carry the result's extents; the suffix is absent for every
   scalar-returning extern.
 - `ir_type` is the `IrType` `Display` form, e.g. `i64`, `ptr`, `ptr<i32>`,
-  `[10 x i32]`, `%Point`, `f64?`, `vec3<f64>`.
+  `[10 x i32]`, `%Point`, `f64?`, `2D array<f64>`.
 - SSA values are written `%N`; block references are written `%block-name`.
 - Block labels are unique within a function. Nested lowering can produce duplicate
   block names in memory; the printer appends a numeric suffix (`when.body.1`,
@@ -2227,20 +2232,21 @@ private **AAPCS64-based internal ABI**: little-endian, 8-byte pointers, 16-byte
 stack alignment, and AAPCS64 struct/optional packing. The FFI boundary uses the
 host platform C ABI.
 
-| Type                  | Layout                                    |
-| --------------------- | ----------------------------------------- |
-| `bool`                | 1 byte (0 = false, 1 = true)              |
-| `i8` / `u8`           | 1 byte                                    |
-| `i16` / `u16` / `f16` | 2 bytes, 2-byte aligned                   |
-| `i32` / `u32` / `f32` | 4 bytes, 4-byte aligned                   |
-| `i64` / `u64` / `f64` | 8 bytes, 8-byte aligned                   |
-| `char`                | 4 bytes, 4-byte aligned                   |
-| `pointer`             | 8 bytes, 8-byte aligned                   |
-| `f128` (future)       | 16 bytes, 16-byte aligned                 |
-| `T?` (optional)       | `{ is_present: bool, value: T }`          |
-| Struct                | AAPCS64 field layout                      |
-| Array `T[n]`          | `n * sizeof(T)` contiguous bytes          |
-| `vec2`/`vec3`/`vec4`  | `2`/`3`/`4` × `sizeof(T)`, aligned to `T` |
+| Type                  | Layout                           |
+| --------------------- | -------------------------------- |
+| `bool`                | 1 byte (0 = false, 1 = true)     |
+| `i8` / `u8`           | 1 byte                           |
+| `i16` / `u16` / `f16` | 2 bytes, 2-byte aligned          |
+| `i32` / `u32` / `f32` | 4 bytes, 4-byte aligned          |
+| `i64` / `u64` / `f64` | 8 bytes, 8-byte aligned          |
+| `char`                | 4 bytes, 4-byte aligned          |
+| `pointer`             | 8 bytes, 8-byte aligned          |
+| `f128` (future)       | 16 bytes, 16-byte aligned        |
+| `T?` (optional)       | `{ is_present: bool, value: T }` |
+| Struct                | AAPCS64 field layout             |
+| `inline array of T`   | `n * sizeof(T)` contiguous bytes |
+| `array of T`          | 32-byte descriptor (rank 1)      |
+| `rD array of T`       | `8 * (2 + r)`-byte descriptor    |
 
 #### Allocation and Leak Detection
 
@@ -3229,7 +3235,6 @@ by-reference default) to _explicitly acknowledge the copy_. Code that wrote
 | `text`                                        | deep copy — allocate a fresh buffer, copy the UTF-8 bytes, new `{ptr, bytes, chars}`; auto-freed |
 | array                                         | deep copy — allocate and copy every element (recursively for nested arrays)                      |
 | struct                                        | deep copy — recursively copy every field                                                         |
-| `vec2`/`vec3`/`vec4`                          | copy every element — bitwise for primitive elements (O(1)); deep for `text`/struct elements      |
 | enum                                          | copy the discriminant and payload (deep-copy aggregate payload)                                  |
 | `T?` (optional)                               | copy the inner `T` (deep if aggregate); `nothing` copies to `nothing`                            |
 
@@ -3298,10 +3303,9 @@ warning: parameter 'data' of type 'Point' is copied by value at every call.
       fn f(copy data as Point)
 ```
 
-`pointer` is intentionally excluded (see the pointer exception above). Vectors
-of primitives (`vec3 of f64`) are fixed-size and cheap, so they are also not
-warned; a vector with aggregate elements (`vec2 of text`) behaves like a struct
-and is warned.
+`pointer` is intentionally excluded (see the pointer exception above). There is
+no cheap fixed-size aggregate to exempt any more: every array copies its payload
+when passed by value, so the warning applies to every array parameter.
 
 #### Migration from the old rule
 
@@ -3516,68 +3520,88 @@ handles disambiguation with the error-stack operation `alert error messages`.
 
 ---
 
-### 5.20 Vector Types and Dot/Cross Product
+### 5.20 Vectors and Matrices Are Arrays
 
 #### Decision
 
-Lale supports primitive vector types (`vec2 of T`, `vec3 of T`, `vec4 of T`) with built‑in dot product (`⋅` or `dot`) and cross product (`⨯` or `cross`) operators. Semantic rules validate correct usage at compile time.
+Lale has **no dedicated vector or matrix types**. A rank-1 array is the vector
+representation and a rank-2 rectangular array is the matrix representation; the
+dot product (`·`, `dot`), the cross product (`⨯`, `cross`), matrix
+multiplication, `transpose`, `determinant`, and `inverse` are defined on array
+operands (LDP-0003 §3.7). The former `vec2 of T` / `vec3 of T` / `vec4 of T`
+types, their `vecN(...)` constructors, and the matching IR type/instruction set
+were removed once the array operators were complete (LDP-0003 Phase 6e).
 
 #### Rationale
 
-1. **Unique selling point** — No language combines built‑in vector types, first‑class physical units, and dot/cross product operators. Lale is the first.
-2. **Physical units on vectors** — The existing unit analysis extends naturally: `force ⋅ displacement` produces a scalar with multiplied units, `r ⨯ F` produces a vector with the same unit multiplication.
-3. **Compile‑time safety** — The type system prevents invalid operations:
+1. **One container, one set of rules.** A vector and a matrix are the same
+   runtime object seen at different ranks, so a separate type family duplicated
+   the descriptor, the memory management, and every operation for no benefit.
+2. **Lengths are values, not types.** §2.1.10 of the proposal makes an array's
+   extent a runtime value; a `vec3` baked a length into the type, which conflicts
+   with `grow`, `shrink`, and function parameters of varying length.
+3. **Physical units extend naturally.** `force ⋅ displacement` produces a scalar
+   with the multiplied unit and `r ⨯ F` a rank-1 array with the same unit
+   multiplication, because the scalar operation's unit rule applies per element.
+4. **Compile-time safety is preserved.** The array contracts check rank, element
+   type, and (where known) shape at compile time, and the same rules at run time
+   otherwise:
 
-| Operation | Signature                           | Compile check                                                    |
-| --------- | ----------------------------------- | ---------------------------------------------------------------- |
-| u ⋅ v`    | `vecN of T ⋅ vecN of T → T`         | Both must be same N and inner type T. Valid for all N.           |
-| `s ⋅ t`   | `T ⋅ T → T` (scalar dot)            | Both scalars of same type T. Equivalent to `s * t`.              |
-| `u ⨯ v`   | `vec3 of T ⨯ vec3 of T → vec3 of T` | Both must be `vec3 of T`. Rejected for `vec2`/`vec4`/non‑vector. |
-| `s * v`   | `T * vecN of T → vecN of T`         | Scalar–vector multiplication uses `*`, not `⋅`.                  |
-
-1. **Scalar-to-vector assignment rejected** — `var foo as vec3 of f64 = 500` is a compile error. No implicit splatting. Use `vec3(500, 500, 500)` or `[500, 500, 500]`.
-2. **No operator conflicts** — `⋅` is used inside angle brackets for unit syntax (`<kg⋅m/s²>`) and `⨯` is used in expressions for cross product. The PEG parser distinguishes productions naturally by enclosing context. `⨯` is not valid in unit syntax (cross product of units is meaningless).
-3. **Consistent with Lale's style** — Lale uses English keywords for operators (`bitwise and`). `dot`/`cross` keywords are available alongside `⋅`/`⨯` Unicode operators.
+| Operation   | Signature                                       | Compile / run-time check                                           |
+| ----------- | ----------------------------------------------- | ------------------------------------------------------------------ |
+| `u dot v`   | Two rank-1 numeric arrays, equal element counts | Same element type; equal lengths (static when known, else runtime) |
+| `u ⋅ v`     | The same operation, Unicode spelling            | Identical                                                          |
+| `u cross v` | Two rank-1 numeric arrays, exactly 3 elements   | Same element type; length 3 (static when known, else runtime)      |
+| `m * n`     | Rank-2 × rank-2, or rank-2 × rank-1             | Inner extents agree; `vector * matrix` is rejected                 |
+| `s * a`     | A scalar and an array of any rank               | The scalar must have the element type                              |
 
 #### Important Distinction
 
-The dedicated cross-product symbol `⨯` (VECTOR OR CROSS PRODUCT, U+2A2F) is valid only in expressions (cross product on vec3). It is **not** valid in unit syntax — cross product of scalar units is meaningless. The generic multiplication sign `×` (MULTIPLICATION SIGN, U+00D7) is **completely excluded from the Lale grammar**. For unit multiplication, use `⋅` (U+22C5 DOT OPERATOR) or `*` (ASCII asterisk).
+The cross-product symbol `⨯` (VECTOR OR CROSS PRODUCT, U+2A2F) is valid only in
+expressions. It is **not** valid in unit syntax — a cross product of scalar units
+is meaningless. The generic multiplication sign `×` (U+00D7) is **completely
+excluded from the Lale grammar**; units multiply with `⋅` (U+22C5 DOT OPERATOR) or
+`*` (ASCII asterisk).
 
-Similarly, the `*` operator is rejected when both operands are vectors (there is no "plain multiplication" between vectors; use `dot` or `cross`).
+Plain `*` between two rank-1 arrays is rejected: there is no component-wise
+product spelling and no implicit row-vector operation. Use `dot` or `cross`, or
+`transpose(m) * v` for a row-vector product.
 
 #### Dot Glyph Clarification
 
-The middle dot `·` (U+00B7) is a generic punctuation character, not a mathematical operator. It is excluded from both expressions and unit syntax, following the same principle as `×` exclusion. Use `⋅` (U+22C5 DOT OPERATOR) for all dot‑product and unit‑multiplication notation.
+The middle dot `·` (U+00B7) is a generic punctuation character, not a
+mathematical operator. It is excluded from both expressions and unit syntax,
+following the same principle as the `×` exclusion. Use `⋅` (U+22C5 DOT OPERATOR)
+for all dot-product and unit-multiplication notation.
 
-#### Grammar Design
+#### Grammar
 
 ```pest
-vector_kind = { "vec2" | "vec3" | "vec4" }
-vector_type = { vector_kind ~ ms_ln ~ "of" ~ ms_ln ~ type_name }
-
-type_name = {
-  vector_type |   // "vec3 of f64" — must precede identifier (no reserved keywords)
-  ("[" ~ os ~ ... ~ "]" ~ optional_marker?) |
-  ((u8 | i8 | ... | single_identifier) ~ arr_index? ~ optional_marker?)
+// Array types only: array of T, 2D array of T, 3D array of T, ...
+array_type = { array_type_core ~ optional_marker? }
+array_type_core = {
+  (rank ~ ms_ln)? ~ array_word ~ ms_ln ~ "of" ~ ms_ln ~ array_element_type ~ extent_clause?
 }
 ```
 
-The `vector_type` rule is recursive via `type_name`, enabling `vec3 of vec3 of f32` (a 3×3 matrix). The `of` keyword separates _storage_ composition from _physical_ dimensions (`in <unit>`):
+The element type is a full `type_name`, so the jagged spelling nests
+(`array of array of T`) while the rank prefix keeps the rectangular spelling
+distinct (§2.1.12 of the proposal). `of` separates a type constructor from its
+element type; `in <unit>` states the physical unit:
 
 ```lale
-var position as vec3 of f64 in <m> = vec3(1.0, 2.0, 3.0)
-//           ^^^^^^^^^^^ type        ^^^^^ unit
-//           "of" = what it's made of (storage)
-//                                "in" = what it represents (physics)
+var position as array of f64 in <m> = [1.0, 2.0, 3.0]
+//                          ^^^^^^ unit
+//              "of" = what it's made of (storage)
 ```
-
-**2D cross product — rejected**: `⨯` on `vec2 of T` is a compile error. Rationale: correctness over convenience.
 
 #### Implementation
 
-✅ Implemented (August 2026): grammar (`vector_kind`), type system (`IrType::Vec2/Vec3/Vec4`), Pratt infix operators (`dot`/`⋅`, `cross`/`⨯`), semantic and unit validation, IR instructions (`Dot`, `Cross`, `BuildVec*`, `ExtractVecElement`), and the interpreter.
-
-Remaining: nested vectors / matrices — the grammar accepts `vecN of vecM of T`, but `TypeName.inner_type` stores only one nesting level.
+Implemented (LDP-0003 Phases 6a–6e): the array operators (§4.5.10), their code
+generation (§4.7.10), the `Determinant` / `Inverse` instructions, and the
+removal of the vector grammar rules, `BaseType::Vec2/3/4`, `TypeName.inner_type`,
+`IrType::Vec2/3/4`, `Cross`, `BuildVec*`, `ExtractVecElement`, and
+`Value::Vec2/3/4`. `examples/complex.lale` uses arrays for its vector section.
 
 ### 5.21 `×` (U+00D7 MULTIPLICATION SIGN) Excluded from Grammar
 

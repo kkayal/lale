@@ -543,9 +543,6 @@ impl Module {
       }
       IrType::DynamicArray { rank, .. } => crate::ir::dynamic_array_descriptor_size(*rank)? as u64,
       IrType::Array { element, size } => self.type_size_inner(element, stack)? * *size,
-      IrType::Vec2(inner) => self.type_size_inner(inner, stack)? * 2,
-      IrType::Vec3(inner) => self.type_size_inner(inner, stack)? * 3,
-      IrType::Vec4(inner) => self.type_size_inner(inner, stack)? * 4,
       IrType::Struct { name } => self.struct_layout_inner(name, stack)?.size,
     })
   }
@@ -560,9 +557,6 @@ impl Module {
       IrType::Optional(inner) => self.type_align_inner(inner, stack)?,
       IrType::DynamicArray { .. } => 8,
       IrType::Array { element, .. } => self.type_align_inner(element, stack)?,
-      IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
-        self.type_align_inner(inner, stack)?
-      }
       IrType::Struct { name } => self.struct_layout_inner(name, stack)?.align,
     })
   }

@@ -1,7 +1,7 @@
 # Lale IR Format Specification
 
 **Status:** Authoritative reference for the line-oriented IR serialization format
-**IR format version:** 1.0
+**IR format version:** 2.0
 **Snapshot:** Lale v0.2.0
 
 This document is the single source of truth for the Lale Intermediate
@@ -22,7 +22,7 @@ A serialized module is a plain-text, line-oriented file. Each construct occupies
 one line, except function bodies, which span multiple lines delimited by braces.
 
 ```text
-; ir-version: 1.1
+; ir-version: 2.0
 ; Module: example
 
 %text = type { ptr: ptr, bytes: u64, chars: u64 }
@@ -68,9 +68,10 @@ Every serialized module begins with a version line:
   accept any minor version within a supported major version.
 
 The current major/minor are defined in `src/ir/mod.rs` as `IR_FORMAT_MAJOR` and
-`IR_FORMAT_MINOR`. Minor 1.1 adds the optional `ffi_contract` suffix on an
-extern declaration (§4); a 1.0 reader that ignores an unrecognised suffix and a
-1.1 reader of a 1.0 module both remain valid.
+`IR_FORMAT_MINOR`. Major 2.0 removes the `vec<T>` type spelling and the
+`buildvec*` / `extractvecelem` instructions (LDP-0003 Phase 6e), so a 1.x reader
+cannot consume a 2.x module and vice versa. Minor 1.1 added the optional
+`ffi_contract` suffix on an extern declaration (§4).
 
 ---
 
@@ -157,7 +158,6 @@ positions in `params` whose runtime values provide the result's extents.
 | `2D array<T>` … `ND array<T>` | dynamic array, rank N        |
 | `[N x T]`                     | inline fixed array (field)   |
 | `%Name`                       | struct reference             |
-| `vec2<T>` `vec3<T>` `vec4<T>` | vectors                      |
 | `T?`                          | optional                     |
 
 `array<T>` carries the element type and the rank only. Extents are values, not
@@ -165,8 +165,8 @@ part of the type: `array of i32 of 5 elements` and `array of i32` are the same
 IR type (LDP-0003 §2.1.1, §2.1.10). `[N x T]` survives for an `inline` field,
 which has compile-time extents and no descriptor.
 
-Nested pointer and vector types use nested angle brackets, e.g.
-`ptr<ptr<i32>>`, `vec3<f64>`.
+Nested pointer and array types use nested angle brackets, e.g.
+`ptr<ptr<i32>>`, `2D array<f64>`.
 
 ---
 
@@ -193,7 +193,7 @@ Nested pointer and vector types use nested angle brackets, e.g.
 Every value-producing instruction has the form `%dst = op operands`. Effect
 instructions have no destination. Terminators end a block.
 
-### Arithmetic, vectors, bitwise
+### Arithmetic, bitwise
 
 | Opcode                                    | Form                                       |
 | ----------------------------------------- | ------------------------------------------ |
@@ -201,16 +201,20 @@ instructions have no destination. Terminators end a block.
 | `neg`                                     | `%d = neg %s`                              |
 | `ptrdiff`                                 | `%d = ptrdiff %l, %r`                      |
 | `pow`                                     | `%d = pow %base, %exp`                     |
-| `cross` `dot`                             | `%d = op %l, %r`                           |
+| `dot`                                     | `%d = dot %l, %r` (scalar product)         |
+| `determinant`                             | `%d = determinant %descriptor, T`          |
+| `inverse`                                 | `%d = inverse %descriptor, T`              |
 | `checked_add` `checked_sub` `checked_mul` | `%d = op T %l, %r at "file" line col`      |
 | `checked_neg`                             | `%d = checked_neg T %s at "file" line col` |
 | `bitand` `bitor` `bitxor`                 | `%d = op %l, %r`                           |
 | `bitnot`                                  | `%d = bitnot %s`                           |
 | `shl` `shr` `ushr`                        | `%d = op %l, %r`                           |
-| `buildvec2`                               | `%d = buildvec2 %x, %y`                    |
-| `buildvec3`                               | `%d = buildvec3 %x, %y, %z`                |
-| `buildvec4`                               | `%d = buildvec4 %x, %y, %z, %w`            |
-| `extractvecelem`                          | `%d = extractvecelem %s, N, T`             |
+
+`determinant` and `inverse` take the **address** of a rank-2 descriptor and its
+element type. `determinant` yields a scalar; `inverse` yields the optional form
+of the rank-2 array (absent when a pivot is exactly zero). The elimination is the
+canonical partial-pivoting LU of LDP-0003 §3.7, so the instruction _is_ the
+contract every backend must reproduce (ARCHITECTURE.md §4.7.10).
 
 ### Comparison & logical
 

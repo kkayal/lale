@@ -1868,7 +1868,6 @@ CREATE TABLE IF NOT EXISTS metadata (
       let element = Box::new(Self::reconstruct_type_name(element));
       return TypeName {
         base_type: element.base_type.clone(),
-        inner_type: element.inner_type.clone(),
         array_element: Some(element),
         rank,
         array_dimensions: Vec::new(),
@@ -1900,7 +1899,6 @@ CREATE TABLE IF NOT EXISTS metadata (
 
     TypeName {
       base_type,
-      inner_type: None,
       array_element: None,
       rank: 0,
       array_dimensions: Vec::new(),
@@ -3061,7 +3059,6 @@ mod tests {
       name: Spanned::new("mass".to_string(), location.clone()),
       type_annotation: TypeName {
         base_type: BaseType::F64,
-        inner_type: None,
         array_element: None,
         rank: 0,
         array_dimensions: vec![],

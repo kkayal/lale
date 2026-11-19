@@ -207,16 +207,6 @@ fn build_broad_module() -> Module {
       base: ValueId::new(14),
       indices: vec![ValueId::new(0)],
     },
-    Instruction::BuildVec2 {
-      dst: ValueId::new(30),
-      elements: [ValueId::new(18), ValueId::new(18)],
-    },
-    Instruction::ExtractVecElement {
-      dst: ValueId::new(31),
-      src: ValueId::new(30),
-      index: 0,
-      inner_ty: IrType::F64,
-    },
     Instruction::Some {
       dst: ValueId::new(32),
       value: ValueId::new(18),
@@ -267,15 +257,10 @@ fn build_broad_module() -> Module {
       base: ValueId::new(0),
       exp: ValueId::new(1),
     },
-    Instruction::Cross {
-      dst: ValueId::new(41),
-      lhs: ValueId::new(30),
-      rhs: ValueId::new(30),
-    },
     Instruction::Dot {
       dst: ValueId::new(42),
-      lhs: ValueId::new(30),
-      rhs: ValueId::new(30),
+      lhs: ValueId::new(18),
+      rhs: ValueId::new(18),
     },
     Instruction::PtrDiff {
       dst: ValueId::new(43),
@@ -507,18 +492,19 @@ fn parses_globals_and_structs() {
   assert_eq!(print_module(&parsed), text);
 }
 
-/// An optional composite value type (`vec3<f64>?`) must survive print/parse:
-/// after a closing `>` the `?` is a separate token, which the type parser has
-/// to accept on any base type. The helper struct's name must be tokenizable
-/// too (no `<`, `>` or `?`).
+/// An optional composite value type (`2D array<f64>?`) must survive
+/// print/parse: after a closing `>` the `?` is a separate token, which the type
+/// parser has to accept on any base type. The helper struct's name must be
+/// tokenizable too (no `<`, `>` or `?`).
 #[test]
 fn optional_composite_value_type_round_trips() {
-  let opt_type = IrType::optional(IrType::vec3(IrType::F64));
-  let mut m = Module::new_empty("opt_vec");
+  let inner = IrType::dynamic_array(IrType::F64, 2);
+  let opt_type = IrType::optional(inner.clone());
+  let mut m = Module::new_empty("opt_array");
 
-  let mut helper = StructDef::new(lale::ir::optional_struct_name(&IrType::vec3(IrType::F64)));
+  let mut helper = StructDef::new(lale::ir::optional_struct_name(&inner));
   helper.add_field("is_present", IrType::Bool);
-  helper.add_field("value", IrType::vec3(IrType::F64));
+  helper.add_field("value", inner.clone());
   m.add_struct(helper);
 
   let fid = m.add_function("f", opt_type.clone(), Linkage::Export);
@@ -557,10 +543,10 @@ fn optional_composite_value_type_round_trips() {
 
   let text = print_module(&m);
   assert!(
-    text.contains("vec3<f64>?"),
+    text.contains("2D array<f64>?"),
     "the optional composite spelling must be printed:\n{text}"
   );
-  let parsed = parse_module(&text).expect("parse printed module with an optional vector");
+  let parsed = parse_module(&text).expect("parse printed module with an optional array");
   assert_eq!(
     parsed.function_by_name("f").map(|f| f.return_type.clone()),
     Some(opt_type),
