@@ -2199,6 +2199,59 @@ layouts disappear.
 - The user guide documents the operators that exist now; the matrix-operation
   text lands with 6e, together with the vector-type removal.
 
+### 6b — Dot and cross products on rank-1 arrays (implemented)
+
+**What landed.**
+
+- **Semantic rules** (`check_array_binary_operation`). `⋅` / `dot` and `⨯` /
+  `cross` are the array operands' operators whenever at least one side is an
+  array. Both operands must be rank-1, numeric, and have the same element type
+  (M1.14: the empty case does not waive the element-type check). The dot
+  product's length rule is the element-count equality, rejected statically when
+  both counts are known (M1.06-style mismatches) and at run time otherwise. The
+  cross product requires exactly three elements on both sides, so the empty case
+  is rejected (M1.13) rather than treated as a special vector.
+- **Result types.** `expr_type_with_context` and `lookup_expr_type` return the
+  _element_ type for `dot` on arrays, so a declaration, a parameter, or a
+  returned value is typed as the scalar. `cross` keeps the array type.
+- **Units** need no new rule: `UnitComputer` already multiplies the units for
+  `Dot`/`Cross`, which is the §3.7 contract — `<m>` ⋅ `<s>` is `<m*s>`, and a
+  cross product of two `<m>` vectors has `<m*m>` elements.
+- **IR generation** (`emit_array_dot`, `emit_array_cross`). The dot product
+  allocates an accumulator of the element type, initialised to the additive
+  identity (`const_zero_of`), then adds the pairwise products in index order using
+  the checked integer instructions or the float instructions — so integer
+  elements are correct (they failed at run time on vectors), overflow traps, and
+  two empty operands give `0`. The cross product checks the length at run time,
+  reads the six components, computes the three differences of products with the
+  checked scalar instructions, and builds a fresh three-element result
+  descriptor. Both products are ordinary instruction sequences; no new IR
+  instruction was introduced.
+
+**Decisions taken inside 6b.**
+
+1. **A dot or cross result is never implicitly converted.** The element type of
+   the result is exactly the element type of the operands; a differing numeric
+   type is rejected before code generation.
+2. **The dot sum order is index order, one rounding per operation.** This is the
+   bit-determinism contract (§3.7): a future AOT backend must accumulate in the
+   same order. Documented in `ARCHITECTURE.md §4.7.10`.
+3. **Two literal operands take the result's declared element type.** `var d as
+f64 = [1.5, 2.0] dot [2.0, 4.0]` types both literals as `array of f64` from
+   the scalar declaration hint (`literal_vector_hint`); without a hint the
+   literals remain untyped and the existing "literals need a type" diagnostic
+   applies.
+4. **A cross product's runtime length check runs before any element is read**,
+   like the other extent checks, so a wrong-length operand is never partially
+   consumed.
+
+**Known limits of 6b.**
+
+- Matrix × matrix, matrix × vector, and `transpose` remain 6c; `m * m` still
+  reports "not implemented yet".
+- The user guide documents `dot` and `cross` for arrays; the vector-type
+  sections (dot/cross on `vec3`) are updated or removed in 6e.
+
 **Work items.**
 
 - Run the migration audit (§4.2.8) before removing anything: inventory every

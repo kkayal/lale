@@ -774,8 +774,8 @@ write 2 * a     // [20, 40, 60]
 ```
 
 `*` between **two** arrays is _not_ an element-wise product: it is reserved for
-matrix multiplication, so `vector * vector` and `vector * matrix` are rejected
-with a message naming the fix.
+matrix multiplication. To combine two vectors, use the dot or cross product
+below.
 
 Each element follows the scalar rule for its type. Adding two arrays of `bool`
 is therefore an error, and so is negating an array of an unsigned type:
@@ -804,6 +804,37 @@ When a count is known only while the program runs — it came from a `grow`, a
 function parameter, or a read — the check happens at run time, before any
 element is touched. A mismatch stops the program with a clear message instead of
 producing a half-built result.
+
+The **dot product** multiplies matching elements and adds the results, turning
+two equal-length vectors into one number:
+
+```lale
+var a as array of i32 = [1, 2, 3]
+var b as array of i32 = [4, 5, 6]
+
+write a dot b    // 32 — 1·4 + 2·5 + 3·6
+write a ⋅ b      // 32 — the same operator written with the dot glyph
+```
+
+Both operands must have the same element count and the same numeric element
+type. Two empty vectors are valid: a sum of no terms is `0`. The units multiply,
+so a dot product of an `<m>` vector and an `<s>` vector is an `<m*s>` number.
+
+The **cross product** is defined for exactly three elements and produces a new
+three-element vector:
+
+```lale
+var x as array of i32 = [1, 0, 0]
+var y as array of i32 = [0, 1, 0]
+
+write x cross y  // [0, 0, 1]
+write x ⨯ y      // [0, 0, 1] — the same operator written with the cross glyph
+```
+
+A length other than three is an error: rejected while compiling when the length
+is known, and by a runtime check otherwise. The element type must be numeric and
+the same on both sides, and the result's unit is the product of the operands'
+units.
 
 Arrays compare **deeply**. `==` first compares the shape, then the elements
 with their own `==`; `!=` is the opposite:

@@ -2592,6 +2592,11 @@ impl<'a> SemanticAnalyzer<'a> {
           _ => {
             // Dot product: vecN<T> · vecN<T> → T, scalar · scalar → scalar
             if bin.operator == BinaryOp::Dot {
+              // Array dot: two rank-1 arrays produce a scalar of the element
+              // type (LDP-0003 §3.7).
+              if let Some(element) = TypeInference::dynamic_array_element_type(&left_type) {
+                return element.to_string();
+              }
               // Return the inner type (scalar result)
               if let Some(inner) = left_type.find('<')
                 && left_type.ends_with('>')
@@ -8944,10 +8949,17 @@ fn check_array_binary_operation(
   let right_rank = TypeInference::dynamic_array_rank(right_type);
 
   let (Some(left_rank), Some(right_rank)) = (left_rank, right_rank) else {
-    // Scalar on one side: only `*` combines a scalar with an array.
+    // Scalar on one side. `dot` and `cross` need two arrays; `*` is the only
+    // operator that pairs a scalar with an array.
     let array_is_left = left_rank.is_some();
     let array_type = if array_is_left { left_type } else { right_type };
     let scalar_type = if array_is_left { right_type } else { left_type };
+    if matches!(bin.operator, BinaryOp::Dot | BinaryOp::Cross) {
+      return Err(format!(
+        "{operator} requires two rank-1 arrays; got '{array_type}' and '{scalar_type}' \
+         (LDP-0003 §3.7)"
+      ));
+    }
     if bin.operator != BinaryOp::Mul {
       return Err(format!(
         "{operator} is not defined between an array ('{array_type}') and a scalar \
@@ -8989,6 +9001,57 @@ fn check_array_binary_operation(
   }
   if TypeInference::dynamic_array_rank(right_element).is_some() {
     return Err(jagged_array_error(operator, right_type));
+  }
+
+  // Dot and cross products take two rank-1 numeric arrays and multiply the
+  // units (§3.7). The dot product's length rule is the element-count equality;
+  // the cross product is defined for exactly three elements only.
+  if matches!(bin.operator, BinaryOp::Dot | BinaryOp::Cross) {
+    if left_rank != 1 || right_rank != 1 {
+      return Err(format!(
+        "{operator} requires rank-1 arrays (vectors); got '{left_type}' (rank {left_rank}) \
+         and '{right_type}' (rank {right_rank}). Matrix operations use `*` (LDP-0003 §3.7)"
+      ));
+    }
+    if left_element != right_element {
+      return Err(format!(
+        "{operator} requires the same element type on both sides; got '{left_element}' and \
+         '{right_element}' — the empty case does not waive the element-type check \
+         (LDP-0003 §3.7)"
+      ));
+    }
+    if !is_numeric_element_type(left_element) {
+      return Err(format!(
+        "{operator} requires a numeric element type; '{left_element}' is not numeric \
+         (LDP-0003 §3.7)"
+      ));
+    }
+    if bin.operator == BinaryOp::Cross {
+      // Length 3, checked statically when known (the empty case does not exempt
+      // a vector from the rule) and at run time otherwise.
+      for (side, expr) in [("left", &bin.left), ("right", &bin.right)] {
+        if let Some(shape) = analyzer.static_array_shape(expr)
+          && shape.first() != Some(&3)
+        {
+          return Err(format!(
+            "cross product requires exactly 3 elements on both sides; the {side} operand has \
+             {} (LDP-0003 §3.7)",
+            shape.first().copied().unwrap_or(0)
+          ));
+        }
+      }
+    } else if let Some(left_shape) = analyzer.static_array_shape(&bin.left)
+      && let Some(right_shape) = analyzer.static_array_shape(&bin.right)
+      && left_shape != right_shape
+    {
+      return Err(format!(
+        "dot product requires equal element counts; the operands have {} and {} \
+         (LDP-0003 §3.7)",
+        render_shape(&left_shape),
+        render_shape(&right_shape)
+      ));
+    }
+    return Ok(());
   }
 
   // `*` between two arrays is matrix multiplication, never an element-wise
@@ -9135,15 +9198,24 @@ fn render_shape(shape: &[u64]) -> String {
 /// cannot, because the element type is not visible in the generated loop, so it
 /// names the supported element types explicitly.
 fn scalar_operator_defined(ty: &str, op: BinaryOp) -> bool {
-  let numeric = matches!(
-    ty,
-    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
-  );
   match op {
-    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => numeric,
+    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+      is_numeric_element_type(ty)
+    }
     BinaryOp::Eq | BinaryOp::NotEq => type_supports_equality(ty),
     _ => false,
   }
+}
+
+/// Whether an array element type participates in the numeric operations
+/// (dot, cross, element-wise arithmetic, scalar multiplication). Lale performs no
+/// implicit numeric conversion, so an operand type is either exactly one of
+/// these or it is rejected (LDP-0003 §3.7).
+fn is_numeric_element_type(ty: &str) -> bool {
+  matches!(
+    ty,
+    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
+  )
 }
 
 /// Whether the scalar `==` is defined on `ty` for the deep-equality contract

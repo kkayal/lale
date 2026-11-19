@@ -140,6 +140,11 @@ enum ElementSource {
   Scalar(ValueId),
 }
 
+/// A resolved array operand: the address of its descriptor and its array type.
+/// `None` means the expression is not an array (a scalar operand, or a scalar
+/// literal).
+type ResolvedArrayOperand = Option<(ValueId, IrType)>;
+
 use crate::ir::builder::IrBuilder;
 use crate::ir::function::Linkage;
 use crate::ir::types::IrType;
@@ -2134,10 +2139,14 @@ impl<'a> IrGenerator<'a> {
       if matches!(bin.operator, BinaryOp::Or | BinaryOp::And | BinaryOp::Xor) {
         return "bool".to_string();
       }
-      // Dot product: vecN<T> · vecN<T> → T (extract inner scalar type)
+      // Dot product: vecN<T> · vecN<T> → T (extract inner scalar type), and
+      // array · array → the element type (LDP-0003 §3.7).
       if bin.operator == BinaryOp::Dot {
         let left_type = self.lookup_expr_type(&bin.left);
         if left_type != "unknown" {
+          if let Some(element) = TypeInference::dynamic_array_element_type(&left_type) {
+            return element.to_string();
+          }
           if let Some(inner) = left_type.find('<')
             && left_type.ends_with('>')
           {
@@ -2148,6 +2157,9 @@ impl<'a> IrGenerator<'a> {
         // Left is unknown, try right side
         let right_type = self.lookup_expr_type(&bin.right);
         if right_type != "unknown" {
+          if let Some(element) = TypeInference::dynamic_array_element_type(&right_type) {
+            return element.to_string();
+          }
           if let Some(inner) = right_type.find('<')
             && right_type.ends_with('>')
           {
@@ -9294,6 +9306,8 @@ impl<'a> IrGenerator<'a> {
         | BinaryOp::Mod
         | BinaryOp::Eq
         | BinaryOp::NotEq
+        | BinaryOp::Dot
+        | BinaryOp::Cross
     ) {
       return false;
     }
@@ -9305,9 +9319,26 @@ impl<'a> IrGenerator<'a> {
       return true;
     }
     // Both operands are literals: only a declared array type can give them one.
-    Self::is_array_literal(&binary.left)
-      && Self::is_array_literal(&binary.right)
-      && matches!(type_hint, Some(IrType::DynamicArray { .. }))
+    // A dot or cross product yields the element type, so a numeric declaration
+    // hint types both literal operands as rank-1 arrays of that element.
+    if !(Self::is_array_literal(&binary.left) && Self::is_array_literal(&binary.right)) {
+      return false;
+    }
+    match binary.operator {
+      BinaryOp::Dot | BinaryOp::Cross => Self::literal_vector_hint(type_hint).is_some(),
+      _ => matches!(type_hint, Some(IrType::DynamicArray { .. })),
+    }
+  }
+
+  /// The array type a literal dot/cross operand takes: the scalar `type_hint`
+  /// (the operation's result type is the element type) as a rank-1 array, or the
+  /// hint unchanged when it is already an array.
+  fn literal_vector_hint(type_hint: Option<&IrType>) -> Option<IrType> {
+    match type_hint? {
+      array @ IrType::DynamicArray { .. } => Some(array.clone()),
+      scalar if scalar.is_numeric() => Some(IrType::dynamic_array(scalar.clone(), 1)),
+      _ => None,
+    }
   }
 
   /// Whether an expression is an array literal (possibly grouped).
@@ -9326,7 +9357,7 @@ impl<'a> IrGenerator<'a> {
     &mut self,
     expr: &Expr,
     hint: Option<&IrType>,
-  ) -> CompileResult<Option<(ValueId, IrType)>> {
+  ) -> CompileResult<ResolvedArrayOperand> {
     if let Some(storage) = self.dynamic_array_storage(expr)? {
       return Ok(Some(storage));
     }
@@ -9346,41 +9377,56 @@ impl<'a> IrGenerator<'a> {
     Ok(Some((slot, array_type)))
   }
 
-  /// Generate an element-wise array operation, a scalar × array product, or a
-  /// deep array comparison (LDP-0003 §3.7, §3.1.2).
+  /// Resolve both operands of an array operation. A literal operand takes the
+  /// other operand's array type, or `type_hint` when both are literals. Either
+  /// side may be `None`: it is then not an array (a scalar operand, or a scalar
+  /// literal).
+  fn resolve_array_binary_operands(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+  ) -> CompileResult<(ResolvedArrayOperand, ResolvedArrayOperand)> {
+    let mut left = self.resolve_array_operand(&bin.left, type_hint)?;
+    let mut right = self.resolve_array_operand(&bin.right, type_hint)?;
+    let resolved_hint = left
+      .as_ref()
+      .map(|(_, array_type)| array_type.clone())
+      .or_else(|| right.as_ref().map(|(_, array_type)| array_type.clone()));
+    if left.is_none() {
+      left = self.resolve_array_operand(&bin.left, resolved_hint.as_ref())?;
+    }
+    if right.is_none() {
+      right = self.resolve_array_operand(&bin.right, resolved_hint.as_ref())?;
+    }
+    Ok((left, right))
+  }
+
+  /// Generate an element-wise array operation, a scalar × array product, a
+  /// dot or cross product, or a deep array comparison (LDP-0003 §3.7, §3.1.2).
   ///
   /// The result is a fresh descriptor whose payload this statement owns until a
-  /// binding or a container claims it.
+  /// binding or a container claims it (a scalar result for the dot product).
   fn try_generate_array_binary(
     &mut self,
     bin: &BinaryExpr,
     type_hint: Option<&IrType>,
   ) -> CompileResult<ValueId> {
-    if matches!(bin.operator, BinaryOp::Eq | BinaryOp::NotEq) {
-      return self.emit_array_equality(bin, type_hint);
+    match bin.operator {
+      BinaryOp::Eq | BinaryOp::NotEq => return self.emit_array_equality(bin, type_hint),
+      BinaryOp::Dot => {
+        let vector_hint = Self::literal_vector_hint(type_hint);
+        return self.emit_array_dot(bin, vector_hint.as_ref());
+      }
+      BinaryOp::Cross => {
+        let vector_hint = Self::literal_vector_hint(type_hint);
+        return self.emit_array_cross(bin, vector_hint.as_ref());
+      }
+      _ => {}
     }
 
     let left_type_str = self.lookup_expr_type(&bin.left);
     let right_type_str = self.lookup_expr_type(&bin.right);
-
-    // Resolve the typed side first: it supplies the array type a literal
-    // operand needs.
-    let mut left_operand = self.resolve_array_operand(&bin.left, type_hint)?;
-    let mut right_operand = self.resolve_array_operand(&bin.right, type_hint)?;
-    let resolved_hint = left_operand
-      .as_ref()
-      .map(|(_, array_type)| array_type.clone())
-      .or_else(|| {
-        right_operand
-          .as_ref()
-          .map(|(_, array_type)| array_type.clone())
-      });
-    if left_operand.is_none() {
-      left_operand = self.resolve_array_operand(&bin.left, resolved_hint.as_ref())?;
-    }
-    if right_operand.is_none() {
-      right_operand = self.resolve_array_operand(&bin.right, resolved_hint.as_ref())?;
-    }
+    let (left_operand, right_operand) = self.resolve_array_binary_operands(bin, type_hint)?;
     let left_is_array = left_operand.is_some();
     let right_is_array = right_operand.is_some();
     if !left_is_array && !right_is_array {
@@ -9731,12 +9777,7 @@ impl<'a> IrGenerator<'a> {
     bin: &BinaryExpr,
     type_hint: Option<&IrType>,
   ) -> CompileResult<ValueId> {
-    let left_operand = self.resolve_array_operand(&bin.left, type_hint)?;
-    let resolved_hint = left_operand
-      .as_ref()
-      .map(|(_, array_type)| array_type.clone())
-      .or_else(|| type_hint.cloned());
-    let right_operand = self.resolve_array_operand(&bin.right, resolved_hint.as_ref())?;
+    let (left_operand, right_operand) = self.resolve_array_binary_operands(bin, type_hint)?;
     let (Some((left_descriptor, left_array_type)), Some((right_descriptor, right_array_type))) =
       (left_operand, right_operand)
     else {
@@ -9835,6 +9876,210 @@ impl<'a> IrGenerator<'a> {
       BinaryOp::NotEq => self.builder.not(equal),
       _ => equal,
     })
+  }
+
+  /// Resolve the two rank-1 numeric arrays a dot or cross product takes, and
+  /// return their payload pointers, element type, and live counts.
+  #[allow(clippy::type_complexity)]
+  fn resolve_vector_operands(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+    operator: &str,
+  ) -> CompileResult<(ValueId, ValueId, IrType, ValueId, ValueId)> {
+    let (left_operand, right_operand) = self.resolve_array_binary_operands(bin, type_hint)?;
+    let (Some((left_descriptor, left_array_type)), Some((right_descriptor, right_array_type))) =
+      (left_operand, right_operand)
+    else {
+      return Err(CompileError::Generic(format!(
+        "{operator} needs two array operands; got '{}' and '{}'",
+        self.lookup_expr_type(&bin.left),
+        self.lookup_expr_type(&bin.right)
+      )));
+    };
+    let (element, left_rank) = match left_array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{left_array_type}'"),
+    };
+    let (right_element, right_rank) = match right_array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{right_array_type}'"),
+    };
+    if left_rank != 1 || right_rank != 1 || right_element != element {
+      return Err(CompileError::Generic(format!(
+        "{operator} needs two rank-1 arrays of the same element type; got '{left_array_type}' \
+         and '{right_array_type}'"
+      )));
+    }
+    let left_pointer = self.load_descriptor_word(left_descriptor, 1, "ptr", IrType::raw_ptr());
+    let right_pointer = self.load_descriptor_word(right_descriptor, 1, "ptr", IrType::raw_ptr());
+    let left_count = self.load_descriptor_extent(left_descriptor, 1, 1);
+    let right_count = self.load_descriptor_extent(right_descriptor, 1, 1);
+    Ok((
+      left_pointer,
+      right_pointer,
+      element,
+      left_count,
+      right_count,
+    ))
+  }
+
+  /// The dot product of two rank-1 arrays: the sum of the pairwise products,
+  /// carrying the product of the operand units (LDP-0003 §3.7).
+  ///
+  /// The count equality is the run-time length rule; the empty case is the
+  /// additive identity of the element type, so two empty arrays give `0`.
+  fn emit_array_dot(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+  ) -> CompileResult<ValueId> {
+    let operator = TypeChecker::operator_name(&bin.operator);
+    let (left_pointer, right_pointer, element, left_count, right_count) =
+      self.resolve_vector_operands(bin, type_hint, operator)?;
+    let equal = self.builder.eq(left_count, right_count);
+    self.builder.fail_unless(
+      equal,
+      format!(
+        "dot product requires equal element counts ({} vs {}; LDP-0003 §3.7)",
+        self.lookup_expr_type(&bin.left),
+        self.lookup_expr_type(&bin.right)
+      ),
+      bin.location.source_file.clone(),
+      bin.location.line as i64,
+      bin.location.col as i64,
+    );
+
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot take a dot product of '{element}': element size {element_size} is not positive"
+      )));
+    }
+    let zero = self.const_zero_of(&element)?;
+    let accumulator = self.builder.alloca(element.clone());
+    self.builder.store(zero, accumulator);
+    let cursor = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    let count = self.builder.bitcast(left_count, IrType::I64);
+    self.builder.store(zero_index, cursor);
+
+    let condition_block = self.builder.create_block("array.dot.cond");
+    let body_block = self.builder.create_block("array.dot.body");
+    let exit_block = self.builder.create_block("array.dot.exit");
+    self.builder.br(condition_block);
+
+    self.builder.position_at(condition_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let more = self.builder.lt(index, count);
+    self.builder.cond_br(more, body_block, exit_block);
+
+    self.builder.position_at(body_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let left_address = self.builder.add(left_pointer, offset, IrType::raw_ptr());
+    let right_address = self.builder.add(right_pointer, offset, IrType::raw_ptr());
+    let left_value = self.builder.load(left_address, element.clone());
+    let right_value = self.builder.load(right_address, element.clone());
+    let product = self.emit_int_mul(left_value, right_value, element.clone(), &bin.location);
+    let so_far = self.builder.load(accumulator, element.clone());
+    let sum = self.emit_int_add(so_far, product, element.clone(), &bin.location);
+    self.builder.store(sum, accumulator);
+    let index = self.builder.load(cursor, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, cursor);
+    self.builder.br(condition_block);
+
+    self.builder.position_at(exit_block);
+    Ok(self.builder.load(accumulator, element))
+  }
+
+  /// The cross product of two rank-1 arrays of exactly three elements each
+  /// (LDP-0003 §3.7). The result is a fresh three-element array; the units
+  /// multiply, which is the element operation's rule.
+  fn emit_array_cross(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+  ) -> CompileResult<ValueId> {
+    let operator = TypeChecker::operator_name(&bin.operator);
+    let (left_pointer, right_pointer, element, left_count, right_count) =
+      self.resolve_vector_operands(bin, type_hint, operator)?;
+
+    // Exactly three elements on both sides; the analyzer rejects a statically
+    // known length, so this is the run-time half of the same rule.
+    let three = self.builder.const_uint(IrType::U64, 3);
+    for count in [left_count, right_count] {
+      let is_three = self.builder.eq(count, three);
+      self.builder.fail_unless(
+        is_three,
+        "cross product requires exactly 3 elements on both sides (LDP-0003 §3.7)",
+        bin.location.source_file.clone(),
+        bin.location.line as i64,
+        bin.location.col as i64,
+      );
+    }
+
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot take a cross product of '{element}': element size {element_size} is not positive"
+      )));
+    }
+    // Read the six components once (1-based order a1..a3, b1..b3).
+    let mut left = Vec::with_capacity(3);
+    let mut right = Vec::with_capacity(3);
+    for component in 0..3i64 {
+      let offset = self
+        .builder
+        .const_int(IrType::I64, component * element_size);
+      let left_address = self.builder.add(left_pointer, offset, IrType::raw_ptr());
+      let right_address = self.builder.add(right_pointer, offset, IrType::raw_ptr());
+      left.push(self.builder.load(left_address, element.clone()));
+      right.push(self.builder.load(right_address, element.clone()));
+    }
+
+    // c1 = a2·b3 − a3·b2, c2 = a3·b1 − a1·b3, c3 = a1·b2 − a2·b1.
+    let mut components = Vec::with_capacity(3);
+    for (lhs, rhs) in [(1usize, 2usize), (2, 0), (0, 1)] {
+      let first = self.emit_int_mul(left[lhs], right[rhs], element.clone(), &bin.location);
+      let second = self.emit_int_mul(left[rhs], right[lhs], element.clone(), &bin.location);
+      components.push(self.emit_int_sub(first, second, element.clone(), &bin.location));
+    }
+
+    let extents = [three];
+    let (pointer_slot, count) = self.allocate_array_result(&extents, &element, &bin.location)?;
+    let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    for (component, value) in components.into_iter().enumerate() {
+      let offset = self
+        .builder
+        .const_int(IrType::I64, component as i64 * element_size);
+      let address = self.builder.add(result_pointer, offset, IrType::raw_ptr());
+      self.builder.store(value, address);
+    }
+    let result_type = IrType::dynamic_array(element, 1);
+    let result = self.build_array_result_descriptor(pointer_slot, &extents, count, 1, &result_type);
+    self.register_owned_temp_as(result, result_type);
+    Ok(result)
+  }
+
+  /// The additive identity of an array element type, used as the dot product's
+  /// initial accumulator (two empty arrays therefore yield `0`).
+  fn const_zero_of(&mut self, element: &IrType) -> CompileResult<ValueId> {
+    match element {
+      IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 => {
+        Ok(self.builder.const_int(element.clone(), 0))
+      }
+      IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64 => {
+        Ok(self.builder.const_uint(element.clone(), 0))
+      }
+      IrType::F16 | IrType::F32 | IrType::F64 => Ok(self.builder.const_float(element.clone(), 0.0)),
+      other => Err(CompileError::Generic(format!(
+        "'{other}' has no additive identity, so it cannot be a dot-product element type"
+      ))),
+    }
   }
 
   /// Component-wise unary operation on an array (LDP-0003 §3.7).

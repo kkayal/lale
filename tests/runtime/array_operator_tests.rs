@@ -431,6 +431,199 @@ check()
   assert!(!stdout.contains('['), "no result after the trap: {stdout}");
 }
 
+// ==================== DOT PRODUCT ====================
+
+/// The dot product sums the pairwise products. Integer elements are the case
+/// the vector implementation used to fail on, so they are tested first.
+#[test]
+fn dot_product_of_integer_arrays() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of i32 = [1, 2, 3]
+    var b as array of i32 = [4, 5, 6]
+    var d as i32 = a dot b
+    write d
+    var u as array of u32 = [2, 3]
+    var v as array of u32 = [4, 5]
+    var du as u32 = u dot v
+    write du
+    var neg as array of i64 = [-1, 2]
+    var pos as array of i64 = [3, 4]
+    var dn as i64 = neg dot pos
+    write dn
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "32\n23\n5", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// The `⋅` spelling and literal operands take the element type from the
+/// declaration of the result.
+#[test]
+fn dot_product_of_float_arrays_with_literal_operands() {
+  let code = r#"
+fn check() returns nothing
+    var f as f64 = [1.5, 2.0] dot [2.0, 4.0]
+    write f
+    var g as f64 = [1.0, 2.0, 3.0] ⋅ [4.0, 5.0, 6.0]
+    write g
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "11\n32", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// Two equal empty arrays are valid operands and give the additive identity in
+/// the product of the operand units (M1.04, M1.05).
+#[test]
+fn dot_product_of_empty_operands_yields_zero() {
+  let code = r#"
+var e_m as array of f64 in <m> = []
+var e_s as array of f64 in <s> = []
+var square as f64 in <m*m> = e_m dot e_m
+var cross_unit as f64 in <m*s> = e_m dot e_s
+var empty_i as array of i32 = []
+var also_empty as array of i32 = []
+var zero as i32 = empty_i dot also_empty
+write square
+write cross_unit
+write zero
+write #unit of square
+write #unit of cross_unit
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "0\n0\n0\n<m*m>\n<m*s>", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// The count equality is checked at run time when the extents are not
+/// statically known.
+#[test]
+fn dot_product_runtime_count_mismatch_aborts() {
+  let code = r#"
+fn dot_of(left as array of i32, right as array of i32) returns i32
+    return left dot right
+end fn
+
+fn check() returns nothing
+    var a as array of i32 = [1, 2]
+    var b as array of i32 = [3, 4, 5]
+    write dot_of(a, b)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(!success, "the count mismatch must abort");
+  assert!(
+    stderr.contains("dot product requires equal element counts"),
+    "stderr: {stderr}"
+  );
+  assert!(!stdout.contains('['), "no result after the abort: {stdout}");
+}
+
+/// Each element goes through the scalar operation, so an overflowing product or
+/// sum traps exactly as the scalar multiplication would.
+#[test]
+fn dot_product_integer_overflow_traps() {
+  let code = r#"
+fn check() returns nothing
+    var big as array of i64 = [9223372036854775807]
+    var two as array of i64 = [2]
+    write big dot two
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(!success, "overflow must trap");
+  assert!(
+    stderr.to_lowercase().contains("overflow"),
+    "the trap must name overflow: {stderr}"
+  );
+  assert!(!stdout.contains('1'), "no result after the trap: {stdout}");
+}
+
+// ==================== CROSS PRODUCT ====================
+
+/// The cross product of two three-element arrays is a fresh three-element
+/// array: `e1 × e2 = e3`.
+#[test]
+fn cross_product_of_integer_arrays() {
+  let code = r#"
+fn check() returns nothing
+    var e1 as array of i32 = [1, 0, 0]
+    var e2 as array of i32 = [0, 1, 0]
+    var e3 as array of i32 = e1 cross e2
+    write e3
+    write e3.elements
+    var a as array of i32 = [1, 2, 3]
+    var b as array of i32 = [4, 5, 6]
+    write a ⨯ b
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "[0, 0, 1]\n3\n[-3, 6, -3]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// The result elements carry the product of the operand units.
+#[test]
+fn cross_product_multiplies_units() {
+  let code = r#"
+var a as array of f64 in <m> = [1.0, 0.0, 0.0]
+var b as array of f64 in <m> = [0.0, 1.0, 0.0]
+var c as array of f64 in <m*m> = a cross b
+write c
+write #unit of c
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "[0, 0, 1]\n<m*m>", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// A length other than three is checked at run time when the extent is not
+/// statically known, and the empty case is not exempt.
+#[test]
+fn cross_product_runtime_length_mismatch_aborts() {
+  let code = r#"
+fn cross_of(left as array of i32, right as array of i32) returns array of i32
+    return left cross right
+end fn
+
+fn check() returns nothing
+    var two as array of i32 = [1, 2]
+    write cross_of(two, two)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(!success, "a non-three length must abort");
+  assert!(
+    stderr.contains("cross product requires exactly 3 elements on both sides"),
+    "stderr: {stderr}"
+  );
+  assert!(!stdout.contains('['), "no result after the abort: {stdout}");
+}
+
 // ==================== IR ROUND TRIP ====================
 
 /// The generated code uses only existing instructions, so a serialise /
@@ -444,6 +637,8 @@ fn check() returns nothing
     write a + b
     write a * 3
     write a == b
+    write a dot b
+    write a cross b
 end fn
 
 check()

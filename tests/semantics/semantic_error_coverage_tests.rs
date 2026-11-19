@@ -841,6 +841,110 @@ var c as array of i32 = v * m
   );
 }
 
+// ==================== DOT AND CROSS PRODUCTS (LDP-0003 §3.7) ====================
+
+/// The element-type check applies to the empty operands too (M1.14).
+#[test]
+fn test_dot_product_rejects_different_element_types() {
+  assert_error(
+    r#"
+var e_m as array of f64 in <m> = []
+var e_t as array of text = []
+var d as f64 = e_m dot e_t
+"#,
+    "dot product requires the same element type on both sides",
+  );
+}
+
+/// The cross product needs exactly three elements; the empty case does not
+/// exempt it (M1.13).
+#[test]
+fn test_cross_product_rejects_empty_operands() {
+  assert_error(
+    r#"
+var e_m as array of f64 in <m> = []
+var c as array of f64 = e_m cross e_m
+"#,
+    "cross product requires exactly 3 elements on both sides",
+  );
+}
+
+/// A statically known length other than three is rejected the same way.
+#[test]
+fn test_cross_product_rejects_a_static_two_length() {
+  assert_error(
+    r#"
+var a as array of i32 = [1, 2]
+var b as array of i32 = [3, 4]
+var c as array of i32 = a cross b
+"#,
+    "cross product requires exactly 3 elements on both sides; the left operand has 2",
+  );
+}
+
+/// Both products are rank-1 operations; matrix operands are a compile error.
+#[test]
+fn test_dot_product_rejects_a_matrix_operand() {
+  assert_error(
+    r#"
+var m as 2D array of i32 = [[1, 2], [3, 4]]
+var d as i32 = m dot m
+"#,
+    "dot product requires rank-1 arrays (vectors)",
+  );
+}
+
+/// A scalar on one side is not a dot operand.
+#[test]
+fn test_dot_product_rejects_a_scalar_operand() {
+  assert_error(
+    r#"
+var v as array of i32 = [1, 2, 3]
+var d as i32 = v dot 2
+"#,
+    "dot product requires two rank-1 arrays",
+  );
+}
+
+/// Both products are numeric operations.
+#[test]
+fn test_dot_product_rejects_a_text_element_type() {
+  assert_error(
+    r#"
+var a as array of text = ["a", "b"]
+var b as array of text = ["c", "d"]
+var d as text = a dot b
+"#,
+    "dot product requires a numeric element type",
+  );
+}
+
+/// The units multiply, so an `<m> · <s>` result must be declared `<m*s>`.
+#[test]
+fn test_dot_product_multiplies_units() {
+  let analyzer = analyze_code(
+    r#"
+var e_m as array of f64 in <m> = []
+var e_s as array of f64 in <s> = []
+var ok as f64 in <m*s> = e_m dot e_s
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "a dot product of <m> and <s> must be <m*s>, got: {:?}",
+    analyzer.get_errors()
+  );
+
+  assert_error(
+    r#"
+var e_m as array of f64 in <m> = []
+var e_s as array of f64 in <s> = []
+var bad as f64 in <m> = e_m dot e_s
+"#,
+    "Unit mismatch for 'bad'",
+  );
+}
+
 /// `~` (append) follows the same rule: the array branch in
 /// `check_binary_operand_types_ok` promised concatenation that code generation
 /// never implemented (it reached an ICE).
