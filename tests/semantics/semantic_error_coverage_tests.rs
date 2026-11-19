@@ -945,6 +945,100 @@ var bad as f64 in <m> = e_m dot e_s
   );
 }
 
+// ==================== MATRIX PRODUCTS AND TRANSPOSE (LDP-0003 §3.7) ====================
+
+/// The inner extents must agree, and a zero extent is a value, not a wildcard
+/// (M1.03).
+#[test]
+fn test_matrix_product_rejects_a_static_inner_mismatch() {
+  assert_error(
+    r#"
+fn check() returns nothing
+    var a20 as 2D array of f64 of 2 by 0 elements
+    var a23 as 2D array of f64 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    var product as 2D array of f64 = a20 * a23
+    write product
+end fn
+
+check()
+"#,
+    "matrix multiplication requires the left column extent to equal the right row extent",
+  );
+}
+
+/// Both operands must share an element type: no implicit numeric conversion.
+#[test]
+fn test_matrix_product_rejects_different_element_types() {
+  assert_error(
+    r#"
+var a as 2D array of i32 = [[1, 2], [3, 4]]
+var b as 2D array of i64 = [[1, 2], [3, 4]]
+var product as 2D array of i32 = a * b
+"#,
+    "matrix multiplication requires the same element type on both sides",
+  );
+}
+
+/// A non-numeric element type is not a matrix element type.
+#[test]
+fn test_matrix_product_rejects_non_numeric_elements() {
+  assert_error(
+    r#"
+var a as 2D array of text = [["a", "b"], ["c", "d"]]
+var product as 2D array of text = a * a
+"#,
+    "matrix multiplication requires a numeric element type",
+  );
+}
+
+/// A rank-3 operand has no matrix product.
+#[test]
+fn test_matrix_product_rejects_rank_three() {
+  assert_error(
+    r#"
+var c as 3D array of i32 = [[[1, 2]], [[3, 4]]]
+var d as 3D array of i32 = c * c
+"#,
+    "`*` between two arrays is matrix multiplication",
+  );
+}
+
+/// `transpose` is a rank-2 operation.
+#[test]
+fn test_transpose_rejects_a_vector() {
+  assert_error(
+    r#"
+var v as array of i32 = [1, 2, 3]
+var t as array of i32 = transpose(v)
+"#,
+    "transpose requires a 2D array",
+  );
+}
+
+/// A jagged operand is a rank-1 array of arrays, so it has no transpose.
+#[test]
+fn test_transpose_rejects_a_jagged_array() {
+  assert_error(
+    r#"
+var rows as array of array of i32 = [[1, 2], [3]]
+var t as array of array of i32 = transpose(rows)
+"#,
+    "transpose requires a 2D array",
+  );
+}
+
+/// A bare nested literal has no element type of its own, so it must be bound
+/// first; the diagnostic says so.
+#[test]
+fn test_transpose_rejects_an_untyped_literal() {
+  assert_error(
+    r#"
+var t as 2D array of f64 = transpose([[1.0, 2.0], [3.0, 4.0]])
+"#,
+    "transpose requires a 2D array",
+  );
+}
+
 /// `~` (append) follows the same rule: the array branch in
 /// `check_binary_operand_types_ok` promised concatenation that code generation
 /// never implemented (it reached an ICE).

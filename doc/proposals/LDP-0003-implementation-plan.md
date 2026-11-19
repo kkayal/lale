@@ -2252,6 +2252,73 @@ f64 = [1.5, 2.0] dot [2.0, 4.0]` types both literals as `array of f64` from
 - The user guide documents `dot` and `cross` for arrays; the vector-type
   sections (dot/cross on `vec3`) are updated or removed in 6e.
 
+### 6c — Matrix products and `transpose` (implemented)
+
+**What landed.**
+
+- **Semantic rules** (`check_array_binary_operation`). `*` between two arrays
+  now has the matrix meaning: rank-2 × rank-2 requires the left column extent to
+  equal the right row extent, rank-2 × rank-1 requires the matrix's column
+  extent to equal the vector's length, and both need the same numeric element
+  type. A rank-1 left operand keeps its rejection (`v * w` names `dot`/`cross`,
+  `v * m` names the missing row-vector operation); a rank-3 operand is rejected
+  as "not a matrix product". The inner-extent rule is checked statically when
+  both shapes are known — a zero extent is a value, not a wildcard (M1.03) — and
+  by the generated code otherwise.
+- **Result types.** `expr_type_with_context` returns rank 2 for matrix × matrix
+  and the rank-1 spelling for matrix × vector; `lookup_expr_type` does the same,
+  including the case where the right operand is an array literal (whose rank
+  comes from its nesting).
+- **`transpose`** is a built-in call rather than an operator: Lale has no infix
+  spelling for it and no generics for a library implementation, so
+  `visit_fn_call_expr` validates one rank-2 argument, `expr_type_with_context` /
+  `lookup_expr_type` answer with the rank-2 result, `compute_fn_call_unit` keeps
+  the argument's unit, and IR generation recognises the name directly.
+- **IR generation.** `emit_matrix_product` dispatches on the right operand's
+  rank; `emit_inner_sum` performs the Σ products with the checked scalar
+  instructions (so integer elements are exact and overflow traps), starting from
+  the additive identity, which is why a zero inner extent yields zeros (M1.01,
+  M1.02, M1.06, M1.07). `try_generate_array_transpose` builds a fresh compact
+  block with the extents swapped and deep-copies an owning element type; a
+  zero-extent source yields an empty result with no allocation (M1.08, M1.09).
+- **Literal operands.** `resolve_array_operand` now derives an array literal's
+  rank from its own nesting (`literal_array_rank`), so `m * [1, 2]` types the
+  literal as rank 1 instead of inheriting the matrix's rank 2.
+- **IR round-trip fix (pre-existing defect).** `expect_struct_name` in
+  `src/ir/parser.rs` could not read a rank-prefixed descriptor name
+  (`buildstruct %2D array<i32> { … }`): the rank token and `array` are separate
+  tokens, so the parser stopped after `2D` and then failed on `{`. Any rank-2
+  array value failed `--roundtrip`; 6c is the first increment that emits one in
+  a round-tripped test. Fixed by merging the rank token with `array`.
+- **Proposal fixture spelling.** §7.6's fixtures wrote the unit before the
+  extent clause (`in <m> of 2 by 0 elements`). The grammar takes `in <m>` last
+  (`of 2 by 0 elements in <m>`, unchanged since Phase 2), so the three affected
+  fixture lines were corrected; no rule changed.
+
+**Decisions taken inside 6c.**
+
+1. **`transpose` is a compiler-recognised built-in, not a stdlib function.** A
+   generic library implementation is impossible without generics, and a
+   per-element-type set of functions would not be the §3.7 contract. The name is
+   reserved in the same way as `text(...)` / `binary(...)`.
+2. **`transpose` accepts any element type** (the operation does not use the
+   scalar operators) and deep-copies owning elements; the matrix products remain
+   numeric-only because they are defined through the scalar `*` and `+`.
+3. **The matrix product's accumulation order is row-major, inner index
+   ascending** — the same bit-determinism contract as the dot product, recorded
+   in `ARCHITECTURE.md §4.7.10`.
+4. **A zero inner extent allocates the output and fills it with zeros only when
+   the output itself is non-empty.** The output extent pair decides allocation;
+   the inner extent only decides how many terms the sum has.
+
+**Known limits of 6c.**
+
+- `determinant` and `inverse` remain 6d (the P1 group is theirs).
+- `transpose` of a bare nested literal is rejected: a literal has no element
+  type without a declaration, so it must be bound to a 2D array variable first.
+- `vector * matrix` stays rejected by design (§3.7); `transpose(m) * v` is the
+  explicit spelling.
+
 **Work items.**
 
 - Run the migration audit (§4.2.8) before removing anything: inventory every

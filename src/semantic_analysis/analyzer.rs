@@ -2575,18 +2575,22 @@ impl<'a> SemanticAnalyzer<'a> {
             }
           }
           BinaryOp::Mul => {
-            // Scalar × array yields the array's type (LDP-0003 §3.7): with a
+            // A scalar × array yields the array's type (LDP-0003 §3.7): with a
             // literal on the left (`2 * xs`) the result is still the array, not
-            // the literal's own type.
-            if TypeInference::dynamic_array_rank(&left_type).is_some() {
-              left_type
-            } else {
-              let right_type = self.expr_type_with_context(&bin.right, None);
-              if TypeInference::dynamic_array_rank(&right_type).is_some() {
-                right_type
-              } else {
-                left_type
-              }
+            // the literal's own type. Two arrays multiply as matrices: matrix ×
+            // matrix keeps rank 2, and matrix × vector drops to rank 1.
+            let left_rank = TypeInference::dynamic_array_rank(&left_type);
+            let right_type = self.expr_type_with_context(&bin.right, None);
+            let right_rank = TypeInference::dynamic_array_rank(&right_type);
+            match (left_rank, right_rank) {
+              (Some(2), Some(1)) => match TypeInference::dynamic_array_element_type(&left_type) {
+                Some(element) => TypeInference::render_array_type(1, element),
+                None => left_type,
+              },
+              (Some(_), Some(_)) => left_type,
+              (Some(_), None) => left_type,
+              (None, Some(_)) => right_type,
+              (None, None) => left_type,
             }
           }
           _ => {
@@ -2841,6 +2845,20 @@ impl<'a> SemanticAnalyzer<'a> {
         if let Some(type_def) = self.symbols.lookup_type(fn_name) {
           return type_def.name.clone();
         }
+        // `transpose` is a built-in array operation: a rank-2 operand gives a
+        // rank-2 result of the same element type (LDP-0003 §3.7).
+        if fn_name == "transpose" {
+          let argument_type = match fn_call.arguments.first() {
+            Some(argument) => self.expr_type_with_context(argument, None),
+            None => "unknown".to_string(),
+          };
+          if TypeInference::dynamic_array_rank(&argument_type) == Some(2)
+            && let Some(element) = TypeInference::dynamic_array_element_type(&argument_type)
+          {
+            return TypeInference::render_array_type(2, element);
+          }
+          return "unknown".to_string();
+        }
         // Otherwise look up as a function (resolving a suite function name first).
         let resolved_fn_name = self.resolve_fn_name(fn_name);
         self
@@ -3003,6 +3021,12 @@ impl<'a> SemanticAnalyzer<'a> {
     // Check if it's the built-in text constructor (no units to check)
     if fn_name == "text" || fn_name == "binary" {
       return; // Built-in text/binary constructors don't have parameter units
+    }
+
+    // `transpose` is a built-in array operation: it has no function symbol to
+    // look up, and its result carries its argument's unit (LDP-0003 §3.7).
+    if fn_name == "transpose" {
+      return;
     }
 
     // Check if it's a built-in vector constructor (vec2/vec3/vec4)
@@ -3865,7 +3889,7 @@ impl<'a> SemanticAnalyzer<'a> {
         for extent in &declared_type.array_dimensions {
           self.visit_expr(extent);
         }
-        self.validate_stated_array_shape(
+        let extents = self.validate_stated_array_shape(
           declared_type,
           &declared_str,
           rank,
@@ -3873,6 +3897,11 @@ impl<'a> SemanticAnalyzer<'a> {
           "a `var` without an initialiser",
           true,
         );
+        // The stated shape is a compile-time fact, so the element-wise and
+        // matrix rules can use it (LDP-0003 §3.7).
+        if let Some(extents) = extents {
+          self.record_array_shape(&def.name.node, Some(extents));
+        }
       }
       None => {
         self.add_error(
@@ -8334,6 +8363,37 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             &fn_call.location,
           );
         }
+        "transpose" => {
+          // A built-in array operation (LDP-0003 §3.7): one rank-2 operand.
+          if fn_call.arguments.len() != 1 {
+            self.add_error(
+              format!(
+                "transpose expects 1 argument (a 2D array) but got {}",
+                fn_call.arguments.len()
+              ),
+              &fn_call.location,
+            );
+          } else {
+            let argument_type = self.expr_type(&fn_call.arguments[0]);
+            match TypeInference::dynamic_array_rank(&argument_type) {
+              Some(2) => {}
+              Some(rank) => self.add_error(
+                format!(
+                  "transpose requires a 2D array; '{argument_type}' has rank {rank} \
+                   (LDP-0003 §3.7)"
+                ),
+                &fn_call.location,
+              ),
+              None => self.add_error(
+                format!(
+                  "transpose requires a 2D array; got '{argument_type}'. Bind an untyped \
+                   literal to a 2D array variable first (LDP-0003 §3.7)"
+                ),
+                &fn_call.location,
+              ),
+            }
+          }
+        }
         _ => {}
       }
     }
@@ -9055,30 +9115,55 @@ fn check_array_binary_operation(
   }
 
   // `*` between two arrays is matrix multiplication, never an element-wise
-  // product; the rank combinations decide whether it is defined at all.
+  // product; the rank combinations decide whether it is defined at all. The
+  // inner extents must agree: matrix `m × n` times matrix `n × p`, and matrix
+  // `m × n` times a length-`n` vector (LDP-0003 §3.7).
   if bin.operator == BinaryOp::Mul {
-    return match (left_rank, right_rank) {
-      (1, 1) => Err(
+    if left_rank == 1 {
+      return Err(if right_rank == 1 {
         "`*` between two rank-1 arrays (vectors) is not defined; use `dot` for the dot \
          product or `cross` for the cross product (LDP-0003 §3.7)"
-          .to_string(),
-      ),
-      (1, _) => Err(
+          .to_string()
+      } else {
         "`vector * matrix` is not defined: a rank-1 left operand of `*` has no implicit \
          row-vector meaning. Use `dot`, `cross`, or an explicit `transpose` (LDP-0003 §3.7)"
-          .to_string(),
-      ),
-      (2, 2) => Err(
-        "matrix multiplication of two rank-2 arrays is not implemented yet \
+          .to_string()
+      });
+    }
+    if left_rank != 2 || !matches!(right_rank, 1 | 2) {
+      return Err(format!(
+        "`*` between two arrays is matrix multiplication: a rank-2 array times a rank-2 \
+         array or a rank-1 array; got rank {left_rank} and rank {right_rank} \
          (LDP-0003 §3.7)"
-          .to_string(),
-      ),
-      _ => Err(format!(
-        "`*` is defined between two arrays only as matrix multiplication of two rank-2 \
-         arrays, or matrix × vector; got rank {left_rank} and rank {right_rank} \
-         (LDP-0003 §3.7)"
-      )),
-    };
+      ));
+    }
+    if left_element != right_element {
+      return Err(format!(
+        "matrix multiplication requires the same element type on both sides; got \
+         '{left_element}' and '{right_element}' (LDP-0003 §3.7)"
+      ));
+    }
+    if !is_numeric_element_type(left_element) {
+      return Err(format!(
+        "matrix multiplication requires a numeric element type; '{left_element}' is not \
+         numeric (LDP-0003 §3.7)"
+      ));
+    }
+    // The inner extents must agree even when one of them is zero: zero is a
+    // valid extent, not a wildcard (M1.03).
+    if let Some(left_shape) = analyzer.static_array_shape(&bin.left)
+      && let Some(right_shape) = analyzer.static_array_shape(&bin.right)
+      && let (Some(inner), Some(outer)) = (left_shape.get(1), right_shape.first())
+      && inner != outer
+    {
+      return Err(format!(
+        "matrix multiplication requires the left column extent to equal the right row \
+         extent; '{left_type}' is {} and '{right_type}' is {} (LDP-0003 §3.7)",
+        render_shape(&left_shape),
+        render_shape(&right_shape)
+      ));
+    }
+    return Ok(());
   }
 
   // Deep equality compares the counts, then the elements with their own `==`

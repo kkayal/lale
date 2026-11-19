@@ -1,12 +1,16 @@
-//! Array operators (LDP-0003 Phase 6a, §3.7).
+//! Array operators (LDP-0003 Phase 6a–6c, §3.7).
 //!
 //! A rank-1 array is the vector representation and a rank-2 rectangular array
-//! the matrix representation, so the component-wise operations and the deep
-//! equality contract live on arrays. This suite covers element-wise `+`, `-`,
-//! `/`, `%`, scalar × array and array × scalar, component-wise unary `-`,
-//! `not`, and `invert`, deep `==` / `!=` (including `text` elements and empty
-//! operands), units, zero extents, the runtime extent check, integer overflow
-//! through the scalar operation's checked arithmetic, and leak-freedom.
+//! the matrix representation, so the component-wise operations, the dot and
+//! cross products, the matrix products, `transpose`, and the deep equality
+//! contract all live on arrays. This suite covers element-wise `+`, `-`, `/`,
+//! `%`, scalar × array and array × scalar, component-wise unary `-`, `not`, and
+//! `invert`, `dot` and `cross` (integer and float, with the empty-operand
+//! rules), matrix × matrix and matrix × vector including zero inner extents,
+//! `transpose` of rectangular, zero-extent, and owning-element matrices, deep
+//! `==` / `!=` (including `text` elements and empty operands), units, the
+//! runtime extent checks, integer overflow through the scalar operation's
+//! checked arithmetic, and leak-freedom.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -624,6 +628,216 @@ check()
   assert!(!stdout.contains('['), "no result after the abort: {stdout}");
 }
 
+// ==================== MATRIX MULTIPLICATION ====================
+
+/// `*` between two rank-2 arrays is matrix multiplication: square, row ×
+/// column, and non-square products.
+#[test]
+fn matrix_times_matrix() {
+  let code = r#"
+fn check() returns nothing
+    var a as 2D array of i32 = [[1, 2], [3, 4]]
+    var b as 2D array of i32 = [[5, 6], [7, 8]]
+    var c as 2D array of i32 = a * b
+    write c
+    write c.dimensions
+    var row as 2D array of i32 = [[1, 2, 3]]
+    var column as 2D array of i32 = [[1], [2], [3]]
+    write row * column
+    var left as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+    var right as 2D array of i32 = [[1, 2], [3, 4], [5, 6]]
+    var p as 2D array of i32 = left * right
+    write p
+    write p.dimensions
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "[[19, 22], [43, 50]]\n[2, 2]\n[[14]]\n[[22, 28], [49, 64]]\n[2, 2]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// Matrix × vector gives a rank-1 result of the matrix's row extent.
+#[test]
+fn matrix_times_vector() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of i32 = [[1, 2], [3, 4]]
+    var v as array of i32 = [5, 6]
+    var w as array of i32 = m * v
+    write w
+    write w.elements
+    write m * [5, 6]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "[17, 39]\n2\n[17, 39]", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// A zero inner extent is valid and produces the additive identity: the inner
+/// sum is empty (M1.01, M1.02, M1.06).
+#[test]
+fn matrix_product_with_zero_inner_extent() {
+  let code = r#"
+fn check() returns nothing
+    var a20 as 2D array of f64 of 2 by 0 elements in <m>
+    var a03 as 2D array of f64 of 0 by 3 elements in <s>
+    var product as 2D array of f64 in <m*s> = a20 * a03
+    write product.dimensions
+    write product.elements
+    write product
+    var a30 as 2D array of f64 of 3 by 0 elements
+    var square as 2D array of f64 = a03 * a30
+    write square.dimensions
+    var empty as array of f64 in <m> = []
+    var vector as array of f64 in <m*m> = a20 * empty
+    write vector.elements
+    write vector
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "[2, 3]\n6\n[[0, 0, 0], [0, 0, 0]]\n[0, 0]\n2\n[0, 0]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// The element unit is the product of the operand element units.
+#[test]
+fn matrix_product_multiplies_units() {
+  let code = r#"
+var m as 2D array of f64 in <m> = [[1.0, 2.0], [3.0, 4.0]]
+var s as 2D array of f64 in <s> = [[1.0, 0.0], [0.0, 1.0]]
+var product as 2D array of f64 in <m*s> = m * s
+var v as array of f64 in <m> = [1.0, 2.0]
+var applied as array of f64 in <m*m> = m * v
+write #unit of product
+write #unit of applied
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "<m*s>\n<m*m>", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// The inner extents are checked at run time when they are not statically
+/// known, before any element is read.
+#[test]
+fn matrix_product_runtime_inner_mismatch_aborts() {
+  let code = r#"
+fn multiply(copy a as 2D array of i32, copy b as 2D array of i32) returns 2D array of i32
+    return a * b
+end fn
+
+fn check() returns nothing
+    var a as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+    write multiply(a, a)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(!success, "the inner mismatch must abort");
+  assert!(
+    stderr.contains("matrix multiplication requires the left column extent to equal the right"),
+    "stderr: {stderr}"
+  );
+  assert!(!stdout.contains('['), "no result after the abort: {stdout}");
+}
+
+// ==================== TRANSPOSE ====================
+
+/// `transpose` swaps the two extents and leaves the source untouched.
+#[test]
+fn transpose_swaps_the_extents() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+    var t as 2D array of i32 = transpose(m)
+    write t
+    write t.dimensions
+    write m
+    var square as 2D array of i32 = [[1, 2], [3, 4]]
+    write transpose(square)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "[[1, 4], [2, 5], [3, 6]]\n[3, 2]\n[[1, 2, 3], [4, 5, 6]]\n[[1, 3], [2, 4]]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// A zero-extent source transposes to an empty result with the swapped shape and
+/// no payload (M1.08, M1.09).
+#[test]
+fn transpose_of_zero_extent_matrices() {
+  let code = r#"
+fn check() returns nothing
+    var tall as 2D array of i32 of 3 by 0 elements
+    var t as 2D array of i32 = transpose(tall)
+    write t.dimensions
+    write t.elements
+    write t
+    var zero as 2D array of f64 of 0 by 0 elements
+    var z as 2D array of f64 = transpose(zero)
+    write z.dimensions
+    write z.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "[0, 3]\n0\n[]\n[0, 0]\n0",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// An owning element type is deep-copied, and the unit is preserved.
+#[test]
+fn transpose_copies_owning_elements_and_keeps_units() {
+  let code = r#"
+var words as 2D array of text = [["a", "b"], ["c", "d"]]
+var matrix as 2D array of f64 in <m> = [[1.0, 2.0], [3.0, 4.0]]
+var transposed as 2D array of f64 in <m> = transpose(matrix)
+write transpose(words)
+write #unit of transposed
+write transposed
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "[[a, c], [b, d]]\n<m>\n[[1, 3], [2, 4]]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
 // ==================== IR ROUND TRIP ====================
 
 /// The generated code uses only existing instructions, so a serialise /
@@ -639,6 +853,10 @@ fn check() returns nothing
     write a == b
     write a dot b
     write a cross b
+    var m as 2D array of i32 = [[1, 2], [3, 4]]
+    write m * m
+    write m * [1, 2]
+    write transpose(m)
 end fn
 
 check()

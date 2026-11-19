@@ -3820,10 +3820,10 @@ instrumented allocator; these cannot be asserted from Lale source.
 Fixtures:
 
 ```lale
-var a20 as 2D array of f64 in <m> of 2 by 0 elements   // 2×0, metres
-var a03 as 2D array of f64 in <s> of 0 by 3 elements   // 0×3, seconds
-var a30 as 2D array of f64 in <m> of 3 by 0 elements   // 3×0, metres
-var a23 as 2D array of f64 in <m> of 2 by 3 elements   // 2×3, metres
+var a20 as 2D array of f64 of 2 by 0 elements in <m>   // 2×0, metres
+var a03 as 2D array of f64 of 0 by 3 elements in <s>   // 0×3, seconds
+var a30 as 2D array of f64 of 3 by 0 elements in <m>   // 3×0, metres
+var a23 as 2D array of f64 of 2 by 3 elements in <m>   // 2×3, metres
 var e_m  as array of f64 in <m> = []                  // empty vector, metres
 var e_s  as array of f64 in <s> = []                  // empty vector, seconds
 var e_t  as array of text = []                        // empty vector, text

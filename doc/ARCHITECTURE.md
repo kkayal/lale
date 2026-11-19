@@ -1456,14 +1456,17 @@ generation for them is described in §4.7.10.
 
 **What is defined.**
 
-| Form                               | Operands                                                     | Result                                                                  |
-| ---------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------- |
-| `a + b`, `a - b`, `a / b`, `a % b` | Two rectangular arrays, same rank and identical element type | Same shape; each element uses the scalar operator's type and unit rules |
-| `s * a`, `a * s`                   | A scalar and an array of any rank                            | Same shape as `a`; the scalar must have the element type                |
-| `u ⋅ v`, `u dot v`                 | Two rank-1 numeric arrays with equal element counts          | A scalar of the element type; the product of the operand units          |
-| `u ⨯ v`, `u cross v`               | Two rank-1 numeric arrays, exactly 3 elements each           | A rank-1 array of 3 elements; the units multiply                        |
-| `-a`, `not a`, `invert a`          | One array whose element type supports the scalar unary       | Same shape                                                              |
-| `a == b`, `a != b`                 | Two arrays of the same rank and element type                 | `bool`; deep comparison (see below)                                     |
+| Form                               | Operands                                                                              | Result                                                                  |
+| ---------------------------------- | ------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `a + b`, `a - b`, `a / b`, `a % b` | Two rectangular arrays, same rank and identical element type                          | Same shape; each element uses the scalar operator's type and unit rules |
+| `s * a`, `a * s`                   | A scalar and an array of any rank                                                     | Same shape as `a`; the scalar must have the element type                |
+| `u ⋅ v`, `u dot v`                 | Two rank-1 numeric arrays with equal element counts                                   | A scalar of the element type; the product of the operand units          |
+| `u ⨯ v`, `u cross v`               | Two rank-1 numeric arrays, exactly 3 elements each                                    | A rank-1 array of 3 elements; the units multiply                        |
+| `m * n` (rank 2 × 2)               | Two rank-2 numeric rectangular arrays; left columns = right rows                      | Rank 2, `(left rows) × (right columns)`; element units multiply         |
+| `m * v` (rank 2 × 1)               | A rank-2 numeric rectangular array and a rank-1 array; matrix columns = vector length | Rank 1, the matrix's row extent                                         |
+| `transpose(m)`                     | A rank-2 rectangular array                                                            | Rank 2 with the two extents swapped; element type and unit unchanged    |
+| `-a`, `not a`, `invert a`          | One array whose element type supports the scalar unary                                | Same shape                                                              |
+| `a == b`, `a != b`                 | Two arrays of the same rank and element type                                          | `bool`; deep comparison (see below)                                     |
 
 Everything else keeps a named diagnostic: `~`, the bitwise and shift
 operators, and `**` are not defined on arrays; plain `*` between two arrays is
@@ -1480,6 +1483,23 @@ types, not from any element. The cross product requires exactly three elements
 on both sides; a zero-length operand is a length error, not a special case. The
 product's units are the operand units multiplied, on the scalar result and on
 each result element respectively.
+
+**Matrix products.** Plain `*` between two arrays is matrix multiplication and
+nothing else: rank-2 × rank-2 is defined when the left column extent equals the
+right row extent, and rank-2 × rank-1 when the matrix's column extent equals the
+vector's length. A rank-1 left operand is rejected in both forms (no implicit
+row-vector operation), as is any rank-3 operand. A zero inner extent is a valid
+shape, so the result is the additive identity — the empty-sum convention — and
+only the _output_ extents decide whether a payload is allocated.
+
+**`transpose` is a built-in call, not an operator.** Lale has no infix spelling
+for it, and no generics to express it in the standard library, so the compiler
+recognises the name: semantic analysis requires exactly one rank-2 argument and
+IR generation emits the copy loop. The result is a fresh compact block (a
+row-major payload has no strides, so the extents cannot simply be swapped), the
+source is preserved, and an owning element type is deep-copied rather than
+aliased. The unit is unchanged. A bare nested literal has no element type of its
+own, so the argument must be a typed 2D array value.
 
 **Why element-wise operations are restricted to rectangular arrays.** A jagged
 `array of array of T` is a rank-1 array whose elements are themselves arrays;

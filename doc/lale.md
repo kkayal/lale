@@ -836,6 +836,50 @@ is known, and by a runtime check otherwise. The element type must be numeric and
 the same on both sides, and the result's unit is the product of the operands'
 units.
 
+Multiplying two **matrices** uses `*`. A matrix with `m` rows and `n` columns
+times a matrix with `n` rows and `p` columns gives a matrix with `m` rows and
+`p` columns:
+
+```lale
+var a as 2D array of i32 = [[1, 2], [3, 4]]
+var b as 2D array of i32 = [[5, 6], [7, 8]]
+write a * b        // [[19, 22], [43, 50]]
+
+var row as 2D array of i32 = [[1, 2, 3]]      // 1 × 3
+var column as 2D array of i32 = [[1], [2], [3]] // 3 × 1
+write row * column                            // [[14]]
+```
+
+The inner extents must agree — the left matrix's column count equals the right
+matrix's row count — and the check runs before anything is multiplied. A **zero**
+inner extent is valid and gives a matrix of zeros, because a sum of no products
+is zero.
+
+A matrix can also multiply a **vector**. The vector's length must equal the
+matrix's column count, and the result has one element per matrix row:
+
+```lale
+var m as 2D array of i32 = [[1, 2], [3, 4]]
+write m * [5, 6]     // [17, 39]
+```
+
+A vector on the **left** is rejected: Lale has no implicit row-vector meaning,
+so `v * m` and `v * w` are compile errors. Write `transpose(m) * v` if that is
+what you mean.
+
+`transpose(m)` turns rows into columns. The source is unchanged and the result
+is a new matrix:
+
+```lale
+var n as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]   // 2 × 3
+write transpose(n)                // [[1, 4], [2, 5], [3, 6]]
+write transpose(n).dimensions     // [3, 2]
+```
+
+`transpose` takes a 2D array _value_, so bind a bare literal to a variable
+first. The element type and unit are unchanged; an element that owns memory,
+such as `text`, is copied so that source and result never share it.
+
 Arrays compare **deeply**. `==` first compares the shape, then the elements
 with their own `==`; `!=` is the opposite:
 

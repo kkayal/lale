@@ -2197,6 +2197,21 @@ impl<'a> IrGenerator<'a> {
       ) {
         let left_type = self.lookup_expr_type(&bin.left);
         if left_type != "unknown" {
+          // Matrix × vector yields a rank-1 array, so the left operand's rank-2
+          // spelling would misdescribe the result (LDP-0003 §3.7). An array
+          // literal operand has no type string; its nesting supplies the rank.
+          if bin.operator == BinaryOp::Mul
+            && TypeInference::dynamic_array_rank(&left_type) == Some(2)
+          {
+            let right_type = self.lookup_expr_type(&bin.right);
+            let right_rank = TypeInference::dynamic_array_rank(&right_type)
+              .or_else(|| Self::literal_array_rank(&bin.right));
+            if right_rank == Some(1)
+              && let Some(element) = TypeInference::dynamic_array_element_type(&left_type)
+            {
+              return TypeInference::render_array_type(1, element);
+            }
+          }
           return left_type;
         }
         return self.lookup_expr_type(&bin.right);
@@ -2206,6 +2221,26 @@ impl<'a> IrGenerator<'a> {
     // A string literal is `text`, whether or not it embeds values.
     if matches!(expr, Expr::StringLiteral(_)) {
       return "text".to_string();
+    }
+    // `transpose` is a built-in array operation: a rank-2 operand gives a rank-2
+    // result of the same element type (LDP-0003 §3.7).
+    if let Expr::FnCallExpr(fc) = expr
+      && fc
+        .target
+        .node
+        .last()
+        .is_some_and(|name| name == "transpose")
+    {
+      let argument_type = match fc.arguments.first() {
+        Some(argument) => self.lookup_expr_type(argument),
+        None => "unknown".to_string(),
+      };
+      if TypeInference::dynamic_array_rank(&argument_type) == Some(2)
+        && let Some(element) = TypeInference::dynamic_array_element_type(&argument_type)
+      {
+        return TypeInference::render_array_type(2, element);
+      }
+      return "unknown".to_string();
     }
     // Handle function calls: look up the function's return type
     if let Expr::FnCallExpr(fc) = expr
@@ -9350,9 +9385,35 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// The rank an array literal builds by itself: one level per literal layer,
+  /// plus the layer a fill literal supplies. `None` when there is no literal.
+  fn literal_array_rank(expr: &Expr) -> Option<u64> {
+    match expr {
+      Expr::ArrayLiteral(literal) => {
+        let inner = if let Some(fill) = literal.fill.as_deref() {
+          // A scalar fill contributes no extra rank.
+          Self::literal_array_rank(fill).map_or(0, |rank| rank)
+        } else {
+          let mut deepest = 0;
+          for element in &literal.elements {
+            if let Some(rank) = Self::literal_array_rank(element) {
+              deepest = deepest.max(rank);
+            }
+          }
+          deepest
+        };
+        Some(1 + inner)
+      }
+      Expr::Grouped(inner) => Self::literal_array_rank(inner),
+      _ => None,
+    }
+  }
+
   /// Resolve one operand of an array operation to its descriptor address and
   /// array type. A literal takes `hint` (the other operand's array type, or the
-  /// declaration's) and is materialised as an owned statement temporary.
+  /// declaration's) and is materialised as an owned statement temporary; its
+  /// own nesting decides the rank, so `matrix * [1, 2]` types the literal as a
+  /// rank-1 array of the matrix's element type.
   fn resolve_array_operand(
     &mut self,
     expr: &Expr,
@@ -9364,12 +9425,18 @@ impl<'a> IrGenerator<'a> {
     if !Self::is_array_literal(expr) {
       return Ok(None);
     }
-    let Some(array_type) = hint.cloned() else {
+    let Some(hint_type) = hint.cloned() else {
       return Ok(None);
     };
-    if !matches!(array_type, IrType::DynamicArray { .. }) {
+    let Some((element, hint_rank)) = hint_type.dynamic_array_element_and_rank() else {
       return Ok(None);
-    }
+    };
+    let rank = match Self::literal_array_rank(expr) {
+      Some(rank) => rank,
+      // No measurable nesting: build the literal at the hint's rank.
+      None => hint_rank,
+    };
+    let array_type = IrType::dynamic_array(element.clone(), rank);
     let value = self.try_generate_expr_with_resolved_type(expr, Some(&array_type))?;
     let slot = self.builder.alloca(array_type.clone());
     self.builder.store(value, slot);
@@ -9436,6 +9503,17 @@ impl<'a> IrGenerator<'a> {
       )));
     }
 
+    // Two arrays of `*` are a matrix product, never an element-wise product
+    // (LDP-0003 §3.7).
+    if bin.operator == BinaryOp::Mul && left_is_array && right_is_array {
+      let (Some(left), Some(right)) = (&left_operand, &right_operand) else {
+        return Err(CompileError::Generic(
+          "matrix multiplication needs two array operands".to_string(),
+        ));
+      };
+      return self.emit_matrix_product(left, right, &bin.location);
+    }
+
     // The array operand supplies the result's element type, rank, and shape.
     let (array_descriptor, array_type) = if left_is_array {
       match &left_operand {
@@ -9466,13 +9544,6 @@ impl<'a> IrGenerator<'a> {
     // (LDP-0003 §3.7).
     let (left_source, right_source): (ElementSource, ElementSource) =
       if left_is_array && right_is_array {
-        // `*` between two arrays is matrix multiplication, which this increment
-        // does not implement; semantic analysis rejects it with the §3.7 rule.
-        if bin.operator == BinaryOp::Mul {
-          return Err(CompileError::Generic(
-            "`*` between two arrays is not an element-wise product (LDP-0003 §3.7)".to_string(),
-          ));
-        }
         let (right_descriptor, right_array_type) = match &right_operand {
           Some(storage) => storage.clone(),
           None => ice!("right operand was resolved as an array above"),
@@ -10080,6 +10151,388 @@ impl<'a> IrGenerator<'a> {
         "'{other}' has no additive identity, so it cannot be a dot-product element type"
       ))),
     }
+  }
+
+  /// Matrix multiplication (LDP-0003 §3.7): rank-2 × rank-2 gives a rank-2
+  /// result, rank-2 × rank-1 gives a rank-1 result.
+  ///
+  /// The inner extents must agree; the check runs before any element is read.
+  /// A zero inner extent is valid and produces the additive identity, because
+  /// the inner sum is empty (the empty-sum convention).
+  fn emit_matrix_product(
+    &mut self,
+    left: &(ValueId, IrType),
+    right: &(ValueId, IrType),
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    let (left_descriptor, left_array_type) = left;
+    let (right_descriptor, right_array_type) = right;
+    let (element, left_rank) = match left_array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{left_array_type}'"),
+    };
+    let (right_element, right_rank) = match right_array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{right_array_type}'"),
+    };
+    if left_rank != 2
+      || !matches!(right_rank, 1 | 2)
+      || right_element != element
+      || !element.is_numeric()
+    {
+      return Err(CompileError::Generic(format!(
+        "matrix multiplication needs a rank-2 array times a rank-1 or rank-2 array of the \
+         same numeric element type; got '{}' and '{}'",
+        self.ir_type_to_source_spelling(left_array_type),
+        self.ir_type_to_source_spelling(right_array_type)
+      )));
+    }
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot multiply matrices of '{element}': element size {element_size} is not positive"
+      )));
+    }
+
+    let left_extents = self.load_descriptor_extents(*left_descriptor, 2);
+    let right_extents = self.load_descriptor_extents(*right_descriptor, right_rank);
+    let rows = left_extents[0];
+    let left_columns = left_extents[1];
+    let inner_extent = left_columns;
+    let right_inner = right_extents[0];
+    let inner_equal = self.builder.eq(inner_extent, right_inner);
+    self.builder.fail_unless(
+      inner_equal,
+      format!(
+        "matrix multiplication requires the left column extent to equal the right \
+         row/vector extent ('{}' times '{}'; LDP-0003 §3.7)",
+        self.ir_type_to_source_spelling(left_array_type),
+        self.ir_type_to_source_spelling(right_array_type)
+      ),
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+
+    let left_pointer = self.load_descriptor_word(*left_descriptor, 2, "ptr", IrType::raw_ptr());
+    let right_pointer =
+      self.load_descriptor_word(*right_descriptor, right_rank, "ptr", IrType::raw_ptr());
+    let element_size_value = self.builder.const_int(IrType::I64, element_size);
+    let rows_index = self.builder.bitcast(rows, IrType::I64);
+    let left_columns_index = self.builder.bitcast(left_columns, IrType::I64);
+    let inner_index = self.builder.bitcast(inner_extent, IrType::I64);
+
+    if right_rank == 1 {
+      // matrix × vector: one result element per matrix row.
+      let extents = [rows];
+      let (pointer_slot, count) = self.allocate_array_result(&extents, &element, location)?;
+      let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+      let row = self.builder.alloca(IrType::I64);
+      let zero_index = self.builder.const_int(IrType::I64, 0);
+      let one = self.builder.const_int(IrType::I64, 1);
+      self.builder.store(zero_index, row);
+      let condition = self.builder.create_block("matrix.vec.cond");
+      let body = self.builder.create_block("matrix.vec.body");
+      let exit = self.builder.create_block("matrix.vec.exit");
+      self.builder.br(condition);
+      self.builder.position_at(condition);
+      let index = self.builder.load(row, IrType::I64);
+      let more = self.builder.lt(index, rows_index);
+      self.builder.cond_br(more, body, exit);
+      self.builder.position_at(body);
+      let index = self.builder.load(row, IrType::I64);
+      let sum = self.emit_inner_sum(
+        left_pointer,
+        left_columns_index,
+        right_pointer,
+        None,
+        index,
+        None,
+        inner_index,
+        &element,
+        element_size_value,
+        location,
+      )?;
+      let offset = self.builder.mul(index, element_size_value, IrType::I64);
+      let address = self.builder.add(result_pointer, offset, IrType::raw_ptr());
+      self.builder.store(sum, address);
+      let index = self.builder.load(row, IrType::I64);
+      let next = self.builder.add(index, one, IrType::I64);
+      self.builder.store(next, row);
+      self.builder.br(condition);
+      self.builder.position_at(exit);
+      let result_type = IrType::dynamic_array(element, 1);
+      let result =
+        self.build_array_result_descriptor(pointer_slot, &extents, count, 1, &result_type);
+      self.register_owned_temp_as(result, result_type);
+      return Ok(result);
+    }
+
+    // matrix × matrix: one result element per (row, column) cell.
+    let columns = right_extents[1];
+    let columns_index = self.builder.bitcast(columns, IrType::I64);
+    let extents = [rows, columns];
+    let (pointer_slot, count) = self.allocate_array_result(&extents, &element, location)?;
+    let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    let row = self.builder.alloca(IrType::I64);
+    let column = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(zero_index, row);
+    let outer_condition = self.builder.create_block("matrix.outer.cond");
+    let outer_body = self.builder.create_block("matrix.outer.body");
+    let middle_condition = self.builder.create_block("matrix.mid.cond");
+    let middle_body = self.builder.create_block("matrix.mid.body");
+    let middle_exit = self.builder.create_block("matrix.mid.exit");
+    let outer_exit = self.builder.create_block("matrix.outer.exit");
+    self.builder.br(outer_condition);
+
+    self.builder.position_at(outer_condition);
+    let index = self.builder.load(row, IrType::I64);
+    let more_rows = self.builder.lt(index, rows_index);
+    self.builder.cond_br(more_rows, outer_body, outer_exit);
+
+    self.builder.position_at(outer_body);
+    self.builder.store(zero_index, column);
+    self.builder.br(middle_condition);
+
+    self.builder.position_at(middle_condition);
+    let index = self.builder.load(column, IrType::I64);
+    let more_columns = self.builder.lt(index, columns_index);
+    self.builder.cond_br(more_columns, middle_body, middle_exit);
+
+    self.builder.position_at(middle_body);
+    let row_value = self.builder.load(row, IrType::I64);
+    let column_value = self.builder.load(column, IrType::I64);
+    let sum = self.emit_inner_sum(
+      left_pointer,
+      left_columns_index,
+      right_pointer,
+      Some(columns_index),
+      row_value,
+      Some(column_value),
+      inner_index,
+      &element,
+      element_size_value,
+      location,
+    )?;
+    // Cell offset: (row * columns + column) * element size.
+    let cell = self.builder.mul(row_value, columns_index, IrType::I64);
+    let cell = self.builder.add(cell, column_value, IrType::I64);
+    let offset = self.builder.mul(cell, element_size_value, IrType::I64);
+    let address = self.builder.add(result_pointer, offset, IrType::raw_ptr());
+    self.builder.store(sum, address);
+    let index = self.builder.load(column, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, column);
+    self.builder.br(middle_condition);
+
+    self.builder.position_at(middle_exit);
+    let index = self.builder.load(row, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, row);
+    self.builder.br(outer_condition);
+
+    self.builder.position_at(outer_exit);
+    let result_type = IrType::dynamic_array(element, 2);
+    let result = self.build_array_result_descriptor(pointer_slot, &extents, count, 2, &result_type);
+    self.register_owned_temp_as(result, result_type);
+    Ok(result)
+  }
+
+  /// `transpose(m)`: a fresh compact rank-2 array with the two extents swapped
+  /// (LDP-0003 §3.7). The source is preserved; an owning element type is
+  /// deep-copied, so the result never aliases the source's buffers.
+  fn try_generate_array_transpose(&mut self, fn_call: &FnCall) -> CompileResult<ValueId> {
+    let Some(operand) = fn_call.arguments.first() else {
+      return Err(CompileError::Generic(
+        "`transpose` needs exactly one argument".to_string(),
+      ));
+    };
+    let type_str = self.lookup_expr_type(operand);
+    let Some((descriptor, array_type)) = self.dynamic_array_storage(operand)? else {
+      return Err(CompileError::Generic(format!(
+        "`transpose` needs a 2D array value; got '{type_str}'"
+      )));
+    };
+    let (element, rank) = match array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{array_type}'"),
+    };
+    if rank != 2 {
+      return Err(CompileError::Generic(format!(
+        "`transpose` needs a rank-2 array; '{type_str}' has rank {rank}"
+      )));
+    }
+    let extents = self.load_descriptor_extents(descriptor, 2);
+    let rows = extents[0];
+    let columns = extents[1];
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot transpose '{element}': element size {element_size} is not positive"
+      )));
+    }
+
+    let source_pointer = self.load_descriptor_word(descriptor, 2, "ptr", IrType::raw_ptr());
+    let result_extents = [columns, rows];
+    let (pointer_slot, count) =
+      self.allocate_array_result(&result_extents, &element, &fn_call.location)?;
+    let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    let rows_index = self.builder.bitcast(rows, IrType::I64);
+    let columns_index = self.builder.bitcast(columns, IrType::I64);
+    let element_size_value = self.builder.const_int(IrType::I64, element_size);
+    let copies_elements = self.type_owns_heap_data(&element);
+
+    let row = self.builder.alloca(IrType::I64);
+    let column = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(zero_index, row);
+
+    let outer_condition = self.builder.create_block("transpose.outer.cond");
+    let outer_body = self.builder.create_block("transpose.outer.body");
+    let middle_condition = self.builder.create_block("transpose.mid.cond");
+    let middle_body = self.builder.create_block("transpose.mid.body");
+    let middle_exit = self.builder.create_block("transpose.mid.exit");
+    let outer_exit = self.builder.create_block("transpose.outer.exit");
+    self.builder.br(outer_condition);
+
+    self.builder.position_at(outer_condition);
+    let index = self.builder.load(row, IrType::I64);
+    let more_rows = self.builder.lt(index, rows_index);
+    self.builder.cond_br(more_rows, outer_body, outer_exit);
+
+    self.builder.position_at(outer_body);
+    self.builder.store(zero_index, column);
+    self.builder.br(middle_condition);
+
+    self.builder.position_at(middle_condition);
+    let index = self.builder.load(column, IrType::I64);
+    let more_columns = self.builder.lt(index, columns_index);
+    self.builder.cond_br(more_columns, middle_body, middle_exit);
+
+    self.builder.position_at(middle_body);
+    let row_value = self.builder.load(row, IrType::I64);
+    let column_value = self.builder.load(column, IrType::I64);
+    // Source cell (row, column) at (row * columns + column).
+    let source_cell = self.builder.mul(row_value, columns_index, IrType::I64);
+    let source_cell = self.builder.add(source_cell, column_value, IrType::I64);
+    let source_offset = self
+      .builder
+      .mul(source_cell, element_size_value, IrType::I64);
+    let source_address = self
+      .builder
+      .add(source_pointer, source_offset, IrType::raw_ptr());
+    let value = self.builder.load(source_address, element.clone());
+    let value = if copies_elements {
+      self.emit_owned_value_copy(value, &element)
+    } else {
+      value
+    };
+    // Destination cell (column, row) at (column * rows + row).
+    let destination_cell = self.builder.mul(column_value, rows_index, IrType::I64);
+    let destination_cell = self.builder.add(destination_cell, row_value, IrType::I64);
+    let destination_offset = self
+      .builder
+      .mul(destination_cell, element_size_value, IrType::I64);
+    let destination_address =
+      self
+        .builder
+        .add(result_pointer, destination_offset, IrType::raw_ptr());
+    self.builder.store(value, destination_address);
+    let index = self.builder.load(column, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, column);
+    self.builder.br(middle_condition);
+
+    self.builder.position_at(middle_exit);
+    let index = self.builder.load(row, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, row);
+    self.builder.br(outer_condition);
+
+    self.builder.position_at(outer_exit);
+    let result_type = IrType::dynamic_array(element, 2);
+    let result =
+      self.build_array_result_descriptor(pointer_slot, &result_extents, count, 2, &result_type);
+    self.register_owned_temp_as(result, result_type);
+    Ok(result)
+  }
+
+  /// The inner reduction `Σ_k left[row, k] · right[k]` of a matrix product.
+  ///
+  /// `right_columns` is `Some` for a rank-2 right operand (row-major stride) and
+  /// `None` for a rank-1 one (contiguous). An empty `inner` leaves the
+  /// accumulator at the additive identity, which is the empty-sum convention.
+  #[allow(clippy::too_many_arguments)]
+  fn emit_inner_sum(
+    &mut self,
+    left_pointer: ValueId,
+    left_columns: ValueId,
+    right_pointer: ValueId,
+    right_columns: Option<ValueId>,
+    row: ValueId,
+    column: Option<ValueId>,
+    inner: ValueId,
+    element: &IrType,
+    element_size: ValueId,
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    let zero = self.const_zero_of(element)?;
+    let accumulator = self.builder.alloca(element.clone());
+    self.builder.store(zero, accumulator);
+    let cursor = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(zero_index, cursor);
+
+    let condition = self.builder.create_block("matrix.inner.cond");
+    let body = self.builder.create_block("matrix.inner.body");
+    let exit = self.builder.create_block("matrix.inner.exit");
+    self.builder.br(condition);
+
+    self.builder.position_at(condition);
+    let index = self.builder.load(cursor, IrType::I64);
+    let more = self.builder.lt(index, inner);
+    self.builder.cond_br(more, body, exit);
+
+    self.builder.position_at(body);
+    let index = self.builder.load(cursor, IrType::I64);
+    // left[row, k] is at (row * left_columns + k) * element_size.
+    let left_cell = self.builder.mul(row, left_columns, IrType::I64);
+    let left_cell = self.builder.add(left_cell, index, IrType::I64);
+    let left_offset = self.builder.mul(left_cell, element_size, IrType::I64);
+    let left_address = self
+      .builder
+      .add(left_pointer, left_offset, IrType::raw_ptr());
+    let left_value = self.builder.load(left_address, element.clone());
+    // right[k, column] is at (k * right_columns + column) * element_size; a
+    // vector's element k is at k * element_size.
+    let right_cell = match (right_columns, column) {
+      (Some(columns), Some(column)) => {
+        let cell = self.builder.mul(index, columns, IrType::I64);
+        self.builder.add(cell, column, IrType::I64)
+      }
+      _ => index,
+    };
+    let right_offset = self.builder.mul(right_cell, element_size, IrType::I64);
+    let right_address = self
+      .builder
+      .add(right_pointer, right_offset, IrType::raw_ptr());
+    let right_value = self.builder.load(right_address, element.clone());
+
+    let product = self.emit_int_mul(left_value, right_value, element.clone(), location);
+    let so_far = self.builder.load(accumulator, element.clone());
+    let sum = self.emit_int_add(so_far, product, element.clone(), location);
+    self.builder.store(sum, accumulator);
+    let index = self.builder.load(cursor, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, cursor);
+    self.builder.br(condition);
+
+    self.builder.position_at(exit);
+    Ok(self.builder.load(accumulator, element.clone()))
   }
 
   /// Component-wise unary operation on an array (LDP-0003 §3.7).
@@ -11543,6 +11996,11 @@ impl<'a> IrGenerator<'a> {
     // Resolve suite-qualified function names so calls to suite helpers emit a
     // call to the mangled function the analyzer registered.
     let fn_name = self.resolve_suite_fn_name(&fn_name);
+
+    // `transpose` is a built-in array operation with no function symbol.
+    if fn_name == "transpose" {
+      return Self::unwrap_or_panic(self.try_generate_array_transpose(fn_call), "`transpose`");
+    }
 
     // Pre-lookup: try to find parameter types before generating arguments,
     // so that literal arguments get the correct resolved type.

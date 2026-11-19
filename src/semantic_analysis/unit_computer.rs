@@ -387,6 +387,14 @@ impl<'a> UnitComputer<'a> {
   fn compute_fn_call_unit(&mut self, fn_call: &FnCall) -> ExprUnit {
     let fn_name = fn_call.target.node.last().map(|s| s.as_str()).unwrap_or("");
 
+    // `transpose` keeps its argument's element unit (LDP-0003 §3.7).
+    if fn_name == "transpose" {
+      return match fn_call.arguments.first() {
+        Some(argument) => self.expr_unit(argument),
+        None => ExprUnit::Unknown,
+      };
+    }
+
     let fn_info = match self.symbols.lookup_function(fn_name) {
       Some(info) => info.clone(),
       None => return ExprUnit::Unknown,

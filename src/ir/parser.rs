@@ -349,10 +349,21 @@ impl<'a> Cursor<'a> {
   /// every `<` and `>`, so the tokens up to the matching `>` are re-joined here.
   fn expect_struct_name(&mut self) -> Result<String, String> {
     let first = self.expect_ident()?;
+    // A rank-prefixed array descriptor (`2D array<i32>`) is written as two
+    // whitespace-separated words, so the rank token and `array` merge here.
+    let rank_prefixed = matches!(self.peek(), Some(Tok::Ident(word)) if word == "array");
+    let mut name = if rank_prefixed {
+      self.next();
+      format!("{} array", first.trim_start_matches('%'))
+    } else {
+      first
+    };
     if !matches!(self.peek(), Some(Tok::Punct('<'))) {
-      return Ok(first.trim_start_matches('%').to_string());
+      if rank_prefixed {
+        return Err(format!("expected '<' after '{name}'"));
+      }
+      return Ok(name.trim_start_matches('%').to_string());
     }
-    let mut name = first;
     let mut depth = 0usize;
     while let Some(tok) = self.next() {
       match tok {
