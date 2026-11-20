@@ -55,6 +55,9 @@ pub enum Linkage {
   Import,
   /// Symbol is exported to other compilation units.
   Export,
+  /// Symbol is exported to **C** with the C ABI: its plain name is the C symbol
+  /// name, and it is not part of the Lale module API (LDP-0003 §3.3).
+  ExportC,
 }
 
 /// Visibility determines access control within the source code.
@@ -608,6 +611,10 @@ pub struct ValueAtAssignStmt {
 pub struct FnDefStmt {
   /// Whether this function is exported to other modules.
   pub is_export: bool,
+  /// Whether the `C` modifier follows `export` (`export C fn`): the function is
+  /// exported with the **C ABI** under its plain name, for a C caller
+  /// (LDP-0003 §3.3). Implies `is_export`.
+  pub is_c_abi: bool,
   /// The function name with its source location.
   pub name: Spanned<String>,
   /// Function parameters.

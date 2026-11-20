@@ -32,6 +32,7 @@
 //! Physical unit computation and verification is handled by the separate `unit_analysis` module.
 
 pub mod analyzer;
+pub mod c_abi;
 pub mod const_eval;
 pub mod const_value;
 pub mod error_types;

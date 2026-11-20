@@ -1109,6 +1109,7 @@ fn build_fn_def(pair: Pair<Rule>) -> Result<FnDefStmt, String> {
   let location = location_from_pair(&pair);
   let (comments, remaining, _content_location) = extract_comments(pair);
   let mut is_export = false;
+  let mut is_c_abi = false;
   let mut name: Option<Spanned<String>> = None;
   let mut parameters = Vec::new();
   let mut return_type = ReturnType {
@@ -1121,6 +1122,8 @@ fn build_fn_def(pair: Pair<Rule>) -> Result<FnDefStmt, String> {
   for inner in remaining {
     match inner.as_rule() {
       Rule::kw_export => is_export = true,
+      // The contextual `C` after `export` (LDP-0003 §3.3).
+      Rule::kw_c => is_c_abi = true,
       Rule::single_identifier => {
         if name.is_none() {
           name = Some(Spanned::new(
@@ -1142,6 +1145,7 @@ fn build_fn_def(pair: Pair<Rule>) -> Result<FnDefStmt, String> {
 
   Ok(FnDefStmt {
     is_export,
+    is_c_abi,
     name: name.ok_or("Function definition requires a name")?,
     parameters,
     return_type,

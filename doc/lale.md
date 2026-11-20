@@ -2163,6 +2163,70 @@ fn internal_helper() returns nothing
 end fn
 ```
 
+##### Exporting to C: `export C fn`
+
+A function can also be exported to **C** by writing `C` after `export`. The `C`
+is a contextual modifier: it is meaningful only there, and `C` remains an
+ordinary identifier everywhere else. Lale has two export forms because the two
+audiences use different ABIs (the calling and layout rules each side expects):
+
+| Form          | Caller    | ABI                         | `array of T` parameter? | Symbol name  |
+| ------------- | --------- | --------------------------- | ----------------------- | ------------ |
+| `export fn`   | Lale code | Lale ABI (array descriptor) | yes                     | mangled      |
+| `export C fn` | C code    | C ABI (pointer + count)     | no                      | plain C name |
+
+```lale
+// Lale-to-Lale: an array parameter is fine, because a Lale caller knows the
+// descriptor.
+export fn total(xs as array of i32) returns i32
+    var sum as i32 = 0
+    loop var i as u64 from 1 to xs.elements
+        sum = sum + xs[i]
+    end loop
+    return sum
+end fn
+
+// C-to-Lale: an array has no C layout, so the caller passes the data pointer and
+// the count as two parameters. The C symbol is `total_c` — no parameter suffix.
+export C fn total_c(data as pointer, count as u64) returns i32
+    var sum as i32 = 0
+    var cursor as pointer = data
+    loop var i as u64 from 1 to count
+        var value as i32 = unsafe value at cursor unsafe bitcast
+        sum = sum + value
+        cursor = cursor + 4
+    end loop
+    return sum
+end fn
+```
+
+**Which types may cross.** The declaration _is_ the C signature — there is no
+marshalling layer — so every parameter and the return must have a C layout on its
+own:
+
+| Allowed                                                                            | Rejected                                                                                                           |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `i8`…`i64`, `u8`…`u64`, `f32`, `f64`, `byte`, `bool`, `pointer`                    | `array of T` (pass `ptr` + count), `text` / `binary` (pass `ptr` + length), `T?`, enums, references, `f16`, `char` |
+| a `type` whose fields are all allowed, including `inline array of T of n elements` | a `type` with an owning field (`array of T`, `text`, `binary`, …)                                                  |
+
+A `type` with `inline` fields has a byte-for-byte C-compatible layout, but only
+when its field types and the C declaration agree — the compiler checks the Lale
+side, not the foreign header.
+
+**A C export is not a Lale export.** `export C fn` belongs to the C name space
+only: another Lale module cannot `use` it, and C has one flat name space, so its
+plain name must be unique across the whole program. Add a small `export fn`
+wrapper when Lale callers need the same function. A function may still be called
+by name from inside its own module, which is how the export is tested before a
+native backend exists.
+
+```lale
+// ❌ compile error: an `array of T` has no C layout
+export C fn bad(xs as array of i32) returns i32
+    ...
+end fn
+```
+
 #### Module Execution Model
 
 ##### Global Variable Initializers
@@ -2282,13 +2346,24 @@ When calling C functions, Lale types map directly to C types:
 
 | Lale Type | C Type     | Notes                   |
 | --------- | ---------- | ----------------------- |
+| `i8`      | `int8_t`   | Signed 8-bit integer    |
+| `i16`     | `int16_t`  | Signed 16-bit integer   |
 | `i32`     | `int32_t`  | Signed 32-bit integer   |
 | `i64`     | `int64_t`  | Signed 64-bit integer   |
+| `u8`      | `uint8_t`  | Unsigned 8-bit integer  |
+| `u16`     | `uint16_t` | Unsigned 16-bit integer |
 | `u32`     | `uint32_t` | Unsigned 32-bit integer |
 | `u64`     | `uint64_t` | Unsigned 64-bit integer |
+| `f32`     | `float`    | 32-bit floating point   |
 | `f64`     | `double`   | 64-bit floating point   |
 | `byte`    | `uint8_t`  | Raw octet               |
+| `bool`    | `_Bool`    | 1 byte, `0` or `1`      |
 | `pointer` | `void*`    | Raw untyped pointer     |
+
+Two scalar types have **no** C mapping and are rejected at the boundary rather
+than guessed: `f16` (no portable C type — use `f32` or `f64`) and `char` (a Lale
+`char` is a Unicode scalar value stored as `u32`, not C `char`). The same table
+applies in the reverse direction for `export C fn` parameters and returns.
 
 `binary` is marshaled at the FFI boundary like `text`: pass `buf.ptr` (a `void*`)
 and `buf.bytes` (a `size_t`), or `buf.ptr` alone when a raw byte buffer is expected.

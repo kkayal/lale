@@ -82,6 +82,10 @@ kw_returns    = _{ "returns" }
 kw_copy       = { "copy" }
 kw_ref        = { "ref" }
 kw_export     = { "export" }
+// `C` is a *contextual* modifier (LDP-0003 §3.3, §3.6): it is meaningful only
+// immediately after `export` in a function definition, and stays an ordinary
+// identifier everywhere else. It selects the C ABI and the plain C symbol name.
+kw_c          = { "C" }
 kw_import     = { "import" }
 kw_not        = { "not" }
 kw_private    = { "private" }
@@ -545,7 +549,7 @@ return_type = { kw_nothing | type_name }
 
 fn_def = {
   statement_comments ~
-  (kw_export ~ ms_ln)? ~ kw_fn ~ ms_ln ~ single_identifier ~ os_ln ~
+  (kw_export ~ ms_ln ~ (kw_c ~ ms_ln)?)? ~ kw_fn ~ ms_ln ~ single_identifier ~ os_ln ~
   ("(" ~ os_ln ~ kw_nothing? ~ os_ln ~ ")" | "(" ~ os_ln ~ parameters ~ os_ln ~ ")") ~
   ms_ln ~ kw_returns ~ ms_ln ~ return_type ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? ~
   ms_ln ~ statement ~ (sd ~ statement)* ~

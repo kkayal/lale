@@ -1595,10 +1595,11 @@ enable the standard library to wrap C functions without hidden libc dependencies
 Lale has **two symbol-naming spaces**, aligned with the two ABIs
 (`doc/ABI_SPECIFICATION.md` §1–§4):
 
-| Axis                 | Naming                         | Overloading                      | Analogy               |
-| -------------------- | ------------------------------ | -------------------------------- | --------------------- |
-| Internal (Lale→Lale) | mangled (`name + "_" + types`) | intended — see `roadmap.md` §3.2 | C++ default (Itanium) |
-| FFI (`import fn`)    | plain C symbol name            | impossible — C has one `sqrt`    | C++ `extern "C"`      |
+| Axis                       | Naming                         | Overloading                      | Analogy               |
+| -------------------------- | ------------------------------ | -------------------------------- | --------------------- |
+| Internal (Lale→Lale)       | mangled (`name + "_" + types`) | intended — see `roadmap.md` §3.2 | C++ default (Itanium) |
+| FFI (`import fn`)          | plain C symbol name            | impossible — C has one `sqrt`    | C++ `extern "C"`      |
+| FFI export (`export C fn`) | plain C symbol name            | impossible — one flat name space | C++ `extern "C"`      |
 
 - **Internal functions** are mangled to keep distinct signatures distinct at link
   time. The current scheme is `qualified_name = simple_name + "_" +
@@ -1610,6 +1611,13 @@ param_types.join("_")` (no return type, no unit). It is an ad-hoc, incomplete
   resolved by the linker. C has no overloading, so the FFI boundary is inherently
   single-name: `import fn` is Lale's analogue of C++ `extern "C"`, and overloading
   cannot apply there.
+- **A C-ABI export** (`export C fn`, LDP-0003 §3.3) is the same name space in the
+  other direction: its IR function and its linker symbol are the **plain** name,
+  with no parameter suffix, and its signature may use C-compatible types only. It
+  is not part of the Lale module API — `use` does not import it — and because C
+  has one flat name space, a plain name must be unique across the whole program.
+  Its symbol-table key stays mangled, because that key also scopes its
+  parameters.
 
 This split is why C++-style overloading does **not** require abandoning C-style
 linking — it only requires upgrading the internal mangling to a complete,
@@ -3082,6 +3090,14 @@ The escape rule (Section 4.5.5) is enforced on a per‑function, syntactic basis
 #### Heap Management
 
 Lale provides `allocate(size)` and `release ptr` as language keywords for explicit heap management of raw pointers. The `on exit` construct defers a statement (typically `release`) to run at every function exit point — before every `return` and at end-of-function, in registration order. Together, these three primitives give the programmer full control over dynamic memory without a garbage collector. See [§5.14a](#514a-the-text-type) for leak detection.
+
+#### Why "reference", not "borrow"
+
+Other languages call non-owning access _borrowing_ — temporarily taking something that belongs to someone else. The metaphor is vivid, but it is a **possession** word used for a **permission** idea, and it misdescribes Lale's semantics.
+
+Picture the everyday case: a physical book. When a book is lent, it leaves the owner's hands — the owner cannot read it while it is out. But a _shared_ reference does no such thing: several readers — **including the owner** — keep reading, and only writing is excluded. And even an _exclusive_ reference does not transfer the book: the owner still owns it and gets it back.
+
+So the accurate picture is not "the book is gone" but "**my rights to it are temporarily reduced**": many readers and no writer, or one writer and no other reader. Lale therefore names the concept **reference** (`ref of T`, `ref to x`), and keeps _borrow_ — if it is used at all — for explaining the idea, never as the name of the thing. Where a holder is denied writes, Lale says **`readonly`**, naming the permission that is withheld rather than a property of the data.
 
 ### 5.14a The `text` Type
 

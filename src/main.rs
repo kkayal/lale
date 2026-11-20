@@ -589,17 +589,19 @@ fn compile_and_execute(
     "text",
     SourceLocation::dummy(),
     vec![
-      ("ptr".to_string(), "pointer".to_string(), None, false),
+      ("ptr".to_string(), "pointer".to_string(), None, false, false),
       (
         "bytes".to_string(),
         "u64".to_string(),
         Some("<bytes>".to_string()),
+        false,
         false,
       ),
       (
         "chars".to_string(),
         "u64".to_string(),
         Some("<chars>".to_string()),
+        false,
         false,
       ),
     ],

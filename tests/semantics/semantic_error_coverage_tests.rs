@@ -576,8 +576,8 @@ fn test_typedef_info_has_module_path() {
     "Secure",
     lale::ast::definitions::SourceLocation::dummy(),
     vec![
-      ("key".to_string(), "i64".to_string(), None, true),
-      ("name".to_string(), "text".to_string(), None, false),
+      ("key".to_string(), "i64".to_string(), None, true, false),
+      ("name".to_string(), "text".to_string(), None, false, false),
     ],
   );
   let info = manager.lookup_type("Secure").expect("Type should be found");
@@ -604,8 +604,8 @@ fn test_private_field_read_cross_module_rejected() {
     "Secure",
     lale::ast::definitions::SourceLocation::dummy(),
     vec![
-      ("key".to_string(), "i64".to_string(), None, true),
-      ("name".to_string(), "text".to_string(), None, false),
+      ("key".to_string(), "i64".to_string(), None, true, false),
+      ("name".to_string(), "text".to_string(), None, false, false),
     ],
   );
 

@@ -120,7 +120,7 @@ pub struct FnInfo {
 }
 
 /// A single field in a type definition: (name, type, optional-unit, is_private).
-pub type TypeFieldInfo = (String, String, Option<String>, bool);
+pub type TypeFieldInfo = (String, String, Option<String>, bool, bool);
 
 /// Information about a type definition.
 #[derive(Clone)]
@@ -348,6 +348,7 @@ CREATE TABLE IF NOT EXISTS type_def_fields (
   field_type TEXT NOT NULL,
   physical_unit TEXT,
   is_private BOOLEAN NOT NULL DEFAULT 0,
+  is_inline BOOLEAN NOT NULL DEFAULT 0,
   PRIMARY KEY (type_def_qualified_name, field_name),
   FOREIGN KEY (type_def_qualified_name) REFERENCES type_defs(qualified_name)
 );
@@ -425,6 +426,7 @@ CREATE TABLE IF NOT EXISTS metadata (
       "ALTER TABLE variables ADD COLUMN const_value TEXT",
       "ALTER TABLE type_defs ADD COLUMN start_pos INTEGER DEFAULT 0",
       "ALTER TABLE type_defs ADD COLUMN end_pos INTEGER DEFAULT 0",
+      "ALTER TABLE type_def_fields ADD COLUMN is_inline BOOLEAN NOT NULL DEFAULT 0",
     ];
     for m in migrations {
       // Migrations are idempotent and best-effort: on a freshly created in-memory
@@ -440,6 +442,7 @@ CREATE TABLE IF NOT EXISTS metadata (
       Linkage::Internal => "internal",
       Linkage::Import => "import",
       Linkage::Export => "export",
+      Linkage::ExportC => "export_c",
     }
   }
 
@@ -448,6 +451,7 @@ CREATE TABLE IF NOT EXISTS metadata (
     match s {
       "import" => Linkage::Import,
       "export" => Linkage::Export,
+      "export_c" => Linkage::ExportC,
       _ => Linkage::Internal,
     }
   }
@@ -1274,9 +1278,11 @@ CREATE TABLE IF NOT EXISTS metadata (
           }
         };
 
-        // Allow replacing an import with an export
+        // Allow replacing an import with an export (either ABI)
         if let Some((existing_linkage, _, existing_module)) = existing {
-          if existing_linkage == Linkage::Import && linkage == Linkage::Export {
+          if existing_linkage == Linkage::Import
+            && matches!(linkage, Linkage::Export | Linkage::ExportC)
+          {
             // Replace the import with the export implementation
             let mut stmt = match self.conn.prepare_cached(
               "UPDATE functions SET
@@ -1385,10 +1391,10 @@ CREATE TABLE IF NOT EXISTS metadata (
               "SELECT line_number, col_number FROM variables \
                WHERE simple_name = ?1 AND is_global = 1 AND linkage = 'import' AND module_path = ?2"
             }
-            Linkage::Export | Linkage::Internal => {
+            Linkage::Export | Linkage::ExportC | Linkage::Internal => {
               "SELECT line_number, col_number FROM variables \
                WHERE simple_name = ?1 AND is_global = 1 \
-                 AND linkage IN ('export', 'internal') AND module_path = ?2"
+                 AND linkage IN ('export', 'export_c', 'internal') AND module_path = ?2"
             }
           };
 
@@ -1420,7 +1426,7 @@ CREATE TABLE IF NOT EXISTS metadata (
             match linkage {
               // Re-importing the same name from the same source is idempotent.
               Linkage::Import => return Ok(()),
-              Linkage::Export | Linkage::Internal => {
+              Linkage::Export | Linkage::ExportC | Linkage::Internal => {
                 return Err(format!(
                   "Variable '{}' is already defined at line {}, column {}",
                   name, existing_line, existing_col
@@ -1572,6 +1578,11 @@ CREATE TABLE IF NOT EXISTS metadata (
     // Build qualified name from function name and parameter types. The shared
     // constructor sanitises each type component, so the stored key matches the
     // IR definition and the call target.
+    //
+    // A C-ABI export keeps this mangled key too: the key also scopes the
+    // function's parameters (`variables.function_qualified_name` references it),
+    // so it must not be the plain name. The *IR* function name is the plain one,
+    // chosen by the generator (LDP-0003 §3.3).
     let param_types: Vec<String> = fn_info
       .parameters
       .iter()
@@ -1705,12 +1716,47 @@ CREATE TABLE IF NOT EXISTS metadata (
     }
   }
 
+  /// The owner of an IR function name registered by **another** module, if any.
+  ///
+  /// The IR has one flat function name space. A function owns its DB
+  /// `qualified_name`, while a C-ABI export owns its **plain** name (its DB key
+  /// stays mangled, because that key also scopes its parameters). C has no
+  /// overloading, so a plain C symbol may be defined only once program-wide; a
+  /// zero-parameter `export fn foo()` mangles to the same string and collides
+  /// with it (LDP-0003 §3.3). Same-module duplicates are tracked by the
+  /// analyzer, which sees both declarations. Returns `(linkage, simple_name)`.
+  pub fn function_name_owner_elsewhere(
+    &self,
+    ir_name: &str,
+    module_path: &str,
+  ) -> Result<Option<(String, String)>, String> {
+    let mut stmt = self
+      .conn
+      .prepare_cached(
+        "SELECT linkage, simple_name FROM functions \
+         WHERE module_path != ?2 \
+           AND (qualified_name = ?1 OR (simple_name = ?1 AND linkage = 'export_c')) \
+         LIMIT 1",
+      )
+      .map_err(|e| format!("Failed to prepare function name collision lookup: {}", e))?;
+
+    match stmt.query_row(params![ir_name, module_path], |row| {
+      Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) {
+      Ok(owner) => Ok(Some(owner)),
+      Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+      Err(e) => Err(format!(
+        "Failed to query a name collision for '{}': {}",
+        ir_name, e
+      )),
+    }
+  }
+
   pub fn lookup_function(&self, name: &str) -> Option<FnInfo> {
     // Check cache first (contains full FnInfo with return_unit and parameters)
     if let Some(cached) = self.fn_info_cache.get(name) {
       return Some(cached.clone());
     }
-
     // Query the functions table to verify the function exists
     let mut stmt = match self
       .conn
@@ -1939,14 +1985,14 @@ CREATE TABLE IF NOT EXISTS metadata (
     );
 
     // Insert type fields
-    for (field_idx, (field_name, field_type, field_unit, field_is_private)) in
+    for (field_idx, (field_name, field_type, field_unit, field_is_private, field_is_inline)) in
       fields.iter().enumerate()
     {
       // Best-effort: field persistence can fail for the same bootstrap reasons
       // as the type-definition insert above. Intentional discard.
       let _ = self.conn.execute(
-        "INSERT OR REPLACE INTO type_def_fields (type_def_qualified_name, field_index, field_name, field_type, physical_unit, is_private)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR REPLACE INTO type_def_fields (type_def_qualified_name, field_index, field_name, field_type, physical_unit, is_private, is_inline)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
           name,
           field_idx as i64,
@@ -1954,6 +2000,7 @@ CREATE TABLE IF NOT EXISTS metadata (
           field_type,
           field_unit,
           field_is_private,
+          field_is_inline,
         ],
       );
     }
@@ -2032,7 +2079,7 @@ CREATE TABLE IF NOT EXISTS metadata (
   /// Query the fields of a type from the database.
   fn lookup_type_fields(&self, type_name: &str) -> Result<Vec<TypeFieldInfo>, String> {
     let mut stmt = self.conn.prepare_cached(
-      "SELECT field_name, field_type, physical_unit, is_private FROM type_def_fields WHERE type_def_qualified_name = ?1 ORDER BY field_index",
+      "SELECT field_name, field_type, physical_unit, is_private, is_inline FROM type_def_fields WHERE type_def_qualified_name = ?1 ORDER BY field_index",
     ).map_err(|e| format!("Failed to prepare lookup_type_fields for '{}': {}", type_name, e))?;
 
     let rows = stmt
@@ -2041,7 +2088,8 @@ CREATE TABLE IF NOT EXISTS metadata (
         let field_type: String = row.get(1)?;
         let physical_unit: Option<String> = row.get(2)?;
         let is_private: bool = row.get::<_, bool>(3)?;
-        Ok((field_name, field_type, physical_unit, is_private))
+        let is_inline: bool = row.get::<_, bool>(4)?;
+        Ok((field_name, field_type, physical_unit, is_private, is_inline))
       })
       .map_err(|e| format!("Failed to query type fields for '{}': {}", type_name, e))?;
 

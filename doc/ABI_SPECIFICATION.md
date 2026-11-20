@@ -177,16 +177,29 @@ rD array of T = { ptr: pointer, rank: u64, count_1: u64, ..., count_r: u64 }
 ## 4. FFI boundary (platform C ABI)
 
 Extern functions declared via `import fn` use the **host platform's C ABI** —
-not the internal AAPCS64 ABI.
+not the internal AAPCS64 ABI. The reverse direction, a function exported to C
+with `export C fn`, uses the same C ABI and the same type mapping (LDP-0003
+§3.3).
 
 Extern symbols are **plain C names** — no mangling, no overloading; see
 `doc/ARCHITECTURE.md` §4.6 "Symbol Naming: Mangled Internals vs. Plain-C Externs".
+An `export C fn` is named the same way: its IR function and linker symbol are
+the plain name, while its symbol-table key stays mangled (that key also scopes
+its parameters).
 
 - Integer/float args and returns map directly to their C equivalents.
 - `pointer` maps to a C pointer.
 - Boolean `bool` maps to a C `_Bool`-compatible 1-byte value.
 - `text` is marshaled (it has no C representation).
 - `T?` and other Lale-only types are marshaled to C-compatible forms.
+
+**An `export C fn` has no marshalling layer**: the declaration is the C
+signature, so only types with a C layout may appear in it. `array of T`,
+`text`, `binary`, `T?`, enums, references, `f16`, and `char` are rejected, and
+a `type` is accepted only when every field is (an `inline array` field is a
+contiguous block). Passing an array to C takes two explicit parameters, a
+`pointer` and an element count; every such call uses the ordinary argument
+rules.
 
 ### Imported return contracts (arrays, `text`, `binary`)
 

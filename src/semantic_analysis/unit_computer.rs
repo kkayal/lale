@@ -137,7 +137,7 @@ impl<'a> UnitComputer<'a> {
           && let Ok(Some(symbol)) = self.symbols.lookup_var_symbol(obj.name())
           && let Some(type_info) = self.symbols.lookup_type(&symbol.data_type)
         {
-          for (field_name, _, field_unit, _) in &type_info.fields {
+          for (field_name, _, field_unit, _, _) in &type_info.fields {
             if field_name == &acc.member.node {
               return ExprUnit::from_string(field_unit.as_deref().unwrap_or(""));
             }
@@ -573,7 +573,7 @@ impl<'a> UnitComputer<'a> {
           && let Ok(Some(symbol)) = self.symbols.lookup_var_symbol(obj.name())
           && let Some(type_info) = self.symbols.lookup_type(&symbol.data_type)
         {
-          for (field_name, _, field_unit, _) in &type_info.fields {
+          for (field_name, _, field_unit, _, _) in &type_info.fields {
             if field_name == &acc.member.node {
               if let Some(unit_str) = field_unit {
                 return ExprUnit::from_string(unit_str);

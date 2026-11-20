@@ -2376,10 +2376,10 @@ impl<'a> IrGenerator<'a> {
       }
       if let Some(manager) = &self.symbol_manager
         && let Some(type_info) = manager.lookup_type(&object_type)
-        && let Some((_, field_type, _, _)) = type_info
+        && let Some((_, field_type, _, _, _)) = type_info
           .fields
           .iter()
-          .find(|(name, _, _, _)| name == &acc.member.node)
+          .find(|(name, _, _, _, _)| name == &acc.member.node)
       {
         return field_type.clone();
       }
@@ -6359,8 +6359,14 @@ impl<'a> IrGenerator<'a> {
       })
       .collect();
     let param_texts: Vec<&str> = param_types.iter().map(|s| s.as_str()).collect();
-    let _qualified_name =
-      crate::semantic_analysis::QualifiedFunctionName::new(&fn_name, param_texts);
+    // A C-ABI export keeps its plain name: that string is the C symbol the
+    // linker must find, with no parameter suffix (LDP-0003 §3.3). Every other
+    // function uses the mangled qualified name.
+    let ir_fn_name = if fn_def.is_c_abi {
+      fn_name.clone()
+    } else {
+      crate::semantic_analysis::QualifiedFunctionName::new(&fn_name, param_texts).0
+    };
 
     // Convert return type
     let return_type = match &fn_def.return_type.kind {
@@ -6368,11 +6374,83 @@ impl<'a> IrGenerator<'a> {
       ReturnTypeKind::Type(type_name) => self.type_name_to_ir_type(type_name),
     };
 
-    let linkage = if fn_def.is_export {
+    let linkage = if fn_def.is_export || fn_def.is_c_abi {
       Linkage::Export
     } else {
       Linkage::Internal
     };
+
+    // Backstop for the semantic name-collision check: a C symbol occupies one
+    // flat IR name, so it may not meet an existing function in the merged module
+    // — including one merged from another module whose diagnostics are not the
+    // root module's (LDP-0003 §3.3).
+    if fn_def.is_c_abi
+      && self
+        .builder
+        .module()
+        .function_by_name(&ir_fn_name)
+        .is_some()
+    {
+      return Err(
+        IrGenError::InvalidBuilderState {
+          reason: format!(
+            "C-ABI export '{}' collides with an existing function of that name in the merged \
+             module ({}:{}); C has one flat name space (LDP-0003 §3.3)",
+            ir_fn_name, fn_def.location.source_file, fn_def.location.line
+          ),
+        }
+        .into(),
+      );
+    }
+
+    // A C-ABI export declares a C signature, so every parameter and the return
+    // must be C-compatible. Semantic analysis reports this with source locations;
+    // this backstop also covers a dependency module, whose diagnostics are not
+    // the root module's, so an incompatible symbol is never exported silently
+    // (LDP-0003 §3.3, §4.2.5).
+    if fn_def.is_c_abi {
+      let manager = self
+        .symbol_manager
+        .ok_or_else(|| IrGenError::InvalidBuilderState {
+          reason: format!(
+            "C-ABI export '{}' was generated without a symbol manager, so its signature cannot \
+             be checked",
+            fn_name
+          ),
+        })?;
+      if let ReturnTypeKind::Type(type_name) = &fn_def.return_type.kind {
+        let type_str = TypeInference::type_name_to_string(type_name);
+        if let Some(problem) =
+          crate::semantic_analysis::c_abi::c_abi_type_problem(manager, &type_str)
+        {
+          return Err(
+            IrGenError::InvalidBuilderState {
+              reason: format!(
+                "the return type of the C-ABI export '{}' is not C-compatible: {problem} ({}:{})",
+                fn_name, fn_def.location.source_file, fn_def.location.line
+              ),
+            }
+            .into(),
+          );
+        }
+      }
+      for param in &fn_def.parameters {
+        let type_str = TypeInference::type_name_to_string(&param.type_annotation);
+        if let Some(problem) =
+          crate::semantic_analysis::c_abi::c_abi_type_problem(manager, &type_str)
+        {
+          return Err(
+            IrGenError::InvalidBuilderState {
+              reason: format!(
+                "parameter '{}' of the C-ABI export '{}' is not C-compatible: {problem} ({}:{})",
+                param.name.node, fn_name, fn_def.location.source_file, fn_def.location.line
+              ),
+            }
+            .into(),
+          );
+        }
+      }
+    }
 
     // Save the current function context (in case we're inside main)
     let prev_func = self.builder.get_current_func();
@@ -6386,8 +6464,9 @@ impl<'a> IrGenerator<'a> {
     self.current_function = Some(fn_name.clone());
     self.current_return_type = Some(return_type.clone());
 
-    // Use qualified name in IR (includes parameter types for overloading)
-    self._start_function(_qualified_name.as_str(), return_type.clone(), linkage);
+    // Use the plain name for a C-ABI export, the qualified name otherwise
+    // (which includes the parameter types for overloading).
+    self._start_function(&ir_fn_name, return_type.clone(), linkage);
 
     // Push new scope for function body
     self.push_scope();
@@ -10718,7 +10797,7 @@ impl<'a> IrGenerator<'a> {
       .fields
       .iter()
       .find(|(name, ..)| name == &access.member.node)
-      .map(|(_, _, unit, _)| unit.clone().unwrap_or_default())
+      .map(|(_, _, unit, _, _)| unit.clone().unwrap_or_default())
   }
 
   /// Generate code for a unary expression, handling type queries and pointer operations.
@@ -12213,7 +12292,11 @@ impl<'a> IrGenerator<'a> {
       {
         // The database has the authoritative qualified name
         // For imported functions, use simple name; otherwise use qualified name from database
-        if linkage.to_lowercase() == "import" && !fn_name.starts_with("__lale_") {
+        let linkage = linkage.to_lowercase();
+        // An imported C symbol and a C-ABI export are both addressed by their
+        // plain names in the IR: the export's DB key stays mangled because it
+        // also scopes the function's parameters (LDP-0003 §3.3).
+        if (linkage == "import" || linkage == "export_c") && !fn_name.starts_with("__lale_") {
           // Imported C function - use simple name, because C does not support function overloading
           // Exception: __lale_ prefixed functions are Lale stdlib stubs that use qualified names
           fn_name.clone()

@@ -817,6 +817,11 @@ pub struct SemanticAnalyzer<'a> {
   /// declaration, or a later whole-variable write, a `grow`, or a `shrink`).
   /// A name that is absent from the map is never an array operand.
   array_var_extents: std::collections::HashMap<String, Option<Vec<u64>>>,
+  /// IR function names defined in this module, with the source name and whether
+  /// the definition is a C-ABI export. A C-ABI export keeps its plain name, and
+  /// the IR has one flat name space, so it may not collide with another
+  /// function's IR name (LDP-0003 §3.3).
+  defined_ir_names: std::collections::HashMap<String, (String, bool)>,
 }
 
 /// Moved-from and reachability state along one linear path (LDP-0003 §3.1.2).
@@ -1000,6 +1005,7 @@ impl<'a> SemanticAnalyzer<'a> {
       flow_exits_stack: Vec::new(),
       inline_array_fields: std::collections::HashMap::new(),
       array_var_extents: std::collections::HashMap::new(),
+      defined_ir_names: std::collections::HashMap::new(),
     }
   }
 
@@ -1136,6 +1142,16 @@ impl<'a> SemanticAnalyzer<'a> {
       None => ice!("visit_suite_fn_def called outside a test suite — this is a compiler bug"),
     };
     let mut mangled = fn_def.clone();
+    if mangled.is_c_abi {
+      self.add_error(
+        "a C-ABI export must be defined at module scope; a test-suite function has no C \
+         symbol (LDP-0003 §3.3)",
+        &fn_def.location,
+      );
+      // Keep analyzing the body as an ordinary suite function, so unrelated
+      // problems in it are still reported.
+      mangled.is_c_abi = false;
+    }
     mangled.name.node = format!("{}::{}", suite, fn_def.name.node);
     self.visit_fn_def(&mangled);
   }
@@ -1789,7 +1805,7 @@ impl<'a> SemanticAnalyzer<'a> {
       Some(def) => def
         .fields
         .iter()
-        .any(|(_, field_ty, _, _)| self.type_owns_heap_data(field_ty)),
+        .any(|(_, field_ty, _, _, _)| self.type_owns_heap_data(field_ty)),
       None => false,
     }
   }
@@ -2933,8 +2949,8 @@ impl<'a> SemanticAnalyzer<'a> {
           type_def
             .fields
             .iter()
-            .find(|(name, _, _, _)| name == &acc.member.node)
-            .map(|(_, ty, _, _)| ty.clone())
+            .find(|(name, _, _, _, _)| name == &acc.member.node)
+            .map(|(_, ty, _, _, _)| ty.clone())
             .unwrap_or_else(|| {
               self.add_error(
                 format!(
@@ -3033,7 +3049,7 @@ impl<'a> SemanticAnalyzer<'a> {
         return;
       }
 
-      for (i, ((field_name, field_type, field_unit, _is_private), arg)) in type_info
+      for (i, ((field_name, field_type, field_unit, _is_private, _is_inline), arg)) in type_info
         .fields
         .iter()
         .zip(fn_call.arguments.iter())
@@ -5201,13 +5217,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           match exports.get(name) {
             Some(symbol) => self.import_one(name, symbol, &name_span.span),
             None => {
-              self.add_error(
-                format!(
+              // A C-ABI export is deliberately absent from the Lale module API
+              // (LDP-0003 §3.3): say so instead of a blanket "not exported".
+              let message = match self
+                .symbols
+                .lookup_function_qualified_name_and_linkage(name)
+              {
+                Ok(Some((_, linkage))) if linkage == "export_c" => format!(
+                  "'{name}' is a C-ABI export, not a Lale module export: a C caller uses its \
+                   plain symbol name, and `use` cannot import it; add an `export fn` wrapper \
+                   for Lale callers (LDP-0003 §3.3)"
+                ),
+                _ => format!(
                   "Symbol '{}' is not exported from module '{}'",
                   name, target_id
                 ),
-                &name_span.span,
-              );
+              };
+              self.add_error(message, &name_span.span);
             }
           }
         }
@@ -5302,7 +5328,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         let field_type = TypeInference::type_name_to_string(&field.field_type);
         let field_unit = field.unit.as_ref().map(|u| u.raw.clone());
         let field_private = field.is_private;
-        (field_name, field_type, field_unit, field_private)
+        (
+          field_name,
+          field_type,
+          field_unit,
+          field_private,
+          field.is_inline,
+        )
       })
       .collect();
 
@@ -5382,7 +5414,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           let field_name = field.name.node.clone();
           let field_type = TypeInference::type_name_to_string(&field.type_annotation);
           let field_unit = field.unit.as_ref().map(|u| u.raw.clone());
-          (field_name, field_type, field_unit, false)
+          // An enum variant field is never an `inline` array; the field tuple
+          // carries the flag for every type so the store stays uniform.
+          (field_name, field_type, field_unit, false, false)
         })
         .collect();
 
@@ -6160,7 +6194,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           // or a prior error already reported.
           .unwrap_or_default(),
       ) {
-        for (tf_name, _tf_type, _tf_unit, is_private) in &type_info.fields {
+        for (tf_name, _tf_type, _tf_unit, is_private, _is_inline) in &type_info.fields {
           if tf_name == field_name && *is_private {
             let current_module = self
               .current_module_path
@@ -6799,6 +6833,42 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_type_name(&param.type_annotation);
     }
 
+    // A C-ABI export (`export C fn`) is a declaration to C: only types with a C
+    // layout may cross, and the symbol keeps its plain name (LDP-0003 §3.3,
+    // §4.2.5). Every form the proposal does not spell out is rejected rather
+    // than guessed. All parameters and the return are checked; one problem must
+    // not hide another.
+    if fn_def.is_c_abi {
+      for param in &fn_def.parameters {
+        if param.pass_mode.is_ref() {
+          self.add_error(
+            "a `ref` parameter has no C representation; declare a `pointer` parameter \
+             instead and document what it addresses (LDP-0003 §3.3.1)",
+            &param.location,
+          );
+        }
+        let type_str = TypeInference::type_name_to_string(&param.type_annotation);
+        if let Some(problem) = self.c_abi_type_problem(&type_str) {
+          self.add_error(
+            format!(
+              "parameter '{}' of a C-ABI export is not C-compatible: {problem}",
+              param.name.node
+            ),
+            &param.location,
+          );
+        }
+      }
+      if let ReturnTypeKind::Type(return_type_name) = &fn_def.return_type.kind {
+        let type_str = TypeInference::type_name_to_string(return_type_name);
+        if let Some(problem) = self.c_abi_type_problem(&type_str) {
+          self.add_error(
+            format!("the return type of a C-ABI export is not C-compatible: {problem}"),
+            &return_type_name.location,
+          );
+        }
+      }
+    }
+
     // By-value dynamic-array parameters and returns are implemented; a `ref`
     // parameter aliases the caller's descriptor and `copy` remains an explicit
     // by-value acknowledgement (LDP-0003 Phase 4a-i). `ref` on a value that is
@@ -6853,11 +6923,103 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.mark_symbol_defined(&fn_def.name.node, fn_def.name.span.clone(), true);
     }
 
-    let linkage = if fn_def.is_export {
+    let linkage = if fn_def.is_c_abi {
+      Linkage::ExportC
+    } else if fn_def.is_export {
       Linkage::Export
     } else {
       Linkage::Internal
     };
+
+    // C has one flat name space: a C-ABI export's plain name is the C symbol and
+    // the IR function name, so it must be unique both in this module and across
+    // every module merged into the program (LDP-0003 §3.3). A Lale function
+    // whose mangled name happens to equal that plain name (a zero-parameter
+    // `fn foo()`) collides with it in the same way.
+    let param_type_texts: Vec<String> = fn_def
+      .parameters
+      .iter()
+      .map(|p| TypeInference::type_name_to_string(&p.type_annotation))
+      .collect();
+    let param_type_refs: Vec<&str> = param_type_texts.iter().map(String::as_str).collect();
+    let ir_name = if fn_def.is_c_abi {
+      fn_def.name.node.clone()
+    } else {
+      crate::semantic_analysis::QualifiedFunctionName::new(&fn_def.name.node, param_type_refs).0
+    };
+    if let Some((previous_name, previous_is_c)) = self.defined_ir_names.get(&ir_name) {
+      if fn_def.is_c_abi && *previous_is_c {
+        self.add_error(
+          format!(
+            "C-ABI export '{}' is already defined ('{}'); C has no name overloading, so a \
+             plain C symbol may be defined only once (LDP-0003 §3.3)",
+            fn_def.name.node, previous_name
+          ),
+          &fn_def.name.span,
+        );
+      } else if fn_def.is_c_abi {
+        self.add_error(
+          format!(
+            "C-ABI export '{}' collides with the function '{}', whose name mangles to the \
+             same symbol; rename one of them (LDP-0003 §3.3)",
+            fn_def.name.node, previous_name
+          ),
+          &fn_def.name.span,
+        );
+      } else if *previous_is_c {
+        self.add_error(
+          format!(
+            "function '{}' mangles to '{}', the plain C symbol of the C-ABI export '{}'; \
+             rename one of them (LDP-0003 §3.3)",
+            fn_def.name.node, ir_name, previous_name
+          ),
+          &fn_def.name.span,
+        );
+      }
+    }
+    self
+      .defined_ir_names
+      .insert(ir_name.clone(), (fn_def.name.node.clone(), fn_def.is_c_abi));
+
+    // The same check across modules, for the cases where a C-ABI export is
+    // involved on either side. (Same-module duplicates are above.)
+    match self
+      .symbols
+      .function_name_owner_elsewhere(&ir_name, self.symbols.get_module_path())
+    {
+      Ok(Some((owner_linkage, owner_name))) => {
+        if fn_def.is_c_abi && owner_linkage == "export_c" {
+          self.add_error(
+            format!(
+              "C-ABI export '{}' is already defined as a C symbol by another module ('{}'); \
+               C has one flat name space (LDP-0003 §3.3)",
+              fn_def.name.node, owner_name
+            ),
+            &fn_def.name.span,
+          );
+        } else if fn_def.is_c_abi {
+          self.add_error(
+            format!(
+              "C-ABI export '{}' collides with the function '{}' defined in another module; \
+               rename one of them (LDP-0003 §3.3)",
+              fn_def.name.node, owner_name
+            ),
+            &fn_def.name.span,
+          );
+        } else if owner_linkage == "export_c" {
+          self.add_error(
+            format!(
+              "function '{}' mangles to '{}', the plain C symbol of another module's C-ABI \
+               export '{}'; rename one of them (LDP-0003 §3.3)",
+              fn_def.name.node, ir_name, owner_name
+            ),
+            &fn_def.name.span,
+          );
+        }
+      }
+      Ok(None) => {}
+      Err(e) => self.add_error(e, &fn_def.name.span),
+    }
 
     // Register the function in the symbol database
     if let Err(e) = self.symbols.define_function(
@@ -8650,7 +8812,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       && object_type != "unknown"
       && let Some(type_info) = self.symbols.lookup_type(&object_type)
     {
-      for (tf_name, _tf_type, _tf_unit, is_private) in &type_info.fields {
+      for (tf_name, _tf_type, _tf_unit, is_private, _is_inline) in &type_info.fields {
         if tf_name == &acc.member.node && *is_private {
           let current_module = self
             .current_module_path
@@ -9909,7 +10071,9 @@ impl<'a> SemanticAnalyzer<'a> {
     let Some(type_info) = self.symbols.lookup_type(type_name) else {
       return;
     };
-    for (index, (field_name, _field_type, _unit, _private)) in type_info.fields.iter().enumerate() {
+    for (index, (field_name, _field_type, _unit, _private, _is_inline)) in
+      type_info.fields.iter().enumerate()
+    {
       let Some(extents) = fields.get(field_name) else {
         continue;
       };
@@ -10019,8 +10183,8 @@ impl<'a> SemanticAnalyzer<'a> {
       info
         .fields
         .iter()
-        .find(|(name, _, _, _)| name == field)
-        .map(|(_, ty, _, _)| ty.clone())
+        .find(|(name, _, _, _, _)| name == field)
+        .map(|(_, ty, _, _, _)| ty.clone())
     })
   }
 
@@ -10478,7 +10642,7 @@ impl<'a> SemanticAnalyzer<'a> {
     let mut path = None;
     for name in [ty, simple] {
       if let Some(def) = self.symbols.lookup_type(name) {
-        for (field, field_ty, _, _) in &def.fields {
+        for (field, field_ty, _, _, _) in &def.fields {
           if let Some(rest) = self.reference_path_in(field_ty, stack) {
             path = Some(join_field_path(name, field, &rest));
             break;
@@ -10488,7 +10652,7 @@ impl<'a> SemanticAnalyzer<'a> {
       if path.is_none() {
         'variants: for (variant_type, variant_name) in self.symbols.get_enum_variants(name) {
           if let Some(def) = self.symbols.lookup_type(&variant_type) {
-            for (field, field_ty, _, _) in &def.fields {
+            for (field, field_ty, _, _, _) in &def.fields {
               if let Some(rest) = self.reference_path_in(field_ty, stack) {
                 // Variant types are stored as `Enum__Variant`; the diagnostic
                 // names the variant the way source code does: `Enum.Variant`.
@@ -10531,6 +10695,14 @@ impl<'a> SemanticAnalyzer<'a> {
         &type_name.location,
       );
     }
+  }
+
+  /// Why a canonical type spelling cannot cross a C-ABI export boundary, or
+  /// `None` when it can (LDP-0003 §3.3, §4.2.5). The rule lives in
+  /// [`crate::semantic_analysis::c_abi`], so IR generation applies the same one
+  /// to a module whose diagnostics are not the root module's.
+  fn c_abi_type_problem(&self, type_str: &str) -> Option<String> {
+    crate::semantic_analysis::c_abi::c_abi_type_problem(self.symbols, type_str)
   }
 
   fn check_binary_operand_types(&mut self, bin: &BinaryExpr) {
@@ -11076,7 +11248,11 @@ impl<'a> SemanticAnalyzer<'a> {
               return_unit: fn_def.return_unit.clone(),
               body: fn_def.body.clone(),
             },
-            Linkage::Export,
+            if fn_def.is_c_abi {
+              Linkage::ExportC
+            } else {
+              Linkage::Export
+            },
           ) {
             self.add_error(
               format!("Failed to register function '{}': {}", fn_def.name.node, e),
@@ -11601,17 +11777,19 @@ pub fn analyze_ast_with_options(program: &Program, options: CompilerOptions) -> 
     "text",
     SourceLocation::dummy(),
     vec![
-      ("ptr".to_string(), "pointer".to_string(), None, false),
+      ("ptr".to_string(), "pointer".to_string(), None, false, false),
       (
         "bytes".to_string(),
         "u64".to_string(),
         Some("<bytes>".to_string()),
+        false,
         false,
       ),
       (
         "chars".to_string(),
         "u64".to_string(),
         Some("<chars>".to_string()),
+        false,
         false,
       ),
     ],
@@ -11622,11 +11800,12 @@ pub fn analyze_ast_with_options(program: &Program, options: CompilerOptions) -> 
     "binary",
     SourceLocation::dummy(),
     vec![
-      ("ptr".to_string(), "pointer".to_string(), None, false),
+      ("ptr".to_string(), "pointer".to_string(), None, false, false),
       (
         "bytes".to_string(),
         "u64".to_string(),
         Some("<bytes>".to_string()),
+        false,
         false,
       ),
     ],
@@ -11808,17 +11987,19 @@ pub fn analyze_ast_with_stdlib(program: &Program) -> OwnedAnalyzer {
     "text",
     SourceLocation::dummy(),
     vec![
-      ("ptr".to_string(), "pointer".to_string(), None, false),
+      ("ptr".to_string(), "pointer".to_string(), None, false, false),
       (
         "bytes".to_string(),
         "u64".to_string(),
         Some("<bytes>".to_string()),
+        false,
         false,
       ),
       (
         "chars".to_string(),
         "u64".to_string(),
         Some("<chars>".to_string()),
+        false,
         false,
       ),
     ],
@@ -11829,11 +12010,12 @@ pub fn analyze_ast_with_stdlib(program: &Program) -> OwnedAnalyzer {
     "binary",
     SourceLocation::dummy(),
     vec![
-      ("ptr".to_string(), "pointer".to_string(), None, false),
+      ("ptr".to_string(), "pointer".to_string(), None, false, false),
       (
         "bytes".to_string(),
         "u64".to_string(),
         Some("<bytes>".to_string()),
+        false,
         false,
       ),
     ],

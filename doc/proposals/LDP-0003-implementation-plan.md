@@ -2589,22 +2589,90 @@ IR coverage is 100% over 86 instructions (was 91). The follow-up fixes add four
 tests (3863 → 3867) and change neither the example hash nor the validator
 counts.
 
-## Phase 7 — The `C` modifier and integration
+## Phase 7 — The `C` modifier and integration (implemented)
 
 **Goal.** Complete the export side, without blocking the Phase 5 import work.
 
-**Work items.**
+**What landed.**
 
-- Implement the `C` modifier — the export grammar and turning an `export C fn`
-  symbol into a plain C name (§4.1). A C-ABI export must use C-compatible types
-  only; a plain `export fn` (Lale-ABI) may use `array of T` parameters/returns.
-  This completes the export half that Phase 5's imports did not require.
-- Land the terminology note (§4.2.9): "reference", not "borrow" — the `ref` /
-  `readonly` vocabulary, with the book metaphor, beside the pointer rules.
+- **Grammar.** `fn_def` accepts the contextual marker:
+  `(kw_export ~ ms_ln ~ (kw_c ~ ms_ln)?)? ~ kw_fn`. `kw_c` is referenced only
+  there, so `C` stays an ordinary identifier (`var C as i32 = 5`, `fn C()`,
+  `export fn C()` all parse — §3.6's no-reserved-words rule).
+- **AST.** `FnDefStmt.is_c_abi`, set by the builder from the `kw_c` token.
+- **Linkage.** `ast::Linkage::ExportC`, stored as `'export_c'`. The IR linkage
+  stays three-valued (`Export`): a C symbol is an exported symbol whose ABI
+  follows from the types. The two existing `linkage = 'export'` export queries
+  therefore exclude a C export automatically — exactly the C/Lale split.
+- **Naming.** The IR function and the linker symbol use the **plain** name; the
+  symbol-table key stays mangled (`name_paramtypes`), because that key also
+  scopes the function's parameters (`variables.function_qualified_name` is a
+  foreign key). Call sites map `export_c` to the plain name, exactly like an
+  import.
+- **Type rules** (`src/semantic_analysis/c_abi.rs`, shared by semantic analysis
+  and IR generation). Allowed: `i8`–`i64`, `u8`–`u64`, `f32`, `f64`, `byte`,
+  `bool`, `pointer`, and a user `type` whose fields are all allowed — `inline
+array` fields are checked through their element type, and the `is_inline` flag
+  is now persisted in `type_def_fields` so an imported type is checked the same
+  way. Rejected: `array of T`, `text`, `binary`, `T?`, enums, references
+  (including a `ref` parameter), `f16`, `char`, and a `type` with an owning
+  field. Every problem is reported with its source location.
+- **Name uniqueness.** A C export's plain name must be unique in its module
+  (analyzer map) and across modules (symbol database); a Lale function whose
+  mangled name equals an existing C symbol collides too. IR generation repeats
+  both checks, so a dependency module — whose semantic diagnostics are not the
+  root module's — fails loudly instead of exporting an incompatible symbol.
+- **`use`.** A C export is not part of the Lale module API: `use` reports "is a
+  C-ABI export, not a Lale module export" instead of a generic "not exported".
+- **Docs.** `lale.md` (Export Symbols: the two forms, the allowed/rejected type
+  table, the visibility rule; Type Mapping: the full scalar table plus
+  `f16` / `char`), `ARCHITECTURE.md` §4.6 (the naming table and the C-ABI export
+  paragraph) and the §4.2.9 terminology note ("reference", not "borrow"),
+  `ABI_SPECIFICATION.md` §4 (the reverse direction), `TODO.md` [T-038] and
+  [T-030] row 22.
 
-**Exit criteria.** An `export C fn` is callable from C by its plain name; the
-import/export split is respected (Phase 5 landed without depending on this
-phase).
+**Decisions taken inside Phase 7.**
+
+1. **The ABI is a linkage class, not a name convention** (D1a). A separate `abi`
+   column was the alternative; keying on `'export_c'` reuses the single field
+   the export queries already read, so the C/Lale split needs no query change.
+2. **The symbol key stays mangled.** Storing the plain name as
+   `functions.qualified_name` breaks the parameter foreign key, which uses the
+   same key. The plain name is therefore an IR-level mapping, applied at the
+   definition and at every call site.
+3. **The C-compatible set is explicit and rejects undocumented forms** (D2b):
+   the wider scalar table (documented in `lale.md` in this increment),
+   `pointer`, and structs of allowed fields. `text` / `binary` are _marshaled_ at
+   the boundary, an enum has no published tag/union layout, and a `type` with an
+   owning field would cross an allocator boundary Lale cannot honour.
+4. **A C export is not `use`-importable** (D4): `export fn` is the Lale API and
+   `export C fn` the C API. C has one flat name space, so the plain name must be
+   unique program-wide (D3). A same-module call is an ordinary call.
+
+**Known limits (still open).**
+
+- The pre-existing cross-module call resolution (`lookup_function` by simple
+  name) means a direct call can still reach a function that `use` did not
+  import. That looseness applies to every symbol, not only C exports; closing it
+  is a module-system change.
+- Carried from 6d/6e: `#unit of` resolves only identifiers and member fields;
+  `<1/K>` is not writable; a `ref` parameter fed a struct field loses the
+  descriptor; an element-wise array returned as an optional leaks one payload.
+
+**Exit criteria.** An `export C fn` is emitted as an exported IR function under
+its plain name and its signature is restricted to C-compatible types; the
+import/export split is respected (`use` excludes it, and the Lale-ABI export is
+unchanged). A native AOT backend links against the plain symbol when it
+lands.
+
+**Verification.** `cargo clippy --workspace --all-targets -- -D warnings` is
+clean; `cargo fmt --check` is clean; `cargo build --workspace` then
+`cargo nextest run --workspace` pass (3884 tests, 0 failed);
+`cargo test --workspace --doc` passes (13 passed, 1 ignored);
+`examples/complex.lale` is byte-identical plain and under `--roundtrip`
+(`76dfd17c…a30b`); `lale-validate` reports **0 HIGH / 11 MEDIUM / 139 LOW
+(150)** — flat against 6e — with IR coverage 100% over 86 instructions. Phase 7
+adds 17 tests (`tests/declarations/export_c_tests.rs`).
 
 ## Deferred (not planned here)
 
@@ -2669,7 +2737,7 @@ check; "1.0.0" means it is also a final acceptance gate.
 | Return-type ownership (`copy` import-only)   | 5           | grammar, semantic         | return-grammar tests                     | Phase |
 | Vector/matrix migration (no silent drops)    | 6           | semantic, IR, interpreter | full inventory tests                     | Phase |
 | determinant/inverse bit-determinism          | 6           | interpreter               | P1 Tier C                                | Phase |
-| `export C fn`                                | 7           | grammar, IR               | C-ABI test                               | Phase |
+| `export C fn`                                | 7           | grammar, semantic, IR     | plain-name + C-type-rule tests           | Phase |
 
 Also add tests for resizing **failure**: on a fatal allocation failure the old
 value must not be corrupted before the abort, and surviving/removed elements
