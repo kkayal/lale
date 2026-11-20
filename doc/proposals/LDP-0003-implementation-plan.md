@@ -765,10 +765,12 @@ _Progress and handover._
   nests one JSON array per row, quoting ownable element text. §3.4 does not
   describe a jagged shape, so the nesting follows the literal — the same reading
   the rectangular form already uses.
-- **Not folded:** a jagged global initialiser stays on the runtime construction
-  path (3b folds only non-jagged elements). §2.1.6's no-allocation goal for
-  globals therefore holds for rank-1 and rectangular globals but not yet for a
-  jagged one.
+- **Static folding covers jagged globals too.** The `DynamicArray` constant arm and the
+  `const_eval` fallback (added with the 6e follow-up, which also repaired a non-root
+  module's array-of-`text` and struct-with-array globals) fold a nested literal to a
+  static constant, so `@g: array<array<i32>> = [[1, 2], [3]]` is emitted as data and
+  module load performs no allocation — §2.1.6 holds for rank-1, rectangular, and
+  jagged globals alike.
 - **Still open after 3c:** whole-sub-array assignment, growth (`grow` /
   `shrink`), `ref` / `copy` parameter modes, and the jagged static fold belong to
   later phases. The rectangular rank limits and the fill grammar are unchanged.
@@ -2446,26 +2448,16 @@ f64 = [1.5, 2.0] dot [2.0, 4.0]` types both literals as `array of f64` from
 
 **Known limits of 6d.**
 
-- **`--dump-pivots` (P1.12) is deferred by decision, not dropped.** The hook is
-  test-only (§7.8), so it is not part of the language or an implementation
-  obligation; the numeric results and pivot decisions are already the tested
-  contract (P1.01–P1.15). It will be added **before an AOT backend exists**, so
-  the cross-backend trace diff is available when it first becomes meaningful:
-  an interpreter flag that prints the elimination trace — each pivot selection
-  `(column, pivot_row, pivot_value)` and each elimination update
-  `(i, j, new_value)`.
-- **Reciprocal units cannot be written.** `<1/K>` is rejected by the unit
-  grammar (pre-existing), so `inverse`'s unit is verified through arithmetic
-  (`k[i][j] * inv[i][j]` is dimensionless) rather than a declaration.
-- **`#unit of` a function-local variable ICEs** (pre-existing; globals work), so
-  the unit tests use declared types and globals.
-- **A `ref` parameter whose argument is a struct field loses the descriptor**
-  (`plane_count(grid.cells)` sees zero elements; pre-existing, behind 6d).
-- **A function returning an element-wise array as an optional leaks one
-  payload** (pre-existing 6a return path; `return inverse(m)` is leak-free).
-- **The shape side table is keyed by variable name**, so two same-named locals
-  in different functions degrade to "unknown". This is conservative: only the
-  static diagnostic is lost, and the runtime check still fires.
+- The array-design limits found in this phase are consolidated in
+  [Open points (array design)](#open-points-array-design): A-1 (shape table),
+  A-3 (`ref` parameter fed a struct field), A-5 (`--dump-pivots`).
+- General language limits found in this phase are tracked in `TODO.md`: [T-046]
+  (`#unit of` over expressions, which blocks P1.10 / M1.01) and [T-047]
+  (reciprocal unit spellings).
+- ~~A function returning an element-wise array as an optional leaks one
+  payload.~~ **Fixed with the 6e follow-up**: an owned rvalue now transfers
+  through the optional result, so `return a + b` in an `array of f64?` function
+  is leak-free (verified with variable operands and with literals).
 
 **Verification.** `cargo clippy --workspace --all-targets -- -D warnings` is
 clean; `cargo build --workspace` then `cargo nextest run --workspace` pass
@@ -2573,10 +2565,11 @@ that returns an array literal through the optional form.
 
 **Known limits (still open).**
 
-- Carried from 6d and unchanged: `#unit of` resolves only identifiers and
-  member fields; `<1/K>` is not writable; a `ref` parameter fed a struct field
-  loses the descriptor; an element-wise array returned as an optional leaks one
-  payload.
+- The array-design limits are consolidated in
+  [Open points (array design)](#open-points-array-design) — A-3 covers the `ref`
+  parameter fed a struct field.
+- General limits carried from 6d are tracked in `TODO.md`: [T-046] (`#unit of`)
+  and [T-047] (reciprocal units).
 
 **Verification.** `cargo clippy --workspace --all-targets -- -D warnings` is
 clean; `cargo build --workspace` then `cargo nextest run --workspace` pass
@@ -2651,13 +2644,10 @@ array` fields are checked through their element type, and the `is_inline` flag
 
 **Known limits (still open).**
 
-- The pre-existing cross-module call resolution (`lookup_function` by simple
-  name) means a direct call can still reach a function that `use` did not
-  import. That looseness applies to every symbol, not only C exports; closing it
-  is a module-system change.
-- Carried from 6d/6e: `#unit of` resolves only identifiers and member fields;
-  `<1/K>` is not writable; a `ref` parameter fed a struct field loses the
-  descriptor; an element-wise array returned as an optional leaks one payload.
+- The module API is not enforced at call sites, so the C/Lale split is enforced
+  through `use` only; tracked in `TODO.md` [T-049].
+- C-side linkage is structurally verified until an AOT backend exists (A-7 in
+  [Open points (array design)](#open-points-array-design)).
 
 **Exit criteria.** An `export C fn` is emitted as an exported IR function under
 its plain name and its signature is restricted to C-compatible types; the
@@ -2673,6 +2663,107 @@ clean; `cargo fmt --check` is clean; `cargo build --workspace` then
 (`76dfd17c…a30b`); `lale-validate` reports **0 HIGH / 11 MEDIUM / 139 LOW
 (150)** — flat against 6e — with IR coverage 100% over 86 instructions. Phase 7
 adds 17 tests (`tests/declarations/export_c_tests.rs`).
+
+## Open points (array design)
+
+These are the known gaps that belong to the array design itself. General
+language issues found while implementing it are tracked in `TODO.md`; the last
+subsection lists them so the split stays visible.
+
+### A-1 — The static shape table is keyed by variable name
+
+The table maps a **name** to its statically known extents and is shared by every
+function in a module (`array_var_extents` in the analyzer). A second declaration
+of the same name with a different shape poisons the entry to `None`, so inside
+the later function a statically knowable mismatch is no longer a compile error:
+two functions each declaring `a` (shapes `1×2` then `2×1`) and `b` (`1×2`) make
+the second `a + b` fail at **run time**, with a message that omits the
+dimensions. §8.1.2 requires statically knowable incompatibilities to be
+compile-time errors. The behaviour is conservative — it never miscompiles — so
+the loss is a downgraded diagnostic.
+
+_Fix:_ key the table by the function scope together with the name, keep the
+poisoning rule for genuine shadowing inside one function, and add the two-
+function regression test.
+
+### A-2 — Allocation-failure injection and cleanup stop at `__lale_malloc_u64`
+
+`--alloc-fail-at N` fails the _n_-th `__lale_malloc_u64` call, and every
+constructor site the compiler emits uses that helper, so the generated copy
+chain (Z3.17) is fully testable. The interpreter's own allocations are invisible
+to the cap — notably those inside `DeepCopy`, which is how a scalar-element
+array's buffer and a `text` element's bytes are copied. Those paths have no
+compiled failure check and no cleanup chain. Consequence: (a) a nested
+`array of array of i32` copy is only cap-testable at its outermost allocation,
+and (b) an out-of-memory inside `DeepCopy` aborts without releasing the buffers
+the enclosing copy already allocated, while Annex B requires that they "are
+released before the program aborts".
+
+_Fix:_ route the interpreter-internal copies through a checked allocation helper
+(or add a checked copy primitive to the IR), run the enclosing cleanup chain on
+failure, and extend the Z3.17 sweep to a nested scalar-element array and a
+`text` element's bytes.
+
+### A-3 — A `ref` parameter whose argument is a struct field loses the descriptor
+
+`count(grid.values)` with `fn count(ref xs as array of i32)` sees **zero**
+elements, from both a by-value and a `ref` struct parameter; the same call to a
+by-value `fn count(xs as array of i32)` returns the correct count. The array
+field's descriptor is not carried into the reference argument. Pre-existing; the
+workaround is a local copy (`var row as array of i32 = grid.values`).
+
+_Fix:_ make the reference-argument address path resolve an owning array field to
+the descriptor materialised for the field (the path the by-value argument
+already uses), and add a test for the `ref` parameter with a by-value and a
+`ref` struct origin.
+
+### A-4 — `transpose` of a bare nested literal is rejected with a rank message
+
+`transpose([[1.0, 2.0], [3.0, 4.0]])` reports "requires a 2D array;
+'array of array of f64' has rank 1". The rejection is correct — a literal has no
+type without context (§2.1.10) — but the message does not name the fix (bind the
+literal to a `2D array of f64` variable first). _Fix:_ extend that diagnostic
+with the declaration hint, like the other literal-needs-a-type messages.
+
+### A-5 — `--dump-pivots` (P1.12) is not implemented
+
+The elimination-trace hook is test-only (§7.8), so it is not a language or
+implementation obligation. Decided: it lands **before an AOT backend exists**, so
+the cross-backend trace diff is available when it first becomes meaningful. The
+numeric results and pivot decisions are already the tested contract
+(P1.01–P1.15).
+
+### A-6 — Cross-backend Tier C is unverified until an AOT backend exists
+
+§7.1.1 defines Tier A/B/C as comparisons **across backends**. With one backend
+there is nothing to compare: the interpreter is the reference, and the
+bit-determinism contract (§3.7) is enforced by code and checked within that
+backend. The obligation activates with the second backend; it must reproduce
+the same pivot sequence, zero/non-zero classification, and result bits.
+
+### A-7 — A C-ABI export's C-side linkage is verified structurally only
+
+Phase 7 verifies that an `export C fn` is an exported IR function under its
+plain name, and that it is callable from Lale inside its module. No C caller
+exists until an AOT backend can emit the symbol, so the "callable from C" half
+of the exit criterion is structural, not executed.
+
+### General language points from this work (tracked in `TODO.md`)
+
+- **[T-044]** enum payloads use a fixed eight-byte-word slot. This gates
+  array-typed variant fields and it is the same defect as the `text` variant
+  payload failure.
+- **[T-045]** a dependency module's semantic diagnostics are dropped, so the
+  array rules (escape, freeze, units, element types) are unenforced in `use`d
+  modules. IR generation repeats only the C-ABI checks.
+- **[T-046]** `#unit of` ICEs on anything but a global or a member field. This
+  blocks the proposal's own **P1.10** and **M1.01** spellings; the unit
+  semantics are tested through declared types instead.
+- **[T-047]** reciprocal unit spellings cannot be written (`<1/K>`).
+- **[T-048]** nested field assignment targets are rejected with a misleading
+  diagnostic.
+- **[T-049]** the module API is not enforced at call sites, which is why the
+  C/Lale split is enforced through `use` only.
 
 ## Deferred (not planned here)
 
