@@ -775,6 +775,23 @@ impl MemoryManager {
   /// Uses the real heap via ALLOC_LOG for zero-copy FFI.
   /// Returns the real host address of the allocated string.
   fn alloc_null_terminated_string(&mut self, s: &str) -> Result<i64, Box<dyn Error>> {
+    self.alloc_null_terminated_string_impl(s, false)
+  }
+
+  /// [`Self::alloc_null_terminated_string`] for a **copy**: the allocation
+  /// counts against the `--alloc-fail-at` cap, and exhausting it is an error.
+  fn alloc_checked_string_copy(&mut self, s: &str) -> Result<i64, Box<dyn Error>> {
+    self.alloc_null_terminated_string_impl(s, true)
+  }
+
+  fn alloc_null_terminated_string_impl(
+    &mut self,
+    s: &str,
+    capped: bool,
+  ) -> Result<i64, Box<dyn Error>> {
+    if capped && allocation_capped() {
+      return Err("allocation failed while copying a text value".into());
+    }
     let bytes = s.as_bytes();
     let size = bytes.len() + 1;
     let ptr = ALLOC_LOG.with(|log| {
@@ -809,7 +826,20 @@ impl MemoryManager {
   /// Allocate a raw, unowned-in-C byte buffer of exactly `bytes.len()` bytes
   /// (no null terminator) and copy `bytes` into it. Used to deep-copy `binary`
   /// values. Returns the real host address of the allocation.
+  #[cfg(test)]
   fn alloc_bytes_copy(&mut self, bytes: &[u8]) -> Result<i64, Box<dyn Error>> {
+    self.alloc_bytes_copy_impl(bytes, false)
+  }
+
+  /// [`Self::alloc_bytes_copy`] for a **copy**: capped like a text copy.
+  fn alloc_checked_bytes_copy(&mut self, bytes: &[u8]) -> Result<i64, Box<dyn Error>> {
+    self.alloc_bytes_copy_impl(bytes, true)
+  }
+
+  fn alloc_bytes_copy_impl(&mut self, bytes: &[u8], capped: bool) -> Result<i64, Box<dyn Error>> {
+    if capped && allocation_capped() {
+      return Err("allocation failed while copying a binary value".into());
+    }
     let size = bytes.len();
     let ptr = ALLOC_LOG.with(|log| {
       #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -858,6 +888,16 @@ impl MemoryManager {
       },
     );
     base
+  }
+
+  /// [`Self::alloc_raw`] for a **copy**: returns `None` when the allocation cap
+  /// is exhausted, so the copy can report the failure (LDP-0003 Annex B).
+  fn alloc_checked_raw(&mut self, size: usize) -> Option<i64> {
+    if allocation_capped() {
+      None
+    } else {
+      Some(self.alloc_raw(size))
+    }
   }
 
   /// Allocate string data in the static memory pool (emulating .rodata).
@@ -1155,7 +1195,9 @@ fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dy
     }
     Value::Struct(name, fields) if name == "text" => {
       let s = extract_value_string(val, mem);
-      let data_addr = mem.alloc_null_terminated_string(&s)?;
+      // A copy allocates: it counts against the `--alloc-fail-at` cap, and an
+      // exhausted cap is a clean failure (LDP-0003 Z3.17).
+      let data_addr = mem.alloc_checked_string_copy(&s)?;
       Ok(Value::Struct(
         "text".to_string(),
         vec![
@@ -1304,7 +1346,10 @@ fn deep_copy_descriptor(
   };
   let start_offset = base - region_base;
   let copied_size = region.size - start_offset;
-  let new_base = mem.alloc_raw(copied_size.max(0) as usize);
+  let new_base = match mem.alloc_checked_raw(copied_size.max(0) as usize) {
+    Some(base) => base,
+    None => return Err("allocation failed while copying an array".into()),
+  };
   // The element values are richer than a byte image (an `i32` is stored as an
   // integer, not four bytes), so copy the region's typed contents rather than
   // writing a byte image.
@@ -1556,7 +1601,7 @@ fn deep_copy_binary(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<d
   };
 
   let bytes = mem_read_bytes(mem, base, 0, len);
-  let data_addr = mem.alloc_bytes_copy(&bytes)?;
+  let data_addr = mem.alloc_checked_bytes_copy(&bytes)?;
   Ok(Value::Struct(
     "binary".to_string(),
     vec![Value::Pointer(data_addr as u64), Value::Uint(len as u64)],
@@ -1968,18 +2013,7 @@ fn call_extern(
       // A test may cap the allocator so the checked paths can be exercised: the
       // `n`-th heap allocation after `arm_alloc_failure(n)` reports failure the
       // way a real allocator does, instead of aborting the host process.
-      let capped = ALLOC_FAILURES_LEFT.with(|left| match left.get() {
-        None => false,
-        Some(0) => {
-          left.set(None);
-          true
-        }
-        Some(remaining) => {
-          left.set(Some(remaining - 1));
-          false
-        }
-      });
-      if capped {
+      if allocation_capped() {
         return Ok(Some(Value::Pointer(0)));
       }
       let size = get_int_arg(args, 0, values, 64) as usize;
@@ -2825,21 +2859,40 @@ thread_local! {
     }) };
 }
 
-/// Make the `index`-th heap allocation from now on report failure (LDP-0003
-/// Z3.17).
+/// Test facility: make the `index`-th heap allocation fail (1-based).
 ///
-/// A test-only facility: the interpreter's `__lale_malloc_u64` returns a null
-/// pointer instead of allocating, exactly as a real allocator does under memory
-/// pressure, so the compiled-in failure checks and their cleanup can be
-/// exercised. It also makes a failing run report the heap buffers it left
-/// behind, because the ordinary leak report only runs on success.
+/// Counts both the compiled allocations (`__lale_malloc_u64`) and the copies the
+/// interpreter performs itself, so a deep copy is testable at every buffer it
+/// builds (LDP-0003 Z3.17).
 ///
-/// `index` is 1-based: `arm_alloc_failure(1)` fails the very next allocation.
-/// Failing once is enough — the compiled check aborts the program — so the cap
-/// disarms itself when it fires.
+/// Failing once is enough — the failure aborts the program — so the cap disarms
+/// itself when it fires. It also makes a failing run report the heap buffers it
+/// left behind, because the ordinary leak report only runs on success.
 pub fn arm_alloc_failure(index: u64) {
   ALLOC_FAILURE_TESTS.with(|active| active.set(true));
   ALLOC_FAILURES_LEFT.with(|left| left.set(index.checked_sub(1)));
+}
+
+/// Consume one heap-allocation permit for `--alloc-fail-at`.
+///
+/// Returns `true` when the cap is armed and exhausted, meaning the allocation
+/// about to be made must fail. Shared by `__lale_malloc_u64` and the
+/// interpreter's own **copy** allocations (a deep copy of `text`, `binary`, or
+/// an array payload), so the cap counts every heap allocation a real allocator
+/// would perform (LDP-0003 Z3.17). A literal's bytes and a `concat` result are
+/// not copies and stay outside the cap.
+fn allocation_capped() -> bool {
+  ALLOC_FAILURES_LEFT.with(|left| match left.get() {
+    None => false,
+    Some(0) => {
+      left.set(None);
+      true
+    }
+    Some(remaining) => {
+      left.set(Some(remaining - 1));
+      false
+    }
+  })
 }
 
 /// Execute an Lale IR module by interpreting it
@@ -2874,6 +2927,15 @@ pub fn execute_module(ir_module: &Module, is_debug: bool) -> Result<i32, Box<dyn
   let result = execute_function(ir_module, main_fn);
   if result.is_err() {
     print_call_stack();
+    // Under allocation-failure injection an interpreted copy can be the failing
+    // allocation; report the heap residual the same way the compiled check does,
+    // so both paths are measured alike (LDP-0003 Z3.17).
+    if ALLOC_FAILURE_TESTS.with(|active| active.get()) {
+      ALLOC_LOG.with(|log| {
+        #[allow(clippy::unwrap_used, clippy::expect_used)]
+        log.lock().expect("mutex poisoned").report_heap_leaks();
+      });
+    }
     return result;
   }
 
@@ -3855,7 +3917,7 @@ fn execute_instruction_with_memory(
       Ok(())
     }
 
-    // Deep-copy a text without freeing the source (used by embedding).
+    // Deep-copy a `text` without freeing the source (used by embedding).
     Instruction::TextCopy { dst, src } => {
       let src_val = values.get(src).cloned().ok_or("Value not found")?;
       let s = extract_value_string(&src_val, mem_manager);

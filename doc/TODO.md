@@ -24,7 +24,7 @@ convenience only and may change.
 12. Dependency-module semantic diagnostics are dropped — Small–Medium (~0.5–1 d) — [T-045]
 13. `#unit of` over any expression — Medium (~1–2 d) — [T-046]
 14. Reciprocal unit spellings — Medium (~1–2 d) — [T-047] — _after #13_
-15. Enum payload tagged-union layout — Medium (~2–4 d) — [T-044] — _unblocks enum-variant array fields_
+15. ✅ ~~Enum payload tagged-union layout~~ — Medium (~2–4 d) — [T-044] — _unblocked enum-variant array fields_
 16. User-specified numeric formatting — Medium (~2–4 d)
 17. Compile-time `#when` / `#match` / `#switch` — Medium (~2–4 d)
 18. Named arguments for type constructors — Medium (~2–4 d)
@@ -899,15 +899,28 @@ Not registered — basic indentation and spacing rules
 
    Small — append `(info)?` to both rules to match the other statements.
 
-8. **[T-022] `write` / embedded-value serialization of enum values crashes the interpreter**
+8. **[T-022] `write` / embedded-value serialization of enum values crashes the interpreter** ✅ Resolved
 
    #### Status
 
-   🔴 Not started — runtime ICE, pre-existing (unrelated to the `.` member-access unification)
+   ✅ Resolved — the crash is gone and an embedded enum now formats as
+   `Variant(args)`, the same representation `debug` uses.
 
-   #### Problem
+   #### Resolution
 
-   Writing an enum value to output crashes the interpreter with an internal
+   String interpolation used the `__lale_enum_name_<Enum>` helper, which prints
+   the variant name only, while `debug` used `__lale_enum_fmt_<Enum>` and read the
+   payload. Interpolation now calls the same `__lale_enum_fmt_<Enum>` helper
+   (`src/ir_gen.rs`, the embedded-value arm of `generate_string_literal`), so
+   `write "{shape}"` and `debug shape` agree, as `doc/lale.md` documents.
+
+   Tests: `enum_tests::test_array_payload_roundtrip` and the switch-payload tests
+   in `tests/control_flow/switch_tests.rs` cover `write` of a
+   `Named(text)` variant; `debug` coverage already existed.
+
+   #### Original problem
+
+   Writing an enum value to output crashed the interpreter with an internal
    compiler error instead of serializing it. Minimal repro:
 
    ```lale
@@ -916,51 +929,23 @@ Not registered — basic indentation and spacing rules
    write c
    ```
 
-   produces:
+   produced:
 
    ```text
    internal compiler error: GetFieldPtr: field index 1 out of bounds for struct with 1 fields
      (Rust: src/interpreter.rs:2905)
    ```
 
-   `debug c` works (the debug formatter reads the discriminant via
+   `debug c` worked (the debug formatter reads the discriminant via
    `enum_variants`), but `write`/`stderr`/`log` and string embedded values
-   (`"{c}"`) take the composite-serialization path and crash.
+   (`"{c}"`) took the composite-serialization path.
 
-   #### Root Cause
+   #### Root cause
 
-   `src/interpreter.rs:2905` — the `GetFieldPtr` handler. When the base value is
-   an in-register `Value::Struct`, the handler walks the IR `struct_def` fields
-   accumulating byte offsets and then indexes into the runtime `Value::Struct` by
-   field index. For an enum, the IR struct layout and the runtime struct value
-   disagree on field count for a zero-field variant: the layout exposes a field at
-   index 1 (the payload slot), but the value stores only the discriminant at index
-   0, so `fields.get(1)` returns `None` and hits the `ice!`.
-
-   #### Evidence it is pre-existing
-
-   The same crash reproduces with the bare variant name (`var c as Color = Red`),
-   which produces a plain `Expr::Identifier` and never touches the `.`-unification
-   `MemberAccess` path. It therefore predates the member-access change.
-
-   #### Proposed fix
-
-   Teach the composite-serialization path to handle enum values the way `debug`
-   already does: read the discriminant, map it to the variant name (and payload
-   fields, if any), and format `VariantName` / `VariantName(jsonFields)`. Do not
-   treat the enum's struct as a plain field list. Fix the `GetFieldPtr`/layout
-   mismatch for enums (either by aligning the runtime value's field count with the
-   layout, or by special-casing enums) so the ICE cannot be reached.
-
-   #### Effort
-
-   Small–Medium (~0.5–1 d) — localize the enum serialization path and mirror the
-   existing `debug` formatting logic; add a regression test for `write` on both a
-   zero-field and a field-carrying variant.
-
-   #### Depends on
-
-   None.
+   `GetFieldPtr` walked the IR `struct_def` fields of an in-register
+   `Value::Struct`, and for an enum the IR layout and the runtime value disagreed
+   on field count. Routing enum output through the existing formatter helper avoids
+   that path entirely for enums.
 
 9. **[T-036] Interpreter optional layout does not match the AAPCS64 ABI** ✅ Resolved
 
@@ -1187,57 +1172,74 @@ Not registered — basic indentation and spacing rules
 
     None directly. Test-mode code generation only; unrelated to LDP-0003.
 
-15. **[T-044] Enum payloads use a fixed eight-byte-word slot (tagged-union layout)**
+15. **[T-044] Enum payloads use a fixed eight-byte-word slot (tagged-union layout)** ✅ Resolved
 
     #### Status
 
-    🟡 In progress — surfaced by LDP-0003 Phase 4b-1 (enum variant array fields)
+    ✅ Resolved — an enum value's payload survives construction, storage, copying,
+    returning, matching, and destruction, and a variant may carry an `array of T`.
 
-    The enum struct is now sized in **bytes** (`1 + ceil(max variant payload
-    bytes / 8)` i64 words) rather than in field count; a variant value converts to
-    its enum type (discriminant at 0, payload at 8); the simple-name wrapper
-    forwards a `text` parameter as the pointer the constructor expects; and
-    `collect_text_allocas` dispatches on the discriminant, so an enum's `text`
-    payload is released at scope exit. Remaining: copying an enum by value (the
-    same dispatch in the copy direction), `write` of an enum ([T-022]), and the
-    enum-variant array-field gate in semantic analysis.
+    #### Resolution
+
+    The enum's struct is a **byte-sized slot**: the discriminant at offset 0 and
+    `ceil(max variant payload bytes / 8)` i64 words after it, so a `text` payload
+    (24 bytes) or a descriptor fits. A variant value converts to its enum type by
+    being written at the start of an enum-sized slot and read back. Variant payload
+    fields are **word-aligned** (`StructDef::word_aligned`, an internal ABI detail),
+    so a sub-word field keeps its value. Everything that reads a payload goes
+    through the **active variant's** layout:
+
+    - `switch` spills the scrutinee into an enum-sized frame slot and loads it
+      back as the variant type, so a field is read at its own ABI offset. Indexing
+      the enum's flat i64 words would shift every field after a multi-word payload
+      (`Named(text)` then `i64` read the `i64` as 0).
+    - `collect_text_allocas` maps each owning variant field's byte offset to the
+      enum word that carries it, so a `text` payload is released exactly once.
+    - `type_owns_dynamic_array` / `type_owns_heap_data` see through an enum to its
+      variants, so an enum that owns a payload is copied and destroyed like any
+      other owning aggregate.
+    - `emit_register_value_destroy` and `clear_enum_value` dispatch on the
+      discriminant to destroy or hand over the active variant's owned fields.
+    - A `switch` payload binding **borrows** the payload (the enum keeps it);
+      `borrowed_bindings` keeps the frame cleanup off it, and a return copies.
+    - A variant constructor **copies** a `text`/owning argument that names a place
+      (a variable, field, or element) instead of moving it, so the source stays
+      valid and the constructed value owns its own buffer.
+    - A fill clause **accepts a variant value** directly: a variant constructor
+      returns a value of the enum type, so `filled with Nothing` needs no `as`.
+    - The enum-variant gate for `array of T` fields is lifted.
+
+    Tests: `tests/declarations/enum_tests.rs` (text and array payload ownership,
+    array-payload round trip, returning an enum local) and the switch payload
+    tests in `tests/control_flow/switch_tests.rs`.
+
+    #### Known limitations
+
+    None for 1.0.0. A sub-word payload field (`i8`, `bool`, `u8`) keeps its value
+    because a variant struct is word-aligned (ABI_SPECIFICATION.md §2), and a fill
+    clause accepts a variant value directly: a variant constructor returns a value
+    of the enum type, so `filled with Nothing` needs no `as` conversion.
+
+    #### Original problem
+
+    Every enum type was registered as a struct of `1 + max(field count)` `i64`
+    fields, while each variant was registered with its real field types. A value
+    of an enum type was stored through the variant's layout but loaded through the
+    enum's all-`i64` layout, so any payload wider than eight bytes lost its
+    representation. `Named("x")` (a `text` payload, 24 bytes) already failed, and
+    a dynamic-array variant field stayed gated in semantic analysis.
 
     #### Source
 
-    `src/ir_gen.rs` (`generate_enum_constructors`, `generate_type_constructor`),
-    `src/interpreter.rs` (`load_complex_mem`, `store_value`), and
-    `src/ir/module.rs` (`struct_layout`)
-
-    #### Problem
-
-    Every enum type is registered as a struct of `1 + max(field count)` `i64`
-    fields, while each variant is registered with its real field types. A value
-    of an enum type is stored through the variant's layout but loaded through the
-    enum's all-`i64` layout, so any payload wider than eight bytes loses its
-    representation. `Named("x")` (a `text` payload, 24 bytes) already fails
-    today, and a dynamic-array variant field therefore stays gated in semantic
-    analysis: a descriptor cannot fit the slot.
-
-    #### Fix
-
-    Compute the enum's own struct layout as a tagged union: the discriminant at
-    offset 0 and a payload region sized and aligned for the largest variant (the
-    maximum of every variant's payload size and alignment). Store and load a
-    value through the layout of its _active variant_; `match` / `switch` payload
-    extraction must use the variant layout after the discriminant check. Then
-    lift the enum-variant gate in LDP-0003 Phase 4b-1 and add tests for a `text`
-    payload and an `array of T` payload (construct, match, copy, destroy,
-    `--roundtrip`).
-
-    #### Effort
-
-    Medium (~2–4 d): layout computation, store/load dispatch by variant, match
-    lowering, and diagnostics.
+    `src/ir_gen.rs` (`generate_enum_constructors`, `generate_enum_switch`,
+    `collect_text_allocas`, `clear_enum_value`, `type_owns_*`),
+    `src/semantic_analysis/analyzer.rs` (`visit_enum_def`), and
+    `src/interpreter.rs` (`load_complex_mem`, `store_value`, `store`/`load` per-entry
+    semantics).
 
     #### Depends on
 
-    None directly. Unblocks the enum-variant half of LDP-0003 Phase 4b-1 and
-    fixes the existing `text` variant payload failure.
+    None. Unblocks the enum-variant half of LDP-0003 Phase 4b-1.
 
 16. **[T-045] A dependency module's semantic diagnostics are dropped**
 

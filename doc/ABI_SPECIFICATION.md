@@ -43,21 +43,29 @@ Lale-to-Lale code. It is fixed and deterministic.
 
 ### Type layout
 
-| Type                              | Size / alignment                                                          |
-| --------------------------------- | ------------------------------------------------------------------------- |
-| `bool`                            | 1 byte (0 = false, 1 = true)                                              |
-| `i8` / `u8`                       | 1 byte                                                                    |
-| `byte`                            | 1 byte                                                                    |
-| `i16` / `u16` / `f16`             | 2 bytes, 2-byte aligned                                                   |
-| `i32` / `u32` / `f32`             | 4 bytes, 4-byte aligned                                                   |
-| `i64` / `u64` / `f64`             | 8 bytes, 8-byte aligned                                                   |
-| `char`                            | 4 bytes, 4-byte aligned                                                   |
-| `pointer`                         | 8 bytes, 8-byte aligned                                                   |
-| `f128` (future)                   | 16 bytes, 16-byte aligned                                                 |
-| `array of T` (rank 1)             | 32 bytes: `{ ptr, rank, count, capacity }`, 8-byte aligned                |
-| `rD array of T` (rank r > 1)      | `8 * (2 + r)` bytes: `{ ptr, rank, count_1 ... count_r }`, 8-byte aligned |
-| `inline array of T of n elements` | `n * sizeof(T)` contiguous bytes, alignment of `T`                        |
-| struct                            | fields in declaration order, AAPCS64 padding/alignment                    |
+| Type                                | Size / alignment                                                                                                    |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `bool`                              | 1 byte (0 = false, 1 = true)                                                                                        |
+| `i8` / `u8`                         | 1 byte                                                                                                              |
+| `byte`                              | 1 byte                                                                                                              |
+| `i16` / `u16` / `f16`               | 2 bytes, 2-byte aligned                                                                                             |
+| `i32` / `u32` / `f32`               | 4 bytes, 4-byte aligned                                                                                             |
+| `i64` / `u64` / `f64`               | 8 bytes, 8-byte aligned                                                                                             |
+| `char`                              | 4 bytes, 4-byte aligned                                                                                             |
+| `pointer`                           | 8 bytes, 8-byte aligned                                                                                             |
+| `f128` (future)                     | 16 bytes, 16-byte aligned                                                                                           |
+| `array of T` (rank 1)               | 32 bytes: `{ ptr, rank, count, capacity }`, 8-byte aligned                                                          |
+| `rD array of T` (rank r > 1)        | `8 * (2 + r)` bytes: `{ ptr, rank, count_1 ... count_r }`, 8-byte aligned                                           |
+| `inline array of T of n elements`   | `n * sizeof(T)` contiguous bytes, alignment of `T`                                                                  |
+| struct                              | fields in declaration order, AAPCS64 padding/alignment                                                              |
+| enum, as a value                    | one `i64` discriminant word plus a payload region sized for the widest variant                                      |
+| enum variant struct (compiler-only) | discriminant at offset 0; **every payload field starts on an 8-byte boundary**, regardless of its natural alignment |
+
+A variant struct is internal: it is how the compiler writes and reads an enum's
+payload, never a type a C caller sees. Its word alignment is what lets the enum's
+fixed slot of eight-byte words represent a sub-word field (`i8`, `bool`, `u8`)
+whose natural position would not fall on a word boundary. Ordinary structs keep
+their natural AAPCS64 layout.
 
 ### Optional type `T?`
 

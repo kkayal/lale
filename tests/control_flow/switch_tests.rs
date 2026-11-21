@@ -946,4 +946,150 @@ write describe(Color.Red)
       "Expected error for non-exhaustive switch in function"
     );
   }
+
+  // --- Enum payload through storage (T-044) ---
+
+  #[test]
+  fn test_switch_text_payload_survives_a_function_boundary() {
+    let code = r#"
+enum Shape
+    Circle(f64)
+    Named(text)
+end enum
+
+fn make(copy name as text) returns Shape
+    return Named(name)
+end fn
+
+fn show(copy s as Shape) returns nothing
+    switch s
+        case Circle(r): write "circle {r}"
+        case Named(n): write "named {n}"
+    end switch
+end fn
+
+var a as Shape = make("first")
+show(a)
+var b as Shape = Named("direct")
+show(b)
+var c as Shape = a
+show(c)
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    assert!(
+      stdout.contains("named first"),
+      "A text payload must survive the call and the store, got: {}",
+      stdout
+    );
+    assert!(
+      stdout.contains("named direct"),
+      "A directly constructed payload must survive, got: {}",
+      stdout
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "Enum text payloads must be released exactly once, stderr: {}",
+      stderr
+    );
+  }
+
+  #[test]
+  fn test_switch_payload_after_a_multi_word_field_keeps_its_index() {
+    let code = r#"
+enum Entry
+    Named(text)
+    Pair(text, i64)
+end enum
+
+fn describe(copy e as Entry) returns text
+    switch e
+        case Named(n): return "named {n}"
+        case Pair(n, i): return "pair {n} {i}"
+    end switch
+    return "?"
+end fn
+
+var e as Entry = Pair("abc", 7)
+write describe(e)
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    // `text` spans three words, so the field after it must be read at the
+    // variant's own offset — not at the next flat word.
+    assert!(
+      stdout.contains("pair abc 7"),
+      "The field after a text payload must keep its value, got: {}",
+      stdout
+    );
+  }
+
+  #[test]
+  fn test_switch_binding_does_not_alias_the_enum() {
+    let code = r#"
+enum Shape
+    Circle(f64)
+    Named(text)
+end enum
+
+fn kind(copy s as Shape) returns text
+    switch s
+        case Circle(r): return "circle"
+        case Named(n): return n
+    end switch
+    return "?"
+end fn
+
+var a as Shape = Named("kept")
+write kind(a)
+write kind(a)
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    assert_eq!(
+      stdout.matches("kept").count(),
+      2,
+      "Returning a binding must not consume the enum's payload, got: {}",
+      stdout
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "A returned binding must own its data, stderr: {}",
+      stderr
+    );
+  }
+
+  // --- A same-named global must not shadow a local scrutinee ---
+
+  #[test]
+  fn test_switch_enum_local_is_not_shadowed_by_a_global() {
+    let code = r#"
+enum Shape
+    Circle(f64)
+    Named(text)
+end enum
+
+fn kind(copy s as Shape) returns text
+    switch s
+        case Circle(r): return "circle"
+        case Named(n): return "named {n}"
+    end switch
+    return "?"
+end fn
+
+var s as text = "global"
+var shape as Shape = Named("local")
+write kind(shape)
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    // The parameter `s` is an enum; the global `s` is a text. Reading the
+    // local's type must not fall through to the global's, which would send
+    // enum dispatch down the open-value path and drop every arm.
+    assert!(
+      stdout.contains("named local"),
+      "The parameter type must win over the same-named global, got: {}",
+      stdout
+    );
+  }
 }

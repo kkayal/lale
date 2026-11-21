@@ -577,9 +577,16 @@ fn parse_struct(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
   if kind != "type" {
     return Err(format!("expected 'type', found '{}'", kind));
   }
-  cursor.expect_punct('{')?;
 
   let mut def = StructDef::new(name);
+  // An enum variant struct marks itself word-aligned so its payload fields land
+  // on eight-byte boundaries (T-044).
+  if matches!(cursor.peek(), Some(Tok::Ident(s)) if s == "word-aligned") {
+    cursor.next();
+    def.word_aligned = true;
+  }
+  cursor.expect_punct('{')?;
+
   while !matches!(cursor.peek(), Some(Tok::Punct('}'))) {
     let field_name = cursor.expect_ident()?;
     cursor.expect_punct(':')?;

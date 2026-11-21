@@ -2047,6 +2047,44 @@ All explicit Lale conversions are encoded:
 - `BoundsCheck(index, length)` – bounds check; writes a message to stderr and aborts on failure.
 - `ZeroCheck(operand)` – zero-division guard; writes a message to stderr and aborts on failure.
 
+##### Enums: one slot, read through the active variant
+
+An `enum` value is a **tagged union in a fixed-size slot**. The enum's own IR type
+is a struct of `1 + ceil(max variant payload bytes / 8)` `i64` words: the
+discriminant at offset 0, then a payload region large enough for the widest
+variant. Every variant type (`Shape__Named`) is a separate struct that places its
+discriminant at offset 0 and its fields from offset 8, so the same storage is a
+valid image of any variant.
+
+**Variant payload fields are word-aligned.** The variant struct carries a
+`word-aligned` layout flag (`StructDef::word_aligned`), so every payload field
+starts on an eight-byte boundary even when its natural alignment is smaller. That
+is what makes the slot's flat word list able to hold a sub-word field: without it,
+an `i8` after an `i32` would sit at offset 12 and a word-indexed read of the slot
+would not see it. Ordinary structs keep their natural (AAPCS64) layout; the flag is
+an internal property of variant structs and survives IR serialisation.
+
+Two rules follow, and both matter:
+
+- **Write through the variant, read through the variant.** A variant value is
+  stored as its own struct type (its fields land at their own ABI offsets), and a
+  payload is read back by loading the storage _as the variant type_ and then
+  extracting a field by its **variant field index**. Reading the enum's flat `i64`
+  words instead would line up only when every preceding field is exactly one word:
+  a `text` payload spans three words, so the field after it would be read from the
+  wrong slot.
+- **A slot is not a value.** Because the enum struct knows only `i64` words, its
+  ownership is a property of the _variants_. `type_owns_heap_data` and
+  `type_owns_dynamic_array` look through the variant structs, and the destructors
+  (`emit_register_value_destroy`, `clear_enum_value`) dispatch on the discriminant
+  before touching a payload.
+
+A `switch` arm's binding **borrows** the payload: the enum keeps ownership for
+the arm's whole life, so nothing is released when the arm ends. A consumer that
+would outlive the enum — a `return`, a variable binding, a constructor argument
+that names a place — copies at that site, the same rule an array element and a
+struct field follow (LDP-0003 §3.1.2).
+
 #### Stable Serialisation Format
 
 The canonical serialized form is **line-oriented** (LLVM-like) and matches

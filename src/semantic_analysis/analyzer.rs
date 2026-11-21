@@ -5381,19 +5381,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
       // Validate that all field types are known types, and run the same
       // array/reference gating applied at every other type position. Enum variant
-      // fields are a type position too, so an `array of T` / `ref of T` field must
-      // be reported here rather than slipping through to IR generation.
+      // fields are a type position too.
       for field in &variant.fields {
         self.visit_type_name(&field.type_annotation);
-        // An enum value lives in one fixed-size slot that must hold every
-        // variant, and that slot still lays its payload out as eight-byte words.
-        // A descriptor is wider than that, so an owning array field needs the
-        // tagged-union layout first; the `type` field form is implemented.
-        self.reject_dynamic_array_in_position(
-          &field.type_annotation,
-          "dynamic array enum variant fields (an enum slot cannot carry a descriptor yet; \
-           declare a `type` with an array field instead)",
-        );
         if let BaseType::Custom(type_name) = &field.type_annotation.base_type
           && !self.symbols.lookup_type(type_name).is_some()
         {

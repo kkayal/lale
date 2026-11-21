@@ -1344,18 +1344,70 @@ fn heap_leak_count(stderr: &str) -> usize {
     .unwrap_or(0)
 }
 
-/// Z3.17 (white box): a nested copy under an artificial allocation cap releases
-/// every buffer it had already built before the abort, so the residual heap is
-/// exactly the source array's.
+/// Z3.17 (white box): sweep `--alloc-fail-at` over every heap allocation the
+/// program makes, and check that each failure releases what it built.
 ///
-/// `--alloc-fail-at` makes the n-th `__lale_malloc_u64` report failure, as a real
-/// allocator does under memory pressure. Sweeping it over the three descriptor
-/// allocations of the literal and the three of the copy shows that neither path
-/// leaves a partial copy behind: a failed literal releases what it built (it
-/// aborts with nothing outstanding), and a failed copy leaves exactly the same
-/// residual as its own first — unsuccessful — allocation. Without the cleanup
-/// the inner failures would leave the enclosing payload and the elements already
-/// stored in it, so the residual would grow with each index.
+/// The cap fails the n-th heap allocation, counting both the compiled
+/// `__lale_malloc_u64` sites and the copies the interpreter performs itself, as a
+/// real allocator under memory pressure would. Running the program once per index
+/// until it succeeds shows:
+///
+/// - a failed **literal** releases the payload it built, so nothing is
+///   outstanding when it aborts;
+/// - a failed **copy** releases every buffer that copy already built, so its
+///   residual is exactly the source's live buffers and does not grow with the
+///   number of buffers completed before the failure.
+///
+/// Without the cleanup an inner failure would leave the enclosing payload and the
+/// elements already stored in it, so the residual would grow with each index.
+fn assert_allocation_failures_are_clean(code: &str, max: u64) {
+  // The uncapped run must succeed, and the cap must be the only difference.
+  let (_, stderr, success) = run_lale(code);
+  assert!(success, "the uncapped run must succeed: {stderr}");
+
+  let mut copy_baseline: Option<usize> = None;
+  for index in 1..=max {
+    let n = index.to_string();
+    let (_, stderr, success) =
+      run_lale_with_args(&["run", "--no-color", "--alloc-fail-at", &n, "-"], code);
+    if success {
+      // The cap is past the program's allocation count: the sweep is complete.
+      let baseline = copy_baseline.unwrap_or_else(|| {
+        panic!("the sweep of {max} allocations never reached a copy allocation: {stderr}")
+      });
+      assert!(
+        baseline > 0,
+        "the source must still be live when the copy aborts"
+      );
+      return;
+    }
+    let leaks = heap_leak_count(&stderr);
+    let is_copy = stderr.contains("copying an array")
+      || stderr.contains("copying a text value")
+      || stderr.contains("copying a binary value");
+    if stderr.contains("building an array literal") {
+      assert_eq!(
+        leaks, 0,
+        "a failed literal must release the payload it built (allocation {index}): {stderr}"
+      );
+    } else if is_copy {
+      match copy_baseline {
+        None => copy_baseline = Some(leaks),
+        Some(baseline) => assert_eq!(
+          leaks, baseline,
+          "a failed copy must release every buffer it built, so its residual must match \
+           the first copy failure (allocation {index}): {stderr}"
+        ),
+      }
+    } else {
+      panic!("allocation {index} must fail in the literal or a copy: {stderr}");
+    }
+  }
+  panic!("the sweep of {max} allocations did not reach the end of the program");
+}
+
+/// A nested copy of owning elements (a row of `text` values) is cap-testable at
+/// every allocation it makes and releases its partial work.
 #[test]
 fn nested_copy_releases_a_partial_copy_under_an_allocation_cap() {
   let code = r#"
@@ -1367,44 +1419,39 @@ end fn
 
 check()
 "#;
+  assert_allocation_failures_are_clean(code, 20);
+}
 
-  // The uncapped run must succeed, and the cap must be the only difference.
-  let (stdout, stderr, success) = run_lale(code);
-  assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "d", "stderr: {stderr}");
+/// A nested array of scalar elements is copied row by row through checked
+/// allocations, so a failure inside a row releases the enclosing payload.
+#[test]
+fn nested_scalar_copy_is_cap_testable_at_every_row() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of array of i32 = [[1, 2], [3]]
+    var ys as array of array of i32 = xs
+    write ys[1][2]
+end fn
 
-  let mut copy_baseline: Option<usize> = None;
-  for index in 1..=6u64 {
-    let n = index.to_string();
-    let (_, stderr, success) =
-      run_lale_with_args(&["run", "--no-color", "--alloc-fail-at", &n, "-"], code);
-    assert!(!success, "allocation {index} must fail the run: {stderr}");
-    let leaks = heap_leak_count(&stderr);
-    if stderr.contains("building an array literal") {
-      assert_eq!(
-        leaks, 0,
-        "a failed literal must release the payload it built (allocation {index}): {stderr}"
-      );
-    } else {
-      assert!(
-        stderr.contains("copying an array"),
-        "allocation {index} must fail in the literal or the copy: {stderr}"
-      );
-      match copy_baseline {
-        None => copy_baseline = Some(leaks),
-        Some(baseline) => assert_eq!(
-          leaks, baseline,
-          "a failed copy must release every buffer it built, so its residual must match \
-           the first copy failure (allocation {index}): {stderr}"
-        ),
-      }
-    }
-  }
-  let baseline = copy_baseline.expect("the cap must reach at least one copy allocation");
-  assert!(
-    baseline > 0,
-    "the source array must still be live when the copy aborts"
-  );
+check()
+"#;
+  assert_allocation_failures_are_clean(code, 20);
+}
+
+/// A `text` element's own bytes are copied through a checked allocation, so the
+/// cap reaches them and a failure releases the array payload built so far.
+#[test]
+fn text_element_bytes_are_cap_testable() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of text = ["alpha", "beta"]
+    var ys as array of text = xs
+    write ys[1]
+end fn
+
+check()
+"#;
+  assert_allocation_failures_are_clean(code, 20);
 }
 
 /// `size of` reports shallow content size: `.elements × sizeof(T)` for arrays,
@@ -2870,5 +2917,83 @@ check()
   assert!(
     !stderr.contains("HEAP LEAK"),
     "the row descriptor is shared, not copied or freed, got: {stderr}"
+  );
+}
+
+/// A variant constructor returns a value of the **enum** type (`lale.md`
+/// § Variant Constructors), so a fill of enum elements needs no `as`: the
+/// clause's value already has the element type.
+#[test]
+fn fill_accepts_an_enum_variant_value() {
+  let code = r#"
+enum Thing
+    Nothing
+    Named(text)
+    Numbers(array of i32)
+end enum
+
+var blanks as array of Thing of 3 elements filled with Nothing
+var names as array of Thing of 2 elements filled with Named("shared")
+var counted as array of Thing of 2 elements filled with Numbers([1, 2])
+
+write blanks.elements
+write names.elements
+write counted.elements
+
+switch names[2]
+    case Named(n1): write n1
+    case Nothing: write "nothing"
+    case Numbers(x1): write x1.elements
+end switch
+
+switch counted[1]
+    case Numbers(x2): write "{x2[1]} {x2[2]}"
+    case Nothing: write "nothing"
+    case Named(n2): write n2
+end switch
+
+// Each element owns an independent copy of the evaluated value.
+switch blanks[3]
+    case Nothing: write "empty"
+    case Named(n3): write n3
+    case Numbers(x3): write x3.elements
+end switch
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "3\n2\n2\nshared\n1 2\nempty",
+    "stderr: {stderr}"
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the fill's seed and its per-element copies must each be released, got: {stderr}"
+  );
+}
+
+/// `grow`'s uniform clause accepts a variant value under the same rule.
+#[test]
+fn grow_accepts_an_enum_variant_value() {
+  let code = r#"
+enum Thing
+    Nothing
+    Named(text)
+end enum
+
+var xs as array of Thing = []
+grow xs by 2 elements filled with Named("grown")
+write xs.elements
+switch xs[1]
+    case Named(n): write n
+    case Nothing: write "nothing"
+end switch
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "2\ngrown", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "grow must release its seed and leave each element owning its own copy, got: {stderr}"
   );
 }

@@ -1581,10 +1581,10 @@ supported)”. Only the descriptorless `[N x T]` form existed.
 
 Known limits recorded for the next increments:
 
-- An enum variant field of array type stays gated until the enum payload slot
-  can hold a descriptor. The tagged-union layout is tracked as [T-044] and is
-  planned for a later phase (decided 2026-11-17), because it also fixes the
-  existing `text` variant payload failure.
+- An enum variant field of array type was gated until the enum payload slot
+  could hold a descriptor. [T-044] landed the tagged-union layout (byte-sized
+  slot, payload read through the active variant), so an `array of T` variant
+  field is accepted and works end to end.
 - A three-segment assignment target (`o.inner.items[1] = v`) is rejected by
   semantic analysis; two-segment field targets are implemented.
 - A `grow` / `shrink` of a struct field needs the same rebuild path as
@@ -2449,8 +2449,9 @@ f64 = [1.5, 2.0] dot [2.0, 4.0]` types both literals as `array of f64` from
 **Known limits of 6d.**
 
 - The array-design limits found in this phase are consolidated in
-  [Open points (array design)](#open-points-array-design): A-1 (shape table),
-  A-3 (`ref` parameter fed a struct field), A-5 (`--dump-pivots`).
+  [Open points (array design)](#open-points-array-design). A-1 (shape table) and
+  A-3 (`ref` parameter fed a struct field) were fixed in the follow-up work; A-5
+  (`--dump-pivots`) stays deferred until just before an AOT backend exists.
 - General language limits found in this phase are tracked in `TODO.md`: [T-046]
   (`#unit of` over expressions, which blocks P1.10 / M1.01) and [T-047]
   (reciprocal unit spellings).
@@ -2693,21 +2694,48 @@ function regression test.
 
 ### A-2 — Allocation-failure injection and cleanup stop at `__lale_malloc_u64`
 
-`--alloc-fail-at N` fails the _n_-th `__lale_malloc_u64` call, and every
-constructor site the compiler emits uses that helper, so the generated copy
-chain (Z3.17) is fully testable. The interpreter's own allocations are invisible
-to the cap — notably those inside `DeepCopy`, which is how a scalar-element
-array's buffer and a `text` element's bytes are copied. Those paths have no
-compiled failure check and no cleanup chain. Consequence: (a) a nested
-`array of array of i32` copy is only cap-testable at its outermost allocation,
-and (b) an out-of-memory inside `DeepCopy` aborts without releasing the buffers
+**✅ Resolved.** `--alloc-fail-at` now counts the interpreter's own **copy**
+allocations as well as the compiled `__lale_malloc_u64` sites, and a copy that
+fails partway releases every buffer it built.
+
+What changed:
+
+- The allocation cap is shared: `allocation_capped` is consumed by
+  `__lale_malloc_u64` and by the interpreter's `DeepCopy` allocations (a `text`
+  copy's bytes, a `binary` copy's bytes, and an array payload's `alloc_raw`).
+  Literal bytes and `concat` results are not copies and stay outside the cap.
+- A nested copy no longer falls back to a word-level `DeepCopy` for a
+  scalar-element row: inside an enclosing copy every level allocates through the
+  checked sites, so an inner failure runs the compiled cleanup chain
+  (`emit_partial_copy_cleanup`) and the residual is exactly the source's buffers.
+- Owning elements are copied through a **checked** leaf copy
+  (`emit_checked_bytes_copy`: allocate, copy the bytes, terminate, rebuild), so a
+  failing `text` / `binary` element allocation is a compiled check too. The same
+  path runs for a `text`/`binary` field of a struct element.
+- An interpreted copy failure reports the heap residual under the cap, the same
+  way the compiled `failunless` path does, so both are measured alike.
+
+Z3.17's sweep now covers a nested array of scalar elements, a `text` element's
+bytes, and the nested owning-element case; each test sweeps every allocation the
+program makes until the cap is past it, and asserts that a literal failure leaves
+nothing behind and that every copy failure leaves the source's buffers only.
+
+Known limits (unchanged by this fix): an `Optional(T)` element whose payload is a
+`text` still copies through the interpreter's `DeepCopy` — the checked leaf covers
+`text`/`binary` elements and struct fields, not an optional payload.
+
+#### The original defect
+
+`--alloc-fail-at N` failed the _n_-th `__lale_malloc_u64` call, and every
+constructor site the compiler emits used that helper, so the generated copy-chain
+(Z3.17) was fully testable. The interpreter's own allocations were invisible to
+the cap — notably those inside `DeepCopy`, which is how a scalar-element array's
+buffer and a `text` element's bytes are copied. Those paths had no compiled
+failure check and no cleanup chain. Consequences: (a) a nested
+`array of array of i32` copy was only cap-testable at its outermost allocation,
+and (b) an out-of-memory inside `DeepCopy` aborted without releasing the buffers
 the enclosing copy already allocated, while Annex B requires that they "are
 released before the program aborts".
-
-_Fix:_ route the interpreter-internal copies through a checked allocation helper
-(or add a checked copy primitive to the IR), run the enclosing cleanup chain on
-failure, and extend the Z3.17 sweep to a nested scalar-element array and a
-`text` element's bytes.
 
 ### A-3 — A `ref` parameter whose argument is a struct field loses the descriptor
 
@@ -2765,8 +2793,12 @@ of the exit criterion is structural, not executed.
 
 ### A-8 — A fill nested inside an element list is broken in both literal shapes
 
-`[fill N elements with v]` works at a declaration or `grow` head and as a
-stand-alone value, but nesting it inside an outer array literal reaches neither
+**✅ Resolved.** Phase 8 replaced the bracketed fill with a declaration clause, so
+a fill inside an element list is no longer expressible: the parser rejects it.
+The jagged run-time crash and the two misleading messages are unreachable.
+
+`[fill N elements with v]` worked at a declaration or `grow` head and as a
+stand-alone value, but nesting it inside an outer array literal reached neither
 a working construction path nor a correct diagnostic. Three outcomes, all
 reproduced:
 
@@ -2813,9 +2845,11 @@ Effort: Small.
 
 ### General language points from this work (tracked in `TODO.md`)
 
-- **[T-044]** enum payloads use a fixed eight-byte-word slot. This gates
-  array-typed variant fields and it is the same defect as the `text` variant
-  payload failure.
+- **[T-044]** ✅ enum payloads now use a byte-sized tagged-union slot, read through
+  the active variant's layout; array-typed variant fields are accepted and the
+  `text` variant payload failure is fixed. Variant payload fields are word-aligned
+  (an internal ABI detail), so a sub-word field keeps its value, and a fill clause
+  accepts a variant value without an `as` conversion.
 - **[T-045]** a dependency module's semantic diagnostics are dropped, so the
   array rules (escape, freeze, units, element types) are unenforced in `use`d
   modules. IR generation repeats only the C-ABI checks.

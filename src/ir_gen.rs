@@ -100,6 +100,10 @@ enum DynamicArrayReturnSource {
 /// `u64::MAX` (the "never logged" sentinel) and updated on every emitted log.
 const LOG_LAST_UPTIME_GLOBAL: &str = "__lale_log_last_uptime";
 
+/// A variant's payload fields, as `(variant name, discriminant, fields)`, where a
+/// field is its variant field index and IR type (T-044).
+type EnumVariantFields = Vec<(String, usize, Vec<(u32, IrType)>)>;
+
 /// Where a resize target's descriptor lives (LDP-0003 §2.1.8).
 struct ResizeTarget {
   /// Address of the descriptor words (the variable slot, a jagged row inside an
@@ -358,6 +362,10 @@ pub struct IrGenerator<'a> {
   /// transferred (stored in a global, passed to a function that takes ownership).
   /// The auto-free pass skips these variables.
   consumed_text_allocas: HashSet<ValueId>,
+  /// Allocations of `switch` payload bindings. A binding is a shallow view of the
+  /// enum's own payload (T-044), so the frame cleanup must not release what the
+  /// enum still owns.
+  borrowed_bindings: HashSet<ValueId>,
   /// Allocas whose str *data* transfers to the caller but whose alloca wrapper
   /// is temporary and should still be reclaimed at function exit (e.g. a local
   /// `str` variable returned by value).
@@ -494,6 +502,7 @@ impl<'a> IrGenerator<'a> {
       use_color: true,
       redirect_diagnostics_to_stdout: false,
       consumed_text_allocas: HashSet::new(),
+      borrowed_bindings: HashSet::new(),
       transferred_text_data: HashSet::new(),
       param_names: HashSet::new(),
       on_exit_stmts: Vec::new(),
@@ -614,7 +623,10 @@ impl<'a> IrGenerator<'a> {
     let mut candidates: Vec<(ValueId, IrType)> = Vec::new();
     if let Some(scope) = self.scope_stack.last() {
       for (name, info) in scope {
-        if info.global_id.is_some() || self.param_names.contains(name) {
+        if info.global_id.is_some()
+          || self.param_names.contains(name)
+          || self.borrowed_bindings.contains(&info.allocation)
+        {
           continue;
         }
         if self.type_owns_dynamic_array(&info.var_type) {
@@ -685,6 +697,57 @@ impl<'a> IrGenerator<'a> {
         self.builder.br(exit);
         self.builder.position_at(exit);
       }
+      IrType::Struct { name } if self.enum_variants.contains_key(name) => {
+        // An enum's payload belongs to its **active** variant, so the destructor
+        // dispatches on the discriminant. Only array payloads are handled here;
+        // `text` data is released by the separate text pass, as it is for every
+        // other aggregate (T-044).
+        let enum_name = name.clone();
+        let cases: EnumVariantFields = self
+          .enum_variant_payload_fields(&enum_name)
+          .into_iter()
+          .map(|(variant, index, fields)| {
+            let owning: Vec<(u32, IrType)> = fields
+              .into_iter()
+              .filter(|(_, field_ty)| self.type_owns_dynamic_array(field_ty))
+              .collect();
+            (variant, index, owning)
+          })
+          .filter(|(_, _, owning)| !owning.is_empty())
+          .collect();
+        if cases.is_empty() {
+          return;
+        }
+        let disc = self
+          .builder
+          .extract_field(value, &enum_name, 0u32, IrType::I64);
+        let done = self.builder.create_block("destroy.enum.done");
+        for (variant, index, owning) in cases {
+          let variant_ty = format!("{enum_name}__{variant}");
+          let index_value = self.builder.const_int(IrType::I64, index as i64);
+          let is_this = self.builder.eq(disc, index_value);
+          let case = self.builder.create_block(format!("destroy.enum.{variant}"));
+          let next = self
+            .builder
+            .create_block(format!("destroy.enum.{variant}.next"));
+          self.builder.cond_br(is_this, case, next);
+          self.builder.position_at(case);
+          for (field_index, field_ty) in owning {
+            // The enum's register value has one entry per 8-byte word, and an
+            // array payload starts on a word boundary (T-044).
+            let word_index = self.enum_word_index(&variant_ty, field_index);
+            let field =
+              self
+                .builder
+                .extract_field(value, &variant_ty, word_index, field_ty.clone());
+            self.emit_register_value_destroy(field, &field_ty);
+          }
+          self.builder.br(done);
+          self.builder.position_at(next);
+        }
+        self.builder.br(done);
+        self.builder.position_at(done);
+      }
       IrType::Struct { name } if name != "text" && name != "binary" => {
         let fields: Vec<(u32, IrType)> = match self.builder.module().struct_def(name) {
           Some(def) => def
@@ -748,6 +811,7 @@ impl<'a> IrGenerator<'a> {
           !self.param_names.contains(*name)
             && !self.consumed_text_allocas.contains(&info.allocation)
             && !self.transferred_text_data.contains(&info.allocation)
+            && !self.borrowed_bindings.contains(&info.allocation)
         })
         .map(|(_name, info)| (info.allocation, info.var_type.clone()))
         .collect()
@@ -941,6 +1005,17 @@ impl<'a> IrGenerator<'a> {
       IrType::DynamicArray { .. } => true,
       IrType::Optional(inner) => self.type_owns_dynamic_array(inner),
       IrType::Struct { name } if name == "text" || name == "binary" => false,
+      // An enum owns an array when any of its variants carries one. The enum's
+      // own struct is a word slot, so the variant structs are the only place the
+      // field types are visible (T-044).
+      IrType::Struct { name } if self.enum_variants.contains_key(name) => self
+        .enum_variant_payload_fields(name)
+        .iter()
+        .any(|(_, _, fields)| {
+          fields
+            .iter()
+            .any(|(_, field_ty)| self.type_owns_dynamic_array(field_ty))
+        }),
       IrType::Struct { name } => self.builder.module().struct_def(name).is_some_and(|def| {
         def
           .fields
@@ -950,6 +1025,40 @@ impl<'a> IrGenerator<'a> {
       IrType::Array { element, .. } => self.type_owns_dynamic_array(element),
       _ => false,
     }
+  }
+
+  /// Every variant of `enum_name`, as `(variant name, discriminant, payload
+  /// fields)`, where a payload field is its **variant field index** and IR type.
+  ///
+  /// The variant struct carries the discriminant at field 0, so payload fields
+  /// start at index 1. The enum's own struct knows nothing about them: it is a
+  /// word slot sized for the widest variant (T-044).
+  fn enum_variant_payload_fields(&self, enum_name: &str) -> EnumVariantFields {
+    let variants = match self.enum_variants.get(enum_name) {
+      Some(variants) => variants.clone(),
+      None => return Vec::new(),
+    };
+    variants
+      .into_iter()
+      .map(|(variant, index)| {
+        let variant_ty = format!("{enum_name}__{variant}");
+        let fields = self
+          .builder
+          .module()
+          .struct_def(&variant_ty)
+          .map(|def| {
+            def
+              .fields
+              .iter()
+              .enumerate()
+              .skip(1)
+              .map(|(position, (_, field_ty))| (position as u32, field_ty.clone()))
+              .collect()
+          })
+          .unwrap_or_default();
+        (variant, index, fields)
+      })
+      .collect()
   }
 
   /// True for a by-value parameter that already arrives owning its array
@@ -1030,10 +1139,16 @@ impl<'a> IrGenerator<'a> {
           self.builder.cond_br(is_this, case, next);
           self.builder.position_at(case);
           for (field_index, field_ty) in owning {
+            // The enum's register value has one entry per 8-byte word of its
+            // payload region, and a nested `text` sits in the first of the words
+            // its field occupies. Convert the variant's ABI offset to that word
+            // index: a multi-word payload otherwise shifts every field after it
+            // (T-044).
+            let word_index = self.enum_word_index(&variant_ty, field_index);
             let field =
               self
                 .builder
-                .extract_field(value, &variant_ty, field_index, field_ty.clone());
+                .extract_field(value, &variant_ty, word_index, field_ty.clone());
             if let IrType::Struct { name: text_name } = &field_ty {
               let ptr = self
                 .builder
@@ -1187,6 +1302,9 @@ impl<'a> IrGenerator<'a> {
       IrType::Optional(inner) if matches!(inner.as_ref(), IrType::DynamicArray { .. }) => {
         self.build_optional_none(inner)
       }
+      IrType::Struct { name } if self.enum_variants.contains_key(name) => {
+        self.clear_enum_value(value, name)
+      }
       IrType::Struct { name } => {
         let fields: Vec<(u32, IrType)> = match self.builder.module().struct_def(name) {
           Some(def) => def
@@ -1237,6 +1355,82 @@ impl<'a> IrGenerator<'a> {
       }
       _ => value,
     }
+  }
+
+  /// Return an enum value with the **active variant's** owned fields cleared, so
+  /// a returned enum hands its buffers to the caller and this frame's destructor
+  /// sees nothing to release (T-044).
+  ///
+  /// The enum's own struct is a word slot, so the owned fields are visible only
+  /// through the variant layout: the value is spilled, the active variant is
+  /// rebuilt with its owned leaves cleared, and the result is loaded back. The
+  /// cleared variant is written back into the enum-sized slot, so the caller
+  /// reads the same image a normal assignment would produce.
+  fn clear_enum_value(&mut self, value: ValueId, enum_name: &str) -> ValueId {
+    let enum_type = IrType::struct_ref(enum_name);
+    let cases: EnumVariantFields = self
+      .enum_variant_payload_fields(enum_name)
+      .into_iter()
+      .map(|(variant, index, fields)| {
+        let owning: Vec<(u32, IrType)> = fields
+          .into_iter()
+          .filter(|(_, field_ty)| self.type_owns_heap_data(field_ty))
+          .collect();
+        (variant, index, owning)
+      })
+      .filter(|(_, _, owning)| !owning.is_empty())
+      .collect();
+    if cases.is_empty() {
+      return value;
+    }
+
+    let slot = self.builder.alloca(enum_type.clone());
+    self.builder.store(value, slot);
+    let disc = self
+      .builder
+      .extract_field(value, enum_name, 0u32, IrType::I64);
+    let done = self.builder.create_block("clear.enum.done");
+    for (variant, index, owning) in cases {
+      let variant_ty = format!("{enum_name}__{variant}");
+      let index_value = self.builder.const_int(IrType::I64, index as i64);
+      let is_this = self.builder.eq(disc, index_value);
+      let case = self.builder.create_block(format!("clear.enum.{variant}"));
+      let next = self
+        .builder
+        .create_block(format!("clear.enum.{variant}.next"));
+      self.builder.cond_br(is_this, case, next);
+      self.builder.position_at(case);
+
+      let all_fields: Vec<(u32, IrType)> = match self.builder.module().struct_def(&variant_ty) {
+        Some(def) => def
+          .fields
+          .iter()
+          .enumerate()
+          .map(|(position, (_, field_ty))| (position as u32, field_ty.clone()))
+          .collect(),
+        None => ice!("no struct definition for '{variant_ty}' while clearing an enum"),
+      };
+      let variant_value = self.builder.load(slot, IrType::struct_ref(&variant_ty));
+      let mut rebuilt = Vec::with_capacity(all_fields.len());
+      for (field_index, field_ty) in all_fields {
+        let field =
+          self
+            .builder
+            .extract_field(variant_value, &variant_ty, field_index, field_ty.clone());
+        rebuilt.push(if owning.iter().any(|(owned, _)| *owned == field_index) {
+          self.clear_register_value(field, &field_ty)
+        } else {
+          field
+        });
+      }
+      let cleared = self.builder.build_struct_value(&variant_ty, rebuilt);
+      self.builder.store(cleared, slot);
+      self.builder.br(done);
+      self.builder.position_at(next);
+    }
+    self.builder.br(done);
+    self.builder.position_at(done);
+    self.builder.load(slot, enum_type)
   }
 
   /// The empty value of an owning buffer type: a null pointer and zero lengths.
@@ -2340,16 +2534,16 @@ impl<'a> IrGenerator<'a> {
         id.path.join(".")
       };
       if let Some(info) = self.lookup_var(&name) {
-        // An enum variable's IR type is its current variant struct
-        // (`Val__One`), while the source type is the enum (`Val`). Let the
-        // symbol manager answer for those so enum dispatch keeps working.
-        let is_enum_variant = matches!(
-          &info.var_type,
-          IrType::Struct { name } if name.contains("__") || self.enum_types.contains(name)
-        );
-        if !is_enum_variant {
-          return self.ir_type_to_source_spelling(&info.var_type);
+        // An enum variable carries either the enum type itself or — while a
+        // variant value is in flight — the variant type. Both answer their
+        // source type directly. Consulting the symbol manager for them would
+        // let a same-named global (a variable of another type at global scope)
+        // shadow the local, which silently sends an enum `switch` down the
+        // open-value path and drops every arm.
+        if let Some(enum_spelling) = self.enum_source_type_of(&info.var_type) {
+          return enum_spelling;
         }
+        return self.ir_type_to_source_spelling(&info.var_type);
       }
     }
     // Handle type conversions: type is the target type
@@ -6626,6 +6820,7 @@ impl<'a> IrGenerator<'a> {
     // Clear str tracking sets for this function
     self.consumed_text_allocas.clear();
     self.transferred_text_data.clear();
+    self.borrowed_bindings.clear();
     self.param_names.clear();
     self.on_exit_stmts.clear();
 
@@ -6766,6 +6961,7 @@ impl<'a> IrGenerator<'a> {
     // temporary, which would then leak).
     self.consumed_text_allocas.clear();
     self.transferred_text_data.clear();
+    self.borrowed_bindings.clear();
     self.param_names.clear();
     self.on_exit_stmts.clear();
     Ok(())
@@ -7708,11 +7904,23 @@ impl<'a> IrGenerator<'a> {
     // Generate the enum value as an SSA value (not stored to memory)
     let enum_val = self.generate_expr(&switch.value);
 
-    // Extract discriminant from field 0 using ExtractField (operates on SSA values)
+    // Read the payload through the **active variant's** layout, not through the
+    // enum's own flat word list. The payload region starts at the variant's
+    // offset 0 for every variant, so the same storage is a valid image of any
+    // variant (T-044). Spilling once means a field that spans several words (a
+    // `text` is three) no longer shifts the field index of everything after it,
+    // and a freshly constructed variant value and one loaded from a variable are
+    // both read the same way.
+    let enum_slot = self.builder.alloca(IrType::struct_ref(enum_type));
+    self.builder.store(enum_val, enum_slot);
+
+    // Extract discriminant from field 0 of the variant layout: every variant puts
+    // it at offset 0, so any variant names the same slot.
     let first_variant_name = format!("{}__{}", enum_type, variants[0].0);
-    let disc_val = self
+    let disc_ptr = self
       .builder
-      .extract_field(enum_val, &first_variant_name, 0u32, IrType::I64);
+      .get_field_ptr(enum_slot, &first_variant_name, 0u32);
+    let disc_val = self.builder.load(disc_ptr, IrType::I64);
 
     // After the switch, execution continues here
     let cont_block = self.builder.create_block("switch.cont");
@@ -7751,14 +7959,14 @@ impl<'a> IrGenerator<'a> {
 
         // Then block: generate case body
         self.builder.position_at(then_block);
-        self.generate_enum_switch_case_body(case, fields, enum_val, enum_type, &variant_name.node);
+        self.generate_enum_switch_case_body(case, fields, enum_slot, enum_type, &variant_name.node);
         self.builder.br(cont_block);
 
         // Else block: continue to next comparison
         self.builder.position_at(else_block);
       } else {
         // Last case with no default: no comparison needed, just emit body
-        self.generate_enum_switch_case_body(case, fields, enum_val, enum_type, &variant_name.node);
+        self.generate_enum_switch_case_body(case, fields, enum_slot, enum_type, &variant_name.node);
         self.builder.br(cont_block);
       }
     }
@@ -7829,34 +8037,55 @@ impl<'a> IrGenerator<'a> {
     self.builder.position_at(cont_block);
   }
 
-  /// Generate the body of a single enum switch case: extract variant fields and execute statements.
+  /// Generate the body of a single enum switch case: bind the variant's fields and
+  /// execute statements.
+  ///
+  /// The scrutinee lives in `enum_slot` (an enum-sized frame slot), and the arm
+  /// reads it back **as its variant type**: the variant's fields sit at their own
+  /// ABI offsets in that storage, so this is the only view that lines up a
+  /// multi-word payload with the field that follows it (T-044).
+  ///
+  /// A binding **borrows** the enum's payload rather than copying it: the enum
+  /// keeps ownership of its own buffers for the arm's whole life, so nothing has
+  /// to be released when the arm ends. A consumer that would outlive the enum
+  /// (a return, a variable binding) copies at that site, exactly as it does for an
+  /// array element or a struct field (LDP-0003 §3.1.2).
   fn generate_enum_switch_case_body(
     &mut self,
     case: &SwitchCase,
     fields: &[SwitchPatternField],
-    enum_val: ValueId,
+    enum_slot: ValueId,
     enum_type: &str,
     variant_name: &str,
   ) {
     let variant_type_name = format!("{}__{}", enum_type, variant_name);
 
-    // Extract pattern fields from the enum value using ExtractField (SSA, no memory round-trip)
-    for (idx, field) in fields.iter().enumerate() {
-      match field {
-        SwitchPatternField::Bind(name) => {
-          // Field index: +1 to skip the discriminant at field 0
-          let field_idx = (idx + 1) as u32;
-          let field_type = self.get_variant_field_type(&variant_type_name, field_idx);
-          let field_val =
-            self
-              .builder
-              .extract_field(enum_val, &variant_type_name, field_idx, field_type.clone());
-          let alloca = self.builder.alloca(field_type.clone());
-          self.builder.store(field_val, alloca);
-          self.define_var(name.clone(), alloca, field_type, None);
-        }
-        SwitchPatternField::Discard => {
-          // _ field — skip, no binding
+    if !fields.is_empty() {
+      let variant_type = IrType::struct_ref(&variant_type_name);
+      let variant_val = self.builder.load(enum_slot, variant_type);
+
+      for (idx, field) in fields.iter().enumerate() {
+        match field {
+          SwitchPatternField::Bind(name) => {
+            // Field index: +1 to skip the discriminant at field 0
+            let field_idx = (idx + 1) as u32;
+            let field_type = self.get_variant_field_type(&variant_type_name, field_idx);
+            let field_val = self.builder.extract_field(
+              variant_val,
+              &variant_type_name,
+              field_idx,
+              field_type.clone(),
+            );
+            let alloca = self.builder.alloca(field_type.clone());
+            self.builder.store(field_val, alloca);
+            self.define_var(name.clone(), alloca, field_type, None);
+            // The binding is a shallow view of the payload, so the frame cleanup
+            // must not release what the enum still owns.
+            self.borrowed_bindings.insert(alloca);
+          }
+          SwitchPatternField::Discard => {
+            // _ field — skip, no binding
+          }
         }
       }
     }
@@ -11925,6 +12154,25 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// Index into an enum's flat word list that holds a variant field's value.
+  ///
+  /// An enum's register value has one entry per 8-byte word of its payload
+  /// region (`__f0`, `__f1`, …), and the payload region matches the active
+  /// variant's layout from offset 0. A nested aggregate (`text`, a descriptor)
+  /// occupies the first of the words its field spans, so the field's ABI byte
+  /// offset divided by eight names it (T-044).
+  fn enum_word_index(&self, variant_ty: &str, field_index: u32) -> u32 {
+    let offset = self
+      .builder
+      .module()
+      .struct_layout(variant_ty)
+      .and_then(|layout| layout.offsets.get(field_index as usize).copied())
+      .unwrap_or_else(|| {
+        ice!("enum payload field {field_index} has no ABI offset in '{variant_ty}'")
+      });
+    offset as u32 / 8
+  }
+
   /// True when `variant` is `<enum_name>__<variant>` for a variant of `enum_name`.
   fn is_enum_variant_type(&self, variant: &str, enum_name: &str) -> bool {
     self.enum_variants.get(enum_name).is_some_and(|variants| {
@@ -11932,6 +12180,25 @@ impl<'a> IrGenerator<'a> {
         .iter()
         .any(|(name, _)| variant == format!("{enum_name}__{name}"))
     })
+  }
+
+  /// The source spelling of an enum type named by an IR type, if it is one.
+  ///
+  /// Accepts both the enum itself (`Shape`) and a variant value
+  /// (`Shape__Named`), because a value can pass through either representation
+  /// (T-044).
+  fn enum_source_type_of(&self, ty: &IrType) -> Option<String> {
+    let IrType::Struct { name } = ty else {
+      return None;
+    };
+    if self.enum_types.contains(name) {
+      return Some(name.clone());
+    }
+    self
+      .enum_types
+      .iter()
+      .find(|enum_name| self.is_enum_variant_type(name, enum_name))
+      .cloned()
   }
 
   /// Get the bit width of an integer type.
@@ -12179,7 +12446,11 @@ impl<'a> IrGenerator<'a> {
   fn return_moves_local(&self, expr: &Expr) -> bool {
     match expr {
       Expr::Identifier(id) if id.path.len() == 1 => match self.lookup_var(id.name()) {
-        Some(info) => info.global_id.is_none() && self.type_owns_heap_data(&info.var_type),
+        Some(info) => {
+          info.global_id.is_none()
+            && self.type_owns_heap_data(&info.var_type)
+            && !self.borrowed_bindings.contains(&info.allocation)
+        }
         None => false,
       },
       Expr::Grouped(inner) => self.return_moves_local(inner),
@@ -12254,7 +12525,10 @@ impl<'a> IrGenerator<'a> {
             let enum_type = self.type_string_to_ir_type(&type_str);
             let enum_alloc = self.builder.alloca(enum_type);
             self.builder.store(value, enum_alloc);
-            let dispatch_name = format!("__lale_enum_name_{}", type_str);
+            // The same representation `debug` uses (`Variant(args)`), not just the
+            // variant name: an embedded value stands for the whole value, and the
+            // name alone drops the payload (T-022).
+            let dispatch_name = format!("__lale_enum_fmt_{}", type_str);
             let dispatch_result =
               self
                 .builder
@@ -12336,6 +12610,39 @@ impl<'a> IrGenerator<'a> {
     result
   }
 
+  /// True when `name` is the **simple** name of an enum variant constructor
+  /// (`Named` for `Shape__Named`). Such a call constructs a compound value and
+  /// follows the constructor ownership rules.
+  fn is_variant_constructor_name(&self, name: &str) -> bool {
+    self
+      .enum_variants
+      .values()
+      .any(|variants| variants.iter().any(|(variant, _)| variant == name))
+  }
+
+  /// Settle the ownership of one argument to a type constructor.
+  ///
+  /// A constructor builds its result directly from the values it receives, so an
+  /// owning argument is **moved** into the constructed value rather than copied.
+  /// That is sound for an rvalue (a literal, a call result): the new value takes
+  /// over buffers nothing else refers to. It is not sound for a **place** (a
+  /// variable, a field, an element), which keeps its own buffers; moving would
+  /// leave the constructed value and the place sharing one allocation that both
+  /// later release (LDP-0003 §3.1.1). A place is therefore copied, exactly as a
+  /// by-value parameter passed from a place is copied.
+  fn move_into_constructor(&mut self, value: ValueId, arg: &Expr) -> ValueId {
+    if !Self::expr_is_owned_place(arg) {
+      self.take_statement_temp(value);
+      return value;
+    }
+    let ty = self.get_value_type(value);
+    if self.type_owns_heap_data(&ty) {
+      self.emit_owned_value_copy(value, &ty)
+    } else {
+      value
+    }
+  }
+
   /// Generate code for a function call.
   fn generate_fn_call_expr(&mut self, fn_call: &FnCall, resolved_type: Option<&IrType>) -> ValueId {
     // Enum-variant access (`Shape.Point`) and module-qualified access
@@ -12409,8 +12716,11 @@ impl<'a> IrGenerator<'a> {
     //
     // A type constructor builds its result directly from the incoming field
     // values rather than deep-copying them, so an owning argument is moved into
-    // the constructed value.
-    let moves_arguments = self.type_layouts.contains_key(&fn_name);
+    // the constructed value. An enum variant constructor is one too, but it is
+    // named by the variant (`Named`), while its layout is keyed by the variant
+    // type (`Shape__Named`).
+    let moves_arguments =
+      self.type_layouts.contains_key(&fn_name) || self.is_variant_constructor_name(&fn_name);
     let mut arg_values = Vec::new();
     for (i, arg) in fn_call.arguments.iter().enumerate() {
       let resolved = pre_param_types.as_ref().and_then(|pts| pts.get(i));
@@ -12458,9 +12768,11 @@ impl<'a> IrGenerator<'a> {
         arg_values.push(arg_value);
       } else {
         let value = self.generate_expr_with_resolved_type(arg, resolved);
-        if moves_arguments {
-          self.take_statement_temp(value);
-        }
+        let value = if moves_arguments {
+          self.move_into_constructor(value, arg)
+        } else {
+          value
+        };
         arg_values.push(value);
       }
     }
@@ -13716,14 +14028,17 @@ impl<'a> IrGenerator<'a> {
     }
 
     // Size the payload region in **bytes**, not in field count. Every variant places
-    // its discriminant at offset 0 and its payload from offset 8, so a region that is
-    // at least as large as the widest variant's payload is enough, and every field read
-    // and write goes through the active variant's own layout (LDP-0003 §2.1.2).
+    // its discriminant at offset 0 and its payload from offset 8, and each payload
+    // field starts on a word boundary (the variant struct is word-aligned, T-044),
+    // so a region that is at least as large as the widest variant's payload is
+    // enough. Every field read and write goes through the active variant's own
+    // layout.
     let mut max_payload_bytes: u64 = 0;
     for variant in &enum_def.variants {
       let mut bytes: u64 = 0;
       for field in &variant.fields {
         let ir_type = self.type_name_to_ir_type(&field.type_annotation);
+        bytes = crate::ir::module::align_up(bytes, 8);
         bytes += self.ir_type_size(&ir_type).max(0) as u64;
       }
       max_payload_bytes = max_payload_bytes.max(bytes);
@@ -13781,10 +14096,14 @@ impl<'a> IrGenerator<'a> {
         struct_fields.push((field.name.node.clone(), ir_type.clone()));
       }
 
-      // Add the variant struct definition to the IR module
+      // Add the variant struct definition to the IR module. Its payload fields are
+      // word-aligned so the enum's fixed eight-byte-word slot can represent every
+      // one of them: a field at a non-multiple-of-8 offset would be invisible to a
+      // flat (word-indexed) load of the enum (T-044).
       let mut struct_def = crate::ir::module::StructDef::new(variant_type_name.clone());
       struct_def.fields = struct_fields;
       struct_def.field_units = field_units.clone();
+      struct_def.word_aligned = true;
       self.builder.module_mut().add_struct(struct_def);
 
       // Store the layout for later use in field access
@@ -14976,6 +15295,23 @@ impl<'a> IrGenerator<'a> {
         let mut cursor = 0i64;
         self.format_fixed_array_value(value, &dims, &element, &mut cursor)
       }
+      // A dynamic array renders from its descriptor; the extents are runtime
+      // facts, so a loop walks the payload (LDP-0003 §3.4). The value may be a
+      // descriptor or its address (an enum payload field is a register value, a
+      // variable is an address).
+      IrType::DynamicArray { element, rank } => {
+        let address = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+          value
+        } else {
+          let slot = self.builder.alloca(value_type.clone());
+          self.builder.store(value, slot);
+          slot
+        };
+        let text = self.format_dynamic_array_value(address, element, *rank);
+        let alloc = self.builder.alloca(IrType::struct_ref("text"));
+        self.builder.store(text, alloc);
+        alloc
+      }
       IrType::Char => {
         let i32_val = self.builder.bitcast(value, IrType::I32);
         let text_val = self.builder.call_named(
@@ -15252,6 +15588,31 @@ impl<'a> IrGenerator<'a> {
   /// form. The count is a runtime value; the element expression is evaluated
   /// once and stored at every index. A zero count stores a null payload and does
   /// not evaluate the element expression (§2.1.2).
+  /// Coerce a fill clause's value to the array's element type.
+  ///
+  /// A fill value must have the element type (§2.1.2). One case looks like a
+  /// mismatch but is not: a variant constructor returns “a value of the enum
+  /// type” (`lale.md` § Variant Constructors), while its IR value keeps the
+  /// variant struct type until it is converted. A declaration already performs
+  /// that conversion (`var x as Thing = Nothing`), so the fill performs it too —
+  /// no `as` is needed for a value that already has the element type.
+  fn coerce_fill_value(&mut self, value: ValueId, element: &IrType) -> CompileResult<ValueId> {
+    let value_type = self.get_value_type(value);
+    if value_type == *element {
+      return Ok(value);
+    }
+    if let IrType::Struct { name: element_name } = element
+      && let IrType::Struct { name: value_name } = &value_type
+      && self.is_enum_variant_type(value_name, element_name)
+    {
+      return Ok(self.generate_type_conversion(value, value_type, element.clone()));
+    }
+    Err(CompileError::Generic(format!(
+      "dynamic array fill value has type '{value_type}', but the array's element type is '{element}' — use an explicit `as` conversion"
+    )))
+  }
+
+  /// Generate a single value for a uniform fill (rank-1 and rectangular forms).
   fn initialize_dynamic_array_fill(
     &mut self,
     allocation: ValueId,
@@ -15316,12 +15677,7 @@ impl<'a> IrGenerator<'a> {
 
     self.builder.position_at(nonzero);
     let value = self.generate_dynamic_array_element_value(value_expr, element, outer)?;
-    let value_type = self.get_value_type(value);
-    if value_type != *element {
-      return Err(CompileError::Generic(format!(
-        "dynamic array fill value has type '{value_type}', but the array's element type is '{element}' — use an explicit `as` conversion"
-      )));
-    }
+    let value = self.coerce_fill_value(value, element)?;
     if !self.builder.module().has_extern_func("__lale_malloc_u64") {
       return Err(CompileError::Generic(
         "`__lale_malloc_u64` is not declared in this module, so a dynamic array payload \
@@ -15464,12 +15820,7 @@ impl<'a> IrGenerator<'a> {
         .checked_mul(product, *count, IrType::U64, String::new(), 0, 0);
     }
     let value = self.generate_dynamic_array_element_value(value_expr, element, outer)?;
-    let value_type = self.get_value_type(value);
-    if value_type != *element {
-      return Err(CompileError::Generic(format!(
-        "dynamic array fill value has type '{value_type}', but the array's element type is '{element}' — use an explicit `as` conversion"
-      )));
-    }
+    let value = self.coerce_fill_value(value, element)?;
     if !self.builder.module().has_extern_func("__lale_malloc_u64") {
       return Err(CompileError::Generic(
         "`__lale_malloc_u64` is not declared in this module, so a dynamic array payload \
@@ -15881,7 +16232,12 @@ impl<'a> IrGenerator<'a> {
       IrType::Ptr(_) | IrType::Reference { .. } => self.builder.load(source, array_type.clone()),
       _ => source,
     };
-    if !self.type_owns_heap_data(element) {
+    // A non-owning element type needs no per-element copy, so the word-level
+    // `DeepCopy` is enough — but only when this copy stands alone. Inside an
+    // enclosing copy it must still be built element by element: the enclosing
+    // partial payload has to be releasable if one of these allocations fails
+    // (LDP-0003 Annex B, Z3.17).
+    if !self.type_owns_heap_data(element) && outer.is_empty() {
       return self.builder.deep_copy(source, array_type.clone());
     }
     let element = (**element).clone();
@@ -15999,7 +16355,7 @@ impl<'a> IrGenerator<'a> {
       self.emit_dynamic_array_deep_copy_guarded(source_address, &element, &frames)
     } else {
       let value = self.builder.load(source_address, element.clone());
-      self.emit_owned_value_copy(value, &element)
+      self.emit_owned_value_copy_guarded(value, &element, &frames)
     };
     let destination_address = self
       .builder
@@ -16027,12 +16383,33 @@ impl<'a> IrGenerator<'a> {
   /// which is complete only for a scalar element type; when an aggregate holds
   /// a descriptor field, the type-directed copy has to happen here.
   fn emit_owned_value_copy(&mut self, value: ValueId, ty: &IrType) -> ValueId {
+    self.emit_owned_value_copy_guarded(value, ty, &[])
+  }
+
+  /// [`Self::emit_owned_value_copy`] carrying the enclosing partial copies, so a
+  /// failing `text` / `binary` copy releases them before the abort — the same
+  /// cleanup the array-payload allocation runs (LDP-0003 Annex B).
+  fn emit_owned_value_copy_guarded(
+    &mut self,
+    value: ValueId,
+    ty: &IrType,
+    cleanup: &[CopyCleanup],
+  ) -> ValueId {
     match ty {
-      IrType::DynamicArray { .. } => self.emit_dynamic_array_deep_copy(value, ty),
+      IrType::DynamicArray { .. } => self.emit_dynamic_array_deep_copy_guarded(value, ty, cleanup),
       IrType::Optional(inner) if matches!(inner.as_ref(), IrType::DynamicArray { .. }) => {
         self.emit_optional_dynamic_array_deep_copy(value, inner)
       }
-      IrType::Struct { name } if name != "text" && name != "binary" => {
+      IrType::Struct { name } if name == "text" || name == "binary" => {
+        self.emit_checked_bytes_copy(value, name, cleanup)
+      }
+      // An enum value's field list depends on its **active variant**, so it is
+      // copied by the value-kind-driven `DeepCopy` rather than by walking the
+      // enum's word slot (T-044).
+      IrType::Struct { name } if self.enum_variants.contains_key(name) => {
+        self.builder.deep_copy(value, ty.clone())
+      }
+      IrType::Struct { name } => {
         let fields: Vec<(String, IrType)> = match self.builder.module().struct_def(name) {
           Some(def) => def.fields.clone(),
           None => ice!("no struct definition for '{name}' while copying its value"),
@@ -16042,16 +16419,88 @@ impl<'a> IrGenerator<'a> {
           let field = self
             .builder
             .extract_field(value, name, index as u32, field_ty.clone());
-          copied.push(if self.type_owns_dynamic_array(field_ty) {
-            self.emit_owned_value_copy(field, field_ty)
-          } else {
-            self.builder.deep_copy(field, field_ty.clone())
-          });
+          copied.push(self.emit_owned_value_copy_guarded(field, field_ty, cleanup));
         }
         self.builder.build_struct_value(name, copied)
       }
       _ => self.builder.deep_copy(value, ty.clone()),
     }
+  }
+
+  /// Deep-copy a `text` / `binary` value into a **fresh, checked** buffer.
+  ///
+  /// `DeepCopy` allocates inside the interpreter, where an allocation failure
+  /// cannot run the enclosing partial-copy cleanup. Spelling the copy out —
+  /// allocate, copy the bytes, terminate, rebuild the value — makes it a
+  /// compiled check, so a failure releases `cleanup` before the abort and
+  /// `--alloc-fail-at` can reach it (LDP-0003 Annex B, Z3.17).
+  fn emit_checked_bytes_copy(
+    &mut self,
+    value: ValueId,
+    name: &str,
+    cleanup: &[CopyCleanup],
+  ) -> ValueId {
+    let is_text = name == "text";
+    let source = self
+      .builder
+      .extract_field(value, name, 0, IrType::raw_ptr());
+    let bytes = self.builder.extract_field(value, name, 1, IrType::U64);
+    let chars = is_text.then(|| self.builder.extract_field(value, name, 2, IrType::U64));
+
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let one = self.builder.const_uint(IrType::U64, 1);
+    // `text` is null-terminated at `ptr[bytes]` (ABI §3); `binary` is exact.
+    let total = if is_text {
+      self.builder.add(bytes, one, IrType::U64)
+    } else {
+      bytes
+    };
+    let operation = format!("copying a {name} value");
+    let allocation = match self.emit_checked_alloc_at(total, &operation, None, 0, 0, cleanup) {
+      Ok(allocation) => allocation,
+      // The only failure is a module without `__lale_malloc_u64`, which every
+      // module that owns heap data declares.
+      Err(error) => ice!("cannot allocate a {name} copy: {error}"),
+    };
+
+    // Byte-by-byte: the IR carries no memcpy an arbitrary module is guaranteed to
+    // define, and this keeps the copy self-contained.
+    let counter = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, counter);
+    let condition = self.builder.create_block("bytescopy.cond");
+    let body = self.builder.create_block("bytescopy.body");
+    let exit = self.builder.create_block("bytescopy.exit");
+    self.builder.br(condition);
+
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::U64);
+    let more = self.builder.lt(index, bytes);
+    self.builder.cond_br(more, body, exit);
+
+    self.builder.position_at(body);
+    let index = self.builder.load(counter, IrType::U64);
+    let source_address = self.builder.add(source, index, IrType::raw_ptr());
+    let byte = self.builder.load(source_address, IrType::U8);
+    let index = self.builder.load(counter, IrType::U64);
+    let destination_address = self.builder.add(allocation, index, IrType::raw_ptr());
+    self.builder.store(byte, destination_address);
+    let index = self.builder.load(counter, IrType::U64);
+    let next = self.builder.add(index, one, IrType::U64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+
+    self.builder.position_at(exit);
+    if is_text {
+      let end = self.builder.add(allocation, bytes, IrType::raw_ptr());
+      let terminator = self.builder.const_uint(IrType::U8, 0);
+      self.builder.store(terminator, end);
+    }
+
+    let mut copied = vec![allocation, bytes];
+    if let Some(chars) = chars {
+      copied.push(chars);
+    }
+    self.builder.build_struct_value(name, copied)
   }
 
   /// Clear a descriptor in place so it denotes the zero-product shape: a null
@@ -16255,6 +16704,18 @@ impl<'a> IrGenerator<'a> {
         if name == "text" || name == "binary" {
           return true;
         }
+        // See `type_owns_dynamic_array`: an enum's ownership is a property of its
+        // variants, not of its word slot (T-044).
+        if self.enum_variants.contains_key(name) {
+          return self
+            .enum_variant_payload_fields(name)
+            .iter()
+            .any(|(_, _, fields)| {
+              fields
+                .iter()
+                .any(|(_, field_ty)| self.type_owns_heap_data(field_ty))
+            });
+        }
         self.builder.module().struct_def(name).is_some_and(|def| {
           def
             .fields
@@ -16281,6 +16742,11 @@ impl<'a> IrGenerator<'a> {
           if matches!(info.var_type, IrType::DynamicArray { .. }) {
             return match info.global_id {
               Some(_) => DynamicArrayReturnSource::Global,
+              // A switch payload binding views the enum's payload; the enum keeps
+              // it, so the return copies (T-044).
+              None if self.borrowed_bindings.contains(&info.allocation) => {
+                DynamicArrayReturnSource::Borrowed
+              }
               None => DynamicArrayReturnSource::Local(info.allocation),
             };
           }

@@ -155,7 +155,12 @@ impl IrPrinter {
         },
       )
       .collect();
-    self.line(&format!("%{} = type {{ {} }}", s.name, fields.join(", ")));
+    self.line(&format!(
+      "%{} = type{} {{ {} }}",
+      s.name,
+      if s.word_aligned { " word-aligned" } else { "" },
+      fields.join(", ")
+    ));
   }
 
   fn print_extern_func(&mut self, ext: &ExternFunc) {

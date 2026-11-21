@@ -670,11 +670,13 @@ fn test_inline_array_field_has_a_fixed_array_ir_type() {
 // ==================== 12. ENUM VARIANT FIELDS ARE A GATED TYPE POSITION ====================
 
 #[test]
-fn test_array_in_enum_variant_field_is_gated() {
+fn test_array_in_enum_variant_field_is_accepted() {
+  // T-044: the enum's payload region is sized in bytes and read through the
+  // active variant's layout, so a descriptor field fits it.
   let analyzer = analyze("enum E\n  A(array of i32)\nend enum\n");
   assert!(
-    has_error(analyzer.get_errors(), "not implemented yet"),
-    "an array variant field must be gated, not slip through; errors: {:?}",
+    analyzer.get_errors().is_empty(),
+    "an array variant field must be accepted; errors: {:?}",
     analyzer.get_errors()
   );
 }

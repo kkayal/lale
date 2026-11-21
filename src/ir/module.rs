@@ -85,6 +85,14 @@ pub struct StructDef {
   pub fields: Vec<(String, IrType)>,
   /// Physical unit of each field (parallel to `fields`; `None` if unitless).
   pub field_units: Vec<Option<String>>,
+  /// Place every field on an eight-byte boundary, ignoring its natural
+  /// alignment.
+  ///
+  /// An enum variant struct sets this: the enum's register value is a fixed slot
+  /// of eight-byte words, so a payload field must start on a word boundary or the
+  /// slot cannot represent it (T-044). Ordinary structs keep their natural
+  /// (AAPCS64) layout.
+  pub word_aligned: bool,
 }
 
 impl StructDef {
@@ -94,6 +102,7 @@ impl StructDef {
       name: name.into(),
       fields: Vec::new(),
       field_units: Vec::new(),
+      word_aligned: false,
     }
   }
 
@@ -465,7 +474,7 @@ pub struct StructLayout {
 }
 
 /// Round `value` up to the next multiple of `align` (a power of two).
-fn align_up(value: u64, align: u64) -> u64 {
+pub(crate) fn align_up(value: u64, align: u64) -> u64 {
   if align <= 1 {
     value
   } else {
@@ -491,7 +500,14 @@ impl Module {
     let mut offset = 0u64;
     let mut align = 1u64;
     for (_, field_type) in &def.fields {
-      let field_align = self.type_align_inner(field_type, stack)?;
+      let natural_align = self.type_align_inner(field_type, stack)?;
+      // An enum variant payload field starts on a word boundary, so the enum's
+      // eight-byte-word slot can represent it (T-044).
+      let field_align = if def.word_aligned {
+        natural_align.max(8)
+      } else {
+        natural_align
+      };
       align = align.max(field_align);
       offset = align_up(offset, field_align);
       offsets.push(offset);

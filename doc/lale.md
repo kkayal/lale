@@ -706,6 +706,18 @@ var ones as array of f64 of 100 elements filled with 1     // 100 ones
 write zeros[777]
 ```
 
+The value must have the element type. An enum variant is written by name:
+
+```lale
+enum Shape
+    Point
+    Circle(f64)
+end enum
+
+var dots as array of Shape of 10 elements filled with Point
+var discs as array of Shape of 3 elements filled with Circle(2)
+```
+
 The fill is a **declaration clause, not an expression**: it has no brackets and
 cannot be used as a value. To pass a uniformly filled array to a function, bind
 it to a variable first.
@@ -4110,7 +4122,20 @@ Enum values format automatically in strings using the same `VariantName(val1, ..
 
 ```lale
 write "Current shape: {s1}"  // outputs: Current shape: Circle(3.14)
-write "Color picked: {c}"    // outputs: Color picked: red
+write "Color picked: {c}"    // outputs: Color picked: Red
+```
+
+A variant field may be an `array of T`; it is formatted like any other array
+value:
+
+```lale
+enum Payload
+    Empty
+    Numbers(array of i32)
+end enum
+
+var p as Payload = Numbers([1, 2, 3])
+write "{p}"  // outputs: Numbers([1, 2, 3])
 ```
 
 #### Type Safety
