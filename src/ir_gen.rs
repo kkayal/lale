@@ -11264,6 +11264,14 @@ impl<'a> IrGenerator<'a> {
       return slot;
     }
     match arg {
+      // A struct's array field is stored as a descriptor *value*, not as a
+      // descriptor at its offset, so the field's address is not one. Materialise the
+      // descriptor copy the by-value path already uses and pass its address
+      // (LDP-0003 §2.1.2, §3.1.4). Element writes still reach the origin's buffer;
+      // a `ref` cannot resize, so a descriptor snapshot is sufficient.
+      Expr::MemberAccess(_) if matches!(param_type, Some(IrType::DynamicArray { .. })) => {
+        Self::unwrap_or_panic(self.generate_ref_to(arg), "a ref parameter field argument")
+      }
       Expr::Identifier(_) | Expr::ArrayIndex(_) | Expr::MemberAccess(_) => {
         self.generate_pointer_to(arg)
       }

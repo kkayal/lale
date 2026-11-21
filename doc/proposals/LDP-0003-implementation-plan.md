@@ -2672,6 +2672,11 @@ subsection lists them so the split stays visible.
 
 ### A-1 — The static shape table is keyed by variable name
 
+**✅ Resolved.** The table is now function-local: the analyzer clones it on entry
+to a function body and restores the outer table on exit, so module-scope shapes
+stay visible while two functions' locals can no longer poison each other. The two-
+function case now reports a compile-time error naming both shapes (`2×1` vs `1×2`).
+
 The table maps a **name** to its statically known extents and is shared by every
 function in a module (`array_var_extents` in the analyzer). A second declaration
 of the same name with a different shape poisons the entry to `None`, so inside
@@ -2706,6 +2711,12 @@ failure, and extend the Z3.17 sweep to a nested scalar-element array and a
 
 ### A-3 — A `ref` parameter whose argument is a struct field loses the descriptor
 
+**✅ Resolved.** `generate_ref_arg_address` sent a member access to
+`generate_pointer_to`, but a struct's array field is stored as a descriptor _value_,
+so the field's address is not a descriptor. A member-access argument to an array
+`ref` parameter now goes through `generate_ref_to`, which materialises the
+descriptor copy the by-value path uses. `count(grid.values)` returns 3.
+
 `count(grid.values)` with `fn count(ref xs as array of i32)` sees **zero**
 elements, from both a by-value and a `ref` struct parameter; the same call to a
 by-value `fn count(xs as array of i32)` returns the correct count. The array
@@ -2718,6 +2729,10 @@ already uses), and add a test for the `ref` parameter with a by-value and a
 `ref` struct origin.
 
 ### A-4 — `transpose` of a bare nested literal is rejected with a rank message
+
+**✅ Resolved.** The rank message now carries the fix when the operand has the
+jagged rank-1 spelling: _"Bind the nested literal to a 2D array variable first,
+e.g. `var m as 2D array of i32 = [[1, 2], [3, 4]]`"_.
 
 `transpose([[1.0, 2.0], [3.0, 4.0]])` reports "requires a 2D array;
 'array of array of f64' has rank 1". The rejection is correct — a literal has no

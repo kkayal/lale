@@ -7110,9 +7110,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     self.current_return_type = Some(return_type);
 
+    // The static shape table is **function-local**: a local declaration may shadow a
+    // module-scope array of the same name, and a disagreement between two functions'
+    // locals must not poison either one. Module-scope shapes stay visible (the clone
+    // seeds the map), and the outer table is restored when the body ends
+    // (LDP-0003 §3.7).
+    let outer_array_shapes = self.array_var_extents.clone();
     for stmt in &fn_def.body {
       self.visit_stmt(stmt);
     }
+    self.array_var_extents = outer_array_shapes;
 
     // Warn about allocate() calls without matching release / on exit release
     self.emit_missing_release_warnings();
@@ -8623,13 +8630,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             let argument_type = self.expr_type(&fn_call.arguments[0]);
             match TypeInference::dynamic_array_rank(&argument_type) {
               Some(2) => {}
-              Some(rank) => self.add_error(
-                format!(
-                  "transpose requires a 2D array; '{argument_type}' has rank {rank} \
-                   (LDP-0003 §3.7)"
-                ),
-                &fn_call.location,
-              ),
+              Some(rank) => {
+                // A bare nested literal gets the jagged rank-1 spelling, so the fix is
+                // to give it the rectangular type first (LDP-0003 §3.7).
+                let hint = if rank == 1 && argument_type.starts_with("array of array of") {
+                  ". Bind the nested literal to a 2D array variable first, e.g. \
+                   `var m as 2D array of i32 = [[1, 2], [3, 4]]`"
+                } else {
+                  ""
+                };
+                self.add_error(
+                  format!(
+                    "transpose requires a 2D array; '{argument_type}' has rank {rank}{hint} \
+                     (LDP-0003 §3.7)"
+                  ),
+                  &fn_call.location,
+                );
+              }
               None => self.add_error(
                 format!(
                   "transpose requires a 2D array; got '{argument_type}'. Bind an untyped \
