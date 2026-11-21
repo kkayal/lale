@@ -1191,7 +1191,15 @@ Not registered — basic indentation and spacing rules
 
     #### Status
 
-    🟢 Not started — surfaced by LDP-0003 Phase 4b-1 (enum variant array fields)
+    🟡 In progress — surfaced by LDP-0003 Phase 4b-1 (enum variant array fields)
+
+    The enum struct is now sized in **bytes** (`1 + ceil(max variant payload
+    bytes / 8)` i64 words) rather than in field count, so a payload wider than
+    eight bytes no longer overflows its slot. Remaining: there is no
+    `Struct → Struct` conversion, so passing a variant value where the enum type
+    is expected (`show(Named("abc"))` for `fn show(s as Shape)`) reaches the
+    `ice!` in `generate_type_conversion`; `write` of an enum still ICES ([T-022]);
+    and the enum-variant array-field gate in semantic analysis is still closed.
 
     #### Source
 

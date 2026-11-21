@@ -11836,6 +11836,19 @@ impl<'a> IrGenerator<'a> {
       // model cannot represent.
       (Ptr(inner), target @ Array { .. }) if **inner == *target => src_value,
 
+      // An enum variant value converts to its enum type. Both layouts place the
+      // discriminant at offset 0 and the payload from offset 8, so the variant is
+      // written at the start of an enum-sized slot and read back as the enum value;
+      // the bytes past the variant stay unspecified but are never read (every read
+      // goes through the active variant's layout). LDP-0003 §2.1.2.
+      (Struct { name: source }, Struct { name: target })
+        if self.is_enum_variant_type(source, target) =>
+      {
+        let slot = self.builder.alloca(target_type.clone());
+        self.builder.store(src_value, slot);
+        self.builder.load(slot, target_type.clone())
+      }
+
       // Conversions that should have been caught by semantic analysis
       _ => {
         ice!(
@@ -11845,6 +11858,15 @@ impl<'a> IrGenerator<'a> {
         );
       }
     }
+  }
+
+  /// True when `variant` is `<enum_name>__<variant>` for a variant of `enum_name`.
+  fn is_enum_variant_type(&self, variant: &str, enum_name: &str) -> bool {
+    self.enum_variants.get(enum_name).is_some_and(|variants| {
+      variants
+        .iter()
+        .any(|(name, _)| variant == format!("{enum_name}__{name}"))
+    })
   }
 
   /// Get the bit width of an integer type.
@@ -13628,16 +13650,20 @@ impl<'a> IrGenerator<'a> {
       return;
     }
 
-    // Compute the maximum field count across all variants (including discriminant)
-    // and register the enum type name itself as a struct with that many fields
-    // so the interpreter can load/store enum values correctly.
-    let max_fields = 1
-      + enum_def
-        .variants
-        .iter()
-        .map(|v| v.fields.len())
-        .max()
-        .unwrap_or(0);
+    // Size the payload region in **bytes**, not in field count. Every variant places
+    // its discriminant at offset 0 and its payload from offset 8, so a region that is
+    // at least as large as the widest variant's payload is enough, and every field read
+    // and write goes through the active variant's own layout (LDP-0003 §2.1.2).
+    let mut max_payload_bytes: u64 = 0;
+    for variant in &enum_def.variants {
+      let mut bytes: u64 = 0;
+      for field in &variant.fields {
+        let ir_type = self.type_name_to_ir_type(&field.type_annotation);
+        bytes += self.ir_type_size(&ir_type).max(0) as u64;
+      }
+      max_payload_bytes = max_payload_bytes.max(bytes);
+    }
+    let max_fields = 1 + (max_payload_bytes.div_ceil(8)) as usize;
     let enum_struct_fields: Vec<(String, IrType)> = (0..max_fields)
       .map(|i| (format!("__f{}", i), IrType::I64))
       .collect();
@@ -13826,14 +13852,11 @@ impl<'a> IrGenerator<'a> {
               .find(|f| f.id == func)
             && let Some(param) = fn_def.params.get(field_idx)
           {
-            if is_text_field {
-              let loaded = self
-                .builder
-                .load(param.value_id, IrType::struct_ref("text"));
-              wrapper_args.push(loaded);
-            } else {
-              wrapper_args.push(param.value_id);
-            }
+            // A `text` parameter is a `ptr<text>` in both the wrapper and the
+            // qualified constructor, so it is forwarded unchanged. Loading it here
+            // passed a `text` value where the constructor expects the pointer, and
+            // the constructor's own `load` then read garbage (T-044, T-022).
+            wrapper_args.push(param.value_id);
           }
         }
 
