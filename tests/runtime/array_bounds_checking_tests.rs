@@ -314,7 +314,7 @@ var y as u32 = arr[2]
 #[test]
 fn test_large_array_boundary_valid() {
   let code = r#"
-var arr as array of i32 = [fill 1000 elements with 0]
+var arr as array of i32 of 1000 elements filled with 0
 var y as i32 = arr[1000]
 "#;
   let analyzer = analyze_code(code);
@@ -324,7 +324,7 @@ var y as i32 = arr[1000]
 #[test]
 fn test_large_array_one_past_boundary_aborts() {
   let code = r#"
-var arr as array of i32 = [fill 1000 elements with 0]
+var arr as array of i32 of 1000 elements filled with 0
 var y as i32 = arr[1001]
 "#;
   assert_bounds_abort(code, 1000);

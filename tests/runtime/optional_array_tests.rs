@@ -73,11 +73,11 @@ end fn
 fn check() returns nothing
     var xs as array of i32 = [1, 2, 3]
     var more as array of i32? = try_read(3 as u64)
-    grow xs by 3 = more
+    grow xs by more
     write xs.elements
 
     var none as array of i32? = try_read(0 as u64)
-    grow xs by 3 = none
+    grow xs by none
     write xs.elements
 end fn
 

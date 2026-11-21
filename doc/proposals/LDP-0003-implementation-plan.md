@@ -847,9 +847,9 @@ _Progress and handover._
   field's byte layout.
 - **Remaining:** `ref` / `copy` array parameters and `grow` / `shrink` are
   Phase 4 (`ref` / `copy` mandatory-modifier work); whole-array reassignment
-  landed with the Phase 3a value-semantics completion. `doc/array_type.md` and
-  the LDP-0003 proposal keep the historic bracketed spellings by design
-  (§4.2.15 calls that document the historic record).
+  landed with the Phase 3a value-semantics completion. The LDP-0003 proposal
+  records the historic bracketed spellings by design; the standalone rationale
+  document has been retired.
 
 **Preconditions.** Phases 3a–3c are complete: the fill grammar (§4.2.13),
 element destruction, and the jagged lifecycle exist, so every construct the
@@ -2748,6 +2748,54 @@ plain name, and that it is callable from Lale inside its module. No C caller
 exists until an AOT backend can emit the symbol, so the "callable from C" half
 of the exit criterion is structural, not executed.
 
+### A-8 — A fill nested inside an element list is broken in both literal shapes
+
+`[fill N elements with v]` works at a declaration or `grow` head and as a
+stand-alone value, but nesting it inside an outer array literal reaches neither
+a working construction path nor a correct diagnostic. Three outcomes, all
+reproduced:
+
+- **Jagged outer literal, several rows.** `var j as array of array of i32 =
+[[fill 2 elements with 0], [fill 2 elements with 0]]` parses and then fails at
+  run time with `Eq: operand type mismatch — expected matching types, got
+Some(Pointer(…)) and Some(Uint(0))`, followed by `Condition value 30 not
+found`; the run also reports 12 leaked allocations. A mixed literal
+  (`[[fill 3 elements with 0], [1, 2]]`) fails the same way with 13 leaks.
+- **Jagged outer literal, one row.** `var j as array of array of i32 =
+[[fill 3 elements with 0]]` is rejected with “`[fill with ...]` cannot
+  initialise a dynamic array; use `[fill N elements with ...]`” — although the
+  count _is_ present, so the nested path has lost it.
+- **Rectangular outer literal.** `var g as 2D array of f64 =
+[[fill 2 elements with 0.0], [fill 2 elements with 0.0]]` is rejected with two
+  messages: “array fill count must be an integer, got '[]'” and “fill
+  initialises a rank-1 array; a multi-dimensional array needs a nested list”.
+
+Consequence: the natural spelling of a jagged matrix whose rows are uniform is
+unwritable, and a rank-3 jagged fill of a uniform block needs a temporary:
+
+```lale
+var blk as array of array of i32 = [[0, 0, 0, 0], [0, 0, 0, 0]]
+var jag as array of array of array of i32 of 3 elements filled with blk
+```
+
+A run-time crash in one shape and two misleading compile errors in the other
+mean that no user can discover the limitation from the diagnostics.
+
+_Fix — settled by the fill-syntax decision._ `rectangular_literal_shape`
+(`src/ir_gen.rs`) rejects a nested fill with a message that still says “the fill
+grammar changes in LDP-0003 Phase 3”, which has shipped; the jagged path has no
+equivalent guard and reaches code generation with an inconsistent shape. The
+fill syntax decided on 2026-11-20 (see
+[Fill syntax](#fill-syntax-decided-pending-implementation)) makes a fill a
+declaration clause rather than a value, so a fill inside an element list stops
+being expressible at all: the jagged run-time crash and both misleading messages
+become unreachable. The fix is therefore removal, not repair — delete the fill
+alternatives from `array_literal`, the `ArrayLiteral` fill fields, and the two
+IR-generation guards, and keep one test per old shape asserting that the parser
+rejects a nested fill.
+
+Effort: Small.
+
 ### General language points from this work (tracked in `TODO.md`)
 
 - **[T-044]** enum payloads use a fixed eight-byte-word slot. This gates
@@ -2764,6 +2812,156 @@ of the exit criterion is structural, not executed.
   diagnostic.
 - **[T-049]** the module API is not enforced at call sites, which is why the
   C/Lale split is enforced through `use` only.
+
+## Phase 8 — The fill clause (planned)
+
+**Status:** syntax decided 2026-11-20; the specification is updated and the change is
+**implemented through 8e**. The rectangular shape-only leak found during migration is
+fixed: `resize_initializer` compared the value's inner type against the **target's**
+spelling, so for a rectangular grow (whose initialiser is a rank-(r-1) slice) the
+optional was never unwrapped and its has-value flag was stored where `ptr` belongs.
+It now compares against the initialiser's own type, and the shape-only path releases
+the seed. 8g is complete: build, 3878 tests, clippy, fmt, doctests, `lale-validate`
+(0 H / 11 M / 139 L), and `complex.lale` byte-identical plain and under `--roundtrip`.
+
+**Goal:** replace the bracketed fill _value_ with a declaration _clause_, and
+remove the explicit-count growth form, so that a count is written exactly once
+and a fill can never appear in expression position.
+
+### 8.0 The surface
+
+| Situation                       | Form                                                        |
+| ------------------------------- | ----------------------------------------------------------- |
+| list, declaration               | `var ys as array of i32 = [1, 2, 3]`                        |
+| uniform fill, declaration       | `var xs as array of i32 of 10 elements filled with 0`       |
+| uniform fill, rank N            | `var g as 2D array of f64 of 3 by 4 elements filled with 0` |
+| with a unit                     | `var p as array of f64 in <m> of 10 elements filled with 0` |
+| growth, value carries the count | `grow xs by [7, 8]`                                         |
+| growth, uniform fill            | `grow xs by 3 elements filled with 0`                       |
+| growth, rectangular extent      | `grow dimension 1 of m by 2 elements filled with 1`         |
+
+**Removed.**
+
+- `[fill N elements with v]` and `[fill with v]`
+- the explicit-count growth form `grow xs by N = <value>`
+
+A fill is never an expression, so `xs = [fill …]`, `take(fill …)` and
+`return fill …` are not expressible; bind a temporary instead.
+
+**Rules.**
+
+- The count lives in the value when the value can carry it, and in the clause
+  otherwise — the principle of §2.1.11, with "a list carries its count"
+  replacing "a fill carries its count".
+- In `grow`, the number before `elements` is the **extent**: the number of
+  values created is that extent times the product of the other extents.
+- `unsafe decl` with `filled with` is rejected.
+- A **statically** zero extent with `filled with` is rejected: nothing can be
+  initialised.
+- A **runtime** count of zero yields the empty array and does not evaluate the
+  value.
+- The rectangular shape-only rule stands: a resize whose added slice is empty
+  ignores the fill and changes only the shape. The asymmetry with the previous
+  rule is deliberate — a declaration exists to initialise, so a dead fill is a
+  mistake; a resize exists to change the shape, so it stands alone.
+- Evaluation order: the count and the value are evaluated before the destination
+  is destroyed or moved. The hazard case is a self-referential one, for example
+  `grow xs by (xs.elements as u64) elements filled with xs[1]`.
+- `by` is type-directed: a `u64 in <elements>` is an amount, an array is a
+  value. There is no amount-without-value form, so `grow xs by 3` is an error.
+- The parser's own error is the migration message for `[fill …]` in 1.0.0
+  (decided 2026-11-20); no dedicated diagnostic is built.
+
+### 8a — Grammar (`src/grammar/lale.pest`)
+
+- Delete both fill alternatives from `array_literal` (lines 186–187).
+  `array_literal` becomes a list of expressions only.
+- Extend `extent_clause` (line 275) with an optional value:
+  `of <extent> (by <extent>)* elements ("filled" "with" <expression>)?`.
+- Rewrite `grow_stmt` (lines 802–807) to
+  `grow (dimension d of)? target by (fill_clause | expression)`, with
+  `fill_clause = <extent> (by <extent>)* elements "filled" "with" <expression>`.
+  The `= <expression>` alternative is removed.
+- Contextual words: `elements`, `filled`, `by`, `dimension`. `fill` leaves the
+  grammar entirely, so it stops being contextual at all and stays an ordinary
+  identifier by default.
+- Ordered choice: `fill_clause` before `expression`, with `!identifier_continue`
+  after `filled` so that `filledX` remains a distinct identifier.
+
+### 8b — AST (`src/ast/`)
+
+- Keep `ArrayLiteral.fill` / `fill_count` as the **lowered** representation: the
+  builder constructs one from the declaration clause or the growth clause exactly
+  as it did from `[fill …]`. IR generation and the interpreter then need no
+  change, which is the whole point of lowering at the builder.
+- The expression grammar no longer produces those fields; only the two clause
+  positions do.
+- `GrowStmt` keeps a single initialiser `Expr` — the lowered `ArrayLiteral`, with
+  either elements or a fill.
+
+### 8c — Semantic analysis
+
+- `unsafe decl` + `filled with` → compile error, naming `var` as the fix.
+- A statically zero extent + `filled with` → compile error ("nothing to fill").
+- An extent clause combined with a value list (`of 5 elements = [1, 2, 3]`) →
+  compile error: the count would be stated twice (§2.1.10). An extent clause is
+  followed by `filled with <value>` or by nothing (zero product, `unsafe decl`).
+- `grow … by <amount>` with no value and no clause → compile error ("a grow by an
+  amount needs a value").
+- The rank and extent-count checks of §2.1.12 are unchanged.
+- The runtime rules (zero count, `nothing`, evaluation order) are already
+  implemented and unchanged: only the surface that reaches them changes.
+
+### 8d — IR generation
+
+- **New: rank-N uniform fill.** `initialize_dynamic_array_fill` is rank-1 only
+  today and rejects a higher rank with "fill initialises a rank-1 array; a
+  multi-dimensional array needs a nested list". `of 3 by 4 elements filled with
+v` therefore needs a new path: compute the product of the extents
+  (zero-checked before the product, as §2.1.7 requires), allocate one compact
+  block, replicate the value row-major with a deep copy per element, and write
+  the rank-N descriptor. This is the only genuinely new runtime work in the
+  phase.
+- Delete the two stale guards: the `[fill with …]` rejection in
+  `initialize_dynamic_array_from_literal` (`ir_gen.rs:14885`) and the Phase 3
+  message in `rectangular_literal_shape` (`ir_gen.rs:15221`). Nested fills are now
+  unexpressible, so both are unreachable — this is also the close-out of **A-8**.
+
+### 8e — Migration
+
+| Group                   | Count | Change                                                            |
+| ----------------------- | ----- | ----------------------------------------------------------------- |
+| `[fill …]` declarations | 8     | `= [fill N elements with v]` → `of N elements filled with v`      |
+| `grow … = …`            | 63    | `grow xs by N = v` → `grow xs by v`                               |
+| count-mismatch tests    | 3     | delete: the error class no longer exists (`grow_shrink_tests.rs`) |
+| error-message tests     | 1     | `[fill with …]` rejection message becomes a parse error           |
+
+Sites: `tests/runtime/{static_folding,dynamic_array,array_bounds_checking,grow_shrink}_tests.rs`,
+`tests/runtime/optional_array_tests.rs`, `tests/runtime/array_operator_tests.rs`,
+`tests/types/optional_type_tests.rs`, `tests/tooling/test_suite_tests.rs`,
+`examples/complex.lale`.
+
+### 8f — Documentation
+
+- `doc/lale.md` (7 sites, plus the whole fill subsection),
+  `doc/ARCHITECTURE.md` (3 sites).
+- One addition still outstanding from the retired `array_type.md`: the
+  "array, not list" vocabulary note belongs in `lale.md`'s array chapter
+  (Python's `list` is heterogeneous and boxed; Julia's `Array{T,1}` is the
+  analogue; `vec2`/`vec3`/`vec4` already occupy "vector"; `inline array`
+  is a C array member).
+
+### 8g — Verification
+
+`cargo build --workspace`; `cargo nextest run --workspace`;
+`cargo clippy --workspace --all-targets -- -D warnings`; `cargo fmt --check`;
+`cargo test --workspace --doc`; `cargo run --bin lale-validate`;
+`examples/complex.lale` plain and `--roundtrip` must stay byte-identical (the
+migration changes no output); LDP-0003 §7 rows listed in 8e must pass in their
+new form.
+
+**Effort.** ~4–5 days: grammar 0.5, AST/lowering 0.5, semantic checks 1,
+IR cleanup 0.25, migration 1, tests 1, docs 0.5.
 
 ## Deferred (not planned here)
 

@@ -237,7 +237,7 @@ check()
 #[test]
 fn folded_fill_literal_is_static() {
   let code = r#"
-var filled as array of text = [fill 3 elements with "z"]
+var filled as array of text of 3 elements filled with "z"
 
 fn check() returns nothing
     write filled.elements

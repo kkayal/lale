@@ -183,8 +183,6 @@ n_literal = { (float | u_int | int) ~ (os ~ &"<" ~ unit)? }
 h_literal = @{ "0x" ~ hex+ }
 a_literal = {
     "[" ~ os_ln ~ "]" |
-    "[" ~ os_ln ~ "fill" ~ ms_ln ~ expression ~ ms_ln ~ element_word ~ ms_ln ~ "with" ~ ms_ln ~ expression ~ os_ln ~ "]" |
-    "[" ~ os_ln ~ "fill" ~ ms_ln ~ "with" ~ ms_ln ~ expression ~ os_ln ~ "]" |
     "[" ~ os_ln ~ expression ~ (os_ln ~ "," ~ os_ln ~ expression)* ~ (os_ln ~ ",")? ~ os_ln ~ "]"
 }
 
@@ -272,7 +270,13 @@ ownership_type = { (readonly_word ~ ms_ln)? ~ (ref_word | view_word) ~ ms_ln ~ "
 
 // Size clause: `of 5 elements`, `of n elements`, `of 5 by 3 elements` (LDP-0003 §2.1.11).
 // `elements` is a suffix word, so it needs a word-boundary guard (§2.1.11 of that document).
-extent_clause = { ms_ln ~ "of" ~ ms_ln ~ expression ~ (ms_ln ~ "by" ~ ms_ln ~ expression)* ~ ms_ln ~ element_word }
+// A **uniform fill** adds its value to the same clause (`of 10 elements filled with 0`,
+// §2.1.2). The fill is a declaration clause, never an expression: the grammar accepts
+// it here only so the builder can lower it into the declaration's initialiser; semantic
+// analysis rejects it in every type position (parameter, field, return type).
+extent_clause = { ms_ln ~ "of" ~ ms_ln ~ expression ~ (ms_ln ~ "by" ~ ms_ln ~ expression)* ~ ms_ln ~ element_word ~ fill_tail? }
+fill_tail = { ms_ln ~ filled_word ~ ms_ln ~ "with" ~ ms_ln ~ expression }
+filled_word = _{ "filled" ~ !identifier_continue }
 element_word = _{ "elements" ~ !identifier_continue }
 
 // A type name. Array types are written `array of T` / `ND array of T` only
@@ -795,14 +799,20 @@ value_at_assign = {
 // `grow` / `shrink` change the live count of an owning array (LDP-0003 §2.1.8).
 // A rank-1 array keeps the plain form; a rectangular array names the dimension,
 // which is a compile-time constant in 1..rank.
+//
+// `grow` takes a **value** (whose element count is the amount) or a uniform-fill
+// **clause** (`by 3 elements filled with 0`). The explicit-count form
+// `grow xs by 3 = [7, 8]` is no longer accepted (§2.1.8).
 
 resize_target = { single_identifier ~ ("." ~ single_identifier)* ~ arr_index? }
 resize_dimension = { kw_dimension ~ ms_ln ~ int ~ ms_ln ~ "of" ~ ms_ln }
 
+grow_fill_clause = { expression ~ (ms_ln ~ "by" ~ ms_ln ~ expression)* ~ ms_ln ~ element_word ~ fill_tail }
+
 grow_stmt = {
   statement_comments ~
-  kw_grow ~ ms_ln ~ resize_dimension? ~ resize_target ~ ms_ln ~ kw_by ~ ms_ln ~ expression ~
-  os ~ "=" ~ os ~ expression ~
+  kw_grow ~ ms_ln ~ resize_dimension? ~ resize_target ~ ms_ln ~ kw_by ~ ms_ln ~
+  (grow_fill_clause | expression) ~
   (info)?
 }
 

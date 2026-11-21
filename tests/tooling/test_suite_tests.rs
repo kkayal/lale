@@ -1523,7 +1523,7 @@ test suite S
     var shared as array of text = ["a", "b"]
 
     test case C
-        grow shared by 1 = ["c"]
+        grow shared by ["c"]
         assert shared.elements == 3
         assert shared[3] == "c"
         shrink shared by 2

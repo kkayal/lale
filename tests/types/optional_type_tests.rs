@@ -912,7 +912,7 @@ end fn
 fn check() returns nothing
     var xs as array of i32 = [1, 2, 3]
     var more as array of i32? = maybe()
-    grow xs by 1 = more
+    grow xs by more
 end fn
 
 check()

@@ -2860,10 +2860,15 @@ with the array implementation (§4.2.15).
 Two initialiser forms build the payload:
 
 1. an explicit element list: `[10, 20, 30]` builds a three-element array;
-2. a counted fill: `[fill N elements with value]` builds an N-element array and
-   evaluates `value` once.
+2. a uniform fill clause: `of N elements filled with value` builds an N-element
+   array and evaluates `value` once.
 
 `[]` builds a zero-element array: a null `ptr` and no allocation.
+
+The fill is a declaration clause, not an expression: it has no brackets and
+cannot appear in expression position. A statically zero extent with `filled
+with` is rejected; a count that is zero only at run time does not evaluate the
+value.
 
 #### Rationale
 
@@ -2880,17 +2885,17 @@ Two initialiser forms build the payload:
 // Explicit elements: three elements.
 var arr as array of i32 = [10, 20, 30]
 
-// Counted fill: 1000 elements, each initialised to 0.
-var buffer as array of i32 = [fill 1000 elements with 0]
+// Uniform fill: 1000 elements, each initialised to 0.
+var buffer as array of i32 of 1000 elements filled with 0
 
 // Empty: zero elements, no payload allocation.
 var empty as array of i32 = []
 
-// An extent clause is optional and does not change the type.
-var bounded as array of i32 of 5 elements = [1, 2, 3, 4, 5]
-
 // ❌ Incompatible element type
-var bad as array of i32 = [fill 10 elements with "x"]
+var bad as array of i32 of 10 elements filled with "x"
+
+// ❌ The count is stated twice: an extent clause and a value list
+var twice as array of i32 of 5 elements = [1, 2, 3, 4, 5]
 ```
 
 #### Type Checking for the Fill Form
@@ -2900,11 +2905,15 @@ The validation enforces:
 1. The element value must be compatible with the declared element type.
 2. Numeric literal flexibility applies: a `u32` literal can initialise an
    `array of i32` element.
-3. The count must be an integer; a zero count does not evaluate the value.
+3. The count must be an integer. A statically zero extent with `filled with` is
+   a compile error; a count that is zero only at run time does not evaluate the
+   value.
 
 #### Implementation
 
-- The parser records the literal's elements and the optional count.
+- The parser records the literal's elements and, for the uniform form, the
+  extent clause plus the fill value; the builder lowers both to the same
+  initialiser node.
 - `initialize_dynamic_array_from_literal` in `src/ir_gen.rs` allocates
   `count × sizeof(T)` bytes, stores each element, and writes the descriptor words
   (`ptr`, `rank`, the count word(s), and a rank-1 `capacity`).

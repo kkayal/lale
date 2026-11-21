@@ -1160,7 +1160,7 @@ fn capacity_follows_the_rank_one_invariants() {
 fn check() returns nothing
     var xs as array of i32 = [1, 2, 3]
     write "{xs.capacity} {xs.elements}"
-    grow xs by 1 = [4]
+    grow xs by [4]
     write "{xs.capacity} {xs.elements}"
     shrink xs by 1
     write "{xs.capacity} {xs.elements}"
@@ -1458,20 +1458,22 @@ check()
   );
 }
 
-/// The new fill form `[fill N elements with v]` states its own count and fills a
-/// rank-1 array; a zero count stores an empty array without evaluating the value.
+/// A uniform fill states its own count in the extent clause (`of N elements filled
+/// with v`, LDP-0003 §2.1.2). A **runtime** zero count stores an empty array
+/// without evaluating the value.
 #[test]
 fn fill_literal_states_its_own_count() {
   let code = r#"
-var xs as array of i32 = [fill 10 elements with 7]
+var xs as array of i32 of 10 elements filled with 7
 write xs.elements
 write size of xs
 
 var n as u64 = 3
-var zs as array of i32 = [fill n elements with 5]
+var zs as array of i32 of n elements filled with 5
 write zs
 
-var empty as array of i32 = [fill 0 elements with 99]
+var zero_count as u64 = 0
+var empty as array of i32 of zero_count elements filled with 99
 write empty.elements
 "#;
   let (stdout, stderr, success) = run_lale(code);
@@ -1480,6 +1482,22 @@ write empty.elements
   assert!(
     !stderr.contains("HEAP LEAK"),
     "fill arrays must be released, got: {stderr}"
+  );
+}
+
+/// A **statically** zero extent with `filled with` is a compile error: there is no
+/// element to fill, so the clause can never run (LDP-0003 §2.1.2).
+#[test]
+fn static_zero_extent_fill_is_rejected() {
+  let code = r#"
+var empty as array of i32 of 0 elements filled with 99
+write empty.elements
+"#;
+  let (_stdout, stderr, success) = run_lale(code);
+  assert!(!success, "a static zero extent must be rejected");
+  assert!(
+    stderr.contains("nothing to fill"),
+    "expected the zero-extent diagnostic, got: {stderr}"
   );
 }
 

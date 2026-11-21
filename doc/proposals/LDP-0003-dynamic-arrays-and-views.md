@@ -62,9 +62,9 @@ The version plan (§6.2) lists what lands in which version.
 
 The **type notation** is part of this document: how the array type is
 spelled, and where the element count is written (§2.1.9--§2.1.13). It was
-reviewed separately --- `doc/array_type.md` keeps the full rationale and
-the rejected alternatives, and is now a historic record --- and it is
-merged here in full.
+reviewed separately and is merged here in full; the earlier standalone
+rationale document has been retired, with its surviving arguments folded
+into §2.1.9 and §2.1.11.
 
 ### 1.1 The idea
 
@@ -164,29 +164,41 @@ var primes as array of i32 = [2, 3, 5, 7, 11]        // 5 elements
 // Explicit empty array: [] means zero elements
 var empty as array of i32 = []
 
-// Uniform fill: the fill says how many elements, then the value
-var zeros as array of f64 = [fill 1000 elements with 0.0]
+// Uniform fill: the extent clause says how many, `filled with` says what
+var zeros as array of f64 of 1000 elements filled with 0
+var grid as 2D array of f64 of 3 by 4 elements filled with 0
 ```
 
-There is exactly **one** source of truth for the element count: an
-ordinary initializer states it itself --- by how many elements it lists,
-or by the `N elements` of a `fill` --- so there is no second count to
-disagree with it, and the old "declared 6, literal 5" mismatch cannot
-arise (§2.1.10). A zero-product rectangular declaration states the shape
+There is exactly **one** source of truth for the element count. An
+initialiser that lists elements states it by how many it lists; a uniform
+fill states it in the extent clause. A count can therefore never disagree
+with a value (§2.1.10), and the old "declared 6, literal 5" mismatch
+cannot arise. A zero-product rectangular declaration states the shape
 explicitly and has no element values to initialise (§2.1.11).
 
-**Fill evaluation.** `[fill N elements with expr]` evaluates `N` exactly
-once. If `N == 0`, the fill produces an empty array and **does not
-evaluate `expr` at all**. If `N > 0`, it evaluates `expr` exactly once
-and replicates the result into every element.
-For `N > 0`, an element type that owns its buffer (a nested array,
-`text`, `binary`, or a struct owning one) gets a **deep copy** of the
-evaluated result in each element, so the elements are independent.
+The fill is a **declaration clause, never an expression**: it has no
+brackets, it cannot appear inside another expression, and it cannot be
+assigned. Where a uniform array is needed in expression position --- as an
+argument, a return value, or an assignment --- bind it to a variable first.
+
+**Fill evaluation.** `of N elements filled with expr` evaluates `N`
+exactly once. When every extent is nonzero, it evaluates `expr` exactly
+once and replicates the result into every element --- for a rank-`r`
+rectangular array, over the whole block in row-major order. An element
+type that owns its buffer (a nested array, `text`, `binary`, or a struct
+owns one of these) gets a **deep copy** of the evaluated result in each
+element, so the elements are independent.
+
+A **statically** zero extent with `filled with` is a compile-time error:
+no element exists to be initialised, so the clause can never run. A count
+that is zero only at run time yields the empty array and **does not
+evaluate `expr`**.
 
 **`[]` is the empty-array literal.** `[0]` is a one-element array
 containing zero, and `[0, 0]` a two-element array --- the element list
 means exactly what it lists. There is no special reservation and no need
-to spell a one-element zero with a fill. Nesting is unambiguous: `[]` is
+to spell a one-element zero with a fill --- a one-element fill is written
+`of 1 elements filled with 0`. Nesting is unambiguous: `[]` is
 empty and `[[0]]` is a 1 × 1 matrix containing zero.
 
 When an array must start uninitialised, the `unsafe` declaration states
@@ -204,6 +216,10 @@ not track which elements have been written, so initialising every
 element before use is the programmer's obligation, not a compiler
 guarantee. A systems language must allow this, and it is explicitly
 marked `unsafe`.
+
+Because `unsafe decl` requests uninitialised storage, it cannot also
+supply a fill: `unsafe decl b as array of i32 of 1000 elements filled
+with 0` is a compile error.
 
 In 1.0.0 `unsafe decl` is restricted to **cleanup-free element types**.
 If the element type itself needs destruction --- a nested array, `text`,
@@ -324,7 +340,7 @@ as scalars (`ARCHITECTURE.md §5.13`):
 
 ```lale
 var temps as array of f64 in <K> = [273.15, 300.0, 310.5]
-var positions as array of f64 in <m> = [fill 10 elements with 0.0]
+var positions as array of f64 in <m> of 10 elements filled with 0
 ```
 
 Every element carries the array's unit through reads and writes ---
@@ -481,7 +497,7 @@ Consequences:
   rectangular array has no spare capacity, any shape change --- including
   growing or shrinking one dimension by one --- reallocates the entire
   compact block and moves every surviving element. For a large matrix,
-  `grow dimension 1 of m by 1 = row` is `O(m.elements)`, not `O(columns)`;
+  `grow dimension 1 of m by row` is `O(m.elements)`, not `O(columns)`;
   repeated one-dimension growth is therefore quadratic (§6.1.4). A hot path
   that grows a dimension repeatedly is better served by a jagged
   `array of array of T` (whose outer array grows in amortised `O(1)`) or
@@ -533,9 +549,16 @@ separate fixed-size C-layout form (§3.2.1).
 An array grows with `grow` and shrinks with `shrink`:
 
 ```lale
-grow xs by 2 = [7, 8]   // append [7, 8]; count increases by 2
-shrink xs by 3          // drop the last 3 elements; count decreases by 3
+grow xs by [7, 8]                      // append two elements; the value supplies the count
+grow xs by 3 elements filled with 0    // append three zeros; the clause supplies the count
+shrink xs by 3                          // drop the last 3 elements; count decreases by 3
 ```
+
+`grow` takes either a **value** --- an array of the element type, whose
+element count is the amount --- or a **uniform fill** clause. There is no
+separate amount for a value: a second count would be a second source of
+truth (§2.1.10), so `grow xs by 3 = [7, 8]` is not part of the language,
+and no amount can be stated without a value.
 
 `grow` and `shrink` need an **owning** binding: a `ref` parameter may
 mutate elements but cannot resize the caller's array (§3.1.1).
@@ -544,45 +567,47 @@ mutate elements but cannot resize the caller's array (§3.1.1).
 selected dimensions of rectangular arrays. For a rectangular array,
 the operation changes the live count of the selected dimension while
 preserving the rank. It does not change the type. The spelling is
-`grow dimension d of m by k = init` and `shrink dimension d of m by k`,
-where `d` is a compile-time constant in `1 .. rank`; a rank-1 array keeps
-`grow m by k` / `shrink m by k`. A rectangular array
+`grow dimension d of m by <value>`, `grow dimension d of m by k elements
+filled with v`, and `shrink dimension d of m by k`, where `d` is a
+compile-time constant in `1 .. rank`; a rank-1 array keeps
+`grow m by <value>`, `grow m by k elements filled with v`, and
+`shrink m by k`. A rectangular array
 has no spare capacity (§2.1.7), so resizing any dimension reallocates the
 entire element buffer. Surviving elements move to their corresponding
 multidimensional indices in the fresh compact row-major block; elements
 that fall outside the new shape are destructed exactly once, and new
 slots are initialized according to the rules below.
 
-- The amount is `u64 in <elements>`. A literal amount infers that type
-  and unit from the `by` context --- `grow xs by 2` means
-  `2 as u64 in <elements>` --- the same literal inference as
-  `var a as u32 = 5`. Lale has no implicit numeric conversion, so a
-  `u32` variable must be widened explicitly ---
-  `grow xs by (n as u64)` --- exactly as for every other numeric
-  operation (§2.1.3). Because the type is unsigned, a **negative amount
-  cannot be expressed**: a negative literal is a compile-time type
-  error, and no well-typed runtime expression can be negative. `grow`
-  / `shrink` never silently reverse direction, and there is no runtime
-  negative-amount failure.
+- **The uniform clause states the amount.** In `grow xs by N elements
+filled with v`, `N` is `u64 in <elements>`. A literal amount infers
+  that type and unit from the `by` context --- `grow xs by 3 elements
+filled with 0` means `3 as u64 in <elements>` --- the same literal
+  inference as `var a as u32 = 5`. Lale has no implicit numeric
+  conversion, so a `u32` variable must be widened explicitly ---
+  `grow xs by (n as u64) elements filled with 0` --- exactly as for
+  every other numeric operation (§2.1.3). Because the type is unsigned,
+  a **negative amount cannot be expressed**: a negative literal is a
+  compile-time type error, and no well-typed runtime expression can be
+  negative. `grow` / `shrink` never silently reverse direction, and
+  there is no runtime negative-amount failure. In the value form the
+  amount is the value's element count, so no amount is written.
 
-- **Ordinary `grow` initialisation.** A rank-1 `grow` is followed by an
-  initialiser for exactly the new elements, because Lale requires
-  complete initialisation: `grow xs by 2 = [7, 8]` supplies two values,
-  and `grow xs by 3 = [fill 3 elements with 0]` fills three new elements
-  uniformly. The fill states its count like every other initialiser
-  (§2.1.11), so the amount is named twice here (a nit in §8.1.4). A
-  statically known count mismatch is a compile-time error. For
-  rectangular growth, the initialiser supplies the new block directly: it
-  is a rank-`r` array whose extent along the grown dimension `d` is `k`,
-  and whose extent along every other dimension equals the array's current
-  extent in that dimension. For `k == 1` the singleton extent along `d`
-  may be omitted, so the initialiser is written as a single `(r-1)`-dimensional
+- **The value form supplies the new elements.** A rank-1 `grow` appends
+  exactly the value's elements, because Lale requires complete
+  initialisation: `grow xs by [7, 8]` appends two elements. The amount is
+  the value's element count, so there is no count to state separately and
+  none that can disagree with it. For rectangular growth, the value
+  supplies the new block directly: it is a rank-`r` array whose extent
+  along the grown dimension `d` is the added extent, and whose extent
+  along every other dimension equals the array's current extent in that
+  dimension. For `k == 1` the singleton extent along `d`
+  may be omitted, so the value is written as a single `(r-1)`-dimensional
   slice (adding a row requires a slice of `.dimensions[2]` elements,
   adding a column a slice of `.dimensions[1]` elements, and so on). A
-  statically known mismatch is a compile-time error. The zero-extent exceptions below take
-  precedence over initializer evaluation and shape checking. A `grow`
-  whose initializer evaluates to `nothing` is **skipped** in the
-  ordinary case --- no failure is involved (Annex B).
+  statically known shape mismatch is a compile-time error. The
+  zero-extent exceptions below take precedence over element copying and
+  shape checking. A `grow` whose value evaluates to `nothing` is
+  **skipped** in the ordinary case --- no failure is involved (Annex B).
 
 - **Shrinking drops and destructs elements.** No initializer is needed.
   Every removed element is destructed exactly once; a `text`, `binary`,
@@ -603,7 +628,10 @@ slots are initialized according to the rules below.
   once, as specified above. The old block is released only after all
   surviving elements have been safely transferred.
 
-- `grow xs by 0` and `shrink xs by 0` are **no-ops**.
+- `grow xs by []` and `shrink xs by 0` are **no-ops**. A uniform clause
+  whose amount is zero only at run time is a no-op as well: the value is
+  not evaluated. A **statically** zero amount is a compile error --- there
+  is no element to fill.
 
 - For a rank-1 array or jagged row, `shrink xs by n` with `n` greater
   than `xs.elements` is a **failure** (it never silently underflows the
@@ -613,53 +641,51 @@ slots are initialized according to the rules below.
 
 - **Zero extents in rectangular arrays.** If a dimension resize adds a
   slice whose element count is zero because another extent is zero, the
-  operation changes the shape only: it does not evaluate or shape-check
-  `init`, does no element copies or destruction, and allocates no payload
-  buffer. If a resize changes a zero-element rectangular array into a
-  non-empty array, the newly added slice must be supplied by an explicit
-  initialiser: Lale 1.0.0 has no built-in default element value, and the
-  supplied `init` expression is evaluated and shape-checked against the
-  newly added slice. Because extents are runtime values, a resize that
-  adds a non-empty slice to a zero-element rectangular array is a runtime
-  failure when the initialiser's shape does not match; if the compiler can
-  prove the mismatch from static shape information, it may diagnose it at
-  compile time. The failure occurs before the target is modified.
+  operation changes the shape only: it does no element copies or
+  destruction, allocates no payload buffer, and does not evaluate or
+  shape-check a uniform clause's value. This is the one place where a
+  fill whose result can never be used is accepted: the declaration rule
+  (§2.1.2) rejects a statically zero extent, because a declaration exists
+  to initialise, whereas a resize exists to change the shape and stands
+  alone. In the **value** form the value is already evaluated, because its
+  shape _is_ the amount, so an empty-shaped value is the natural spelling.
+  If a resize changes a zero-element rectangular array into a non-empty
+  array, the newly added slice must be supplied by a value or a uniform
+  fill: Lale 1.0.0 has no built-in default element value, and the supplied
+  value is checked against the newly added slice. Because extents are
+  runtime values, a resize that adds a non-empty slice to a zero-element
+  rectangular array is a runtime failure when the value's shape does not
+  match; if the compiler can prove the mismatch from static shape
+  information, it may diagnose it at compile time. The failure occurs
+  before the target is modified.
 
-  The zero-extent cases override the ordinary initializer evaluation order
-  below. The normal initializer-count check is for rank-1 growth;
-  rectangular growth checks the initializer against the new-block shape of
-  §8.1.2. This exception does not change ordinary initialization for
-  resizes that add a non-empty slice to a non-empty rectangular array.
+  The zero-extent cases override the ordinary evaluation order below. This
+  exception does not change ordinary initialisation for resizes that add a
+  non-empty slice to a non-empty rectangular array.
 
-- **Evaluation order (normative).** For an ordinary rank-1 `grow xs by n = init`
-  --- that is, not one of the zero-extent rectangular cases above ---
-  (1) evaluate `n` exactly once;
+- **Evaluation order (normative).** For an ordinary rank-1 value-form
+  `grow xs by v` --- that is, not one of the zero-extent rectangular cases
+  above --- (1) evaluate `v` exactly once; (2) if `v` evaluates to
+  `nothing`, the grow is **skipped**; (3) if the value has no elements,
+  the grow is a **no-op**; (4) otherwise the buffer may be (re)allocated,
+  and the new `count` / buffer is committed last. There is no count to
+  compare against: the value is the count. A failure at any step aborts
+  and leaves the **target array** `xs` unchanged (never corrupted); side
+  effects performed while evaluating `v` are not undone.
 
-  (2) if `n == 0`, the grow is a **no-op** and `init` is **not**
-  evaluated; (3) otherwise evaluate `init` exactly once; (4) if
-  `init` evaluates to `nothing`, the grow is **skipped**; (5)
-  otherwise the initialiser's element count must equal `n` --- a
-  statically known mismatch is a compile-time error, a runtime
-  mismatch a failure; (6) only after steps 1--5 succeed may the
-  buffer be (re)allocated, and the new `count` / buffer is
-  committed last. A failure at any step aborts and leaves the
-  **target array** `xs` unchanged (never corrupted); side effects
-  performed while evaluating `n` or the initialiser are not
-  undone.
+  For the uniform clause `grow xs by n elements filled with v`:
+  (1) evaluate `n` exactly once; (2) if `n` is zero at run time, the grow
+  is a **no-op** and `v` is **not** evaluated; (3) otherwise evaluate `v`
+  exactly once and replicate it, deep-copying per element when the element
+  type owns a buffer; (4) only after steps 1--3 succeed may the buffer be
+  (re)allocated, and the new `count` / buffer is committed last. A
+  statically zero `n` is a compile error (§2.1.2).
 
-  A rectangular `grow dimension d of m by k = init` follows the same
-  shape: (1) evaluate `k` exactly once; (2) if `k == 0`, the grow is a
-  **no-op** and `init` is **not** evaluated; (3) if the added block has
-  zero element slots because another extent is zero, the operation
-  changes the shape only --- `init` is **not** evaluated or shape-checked
-  (§2.1.8); (4) otherwise evaluate `init` exactly once; (5) if `init`
-  evaluates to `nothing`, the grow is **skipped**; (6) otherwise `init`'s
-  rank and shape must match the new block (extent `k` along `d`, the
-  current extents along every other dimension) --- a statically known
-  mismatch is a compile-time error, a runtime mismatch a failure; (7)
-  only after steps 1--6 succeed may the new buffer be allocated and the
-  shape committed last. A failure leaves `m` unchanged; side effects of
-  evaluating `k` or `init` are not undone.
+  A rectangular resize follows the same shape, with the added extent taken
+  from the value's shape in the value form and from `n` in the clause
+  form. The zero-extent rule above overrides both: when the added block
+  has zero element slots, a clause value is not evaluated and the shape
+  changes only.
 
   A rank-1 `shrink xs by n` evaluates `n` once, then checks
   `n ≤ xs.elements`, then destructs the dropped elements and lowers
@@ -681,25 +707,25 @@ slots are initialized according to the rules below.
   failure; recoverable failure (`may fail`) is deferred (Annex B,
   §6.2).
 
-- Growing a **nested** array (`grow rows[1] by 2 = …`) follows the
+- Growing a **nested** array (`grow rows[1] by [x]`) follows the
   same rules for the inner array and leaves the outer array untouched,
   because each inner array owns its own buffer (§2.1.7).
 
 - An indexed expression used as a **mutation target** ---
-  `grow rows[1] by 2` or `rows[1] = row` --- designates the **stored**
+  `grow rows[1] by [x]` or `rows[1] = row` --- designates the **stored**
   element, never a temporary copy produced by an ordinary read
   (§8.1.2).
 
 - An **array-valued struct field** is a mutation target like any
-  owning binding: `grow s.items by 2` and `s.items[1] = v` operate on
+  owning binding: `grow s.items by [x]` and `s.items[1] = v` operate on
   the field's stored array, subject to the same freeze rule (§3.1.4,
   §3.5.5).
 
-- For **rank-1** `grow xs by n = f()`, a runtime `n` and a runtime-count
-  initializer produce a **failure** when the initializer's element count
-  differs from `n` (§8.1.2). Rectangular growth instead validates the
-  initializer against the selected slice shape when that initializer is
-  applicable; the zero-extent exceptions above take precedence.
+- For the **value** form there is no count to mismatch: the amount is the
+  value's element count, and rectangular growth validates the value's
+  shape against the selected slice. Only the uniform clause relates a
+  written amount to the values produced, and there the clause is
+  authoritative.
 
 - If a deep copy must allocate several buffers (for a nested array)
   and an allocation fails partway, the buffers already allocated for
@@ -712,8 +738,9 @@ The array type is written **`array of T`**. The bracketed forms no
 longer spell a _type_ --- `i32[5]` and `[i32]` are not ways to write it
 --- while brackets keep their value roles: **indexing** (`xs[i]`) and
 **value literals** (`[1, 2, 3]`, with `[]` the empty literal). A _type_ therefore contains no brackets, and a
-_value_ still does. (The full rationale,
-including every rejected alternative, is kept in `doc/array_type.md`.)
+_value_ still does. (`array of` is one two-word constructor, like
+`pointer to` and `vec2 of`, so a chain such as `ref of array of i32`
+nests right by construction and needs no associativity rule.)
 
 `of` is part of a **two-word constructor**, like `pointer to`:
 `array of`, `ref of`, and `view of` each take a **type** as their
@@ -758,7 +785,7 @@ values, so they state it explicitly:
 
 | Construct                                   | Element values? | Why the count or shape is explicit                                   |
 | ------------------------------------------- | --------------- | -------------------------------------------------------------------- |
-| `[fill 10 elements with 0]`                 | yes (uniform)   | a uniform value says nothing about _how many_                        |
+| `of 10 elements filled with 0`              | yes (uniform)   | a uniform value says nothing about _how many_                        |
 | `unsafe decl b as array of T of n elements` | no              | uninitialised storage is requested explicitly                        |
 | `var m as 2D array of T of 0 by 5 elements` | no; zero slots  | the zero-product shape is complete and needs no element initialisers |
 | `inline array of T of n elements`           | no              | the count is the C array dimension (§3.2.1)                          |
@@ -769,18 +796,24 @@ The clause uses bytes for `binary` and chars for `text`:
 (see §3.3.2).
 
 The rule is that the count goes wherever the value can carry it: into
-the value for a `fill`, and otherwise into the declaration, after the
-type, as an **extent clause**. A safe declaration may omit an element
-initializer only when the product of the stated extents is zero: there
-are no element slots left uninitialised. If the product is nonzero, the
-ordinary complete-initialisation rule still applies; absent an
-initializer, such storage requires `unsafe decl`. The clause reads
+the value when that value is a **list**, and otherwise into the
+declaration, after the type, as an **extent clause**. A safe declaration
+may omit an element initialiser only when the product of the stated
+extents is zero: there are no element slots left uninitialised. If the
+product is nonzero, the ordinary complete-initialisation rule still
+applies; absent an initialiser, such storage requires `unsafe decl`. The
+clause reads
 `of N elements` --- a **noun phrase**, so it is unambiguously a count
 --- and more than one dimension reads `of 5 by 3 elements` (§2.1.12). An
 extent may be a runtime expression (`of n elements`), and `elements` is
 a suffix word, so it needs a word boundary (`elementsX` stays a different
 identifier). Lale has no reserved words, so `array`, `of`, `elements`,
-and `by` remain ordinary identifiers.
+`by`, and `filled` remain ordinary identifiers.
+
+A uniform fill adds its value to that same clause: `of 10 elements
+filled with 0`. The second `of` cannot be confused with the type's `of`,
+because in a type `of` is always preceded by a kind keyword (`array`,
+`vec2`, `ref`, …), never by a plain type name.
 
 For a rectangular declaration with zero total elements, the explicit
 extent clause itself supplies the complete value shape, for example
@@ -790,10 +823,11 @@ form with a nonzero product still requires an initializer or `unsafe
 decl`.
 
 Rejected spellings, and why: `count 5` (`array of i32 count 5`) reads
-unnaturally; `[fill with 10 times 0]` reads as multiplication;
-`[fill 10 times with 0]` reads as _repeat the fill_. A fill therefore
-always states its count --- `[fill with 0]` is not kept, because it
-would read its count from the declaration, a second source of truth.
+unnaturally; `10 times 0` reads as multiplication, and `fill 10 times
+with 0` as _repeat the fill_. A count-less fill --- `of elements filled
+with 0` --- is not kept either: a fill without a count cannot know how
+many elements to create, and reading the count from somewhere else would
+be a second source of truth.
 
 #### 2.1.12 The rank prefix and nested array types
 
@@ -3065,7 +3099,8 @@ rule before it is supported.
   the rank prefix, the extent clause, and the count idiom. Today
   `lale.md` documents only the bracketed spellings.
 - Rewrite the existing array examples: `i32[10]` → `array of i32`;
-  `[fill with 42]` → `[fill 10 elements with 42]`;
+  `i32[1000]` with a fill → `array of i32 of 10 elements filled with 42`
+  (the uniform fill is the extent clause plus `filled with`, §4.2.13);
   `unsafe decl buffer as i32[1000]` →
   `unsafe decl buffer as array of i32 of 1000 elements`; the
   diagnostic `length=5` / `count=5` → `elements=5` (§4.2.13, §4.2.14).
@@ -3212,10 +3247,14 @@ array-type and extent rules; the rest is still to add.
 - Extend `return_type` for an `import fn signature`: an optional `ref`
   / `copy` / `readonly ref` before the type, followed by the extent
   clause. A `copy` return is only valid on an imported declaration.
-- Add the `grow` / `shrink` statements: `grow xs by n = initialiser`
-  and `shrink xs by n`, plus the rectangular forms
-  `grow dimension d of m by k = initialiser` and
-  `shrink dimension d of m by k`, with `by` and `dimension` contextual.
+- Add the `grow` / `shrink` statements: `grow xs by <value>` and
+  `grow xs by n elements filled with v`, plus the rectangular forms
+  `grow dimension d of m by <value>` /
+  `grow dimension d of m by k elements filled with v`, and
+  `shrink xs by n` / `shrink dimension d of m by k`, with `by`,
+  `elements`, `filled`, and `dimension` contextual. There is no
+  explicit-count form (`grow xs by n = value`): in the value form the
+  value _is_ the count.
   Do **not** add `may fail` in 1.0.0 (deferred, Annex B); if the grammar
   accepts it early, semantic analysis must reject it with a clear message.
 - Replace `#size of` with a runtime `size of` operator, and remove
@@ -3271,12 +3310,16 @@ ERROR: type mismatch in argument 1 of `sum`
 
 #### 4.2.13 `ARCHITECTURE.md §5.10` --- the array initialiser's value grammar
 
-`[fill with 0]` becomes `[fill 10 elements with 0]`. A `fill` states its
-own count (§2.1.11), because otherwise it would read the count from the
-declaration --- a second source of truth. A zero-count fill does not
-evaluate its expression (§2.1.2). `[]` is the explicit empty-array
-literal, and `[0]` is a one-element zero array.
-This is **expression** syntax, not a type change.
+The uniform fill is a **declaration clause**, not an expression:
+`var xs as array of i32 of 10 elements filled with 0` (§2.1.2). The
+bracketed forms `[fill N elements with v]` and `[fill with v]` are
+removed, and a fill cannot appear in expression position at all. A fill
+states its count in the extent clause (§2.1.11), because a single uniform
+value says nothing about how many; a statically zero extent is a compile
+error, and a count that is zero only at run time does not evaluate the
+value (§2.1.2). `[]` is the explicit empty-array literal, and `[0]` is a
+one-element zero array.
+This is **value** syntax, not a type change.
 
 #### 4.2.14 Diagnostics and operators --- element count and shape
 
@@ -3319,7 +3362,7 @@ functions, types --- and their properties) and type representation, the
 IR type and serialisation, the interpreter's memory manager, the ABI
 specification, the type predicates that test for `[`, the diagnostic
 vocabulary, and the tests / examples that use the bracketed forms.
-`doc/array_type.md` §8.2 is the historic record.
+The LDP-0003 phase notes are the historic record.
 
 #### 4.2.16 `builtins.lale` / IR --- read-only descriptor fields
 
@@ -3677,11 +3720,6 @@ fn counted_zero() returns i32
     return 0
 end fn
 
-fn counted_init() returns i32
-    eval_count = eval_count + 1
-    return 0
-end fn
-
 fn counted_2x2() returns 2D array of i32
     eval_count = eval_count + 1
     return [[9, 9], [8, 8]]
@@ -3692,22 +3730,16 @@ fn try_read(n as u64) returns array of i32?
     if n == 1
         return nothing
     end if
-    var xs as array of i32 = [fill n elements with 0]
-    return xs
-end fn
-
-fn try_read_wrong(n as u64) returns array of i32?
-    eval_count = eval_count + 1
-    var xs as array of i32 = [fill n + 1 elements with 0]
+    var xs as array of i32 of n elements filled with 0
     return xs
 end fn
 ```
 
 `eval_count` is read after the operation; the expected count is part of
 each test. Reset `eval_count` to zero before each test that uses it, so an
-expected count does not depend on which tests ran earlier. Z3.15 uses
-`try_read_wrong`, which returns an array whose count differs from `n`, to
-exercise the count-mismatch failure.
+expected count does not depend on which tests ran earlier. With the value
+form there is no count to mismatch, so the old count-mismatch fixture is
+gone; a rectangular shape mismatch is covered by Z3.05.
 
 ---
 
@@ -3715,18 +3747,19 @@ exercise the count-mismatch failure.
 
 Shared fixtures (reset before each test): `var e as array of i32 = []`; `var a as array of i32 = [1, 2, 3]`.
 
-| ID    | Action                                                                                  | Expected                                                                                                                                                                                | Tier |
-| ----- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
-| Z1.01 | read `.elements`, `.capacity`, `.rank`, `.dimensions` of the shared `e` (=[ ])          | `0`, `0`, `1`, `[0]` (a one-element array containing zero — **not** `[]`)                                                                                                               | A    |
-| Z1.02 | `debug []` vs `debug [0]`                                                               | `{"dimensions": [0], "values": []}` vs `{"dimensions": [1], "values": [0]}`                                                                                                             | A    |
-| Z1.03 | `var z as array of i32 = [fill 0 elements with counted_zero()]`; then read `eval_count` | `z.elements == 0`; **`eval_count == 0`** — the fill expression is never evaluated                                                                                                       | A    |
-| Z1.04 | `grow e by 0 = [counted_zero()]` on an empty array; read `eval_count`                   | no-op: `e.elements == 0`; `eval_count == 0` (initializer not evaluated)                                                                                                                 | A    |
-| Z1.05 | `shrink e by 0` on an empty array                                                       | no-op, no failure                                                                                                                                                                       | A    |
-| Z1.06 | using the shared `a` (=[1, 2, 3]): `grow a by 2 = [4, 5]`; `shrink a by 5`              | `a.elements == 0`; after the grow `a.capacity >= 5`, and `shrink` preserves that capacity unchanged — `a` may have a non-null `ptr`; **no valid element access exists** (`a[1]` aborts) | A    |
-| Z1.07 | `shrink a by 4` when `a.elements == 3`                                                  | abort; message names the shrink and the count; substring `elements=3`                                                                                                                   | A    |
-| Z1.08 | `loop var i as u64 from 1 to e.elements` over an empty array                            | zero iterations, no bounds failure                                                                                                                                                      | A    |
-| Z1.09 | `[] == []` ; `[0] == []` ; `[0] == [0]`                                                 | true; false; true (counts compared first)                                                                                                                                               | A    |
-| Z1.10 | reset `a` to `[7]`, then `grow a by 2 = [counted_zero(), counted_zero()]`               | one evaluation **per listed element** — for a literal list the values are already evaluated, so `eval_count == 2` and result is `[7, 0, 0]`                                             | A    |
+| ID     | Action                                                                                                        | Expected                                                                                                                                                                                | Tier |
+| ------ | ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| Z1.01  | read `.elements`, `.capacity`, `.rank`, `.dimensions` of the shared `e` (=[ ])                                | `0`, `0`, `1`, `[0]` (a one-element array containing zero — **not** `[]`)                                                                                                               | A    |
+| Z1.02  | `debug []` vs `debug [0]`                                                                                     | `{"dimensions": [0], "values": []}` vs `{"dimensions": [1], "values": [0]}`                                                                                                             | A    |
+| Z1.03  | `var z as array of i32 of n elements filled with counted_zero()` with `n == 0` at run time; read `eval_count` | `z.elements == 0`; **`eval_count == 0`** — a run-time zero count never evaluates the fill value                                                                                         | A    |
+| Z1.03b | `var z as array of i32 of 0 elements filled with counted_zero()`                                              | compile error: a statically zero extent leaves nothing to fill (§2.1.2)                                                                                                                 | A    |
+| Z1.04  | `grow e by (n as u64) elements filled with counted_zero()` with `n == 0`; read `eval_count`                   | no-op: `e.elements == 0`; `eval_count == 0` (a run-time zero count does not evaluate the value)                                                                                         | A    |
+| Z1.05  | `shrink e by 0` on an empty array                                                                             | no-op, no failure                                                                                                                                                                       | A    |
+| Z1.06  | using the shared `a` (=[1, 2, 3]): `grow a by [4, 5]`; `shrink a by 5`                                        | `a.elements == 0`; after the grow `a.capacity >= 5`, and `shrink` preserves that capacity unchanged — `a` may have a non-null `ptr`; **no valid element access exists** (`a[1]` aborts) | A    |
+| Z1.07  | `shrink a by 4` when `a.elements == 3`                                                                        | abort; message names the shrink and the count; substring `elements=3`                                                                                                                   | A    |
+| Z1.08  | `loop var i as u64 from 1 to e.elements` over an empty array                                                  | zero iterations, no bounds failure                                                                                                                                                      | A    |
+| Z1.09  | `[] == []` ; `[0] == []` ; `[0] == [0]`                                                                       | true; false; true (counts compared first)                                                                                                                                               | A    |
+| Z1.10  | reset `a` to `[7]`, then `grow a by [counted_zero(), counted_zero()]`                                         | one evaluation **per listed element** — for a literal list the values are already evaluated, so `eval_count == 2` and result is `[7, 0, 0]`                                             | A    |
 
 ---
 
@@ -3765,39 +3798,37 @@ var m30 as 2D array of i32 of 3 by 0 elements
 var m05 as 2D array of i32 of 0 by 5 elements
 var m22 as 2D array of i32 = [[1, 2], [3, 4]]
 var m22_text as 2D array of text = [["a", "b"], ["c", "d"]]
-var xs as array of i32 = [7]                // Z3.14, Z3.15 (reset per test)
+var xs as array of i32 = [7]                // Z3.14 (reset per test)
 ```
 
 **Zero-slot growth (shape-only).** The central rule: when the added
 slice contains zero element slots because _another_ extent is zero, the
 initializer is neither evaluated nor shape-checked.
 
-| ID    | Action                                                                     | Expected                                                                                                                                                                                                    | Tier |
-| ----- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
-| Z3.01 | `grow dimension 1 of m30 by 1 = [counted_zero()]`                          | shape becomes `[4, 0]`; `.elements == 0`; **`eval_count == 0`** — the added row has zero columns, so the initializer is skipped entirely                                                                    | A    |
-| Z3.02 | `grow dimension 2 of m05 by 2 = counted_init()`                            | shape becomes `[0, 7]`; `eval_count == 0` (added block is 0×2 → zero slots)                                                                                                                                 | A    |
-| Z3.03 | `grow dimension 1 of m22 by 0 = counted_init()`                            | no-op: shape stays `[2, 2]`; `eval_count == 0` (k == 0 short-circuits)                                                                                                                                      | A    |
-| Z3.04 | `grow dimension 2 of m30 by 2 = [[1, 2], [3, 4], [5, 6]]`                  | the added block is 3×2 (**nonzero slots**) — initializer _is_ evaluated and shape-checked; result `[[1, 2], [3, 4], [5, 6]]` (m30 was 3×0 → result 3×2 holding the initializer)                             | A    |
-| Z3.05 | Same as Z3.04 but initializer shaped 2×3                                   | shape mismatch — a compile-time error when statically provable (literal extents), otherwise a runtime failure; abort before any modification                                                                | A    |
-| Z3.06 | `grow dimension 1 of m22 by 1 = [7, 8]` (singleton-slice omission, k == 1) | result `[[1, 2], [3, 4], [7, 8]]` — the initializer is a single rank-1 slice of `.dimensions[2]` elements                                                                                                   | A    |
-| Z3.07 | `grow dimension 2 of m22 by 1 = [7, 8]`                                    | result `[[1, 2, 7], [3, 4, 8]]` — growing columns appends a column (2×2 → 2×3), not replaces one                                                                                                            | A    |
-| Z3.08 | `grow dimension 1 of m22 by 2 = [[9, 9], [8, 8]]`                          | result `[[1,2],[3,4],[9,9],[8,8]]` — k > 1 takes a rank-2 `2×2` initializer                                                                                                                                 | A    |
-| Z3.09 | `shrink dimension 2 of m22_text by 2`                                      | shape `[2, 0]`; `.elements == 0`; payload released (ptr null); all four removed `text` elements destructed exactly once (white-box, leak detector)                                                          | WB   |
-| Z3.10 | `shrink dimension 2 of m05 by 3`                                           | shape `[0, 2]` — amount checked against the **selected dimension's extent (5)**, not the total `.elements (0)`; succeeds                                                                                    | A    |
-| Z3.11 | `shrink dimension 1 of m22 by 3`                                           | abort: 3 > extent 2; message names the dimension and extent                                                                                                                                                 | A    |
-| Z3.12 | `shrink dimension 1 of m30 by 0`                                           | no-op                                                                                                                                                                                                       | A    |
-| Z3.13 | `grow dimension 2 of m22 by 1 = [9, 9]`; `shrink dimension 2 of m22 by 1`  | values return to `[[1, 2], [3, 4]]` exactly (verifies the _result_; `i32` cannot distinguish move from copy — proving move semantics needs a resource-owning type under a white-box allocator, as in Z3.09) | A    |
+| ID    | Action                                                                                    | Expected                                                                                                                                                                                                    | Tier |
+| ----- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| Z3.01 | `grow dimension 1 of m30 by 2 elements filled with counted_zero()`                        | shape becomes `[5, 0]`; `.elements == 0`; **`eval_count == 0`** — the added rows have zero columns, so the value is skipped entirely                                                                        | A    |
+| Z3.02 | `grow dimension 2 of m05 by 2 elements filled with counted_zero()`                        | shape becomes `[0, 7]`; `eval_count == 0` (added block is 0×2 → zero slots)                                                                                                                                 | A    |
+| Z3.03 | `grow dimension 1 of m22 by (n as u64) elements filled with counted_zero()` with `n == 0` | no-op: shape stays `[2, 2]`; `eval_count == 0` (a run-time zero count short-circuits)                                                                                                                       | A    |
+| Z3.04 | `grow dimension 2 of m30 by [[1, 2], [3, 4], [5, 6]]`                                     | the added block is 3×2 (**nonzero slots**) — the value is shape-checked and its elements moved in; result `[[1, 2], [3, 4], [5, 6]]` (m30 was 3×0 → result 3×2)                                             | A    |
+| Z3.05 | Same as Z3.04 but the value is shaped 3×3                                                 | shape mismatch — a compile-time error when statically provable (literal extents), otherwise a runtime failure; abort before any modification                                                                | A    |
+| Z3.06 | `grow dimension 1 of m22 by [7, 8]` (singleton-slice omission)                            | result `[[1, 2], [3, 4], [7, 8]]` — the value is a single rank-1 slice of `.dimensions[2]` elements                                                                                                         | A    |
+| Z3.07 | `grow dimension 2 of m22 by [7, 8]`                                                       | result `[[1, 2, 7], [3, 4, 8]]` — growing columns appends a column (2×2 → 2×3), not replaces one                                                                                                            | A    |
+| Z3.08 | `grow dimension 1 of m22 by [[9, 9], [8, 8]]`                                             | result `[[1,2],[3,4],[9,9],[8,8]]` — a rank-2 `2×2` value adds two rows                                                                                                                                     | A    |
+| Z3.09 | `shrink dimension 2 of m22_text by 2`                                                     | shape `[2, 0]`; `.elements == 0`; payload released (ptr null); all four removed `text` elements destructed exactly once (white-box, leak detector)                                                          | WB   |
+| Z3.10 | `shrink dimension 2 of m05 by 3`                                                          | shape `[0, 2]` — amount checked against the **selected dimension's extent (5)**, not the total `.elements (0)`; succeeds                                                                                    | A    |
+| Z3.11 | `shrink dimension 1 of m22 by 3`                                                          | abort: 3 > extent 2; message names the dimension and extent                                                                                                                                                 | A    |
+| Z3.12 | `shrink dimension 1 of m30 by 0`                                                          | no-op                                                                                                                                                                                                       | A    |
+| Z3.13 | `grow dimension 2 of m22 by [9, 9]`; `shrink dimension 2 of m22 by 1`                     | values return to `[[1, 2], [3, 4]]` exactly (verifies the _result_; `i32` cannot distinguish move from copy — proving move semantics needs a resource-owning type under a white-box allocator, as in Z3.09) | A    |
 
 **Conditional growth (Annex B):**
 
-| ID     | Action                                                                                                                                       | Expected                                                                                                                                                                              | Tier |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
-| Z3.14  | `grow xs by 1 = try_read(1)` (`try_read(1)` returns `nothing`)                                                                               | grow **skipped**, no failure, `xs` unchanged; **`eval_count == 1`** — the initializer was evaluated once and returned `nothing`                                                       | A    |
-| Z3.15  | `grow xs by 2 = try_read_wrong(2)` (returns a 3-element array, not 2)                                                                        | runtime failure on the count mismatch; abort with the expected diagnostic                                                                                                             | A    |
-| Z3.15w | `grow xs by 2 = try_read_wrong(2)` (white-box)                                                                                               | the initializer is evaluated **exactly once** (`eval_count == 1`) and `xs` is not modified before the failure                                                                         | WB   |
-| Z3.16  | Atomicity: `eval_count` after a **successful** `grow dimension 2 of m22 by 2 = counted_2x2()`                                                | initializer evaluated **exactly once** (`eval_count == 1`)                                                                                                                            | A    |
-| Z3.17  | Partial-copy cleanup (white-box): deep-copy a nested `array of array of i32` under an artificial allocation cap                              | already-allocated copy buffers are released before the abort; no double-free (leak detector / ASAN run)                                                                               | WB   |
-| Z3.18  | Survivor-move (white-box): grow a `2×2` matrix of dynamically-constructed `text` (each owning heap bytes) by one column, then shrink it back | surviving `text` payloads keep their identity (same backing bytes, not re-derived or double-freed); removed elements destructed exactly once (instrumented allocator / leak detector) | WB   |
+| ID    | Action                                                                                                                                       | Expected                                                                                                                                                                              | Tier |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| Z3.14 | `grow xs by try_read(1)` (`try_read(1)` returns `nothing`)                                                                                   | grow **skipped**, no failure, `xs` unchanged; **`eval_count == 1`** — the value was evaluated once and returned `nothing`                                                             | A    |
+| Z3.16 | Atomicity: `eval_count` after a **successful** `grow dimension 2 of m22 by counted_2x2()`                                                    | the value is evaluated **exactly once** (`eval_count == 1`)                                                                                                                           | A    |
+| Z3.17 | Partial-copy cleanup (white-box): deep-copy a nested `array of array of i32` under an artificial allocation cap                              | already-allocated copy buffers are released before the abort; no double-free (leak detector / ASAN run)                                                                               | WB   |
+| Z3.18 | Survivor-move (white-box): grow a `2×2` matrix of dynamically-constructed `text` (each owning heap bytes) by one column, then shrink it back | surviving `text` payloads keep their identity (same backing bytes, not re-derived or double-freed); removed elements destructed exactly once (instrumented allocator / leak detector) | WB   |
 
 Tier **WB** = white-box: run under the interpreter's leak detector or an
 instrumented allocator; these cannot be asserted from Lale source.
@@ -3939,11 +3970,11 @@ Fixtures use small C stubs compiled into the test harness.
 
 ### 7.10 Declaration and fill semantics (§2.1.2)
 
-| ID    | Action                                                                                | Expected                                                                                                                    | Tier |
-| ----- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---- |
-| D1.01 | `unsafe decl buffer as array of i32 of 1000 elements`                                 | `.elements == 1000` immediately; the elements are uninitialised and the programmer must fill them before reading (§2.1.2)   | A    |
-| D1.02 | `unsafe decl xs as array of text of 10 elements`                                      | compile error: `unsafe decl` requires a **cleanup-free** element type, and `text` needs destruction (§2.1.2, §8.1.2)        | A    |
-| D1.03 | `var m as array of array of i32 = [fill 3 elements with [1, 2]]`; then `m[1][1] = 99` | `m[2][1] == 1` and `m[3][1] == 1` — the fill produced a **deep copy** per element, so the siblings are independent (§2.1.2) | A    |
+| ID    | Action                                                                                 | Expected                                                                                                                    | Tier |
+| ----- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---- |
+| D1.01 | `unsafe decl buffer as array of i32 of 1000 elements`                                  | `.elements == 1000` immediately; the elements are uninitialised and the programmer must fill them before reading (§2.1.2)   | A    |
+| D1.02 | `unsafe decl xs as array of text of 10 elements`                                       | compile error: `unsafe decl` requires a **cleanup-free** element type, and `text` needs destruction (§2.1.2, §8.1.2)        | A    |
+| D1.03 | `var m as array of array of i32 of 3 elements filled with [1, 2]`; then `m[1][1] = 99` | `m[2][1] == 1` and `m[3][1] == 1` — the fill produced a **deep copy** per element, so the siblings are independent (§2.1.2) | A    |
 
 ---
 
@@ -3971,7 +4002,7 @@ specification:
 | ----- | ----------------------------------------------------------------------------------------------------------------------- |
 | Z1    | §2.1.2 (fill/literals), §2.1.3 (capacity invariants), §2.1.8 (no-ops, failures), §3.4 (rendering)                       |
 | Z2    | §2.1.7 (zero extents, shape preservation), §2.1.12 (rank/extent agreement), §2.1.4 (bounds diagnostics)                 |
-| Z3    | §2.1.8 (evaluation order, zero-slot skips, initializer shapes, singleton omission), Annex B (causes 2, 4, 5)            |
+| Z3    | §2.1.8 (evaluation order, zero-slot skips, value shapes, singleton omission), Annex B (causes 2, 4, 5)                  |
 | Z4    | §2.1.3, §2.1.7 (zero-before-product, overflow checks), §4.2.4                                                           |
 | M1    | §3.7 (empty-sum/empty-product conventions, unit rules, zero-as-valid-extent)                                            |
 | M2    | §3.7 (static contracts), §4.2.12 (diagnostics with named fixes)                                                         |
@@ -3980,7 +4011,7 @@ specification:
 | D1    | §2.1.2 (`unsafe decl` cleanup-free restriction, fill deep-copy independence)                                            |
 
 **Priority note.** If time forces a subset, the highest-value rows are:
-**Z3.01–Z3.03** (the zero-slot initializer skip is the rule most likely
+**Z3.01–Z3.03** (the zero-slot value skip is the rule most likely
 to be implemented inconsistently), **Z4.04** (a later zero is found
 before the earlier nonzero product overflows), **M1.03**
 (zero-is-not-a-wildcard),
@@ -4137,11 +4168,11 @@ nothing is implemented (§4.1).
   unambiguously. The only pathological collision is a parameter
   literally named `of` (`ref of as T`), which the grammar rejects at
   that point.
-- **Runtime rank-1 initialiser-count mismatch --- a failure.**
-  `grow xs by n = f()` with a runtime `n` and a runtime-count rank-1
-  initializer fails (Annex B: fatal) whenever the initializer's element
-  count differs from `n` (§2.1.8). Rectangular growth validates the slice
-  shape separately.
+- **Rectangular grow value shape mismatch --- a failure.**
+  `grow dimension d of m by v` fails (Annex B: fatal) when `v`'s shape
+  does not match the new block (§2.1.8). A statically known mismatch is
+  a compile-time error. There is no rank-1 count mismatch any more: in
+  the value form the value _is_ the count.
 - **Binding an rvalue array --- a move (option 3).**
   `var a as array of i32 = f()` moves the call's result into `a`;
   binding an lvalue (`var a = b`, `var a = m[1]`) deep-copies. There
@@ -4315,21 +4346,25 @@ nothing is implemented (§4.1).
   reassigned while the reference lives. Element writes through the
   reference remain allowed.
 - **`grow` / `shrink` dimension selection --- `dimension d of m`.** A
-  rectangular array is resized with `grow dimension d of m by k = init`
-  and `shrink dimension d of m by k`; a rank-1 array keeps the plain
-  `grow m by k` / `shrink m by k`. `d` is a compile-time constant in
+  rectangular array is resized with `grow dimension d of m by <value>`
+  (or `by k elements filled with v`) and `shrink dimension d of m by k`;
+  a rank-1 array keeps the plain
+  `grow m by <value>` / `grow m by k elements filled with v` /
+  `shrink m by k`. `d` is a compile-time constant in
   `1 .. rank`, and `dimension` is a contextual keyword.
-- **The rectangular `grow` initialiser shape.** The initialiser supplies
+- **The rectangular `grow` value shape.** The value supplies
   the new block directly: it is a rank-`r` array whose extent along the
-  grown dimension `d` is `k`, and whose extent along every other dimension
-  equals the array's current extent in that dimension. For `k == 1` the
-  singleton extent along `d` may be omitted, so the initialiser is written
-  as a single `(r-1)`-dimensional slice --- `grow dimension 1 of m by 1 =
-[7, 8, 9]` adds a row, and `grow dimension 2 of m by 1 = [7, 8]` adds a
-  column. For `k > 1` it is a rank-`r` array of the new block: growing
+  grown dimension `d` is the added extent, and whose extent along every
+  other dimension equals the array's current extent in that dimension.
+  When the added extent is 1, the
+  singleton extent along `d` may be omitted, so the value is written
+  as a single `(r-1)`-dimensional slice --- `grow dimension 1 of m by
+[7, 8, 9]` adds a row, and `grow dimension 2 of m by [7, 8]` adds a
+  column. For a larger added extent it is a rank-`r` array of the new
+  block: growing
   dimension 2 (columns) of a `3 × 4` matrix by 2 takes a `3 × 2`
-  initialiser, and growing dimension 1 (rows) of a `3 × 4` matrix by 2
-  takes a `2 × 4` initialiser. The evaluation order is in §2.1.8.
+  value, and growing dimension 1 (rows) of a `3 × 4` matrix by 2
+  takes a `2 × 4` value. The evaluation order is in §2.1.8.
 - **`rank == 0` is invalid.** A scalar is mathematically a rank-0 tensor
   (a 0-dimensional array), but Lale models scalars as primitive types,
   not as arrays; the `array of T` type has rank >= 1 by construction.
@@ -4399,11 +4434,11 @@ the IR spelling of the dynamic array is settled as `array<i32>` in
 
 #### 8.1.4 Nits
 
-- **`grow` plus `fill` states the amount twice.**
-  `grow xs by 3 = [fill 3 elements with 0]` names the amount in two
-  places, and the two must agree (§2.1.8). The redundancy is forced by
-  the rule that a `fill` always states its own count (§2.1.11).
-  Recorded; no change proposed.
+- **`grow` plus `fill` stated the amount twice.** ✅ Resolved 2026-11-20:
+  the count no longer appears twice. A list supplies its own count
+  (`grow xs by [7, 8]`), and a uniform fill states it once in the clause
+  (`grow xs by 3 elements filled with 0`); the explicit-count form is gone
+  (§2.1.8).
 
 ## Annex A --- View parameter passing (resolved)
 
@@ -4475,13 +4510,12 @@ kept so the deferred design is not lost.
    count needs a new buffer. If allocation cannot be served, that is a
    failure. Rank-1 `shrink` does not allocate, and a rectangular resize
    whose result has a zero extent does not allocate a payload buffer.
-4. **A grow-initializer mismatch.** For rank-1 `grow xs by n = f()`,
-   a runtime `n` and a runtime-count initializer cause a failure when
-   the initializer's element count differs from `n` (§2.1.8, §8.1.2); a
-   statically known mismatch is a compile-time error. Rectangular growth
-   instead checks the initializer against the new-block shape of §2.1.8
-   and §8.1.2. The zero-extent rules in §2.1.8 take precedence and skip
-   initializer evaluation and shape checking in the specified cases.
+4. **A rectangular grow value whose shape does not match.** For
+   `grow dimension d of m by v`, a value whose shape does not match the
+   new block causes a failure (§2.1.8, §8.1.2); a statically known
+   mismatch is a compile-time error. The zero-extent rules in §2.1.8 take
+   precedence and skip value evaluation and shape checking in the
+   specified cases.
 5. **A zero-to-non-empty resize without a matching initialiser.** A
    rectangular resize that changes a zero-element array into a non-empty
    array must be supplied an explicit initialiser for the newly added
@@ -4508,7 +4542,7 @@ array-initialising `var` aborts before the variable is bound. There is
 no recovery annotation in 1.0.0.
 
 ```lale
-grow xs by 2 = [7, 8]   // if this cannot be done, the program aborts
+grow xs by [7, 8]       // if this cannot be done, the program aborts
 shrink xs by 3          // if xs has fewer than 3 elements, the program aborts
 ```
 
@@ -4527,7 +4561,7 @@ The **`may fail`** annotation (a contextual two-word form, meaningful on
 
 ```lale
 // Deferred — not valid in 1.0.0.
-grow xs by 2 = [7, 8] may fail   // on failure: xs unchanged, an error recorded, execution continues
+grow xs by [7, 8] may fail   // on failure: xs unchanged, an error recorded, execution continues
 shrink xs by n may fail          // n larger than xs.elements → no-op + error
 ```
 
@@ -4535,7 +4569,7 @@ shrink xs by n may fail          // n larger than xs.elements → no-op + error
 allocation performed by an array-initialising declaration:
 
 ```lale
-var xs as array of i32 = [fill 1000000 elements with 0] may fail
+var xs as array of i32 of 1000000 elements filled with 0 may fail
 ```
 
 On failure, the error would be recorded and `xs` bound to an **empty**
@@ -4555,11 +4589,11 @@ chose to survive.
 
 ### Conditional growth: an optional initialiser
 
-A `grow` whose initialiser evaluates to `nothing` is **skipped** --- no
+A `grow` whose **value** evaluates to `nothing` is **skipped** --- no
 failure is involved:
 
 ```lale
-grow xs by n = try_read(n)   // try_read returns array of i32?; `nothing` ⇒ the grow is skipped
+grow xs by try_read(n)   // try_read returns array of i32?; `nothing` ⇒ the grow is skipped
 ```
 
 This is the single-statement way to grow _conditionally_. With `if` /
@@ -4567,12 +4601,12 @@ This is the single-statement way to grow _conditionally_. With `if` /
 
 ```lale
 when extra > 0
-    grow xs by extra = read_extra(extra)
+    grow xs by read_extra(extra)
 end when
 ```
 
-Because a negative amount cannot arise (the amount is
-`u64 in <elements>`, §2.1.8), such a guard is **not required for safety**
+Because a negative amount cannot arise (an amount is a `u64` element
+count, §2.1.8), such a guard is **not required for safety**
 --- the language never silently grows by a negative amount --- it is a
 matter of intent.
 

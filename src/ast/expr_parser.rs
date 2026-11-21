@@ -569,6 +569,7 @@ fn build_array_literal(pair: Pair<Rule>) -> Result<Expr, String> {
     elements,
     fill: fill.map(Box::new),
     fill_count: fill_count.map(Box::new),
+    fill_dims: Vec::new(),
     location,
   }))
 }
@@ -685,6 +686,7 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
     array_dimensions,
     array_element,
     rank,
+    fill_value: None,
     is_optional,
     ownership: TypeOwnership::Owned,
     reference_nesting: 0,
@@ -702,6 +704,7 @@ fn build_array_type(pair: Pair<Rule>) -> Result<TypeName, String> {
   let type_text = pair.as_str().to_string();
   let mut element: Option<TypeName> = None;
   let mut extents: Vec<Expr> = Vec::new();
+  let mut fill_value: Option<Box<Expr>> = None;
   // A plain `array of T` is rank 1; an explicit `ND` prefix overrides this.
   let mut rank: u64 = 1;
   for part in pair.into_inner() {
@@ -714,10 +717,21 @@ fn build_array_type(pair: Pair<Rule>) -> Result<TypeName, String> {
         };
       }
       Rule::extent_clause => {
-        // `of N elements` / `of N by M elements` — the per-dimension initial extents.
+        // `of N elements` / `of N by M elements` — the per-dimension initial extents
+        // (optionally followed by `filled with v`; that clause is lowered in 8b).
         for ext in part.into_inner() {
-          if ext.as_rule() == Rule::expression {
-            extents.push(build_expression(ext)?);
+          match ext.as_rule() {
+            Rule::expression => extents.push(build_expression(ext)?),
+            Rule::fill_tail => {
+              // `of N elements filled with v` — carried out of the type so the
+              // declaration or `grow` can lower it into the initialiser (Phase 8b).
+              for tail in ext.into_inner() {
+                if tail.as_rule() == Rule::expression {
+                  fill_value = Some(Box::new(build_expression(tail)?));
+                }
+              }
+            }
+            _ => {}
           }
         }
       }
@@ -738,6 +752,7 @@ fn build_array_type(pair: Pair<Rule>) -> Result<TypeName, String> {
     array_dimensions: extents,
     array_element: Some(Box::new(element)),
     rank,
+    fill_value,
     is_optional: false,
     ownership: TypeOwnership::Owned,
     reference_nesting: 0,

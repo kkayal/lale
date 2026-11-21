@@ -360,6 +360,7 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
           array_element: None,
           rank: 0,
           array_dimensions: vec![],
+          fill_value: None,
           is_optional: false,
           ownership: TypeOwnership::Owned,
           reference_nesting: 0,
@@ -723,6 +724,19 @@ fn build_enum_variant(pair: Pair<Rule>) -> Result<EnumVariant, String> {
 }
 
 /// Build a single field in a type definition.
+/// A uniform-fill clause is meaningful only on a `var` declaration (and on `grow`).
+/// Everywhere else --- a parameter, a struct field, an `unsafe decl` --- it is rejected
+/// rather than silently dropped (LDP-0003 §2.1.2).
+fn reject_fill_clause(ty: &TypeName, context: &str) -> Result<(), String> {
+  if ty.fill_value.is_some() {
+    return Err(format!(
+      "a uniform-fill clause (`filled with …`) is only valid in a `var` declaration, \
+       not in {context} (LDP-0003 §2.1.2)"
+    ));
+  }
+  Ok(())
+}
+
 fn build_type_field(pair: Pair<Rule>) -> Result<TypeField, String> {
   let location = location_from_pair(&pair);
   let (comments, remaining, _) = extract_comments(pair);
@@ -751,11 +765,14 @@ fn build_type_field(pair: Pair<Rule>) -> Result<TypeField, String> {
     }
   }
 
+  let field_type = field_type.ok_or("Type field requires a type")?;
+  reject_fill_clause(&field_type, "a type field")?;
+
   Ok(TypeField {
     is_private,
     is_inline,
     name: name.ok_or("Type field requires a name")?,
-    field_type: field_type.ok_or("Type field requires a type")?,
+    field_type,
     unit,
     location,
     comments,
@@ -796,6 +813,55 @@ fn build_var_def(pair: Pair<Rule>) -> Result<VarDefStmt, String> {
       Rule::expression => value = Some(expr_parser::build_expression(inner)?),
       _ => unexpected!(inner, "build_var_def", &location),
     }
+  }
+
+  // A uniform-fill clause moves out of the type and becomes the initialiser
+  // (`var xs as array of i32 of 10 elements filled with 0`, LDP-0003 §2.1.2).
+  // The extents are cleared from the type: the count now lives in the value.
+  if let Some(annotation) = type_annotation.as_mut()
+    && let Some(fill) = annotation.fill_value.take()
+  {
+    let dims = std::mem::take(&mut annotation.array_dimensions);
+    // A statically zero extent leaves no element to fill: the clause can never run
+    // (LDP-0003 §2.1.2). Only a literal zero is caught here; a constant-folded zero
+    // is caught by semantic analysis.
+    if dims
+      .iter()
+      .any(|d| matches!(d, Expr::IntLiteral(lit) if lit.value == 0))
+    {
+      return Err(
+        "nothing to fill: this shape creates zero elements, so `filled with` can never \
+         run; a zero-product declaration needs no initialiser (LDP-0003 §2.1.2)"
+          .to_string(),
+      );
+    }
+    let (fill_count, fill_dims) = if dims.len() <= 1 {
+      (dims.first().cloned().map(Box::new), Vec::new())
+    } else {
+      (None, dims)
+    };
+    value = Some(Expr::ArrayLiteral(ArrayLiteral {
+      elements: Vec::new(),
+      fill: Some(fill),
+      fill_count,
+      fill_dims,
+      location: location.clone(),
+    }));
+  }
+
+  // The count may be stated only once: an extent clause together with a value list
+  // states it twice (LDP-0003 §2.1.10). A clause followed by `filled with …` had its
+  // extents moved into the value above, so it does not reach this check.
+  if let (Some(annotation), Some(Expr::ArrayLiteral(literal))) =
+    (type_annotation.as_ref(), value.as_ref())
+    && !annotation.array_dimensions.is_empty()
+    && literal.fill.is_none()
+  {
+    return Err(
+      "the element count is stated twice: the extent clause and the value list both \
+       give a count; drop the `of N elements` clause (LDP-0003 §2.1.10)"
+        .to_string(),
+    );
   }
 
   Ok(VarDefStmt {
@@ -846,6 +912,10 @@ fn build_unsafe_decl(pair: Pair<Rule>) -> Result<UnsafeDeclStmt, String> {
       }
       _ => unexpected!(inner, "build_unsafe_decl", &location),
     }
+  }
+
+  if let Some(annotation) = type_annotation.as_ref() {
+    reject_fill_clause(annotation, "an `unsafe decl`")?;
   }
 
   Ok(UnsafeDeclStmt {
@@ -926,16 +996,58 @@ fn build_grow(pair: Pair<Rule>) -> Result<GrowStmt, String> {
           value = Some(expr);
         }
       }
+      Rule::grow_fill_clause => {
+        // `by N elements filled with v` — the clause carries the count and the value
+        // (LDP-0003 §2.1.8). It is lowered to the same initialiser the bracketed fill
+        // produced before Phase 8.
+        let clause_location = location_from_pair(&inner);
+        let mut extents: Vec<Expr> = Vec::new();
+        let mut fill: Option<Expr> = None;
+        for part in inner.into_inner() {
+          match part.as_rule() {
+            Rule::expression => extents.push(expr_parser::build_expression(part)?),
+            Rule::fill_tail => {
+              for tail in part.into_inner() {
+                if tail.as_rule() == Rule::expression {
+                  fill = Some(expr_parser::build_expression(tail)?);
+                }
+              }
+            }
+            _ => {}
+          }
+        }
+        let count = extents
+          .into_iter()
+          .next()
+          .ok_or("`grow` uniform fill requires a count after `by`")?;
+        amount = Some(count.clone());
+        value = Some(Expr::ArrayLiteral(ArrayLiteral {
+          elements: Vec::new(),
+          fill: fill.map(Box::new),
+          fill_count: Some(Box::new(count)),
+          fill_dims: Vec::new(),
+          location: clause_location,
+        }));
+      }
       _ => unexpected!(inner, "build_grow", &location),
     }
   }
+
+  let amount = amount.ok_or("`grow` requires an amount or a value after `by`")?;
+  // No `= value` means the **value form** (`grow xs by [7, 8]`): the value's own
+  // element count is the amount, so there is no separate count (LDP-0003 §2.1.8).
+  let (value, amount_from_value) = match value {
+    Some(value) => (value, false),
+    None => (amount.clone(), true),
+  };
 
   Ok(GrowStmt {
     target: target.ok_or("`grow` requires a target")?,
     indices,
     dimension,
-    amount: amount.ok_or("`grow` requires an amount after `by`")?,
-    value: value.ok_or("`grow` requires an initialiser (`= …`)")?,
+    amount,
+    amount_from_value,
+    value,
     location,
     comments,
   })
@@ -1263,10 +1375,13 @@ fn build_parameter(pair: Pair<Rule>) -> Result<Parameter, String> {
     }
   }
 
+  let type_annotation = type_annotation.ok_or("Parameter requires a type")?;
+  reject_fill_clause(&type_annotation, "a parameter")?;
+
   Ok(Parameter {
     pass_mode,
     name: name.ok_or("Parameter requires a name")?,
-    type_annotation: type_annotation.ok_or("Parameter requires a type")?,
+    type_annotation,
     unit,
     location,
   })

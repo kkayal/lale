@@ -660,10 +660,15 @@ write numbers[1]       // outputs 1
 write numbers[5]       // outputs 5
 write numbers.elements // outputs 10
 
-// Uniform initialization: [fill N elements with value]
-var filled as array of i32 = [fill 5 elements with 42]
+// Uniform initialization: state the count, then the value
+var filled as array of i32 of 5 elements filled with 42
 write filled[3]        // outputs 42
 ```
+
+The word is **array**, not list. A Lale array is homogeneous and stores
+contiguous raw values, like Julia's `Array{T,1}` — not Python's `list`, which is
+heterogeneous and holds pointers to boxed objects. "Vector" is already taken by
+`vec2` / `vec3` / `vec4`, and `inline array` is byte-for-byte a C array member.
 
 An **extent clause** may also be written (`array of i32 of 5 elements`). Extents
 are values, not part of the type, so `array of i32 of 5 elements` and
@@ -689,19 +694,25 @@ A trailing comma after the last element is allowed, as in Rust or Python:
 var arr as array of i32 = [10, 20, 30,]
 ```
 
-##### Uniform Fill with the `fill` Keyword
+##### Uniform Fill
 
 To build an array whose elements all start with the same value, state the count
-and the value: `[fill N elements with value]`. The value is evaluated once and
-copied into every slot.
+in the extent clause and the value after `filled with`. The value is evaluated
+once and copied into every slot.
 
 ```lale
-var zeros as array of i32 = [fill 1000 elements with 0]   // 1000 zeros
-var ones as array of f64 = [fill 100 elements with 1.0]   // 100 ones
+var zeros as array of i32 of 1000 elements filled with 0   // 1000 zeros
+var ones as array of f64 of 100 elements filled with 1     // 100 ones
 write zeros[777]
 ```
 
-A zero count builds an empty array and does not evaluate the value.
+The fill is a **declaration clause, not an expression**: it has no brackets and
+cannot be used as a value. To pass a uniformly filled array to a function, bind
+it to a variable first.
+
+A **statically** zero extent with `filled with` is a compile error — there is
+nothing to fill. A count that is zero only at run time builds the empty array and
+does not evaluate the value.
 
 ##### Arrays with Physical Units
 
@@ -709,7 +720,7 @@ Add `in <unit>` to the type annotation to give every element a physical dimensio
 
 ```lale
 var temps as array of f64 in <K> = [273.15, 300.0, 310.5]
-var positions as array of f64 in <m> = [fill 10 elements with 0.0]
+var positions as array of f64 in <m> of 10 elements filled with 0
 ```
 
 Individual elements carry the array's unit through reads and writes — `temps[1]` has type `f64` in `<K>`.
@@ -1043,33 +1054,38 @@ a field that owns its buffer:
 ```lale
 var xs as array of i32 = [1, 2, 3]
 
-grow xs by 2 = [4, 5]      // append two elements; count is now 5
+grow xs by [4, 5]          // append the value's elements; count is now 5
 shrink xs by 3             // drop the last three; count is back to 2
 ```
 
 Lale requires complete initialisation, so a `grow` must supply a value for every
-new slot. A uniform fill states its own count, which must agree with the `by`
-amount:
+new slot. The value's own element count **is** the amount: there is no separate
+count to write and none to disagree with it. For a uniform fill, the count goes
+in the clause instead, and its value is copied into every new slot:
 
 ```lale
-grow xs by 3 = [fill 3 elements with 0]
+grow xs by 3 elements filled with 0
 ```
 
-The amount is a count of elements, `u64 in <elements>`:
+An amount on its own is an error — `grow xs by 3` does not say what the new slots
+hold.
+
+The only standalone amount is the `shrink` one, a count of elements,
+`u64 in <elements>`:
 
 ```lale
 var n as u64 = 2
-grow xs by n = [7, 8]      // ✅ a count of elements
-// grow xs by 2<m>         // ❌ the amount must be a count, not a length
+shrink xs by n             // ✅ a count of elements
+// shrink xs by 2<m>       // ❌ the amount must be a count, not a length
 ```
 
-`grow xs by 0` and `shrink xs by 0` do nothing. A `grow` whose initialiser
-evaluates to `nothing` is **skipped** rather than failing, which is how an
-optional read decides whether to append:
+`grow xs by []` and `shrink xs by 0` do nothing. A `grow` whose value evaluates
+to `nothing` is **skipped** rather than failing, which is how an optional read
+decides whether to append:
 
 ```lale
 var more as array of i32? = try_read(3 as u64)
-grow xs by 3 = more        // appends only if `more` has a value
+grow xs by more        // appends only if `more` has a value
 ```
 
 A failed resize leaves the array untouched: the new block is built and checked
@@ -1081,12 +1097,13 @@ elements, so a `text` element's buffer is released exactly once.
 ```lale
 var m as 2D array of i32 = [[1, 2], [3, 4]]
 
-grow dimension 1 of m by 1 = [[5, 6]]   // add a row
+grow dimension 1 of m by [[5, 6]]       // add a row
 shrink dimension 2 of m by 1            // drop the last column from every row
+grow dimension 2 of m by 2 elements filled with 0   // add two zero columns
 ```
 
 The dimension is 1-based. A rectangular array is always compact, so a resize
-rebuilds its buffer. The plain `grow xs by k` form is for rank-1 arrays; a
+rebuilds its buffer. The plain `grow xs by <value>` form is for rank-1 arrays; a
 rectangular array needs `dimension d`, and a rank-1 array rejects it.
 
 A **reference cannot resize**. `grow` and `shrink` need an owning binding, so a

@@ -478,8 +478,13 @@ pub struct GrowStmt {
   /// `Some(d)` for `grow dimension d of …`; `None` for a rank-1 grow.
   /// The builder keeps the source value; semantic analysis checks `1..=rank`.
   pub dimension: Option<i64>,
-  /// The amount, typed `u64 in <elements>` by semantic analysis.
+  /// The amount, typed `u64 in <elements>` by semantic analysis. In the value
+  /// form (`grow xs by [7, 8]`) this is the value expression itself and
+  /// `amount_from_value` is set.
   pub amount: Expr,
+  /// True when the amount is derived from `value`'s element count — the value
+  /// form `grow xs by <array>`, which has no separate count (LDP-0003 §2.1.8).
+  pub amount_from_value: bool,
   /// The initialiser for exactly the added elements; `nothing` skips the grow.
   pub value: Expr,
   /// Location spanning the entire statement.
@@ -1311,6 +1316,11 @@ pub struct TypeName {
   pub rank: u64,
   /// Array dimensions (each element is a dimension size expression).
   pub array_dimensions: Vec<Expr>,
+  /// Uniform-fill value carried out of an extent clause
+  /// (`as array of i32 of 10 elements filled with 0`, LDP-0003 §2.1.2).
+  /// The builder moves this into the declaration's initialiser and clears it;
+  /// semantic analysis rejects it in every other type position.
+  pub fill_value: Option<Box<Expr>>,
   /// Whether this is an optional type (`T?`).
   pub is_optional: bool,
   /// Ownership wrapper: `Owned` for an ordinary type, `ref of T` / `view of T` otherwise
@@ -1909,10 +1919,13 @@ pub struct ArrayLiteral {
   /// If Some, this is a fill literal. The element value, used by both the legacy
   /// `[fill with v]` form and the new `[fill N elements with v]` form.
   pub fill: Option<Box<Expr>>,
-  /// Explicit element count for the new `[fill N elements with v]` form. `None`
-  /// for the legacy `[fill with v]` form, whose count comes from the type
-  /// annotation (LDP-0003 §4.2.13).
+  /// Explicit element count for the rank-1 uniform fill (`of N elements filled with v`).
+  /// `None` when `fill_dims` is used (rank N) or when this is not a fill.
   pub fill_count: Option<Box<Expr>>,
+  /// Per-dimension extents for a **rank-N** uniform fill
+  /// (`of 3 by 4 elements filled with v`). Empty for every other literal,
+  /// including a rank-1 fill, whose single extent is `fill_count`.
+  pub fill_dims: Vec<Expr>,
   /// Location of the array literal.
   pub location: SourceLocation,
 }

@@ -70,7 +70,7 @@ end type
 // Lale knows that all three elements of a sample are floating point and
 // interprets 0 as such and not as an integer. There is no implicit conversion
 // There is no need to write 0.0
-var samples as array of Sample = [fill 41 elements with Sample(0, 0, 0)]
+var samples as array of Sample of 41 elements filled with Sample(0, 0, 0)
 
 var Δt as f64 in <s> = 0.05 <s>
 var x as f64 in <m> = 0 <m> as f64 // both type and unit are checked

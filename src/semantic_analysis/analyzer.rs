@@ -3438,6 +3438,7 @@ impl<'a> SemanticAnalyzer<'a> {
       array_element: None,
       rank: 0,
       array_dimensions: vec![], // Inferred types don't track array dimensions yet
+      fill_value: None,
       is_optional: false,
       ownership: TypeOwnership::Owned,
       reference_nesting: 0,
@@ -6448,7 +6449,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       return;
     };
 
-    self.check_resize_amount(&grow.amount, &grow.location);
+    if grow.amount_from_value {
+      // Value form (`grow xs by <array>`): the value's own element count *is* the
+      // amount, so there is no amount expression to check. For a rectangular target
+      // the added extent comes from the value's shape along the grown dimension
+      // (LDP-0003 §2.1.8).
+    } else {
+      self.check_resize_amount(&grow.amount, &grow.location);
+    }
     // A rectangular grow may supply a rank-(r-1) singleton slice when `k == 1`
     // (LDP-0003 §2.1.8). The runtime check enforces the value of `k`; the type
     // check accepts both spellings.
@@ -12123,6 +12131,7 @@ mod tests {
         array_element: None,
         rank: 0,
         array_dimensions: Vec::new(),
+        fill_value: None,
         is_optional: false,
         ownership: TypeOwnership::Owned,
         reference_nesting: 0,

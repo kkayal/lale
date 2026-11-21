@@ -521,7 +521,7 @@ fn check() returns nothing
     write g
     g = [9, 8]
     write g
-    grow g by 1 = [7]
+    grow g by [7]
     write g
     shrink g by 1
     write g
@@ -650,7 +650,7 @@ use xs from local.modtexts
 
 fn check() returns nothing
     write xs
-    grow xs by 1 = ["c"]
+    grow xs by ["c"]
     write xs
 end fn
 
@@ -683,7 +683,7 @@ use bag from local.modbag
 
 fn check() returns nothing
     write bag.items
-    grow bag.items by 1 = [3]
+    grow bag.items by [3]
     write bag.items
     write bag.label
 end fn

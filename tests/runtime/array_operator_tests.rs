@@ -377,9 +377,9 @@ check()
 fn grown_array_shape_is_checked_at_run_time() {
   let code = r#"
 fn check() returns nothing
-    var a as array of i32 of 2 elements = [1, 2]
-    grow a by 1 = [3]
-    var b as array of i32 of 3 elements = [4, 5, 6]
+    var a as array of i32 = [1, 2]
+    grow a by [3]
+    var b as array of i32 = [4, 5, 6]
     write a + b
 end fn
 

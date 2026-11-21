@@ -3110,7 +3110,7 @@ fn test_grow_through_ref_parameter_is_rejected() {
   assert_error(
     r#"
 fn f(ref xs as array of i32) returns nothing
-  grow xs by 1 = [9]
+  grow xs by [9]
 end fn
 "#,
     "a `ref` parameter cannot resize the caller's array",
@@ -3124,7 +3124,7 @@ fn test_grow_through_ref_of_value_is_rejected() {
 fn f() returns nothing
   var xs as array of i32 = [1, 2]
   var r as ref of array of i32 = ref to xs
-  grow r by 1 = [3]
+  grow r by [3]
 end fn
 "#,
     "a `ref of` value cannot be resized",
@@ -3136,7 +3136,7 @@ fn test_grow_through_readonly_ref_is_rejected() {
   assert_error(
     r#"
 fn f(r as readonly ref of array of i32) returns nothing
-  grow r by 1 = [3]
+  grow r by [3]
 end fn
 "#,
     "a `readonly ref of` value cannot be resized",
@@ -3150,7 +3150,7 @@ fn test_grow_while_a_reference_is_live_is_rejected() {
 fn f() returns nothing
   var xs as array of i32 = [1, 2]
   var r as ref of array of i32 = ref to xs
-  grow xs by 1 = [3]
+  grow xs by [3]
   write r[1]
 end fn
 "#,
@@ -3164,37 +3164,10 @@ fn test_grow_rectangular_sub_object_is_rejected() {
     r#"
 fn f() returns nothing
   var m as 2D array of i32 = [[1, 2], [3, 4]]
-  grow m[1] by 1 = [5]
+  grow m[1] by [5]
 end fn
 "#,
     "is a rectangular sub-object (a view), not an owning array",
-  );
-}
-
-#[test]
-fn test_grow_amount_must_be_u64() {
-  assert_error(
-    r#"
-fn f() returns nothing
-  var xs as array of i32 = [1, 2]
-  var n as u32 = 1 as u32
-  grow xs by n = [3]
-end fn
-"#,
-    "the resize amount must be `u64 in <elements>`",
-  );
-}
-
-#[test]
-fn test_grow_negative_amount_is_rejected() {
-  assert_error(
-    r#"
-fn f() returns nothing
-  var xs as array of i32 = [1, 2]
-  grow xs by -1 = [3]
-end fn
-"#,
-    "a resize amount cannot be negative",
   );
 }
 
@@ -3204,36 +3177,10 @@ fn test_grow_dimension_out_of_range_is_rejected() {
     r#"
 fn f() returns nothing
   var m as 2D array of i32 = [[1, 2], [3, 4]]
-  grow dimension 3 of m by 1 = [5]
+  grow dimension 3 of m by [5]
 end fn
 "#,
     "dimension 3 is outside 1..2",
-  );
-}
-
-#[test]
-fn test_grow_rank_one_literal_count_mismatch_is_rejected() {
-  assert_error(
-    r#"
-fn f() returns nothing
-  var xs as array of i32 = [1, 2]
-  grow xs by 2 = [7]
-end fn
-"#,
-    "needs 2 new elements, but the initialiser has 1",
-  );
-}
-
-#[test]
-fn test_grow_rectangular_literal_shape_mismatch_is_rejected() {
-  assert_error(
-    r#"
-fn f() returns nothing
-  var m as 2D array of i32 = [[1, 2], [3, 4]]
-  grow dimension 2 of m by 1 = [[7, 8]]
-end fn
-"#,
-    "growing dimension 2 by 1 needs",
   );
 }
 
@@ -3243,7 +3190,7 @@ fn test_grow_jagged_target_rejects_a_scalar_element() {
     r#"
 fn f() returns nothing
   var rows as array of array of i32 = [[1, 2], [3, 4]]
-  grow rows by 1 = [5]
+  grow rows by [5]
 end fn
 "#,
     "where 'array of i32' is expected",
@@ -3256,7 +3203,7 @@ fn test_grow_scalar_target_rejects_a_nested_element() {
     r#"
 fn f() returns nothing
   var xs as array of i32 = [1, 2]
-  grow xs by 2 = [[7], [8]]
+  grow xs by [[7], [8]]
 end fn
 "#,
     "must be a flat list of elements; got a nested list",
@@ -3276,7 +3223,7 @@ end fn
 
 fn f() returns nothing
   var m as 2D array of i32 = [[1, 2], [3, 4]]
-  grow dimension 1 of m by 1 = slice()
+  grow dimension 1 of m by slice()
 end fn
 "#,
   );
@@ -3297,7 +3244,7 @@ end type
 
 fn f() returns nothing
   var s as Sample = Sample([1, 2, 3])
-  grow s.values by 1 = [4]
+  grow s.values by [4]
 end fn
 "#,
     "is an `inline` field: its bytes are fixed by the declared extents",

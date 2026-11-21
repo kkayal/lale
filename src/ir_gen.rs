@@ -4688,9 +4688,14 @@ impl<'a> IrGenerator<'a> {
       }
     };
     match (rank, grow.dimension) {
-      (1, None) => {
-        self.emit_rank_one_grow(&target, &element, &grow.amount, &grow.value, &grow.location)?
-      }
+      (1, None) => self.emit_rank_one_grow(
+        &target,
+        &element,
+        &grow.amount,
+        &grow.value,
+        grow.amount_from_value,
+        &grow.location,
+      )?,
       (1, Some(_)) => {
         return Err(CompileError::Generic(
           "a rank-1 array keeps `grow xs by k`".to_string(),
@@ -4703,6 +4708,7 @@ impl<'a> IrGenerator<'a> {
         dimension as u64,
         &grow.amount,
         &grow.value,
+        grow.amount_from_value,
         &grow.location,
       )?,
       (_, Some(dimension)) => {
@@ -4939,9 +4945,13 @@ impl<'a> IrGenerator<'a> {
     }
 
     let declared = self.lookup_expr_type(value);
-    let target_spelling = self.ir_type_to_source_spelling(target);
+    // Compare against the **initialiser's** own array type, not the target's: for a
+    // rectangular grow the initialiser is a slice of rank `r - 1`, so a comparison
+    // with the target's spelling never matched and the optional was left unwrapped
+    // (its has-value flag was then stored where `ptr` belongs).
+    let init_spelling = self.ir_type_to_source_spelling(&init_type);
     let is_optional = TypeInference::is_optional_type(&declared)
-      && TypeInference::optional_inner_type(&declared) == target_spelling;
+      && TypeInference::optional_inner_type(&declared) == init_spelling;
     if is_optional {
       let optional_type = IrType::optional(init_type.clone());
       let optional = self.build_optional_dynamic_array_value(&optional_type, &init_type, value)?;
@@ -5054,6 +5064,7 @@ impl<'a> IrGenerator<'a> {
     element: &IrType,
     amount: &Expr,
     value: &Expr,
+    amount_from_value: bool,
     location: &SourceLocation,
   ) -> CompileResult<()> {
     let descriptor = target.descriptor;
@@ -5063,16 +5074,16 @@ impl<'a> IrGenerator<'a> {
       ice!("cannot grow an array with non-positive element size {element_size}");
     }
     let element_size_u64 = self.builder.const_uint(IrType::U64, element_size as u64);
-    let n = self.generate_resize_amount(amount, location)?;
+
     let zero = self.builder.const_uint(IrType::U64, 0);
-    let is_zero = self.builder.eq(n, zero);
     let done = self.builder.create_block("grow.done");
     let body = self.builder.create_block("grow.body");
-    self.builder.cond_br(is_zero, done, body);
-    self.builder.position_at(body);
 
-    let (init_slot, init_type) =
-      match self.resize_initializer(value, &array_type, location, done)? {
+    // Value form (`grow xs by <array>`): the value is evaluated **first**, exactly
+    // once, and its own element count is the amount (LDP-0003 §2.1.8).
+    let mut preinit = None;
+    let n = if amount_from_value {
+      let (slot, init_type) = match self.resize_initializer(value, &array_type, location, done)? {
         ResizeInitializer::Skip => {
           self.builder.br(done);
           self.builder.position_at(done);
@@ -5080,6 +5091,35 @@ impl<'a> IrGenerator<'a> {
         }
         ResizeInitializer::Present { slot, array_type } => (slot, array_type),
       };
+      match &init_type {
+        IrType::DynamicArray { rank: 1, .. } => {}
+        other => {
+          return Err(CompileError::Generic(format!(
+            "a rank-1 grow needs a rank-1 value, got '{other}'"
+          )));
+        }
+      }
+      preinit = Some((slot, init_type));
+      self.load_descriptor_word(slot, 1, "count", IrType::U64)
+    } else {
+      self.generate_resize_amount(amount, location)?
+    };
+
+    let is_zero = self.builder.eq(n, zero);
+    self.builder.cond_br(is_zero, done, body);
+    self.builder.position_at(body);
+
+    let (init_slot, init_type) = match preinit {
+      Some(pair) => pair,
+      None => match self.resize_initializer(value, &array_type, location, done)? {
+        ResizeInitializer::Skip => {
+          self.builder.br(done);
+          self.builder.position_at(done);
+          return Ok(());
+        }
+        ResizeInitializer::Present { slot, array_type } => (slot, array_type),
+      },
+    };
     let init_rank = match &init_type {
       IrType::DynamicArray { rank, .. } => *rank,
       other => {
@@ -5095,21 +5135,23 @@ impl<'a> IrGenerator<'a> {
     }
 
     let init_ptr = self.load_descriptor_word(init_slot, 1, "ptr", IrType::raw_ptr());
-    let init_count = self.load_descriptor_word(init_slot, 1, "count", IrType::U64);
-    let counts_match = self.builder.eq(init_count, n);
-    self.builder.fail_unless_parts(
-      counts_match,
-      vec![
-        crate::ir::RenderPart::Text(format!(
-          "ERROR at {}:{}:{}: the `grow` initialiser has ",
-          location.source_file, location.line, location.col
-        )),
-        crate::ir::RenderPart::Value(init_count),
-        crate::ir::RenderPart::Text(" elements, but this grow needs ".to_string()),
-        crate::ir::RenderPart::Value(n),
-        crate::ir::RenderPart::Text(" (LDP-0003 §2.1.8)".to_string()),
-      ],
-    );
+    if !amount_from_value {
+      let init_count = self.load_descriptor_word(init_slot, 1, "count", IrType::U64);
+      let counts_match = self.builder.eq(init_count, n);
+      self.builder.fail_unless_parts(
+        counts_match,
+        vec![
+          crate::ir::RenderPart::Text(format!(
+            "ERROR at {}:{}:{}: the `grow` initialiser has ",
+            location.source_file, location.line, location.col
+          )),
+          crate::ir::RenderPart::Value(init_count),
+          crate::ir::RenderPart::Text(" elements, but this grow needs ".to_string()),
+          crate::ir::RenderPart::Value(n),
+          crate::ir::RenderPart::Text(" (LDP-0003 §2.1.8)".to_string()),
+        ],
+      );
+    }
 
     let old_ptr = self.load_descriptor_word(descriptor, 1, "ptr", IrType::raw_ptr());
     let old_count = self.load_descriptor_word(descriptor, 1, "count", IrType::U64);
@@ -5255,16 +5297,56 @@ impl<'a> IrGenerator<'a> {
     dimension: u64,
     amount: &Expr,
     value: &Expr,
+    amount_from_value: bool,
     location: &SourceLocation,
   ) -> CompileResult<()> {
     let descriptor = target.descriptor;
     let array_type = target.array_type.clone();
     let dimension_index = (dimension - 1) as usize;
-    let added = self.generate_resize_amount(amount, location)?;
+
     let zero = self.builder.const_uint(IrType::U64, 0);
-    let is_zero = self.builder.eq(added, zero);
     let done = self.builder.create_block("rgrow.done");
     let body = self.builder.create_block("rgrow.body");
+
+    // Value form (`grow dimension d of m by <slice>`): the value is evaluated
+    // **first** and its shape supplies the added extent — 1 for a rank-(r-1)
+    // singleton slice, otherwise its own count along `d` (LDP-0003 §2.1.8).
+    let mut preinit = None;
+    let added = if amount_from_value {
+      let (slot, init_type) = match self.resize_initializer(value, &array_type, location, done)? {
+        ResizeInitializer::Skip => {
+          self.builder.br(done);
+          self.builder.position_at(done);
+          return Ok(());
+        }
+        ResizeInitializer::Present { slot, array_type } => (slot, array_type),
+      };
+      let init_rank = match &init_type {
+        IrType::DynamicArray { rank, .. } => *rank,
+        other => {
+          return Err(CompileError::Generic(format!(
+            "a rectangular grow needs an array value, got '{other}'"
+          )));
+        }
+      };
+      let added = if init_rank + 1 == rank {
+        self.builder.const_uint(IrType::U64, 1)
+      } else if init_rank == rank {
+        self.load_descriptor_extent(slot, rank, dimension)
+      } else {
+        return Err(CompileError::Generic(format!(
+          "growing dimension {dimension} of a rank-{rank} array needs a rank-{rank} value \
+           or a rank-{} slice, got rank {init_rank}",
+          rank - 1
+        )));
+      };
+      preinit = Some((slot, init_type));
+      added
+    } else {
+      self.generate_resize_amount(amount, location)?
+    };
+
+    let is_zero = self.builder.eq(added, zero);
     self.builder.cond_br(is_zero, done, body);
     self.builder.position_at(body);
 
@@ -5309,19 +5391,24 @@ impl<'a> IrGenerator<'a> {
     self.builder.cond_br(added_is_zero, shape_only, initialise);
 
     self.builder.position_at(shape_only);
+    if let Some((slot, ty)) = preinit.clone() {
+      self.builder.destroy(slot, ty);
+    }
     self.commit_descriptor_extents(descriptor, rank, &new_extents);
     self.builder.br(done);
 
     self.builder.position_at(initialise);
-    let (init_slot, init_type) =
-      match self.resize_initializer(value, &array_type, location, done)? {
+    let (init_slot, init_type) = match preinit {
+      Some(pair) => pair,
+      None => match self.resize_initializer(value, &array_type, location, done)? {
         ResizeInitializer::Skip => {
           self.builder.br(done);
           self.builder.position_at(done);
           return Ok(());
         }
         ResizeInitializer::Present { slot, array_type } => (slot, array_type),
-      };
+      },
+    };
     let init_rank = match &init_type {
       IrType::DynamicArray { rank, .. } => *rank,
       other => {
@@ -14882,12 +14969,19 @@ impl<'a> IrGenerator<'a> {
       return self
         .initialize_dynamic_array_fill(allocation, element, count_expr, value_expr, outer);
     }
-    if arr_lit.fill.is_some() {
-      return Err(CompileError::Generic(
-        "`[fill with ...]` cannot initialise a dynamic array; use `[fill N elements with ...]` \
-         (LDP-0003 §4.2.13)"
-          .to_string(),
-      ));
+    // A rank-N uniform fill (`of 3 by 4 elements filled with v`) states its extents
+    // in `fill_dims`; the value is replicated row-major over the whole block.
+    if let Some(value_expr) = arr_lit.fill.as_deref()
+      && !arr_lit.fill_dims.is_empty()
+    {
+      return self.initialize_dynamic_array_fill_rank_n(
+        allocation,
+        element,
+        rank,
+        &arr_lit.fill_dims,
+        value_expr,
+        outer,
+      );
     }
     // The literal's shape gives the per-dimension extents and the flat,
     // row-major element list. A rectangular type promises one compact block,
@@ -15192,6 +15286,144 @@ impl<'a> IrGenerator<'a> {
     Ok(())
   }
 
+  /// `of d1 by … by dN elements filled with v` — one compact row-major block,
+  /// with a deep copy of the value per element (LDP-0003 §2.1.2, §2.1.7).
+  fn initialize_dynamic_array_fill_rank_n(
+    &mut self,
+    allocation: ValueId,
+    element: &IrType,
+    rank: u64,
+    dim_exprs: &[Expr],
+    value_expr: &Expr,
+    outer: &[CopyCleanup],
+  ) -> CompileResult<()> {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot store elements of type '{element}' in a dynamic array: the element size is not positive"
+      )));
+    }
+    let fields = crate::ir::dynamic_array_descriptor_fields(rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    let field_offset = |name: &str| -> CompileResult<u64> {
+      fields
+        .iter()
+        .find(|f| f.name == name)
+        .map(|f| f.offset)
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic-array descriptor for rank {rank} has no '{name}' field"
+          ))
+        })
+    };
+
+    let rank_off = field_offset("rank")?;
+    let rank_word = self.builder.const_uint(IrType::U64, rank);
+    let rank_addr = self.add_descriptor_offset(allocation, rank_off);
+    self.builder.store(rank_word, rank_addr);
+
+    // Each extent is stored in its own descriptor word. The zero check comes
+    // **before** the product, so a huge extent next to a zero one cannot trap
+    // (LDP-0003 §2.1.7): the product is only formed when every extent is nonzero.
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let mut counts: Vec<ValueId> = Vec::with_capacity(dim_exprs.len());
+    let mut any_zero = self.builder.const_bool(false);
+    for (index, dim_expr) in dim_exprs.iter().enumerate() {
+      let count = self.generate_expr_with_resolved_type(dim_expr, Some(&IrType::U64));
+      let count_ty = self.get_value_type(count);
+      let count = if count_ty == IrType::U64 {
+        count
+      } else {
+        self.generate_type_conversion(count, count_ty, IrType::U64)
+      };
+      let name = format!("count_{}", index + 1);
+      let off = field_offset(&name)?;
+      let addr = self.add_descriptor_offset(allocation, off);
+      self.builder.store(count, addr);
+      let is_zero = self.builder.eq(count, zero);
+      any_zero = self.builder.or(any_zero, is_zero);
+      counts.push(count);
+    }
+
+    let zero_block = self.builder.create_block("fill.zero");
+    let nonzero = self.builder.create_block("fill.nonzero");
+    let done = self.builder.create_block("fill.done");
+    self.builder.cond_br(any_zero, zero_block, nonzero);
+
+    self.builder.position_at(zero_block);
+    let null_ptr = self.builder.const_null();
+    self.builder.store(null_ptr, allocation);
+    self.builder.br(done);
+
+    self.builder.position_at(nonzero);
+    // Every extent is nonzero here, so the product cannot be zero; a product that
+    // overflows u64 is a clean failure before any allocation.
+    let mut product = self.builder.const_uint(IrType::U64, 1);
+    for count in &counts {
+      product = self
+        .builder
+        .checked_mul(product, *count, IrType::U64, String::new(), 0, 0);
+    }
+    let value = self.generate_dynamic_array_element_value(value_expr, element, outer)?;
+    let value_type = self.get_value_type(value);
+    if value_type != *element {
+      return Err(CompileError::Generic(format!(
+        "dynamic array fill value has type '{value_type}', but the array's element type is '{element}' — use an explicit `as` conversion"
+      )));
+    }
+    if !self.builder.module().has_extern_func("__lale_malloc_u64") {
+      return Err(CompileError::Generic(
+        "`__lale_malloc_u64` is not declared in this module, so a dynamic array payload \
+         cannot be allocated"
+          .to_string(),
+      ));
+    }
+    let elem_size = self.builder.const_uint(IrType::U64, element_size as u64);
+    let bytes = self.builder.mul(product, elem_size, IrType::U64);
+    let payload =
+      self.emit_checked_alloc_at(bytes, "building a filled array", None, 0, 0, outer)?;
+
+    let counter = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, counter);
+    let header = self.builder.create_block("fill.loop");
+    let body = self.builder.create_block("fill.body");
+    let exit = self.builder.create_block("fill.exit");
+    self.builder.br(header);
+
+    self.builder.position_at(header);
+    let i = self.builder.load(counter, IrType::U64);
+    let less = self.builder.lt(i, product);
+    self.builder.cond_br(less, body, exit);
+
+    self.builder.position_at(body);
+    let i_val = self.builder.load(counter, IrType::U64);
+    let offset = self.builder.mul(i_val, elem_size, IrType::U64);
+    let elem_ptr = self.builder.add(payload, offset, IrType::raw_ptr());
+    let slot_value = if self.type_owns_heap_data(element) {
+      self.builder.deep_copy(value, element.clone())
+    } else {
+      value
+    };
+    self.builder.store(slot_value, elem_ptr);
+    let one = self.builder.const_uint(IrType::U64, 1);
+    let next = self.builder.add(i_val, one, IrType::U64);
+    self.builder.store(next, counter);
+    self.builder.br(header);
+
+    self.builder.position_at(exit);
+    self.builder.store(payload, allocation);
+    if self.type_owns_heap_data(element) {
+      self.builder.destroy(value, element.clone());
+    }
+    self.builder.br(done);
+
+    self.builder.position_at(done);
+    Ok(())
+  }
+
   /// Derive a rectangular literal's per-dimension extents and its flat,
   /// row-major element list.
   ///
@@ -15218,13 +15450,6 @@ impl<'a> IrGenerator<'a> {
              an element at depth {depth} is not an array literal"
           )));
         };
-        if inner.fill.is_some() {
-          return Err(CompileError::Generic(
-            "`[fill with ...]` cannot initialise a dynamic array: the fill grammar changes \
-             in LDP-0003 Phase 3"
-              .to_string(),
-          ));
-        }
         let length = inner.elements.len() as u64;
         if !have_extent {
           extent = length;

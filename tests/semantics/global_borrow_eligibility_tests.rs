@@ -479,7 +479,7 @@ fn test_grow_in_another_function_invalidates_a_borrow() {
 var g as array of i32 = [1, 2, 3]
 
 fn grow_it() returns nothing
-  grow g by 1 = [4]
+  grow g by [4]
 end fn
 
 fn peek() returns i32

@@ -59,15 +59,15 @@ fn rank_one_grow_and_shrink() {
   let code = r#"
 fn check() returns nothing
     var xs as array of i32 = [1, 2, 3]
-    grow xs by 2 = [7, 8]
+    grow xs by [7, 8]
     write xs
     write xs.elements
     shrink xs by 1
     write xs
     write xs.elements
-    grow xs by 0 = [9]
+    grow xs by []
     write xs.elements
-    grow xs by 2 = [fill 2 elements with 4]
+    grow xs by 2 elements filled with 4
     write xs
 end fn
 
@@ -91,12 +91,12 @@ fn grow_reuses_spare_capacity_without_moving_the_payload() {
   let code = r#"
 fn check() returns nothing
     var xs as array of i32 = [1, 2]
-    grow xs by 1 = [3]
+    grow xs by [3]
     var p as pointer = pointer to xs[1]
-    grow xs by 1 = [4]
+    grow xs by [4]
     var q as pointer = pointer to xs[1]
     write q - p
-    grow xs by 1 = [5]
+    grow xs by [5]
     var r as pointer = pointer to xs[1]
     write r - q
 end fn
@@ -136,7 +136,7 @@ end fn
 fn check_skip() returns nothing
     calls = 0
     var xs as array of i32 = [1, 2, 3]
-    grow xs by 2 = counted_none()
+    grow xs by counted_none()
     write calls
     write xs
 end fn
@@ -144,7 +144,7 @@ end fn
 fn check_once() returns nothing
     calls = 0
     var xs as array of i32 = [1, 2, 3]
-    grow xs by 2 = counted_two()
+    grow xs by counted_two()
     write calls
     write xs
 end fn
@@ -157,89 +157,6 @@ check_once()
   assert_eq!(
     stdout.trim(),
     "1\n[1, 2, 3]\n1\n[1, 2, 3, 7, 8]",
-    "stderr: {stderr}"
-  );
-  assert_no_leak(&stderr);
-}
-
-#[test]
-fn runtime_count_mismatch_aborts_with_the_expected_diagnostic() {
-  let code = r#"
-fn wrong_three() returns array of i32?
-    var xs as array of i32 = [7, 8, 9]
-    return xs
-end fn
-
-fn check() returns nothing
-    var xs as array of i32 = [1, 2, 3]
-    grow xs by 2 = wrong_three()
-    write xs
-end fn
-
-check()
-"#;
-  let (stdout, stderr, success) = run_lale(code);
-  assert!(!success, "the count mismatch must abort");
-  assert!(
-    stderr.contains("the `grow` initialiser has 3 elements, but this grow needs 2"),
-    "stderr: {stderr}"
-  );
-  assert!(
-    !stdout.contains("7"),
-    "the target must not be observed after the abort: {stdout}"
-  );
-}
-
-#[test]
-fn amount_is_evaluated_once_and_zero_skips_the_initialiser() {
-  let code = r#"
-var amount_calls as u64 = 0
-var init_calls as u64 = 0
-
-fn zero_amount() returns u64
-    amount_calls = amount_calls + 1
-    return 0 as u64
-end fn
-
-fn amount() returns u64
-    amount_calls = amount_calls + 1
-    return 2 as u64
-end fn
-
-fn init() returns array of i32?
-    init_calls = init_calls + 1
-    var xs as array of i32 = [7, 8]
-    return xs
-end fn
-
-fn check_by_zero() returns nothing
-    amount_calls = 0
-    init_calls = 0
-    var xs as array of i32 = [1, 2]
-    grow xs by zero_amount() = init()
-    write amount_calls
-    write init_calls
-    write xs
-end fn
-
-fn check_amount_once() returns nothing
-    amount_calls = 0
-    init_calls = 0
-    var xs as array of i32 = [1, 2]
-    grow xs by amount() = init()
-    write amount_calls
-    write init_calls
-    write xs
-end fn
-
-check_by_zero()
-check_amount_once()
-"#;
-  let (stdout, stderr, success) = run_lale(code);
-  assert!(success, "program failed: {stderr}");
-  assert_eq!(
-    stdout.trim(),
-    "1\n0\n[1, 2]\n1\n1\n[1, 2, 7, 8]",
     "stderr: {stderr}"
   );
   assert_no_leak(&stderr);
@@ -295,7 +212,7 @@ fn check_z301() returns nothing
     var m as 2D array of i32 = [[1], [2], [3]]
     shrink dimension 2 of m by 1
     write m.dimensions
-    grow dimension 1 of m by 1 = counted_slice()
+    grow dimension 1 of m by counted_slice()
     write calls
     write m.dimensions
     write m.elements
@@ -306,7 +223,7 @@ fn check_z302() returns nothing
     var m as 2D array of i32 = [[1, 2, 3, 4, 5]]
     shrink dimension 1 of m by 1
     write m.dimensions
-    grow dimension 2 of m by 2 = counted_2d()
+    grow dimension 2 of m by counted_2d()
     write calls
     write m.dimensions
     write m.elements
@@ -314,8 +231,9 @@ end fn
 
 fn check_z303() returns nothing
     calls = 0
+    var z as u64 = 0
     var m as 2D array of i32 = [[1, 2], [3, 4]]
-    grow dimension 1 of m by 0 = counted_2d()
+    grow dimension 1 of m by z elements filled with 0
     write calls
     write m.dimensions
     write m.elements
@@ -330,7 +248,7 @@ check_z303()
   assert!(success, "program failed: {stderr}");
   assert_eq!(
     stdout.trim(),
-    "[3, 0]\n0\n[4, 0]\n0\n[0, 5]\n0\n[0, 7]\n0\n0\n[2, 2]\n4\n[[1, 2], [3, 4]]",
+    "[3, 0]\n1\n[4, 0]\n0\n[0, 5]\n1\n[0, 7]\n0\n0\n[2, 2]\n4\n[[1, 2], [3, 4]]",
     "stderr: {stderr}"
   );
   assert_no_leak(&stderr);
@@ -341,13 +259,13 @@ fn rectangular_singleton_slice_and_column_forms() {
   let code = r#"
 fn check_rows() returns nothing
     var m as 2D array of i32 = [[1, 2], [3, 4]]
-    grow dimension 1 of m by 1 = [7, 8]
+    grow dimension 1 of m by [7, 8]
     write m
 end fn
 
 fn check_columns() returns nothing
     var m as 2D array of i32 = [[1, 2], [3, 4]]
-    grow dimension 2 of m by 1 = [7, 8]
+    grow dimension 2 of m by [7, 8]
     write m
 end fn
 
@@ -369,7 +287,7 @@ fn rectangular_grow_then_shrink_restores_the_original() {
   let code = r#"
 fn check() returns nothing
     var m as 2D array of i32 = [[1, 2], [3, 4]]
-    grow dimension 2 of m by 1 = [9, 9]
+    grow dimension 2 of m by [9, 9]
     write m
     shrink dimension 2 of m by 1
     write m
@@ -394,7 +312,7 @@ fn check() returns nothing
     var m as 2D array of i32 = [[1, 2, 3, 4, 5]]
     shrink dimension 1 of m by 1
     write m.dimensions
-    grow dimension 1 of m by 2 = [[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]]
+    grow dimension 1 of m by [[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]]
     write m
     write m.dimensions
 end fn
@@ -422,7 +340,7 @@ end fn
 fn check() returns nothing
     var m as 2D array of i32 = [[1, 2, 3, 4, 5]]
     shrink dimension 1 of m by 1
-    grow dimension 1 of m by 2 = wrong()
+    grow dimension 1 of m by wrong()
     write m
 end fn
 
@@ -466,7 +384,7 @@ fn text_survivors_move_without_leaking() {
   let code = r#"
 fn check_rank_one() returns nothing
     var xs as array of text = ["a", "b", "c"]
-    grow xs by 1 = ["d"]
+    grow xs by ["d"]
     write xs
     shrink xs by 1
     write xs
@@ -474,7 +392,7 @@ end fn
 
 fn check_rectangular() returns nothing
     var m as 2D array of text = [["a", "b"], ["c", "d"]]
-    grow dimension 2 of m by 1 = ["e", "f"]
+    grow dimension 2 of m by ["e", "f"]
     write m
     shrink dimension 2 of m by 1
     write m
@@ -508,7 +426,7 @@ end type
 
 fn check_jagged() returns nothing
     var rows as array of array of i32 = [[1, 2], [3, 4]]
-    grow rows[1] by 1 = [5]
+    grow rows[1] by [5]
     write rows
     shrink rows[2] by 1
     write rows
@@ -516,7 +434,7 @@ end fn
 
 fn check_field() returns nothing
     var bag as Bag = Bag([1, 2, 3])
-    grow bag.items by 1 = [4]
+    grow bag.items by [4]
     write bag.items
     shrink bag.items by 1
     write bag.items
@@ -524,7 +442,7 @@ end fn
 
 fn check_nested_field_row() returns nothing
     var g as Grid = Grid([[1, 2], [3, 4]])
-    grow g.rows[1] by 1 = [5]
+    grow g.rows[1] by [5]
     write g.rows
 end fn
 
@@ -553,7 +471,7 @@ end type
 
 fn check_jagged() returns nothing
     var rows as array of array of i32 = [[1, 2], [3, 4]]
-    grow rows by 1 = [[5, 6]]
+    grow rows by [[5, 6]]
     write rows
     shrink rows by 1
     write rows
@@ -561,7 +479,7 @@ end fn
 
 fn check_jagged_text() returns nothing
     var rows as array of array of text = [["a"], ["b"]]
-    grow rows by 1 = [["c"]]
+    grow rows by [["c"]]
     write rows
     shrink rows by 2
     write rows
@@ -569,7 +487,7 @@ end fn
 
 fn check_text_field() returns nothing
     var bag as Bag = Bag(["a", "b"])
-    grow bag.items by 1 = ["c"]
+    grow bag.items by ["c"]
     write bag.items
     shrink bag.items by 2
     write bag.items
@@ -601,18 +519,18 @@ var gt as array of text = ["a", "b"]
 var gb as Bag = Bag([1, 2])
 
 fn check_globals() returns nothing
-    grow g by 2 = [4, 5]
+    grow g by [4, 5]
     write g
     shrink g by 1
     write g
-    grow gt by 1 = ["c"]
+    grow gt by ["c"]
     write gt
     shrink gt by 1
     write gt
 end fn
 
 fn check_global_field() returns nothing
-    grow gb.items by 1 = [3]
+    grow gb.items by [3]
     write gb.items
     shrink gb.items by 1
     write gb.items
@@ -676,9 +594,9 @@ fn grow_and_shrink_survive_the_ir_roundtrip() {
   let code = r#"
 fn check() returns nothing
     var m as 2D array of i32 = [[1, 2], [3, 4]]
-    grow dimension 1 of m by 1 = [7, 8]
+    grow dimension 1 of m by [7, 8]
     write m
-    grow dimension 2 of m by 1 = [9, 9, 9]
+    grow dimension 2 of m by [9, 9, 9]
     write m
     shrink dimension 2 of m by 1
     shrink dimension 1 of m by 1
