@@ -1194,12 +1194,13 @@ Not registered — basic indentation and spacing rules
     🟡 In progress — surfaced by LDP-0003 Phase 4b-1 (enum variant array fields)
 
     The enum struct is now sized in **bytes** (`1 + ceil(max variant payload
-    bytes / 8)` i64 words) rather than in field count, so a payload wider than
-    eight bytes no longer overflows its slot. Remaining: there is no
-    `Struct → Struct` conversion, so passing a variant value where the enum type
-    is expected (`show(Named("abc"))` for `fn show(s as Shape)`) reaches the
-    `ice!` in `generate_type_conversion`; `write` of an enum still ICES ([T-022]);
-    and the enum-variant array-field gate in semantic analysis is still closed.
+    bytes / 8)` i64 words) rather than in field count; a variant value converts to
+    its enum type (discriminant at 0, payload at 8); the simple-name wrapper
+    forwards a `text` parameter as the pointer the constructor expects; and
+    `collect_text_allocas` dispatches on the discriminant, so an enum's `text`
+    payload is released at scope exit. Remaining: copying an enum by value (the
+    same dispatch in the copy direction), `write` of an enum ([T-022]), and the
+    enum-variant array-field gate in semantic analysis.
 
     #### Source
 

@@ -983,6 +983,71 @@ impl<'a> IrGenerator<'a> {
           .extract_field(value, name, 0, IrType::raw_ptr());
         out.push(ptr);
       }
+      IrType::Struct { name } if self.enum_variants.contains_key(name) => {
+        // An enum's active variant is known only at run time, so the payload pointer
+        // is selected through a slot: null when the active variant owns no text, the
+        // payload pointer otherwise (T-044). The slot also keeps the collected value
+        // dominating the use after the dispatch.
+        let variants = self.enum_variants.get(name).cloned().unwrap_or_default();
+        // (variant name, discriminant, owning fields as (field index, type))
+        type Case = (String, usize, Vec<(u32, IrType)>);
+        let mut cases: Vec<Case> = Vec::new();
+        for (variant, index) in &variants {
+          let variant_ty = format!("{name}__{variant}");
+          let Some(def) = self.builder.module().struct_def(&variant_ty) else {
+            continue;
+          };
+          let owning: Vec<(u32, IrType)> = def
+            .fields
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, (_, field_ty))| Self::collects_text_by_value(field_ty))
+            .map(|(i, (_, field_ty))| (i as u32, field_ty.clone()))
+            .collect();
+          if !owning.is_empty() {
+            cases.push((variant.clone(), *index, owning));
+          }
+        }
+        // No variant owns text: nothing to collect, and a null pointer must not
+        // enter the free list.
+        if cases.is_empty() {
+          return;
+        }
+        let slot = self.builder.alloca(IrType::raw_ptr());
+        let null = self.builder.const_null();
+        self.builder.store(null, slot);
+        let disc = self.builder.extract_field(value, name, 0, IrType::I64);
+        let done = self.builder.create_block("enum.text.done");
+        for (variant, index, owning) in cases {
+          let variant_ty = format!("{name}__{variant}");
+          let index_value = self.builder.const_int(IrType::I64, index as i64);
+          let is_this = self.builder.eq(disc, index_value);
+          let case = self.builder.create_block(format!("enum.text.{variant}"));
+          let next = self
+            .builder
+            .create_block(format!("enum.text.{variant}.next"));
+          self.builder.cond_br(is_this, case, next);
+          self.builder.position_at(case);
+          for (field_index, field_ty) in owning {
+            let field =
+              self
+                .builder
+                .extract_field(value, &variant_ty, field_index, field_ty.clone());
+            if let IrType::Struct { name: text_name } = &field_ty {
+              let ptr = self
+                .builder
+                .extract_field(field, text_name, 0, IrType::raw_ptr());
+              self.builder.store(ptr, slot);
+            }
+          }
+          self.builder.br(done);
+          self.builder.position_at(next);
+        }
+        self.builder.br(done);
+        self.builder.position_at(done);
+        out.push(self.builder.load(slot, IrType::raw_ptr()));
+      }
       IrType::Struct { name } => {
         // Use the IR module's struct definition (not `type_layouts`) because it
         // carries the correct field layout, including the discriminant field for
