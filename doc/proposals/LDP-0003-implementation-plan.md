@@ -3114,8 +3114,8 @@ Struct`/`Variant` descent). Out-of-range indices and arrays mutated anywhere in
 **§2.1.6 status: complete.** The rule is enforced, every admitted initialiser is
 emitted as static data (module load allocates nothing), and every
 constant-in-principle form the clause covers — arrays included — folds. Two
-exclusions remain, both general (non-array) limitations: an integer `^` and a
-member read rooted at a struct/enum global.
+exclusions remain, both general (non-array) limitations: an integer `^` ([T-005])
+and a member read rooted at a struct/enum global ([T-052]).
 
 An integer `^` deliberately stays on the runtime path: the interpreter converts
 both operands to `f64` while `Pow` keeps the integer result type, so a folded

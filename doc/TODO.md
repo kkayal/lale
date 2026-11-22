@@ -1549,9 +1549,9 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     An integer `^` is not folded: the interpreter converts both operands to
     `f64` while the instruction keeps the integer result type, so a folded value
     would disagree with the program. A member read rooted at a struct or enum
-    global (whose initialiser need not be constant) is not folded either. Both
-    are general limitations, not array ones; each needs a semantic fix or folder
-    support before the gate can admit it.
+    global (whose initialiser need not be constant) is not folded either
+    ([T-052]). Both are general limitations, not array ones; each needs a
+    semantic fix or folder support before the gate can admit it.
 
     #### Effort
 
@@ -1586,6 +1586,87 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
       the 1.0.0 completion state.
     - The plan's Phase 8 heading reads “(implemented)” and its stale counts are
       removed.
+
+23. **[T-052] A member read of a constant struct/enum global does not fold**
+
+    #### Status
+
+    🟢 Not started — coverage only; the read is rejected, never wrong
+
+    #### Source
+
+    `src/semantic_analysis/analyzer.rs` (`needs_constant_global_initializer`,
+    `is_constant_aggregate_read`) and `IrGenerator::constant_aggregate` /
+    `element_constant` in `src/ir_gen.rs`.
+
+    #### Problem
+
+    A module-level initialiser may read out of a constant array global, including
+    a field of one of its elements, but the same field read rooted at a plain
+    struct or enum global is rejected:
+
+    ```lale
+    type Point
+        x as i32
+        y as i32
+    end type
+
+    var pts as array of Point = [Point(1, 2), Point(3, 4)]
+    var a as i32 = pts[2].x        // folds
+
+    var p as Point = Point(1, 2)
+    var b as i32 = p.x             // rejected: "computed when the program runs"
+    ```
+
+    The cause is the rule, not the folder: `needs_constant_global_initializer`
+    covers scalars, `text`, `binary`, and arrays, but not a named aggregate. A
+    struct or enum global may therefore be built at module load from runtime
+    values, so its fields are runtime facts at every use and the gate must reject
+    the read. The folder can already materialise a `Constant::Struct` /
+    `Constant::Variant`, so the IR side is ready.
+
+    This is a coverage limit, not a soundness bug. It is not array-related (the
+    array-rooted form works), and it does not block LDP-0003 §2.1.6, whose clause
+    is enforced.
+
+    #### Fix
+
+    Two options, differing in language surface:
+
+    1. **Track constant aggregate bindings (additive).** Record the name of a
+       module-level struct/enum global whose own initialiser is a constant
+       constructor — the same pattern `constant_optional_aggregates` already uses
+       for optionals — and admit a field read rooted at such a binding under the
+       existing end-of-module never-mutated check. A global built at load time
+       stays rejected, so no accepted program changes.
+    2. **Require constant initialisers for struct/enum globals.** Extend
+       `needs_constant_global_initializer` to named types, mirroring arrays. This
+       is the principled rule and would make every aggregate global static, but
+       it is a language restriction (`var p as Point = make_point()` at module
+       scope becomes a compile error), so it needs a fixture migration and a
+       migration note.
+
+    Option 1 closes the folding gap without changing what is accepted; option 2
+    also removes the “an aggregate initializer is not yet guaranteed to be
+    static” caveat in `lale.md`.
+
+    #### Tests
+    - `var p as Point = Point(1, 2); var b as i32 = p.x` folds, the global
+      carries a literal, and `@main` allocates nothing.
+    - The same read on an enum global folds.
+    - A struct global initialised from a function call still rejects the read.
+    - A struct global written anywhere in the module rejects the read (deferred
+      check).
+    - An array-rooted read (`pts[2].x`) still folds.
+
+    #### Effort
+
+    Small (~0.5 d) for option 1; Medium (~2–4 d) for option 2 with the fixture
+    migration.
+
+    #### Depends on
+
+    Nothing. Reuses the deferred constant-read machinery from [T-050].
 
 ---
 
