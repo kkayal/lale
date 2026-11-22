@@ -8652,8 +8652,21 @@ impl<'a> IrGenerator<'a> {
     // appear once, with a `dimensions` list and the flat row-major values. A
     // reference reads through to its array target (LDP-0003 §3.1.4).
     if let Some((element, rank)) = resolved_ir_type.as_ref().and_then(Self::array_view) {
-      let value = self.generate_expr_with_resolved_type(&debug.value, resolved_ir_type.as_ref());
-      let json = self.format_dynamic_array_json(value, element, rank, &expr_unit);
+      // Resolve the descriptor's *address*: a stored array (a variable, a field,
+      // a partial index) is read in place, and an rvalue is materialised in a
+      // slot and registered as a statement temporary, so the end-of-statement
+      // drain releases its payload. This is the same path `write` uses
+      // (LDP-0003 §3.4, §3.1.2).
+      let descriptor = Self::unwrap_or_panic(
+        self.dynamic_array_storage(&debug.value),
+        "resolving dynamic-array storage for debug",
+      )
+      .map(|(address, _)| address);
+      let descriptor = match descriptor {
+        Some(address) => address,
+        None => ice!("an array operand has no storage to debug"),
+      };
+      let json = self.format_dynamic_array_json(descriptor, element, rank, &expr_unit);
 
       let prefix = self.builder.const_string(format!(
         "{}DEBUG: {} = {}",
@@ -11247,29 +11260,6 @@ impl<'a> IrGenerator<'a> {
     Ok(result)
   }
 
-  /// The declared unit of the field a member access denotes, or `None` when the
-  /// operand is not a struct-field access or the field is not registered.
-  ///
-  /// Mirrors `UnitComputer`'s member-access rule so `unit of s.field` returns the
-  /// field's declared unit instead of reaching the identifier-only ICE.
-  fn member_field_unit(&self, operand: &Expr) -> Option<String> {
-    let Expr::MemberAccess(access) = operand else {
-      return None;
-    };
-    let object_type = self.lookup_expr_type(&access.object);
-    let type_name = match object_type.rsplit_once('.') {
-      Some((_, simple)) => simple,
-      None => object_type.as_str(),
-    };
-    let manager = self.symbol_manager?;
-    let type_info = manager.lookup_type(type_name)?;
-    type_info
-      .fields
-      .iter()
-      .find(|(name, ..)| name == &access.member.node)
-      .map(|(_, _, unit, _, _)| unit.clone().unwrap_or_default())
-  }
-
   /// Generate code for a unary expression, handling type queries and pointer operations.
   fn generate_unary_expr(&mut self, unary: &UnaryExpr, resolved_type: Option<&IrType>) -> ValueId {
     match &unary.operator {
@@ -11286,39 +11276,18 @@ impl<'a> IrGenerator<'a> {
         Self::unwrap_or_panic(self.generate_size_of(&unary.operand), "`size of`")
       }
       UnaryOp::UnitOf => {
-        // Unit query: unit of x
-        // Returns the physical unit as a string
-        let unit_str = if let Some(manager) = &self.symbol_manager {
-          // Try to extract variable name from operand
-          if let Expr::Identifier(id) = &*unary.operand {
-            if let Ok(Some(symbol)) = manager.lookup_var_symbol(id.name()) {
-              symbol.physical_unit.clone().unwrap_or_else(|| {
-                eprintln!(
-                  "WARNING: `unit of` operator on variable '{}' with no physical unit \
-                     — defaulting to empty string",
-                  id.name()
-                );
-                "".to_string()
-              })
-            } else {
-              ice!(
-                "unit of operator applied to undefined variable '{}' — semantic analysis should have resolved all identifiers",
-                id.name()
-              );
-            }
-          } else if let Some(unit) = self.member_field_unit(&unary.operand) {
-            // `unit of s.field` (`UnitComputer` resolves the same declared
-            // field unit; LDP-0003 §4.2.14).
-            unit
-          } else {
-            ice!(
-              "unit of operator on non-identifier expression — semantic analysis should have validated operand types"
-            );
-          }
-        } else {
-          ice!(
-            "unit of operator requires symbol manager context — invariant violation in IR generation"
-          );
+        // The analyzer folds the operand's unit (it is the only pass with the
+        // array-shape table that `determinant`'s unit rule needs) and records
+        // the text by source location. IR generation must not recompute it
+        // (T-046, LDP-0003 §4.2.14).
+        let unit_str = match self
+          .symbol_manager
+          .and_then(|manager| manager.lookup_unit_of_fold(&unary.location))
+        {
+          Some(text) => text,
+          // No fold is recorded when the analyzer did not visit this node;
+          // fall back to the expression's recorded unit.
+          None => self.lookup_expr_unit(&unary.operand),
         };
         self.builder.const_string(&unit_str)
       }

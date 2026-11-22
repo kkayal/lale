@@ -156,9 +156,13 @@ end match
 // cross product of two three-element arrays; crossing the launch direction with
 // the vertical axis gives a horizontal normal. `debug` prints to the error
 // stream with type and unit.
+//
+// A module-level array must start from a compile-time constant, so the normal
+// starts empty and top-level code computes it (LDP-0003 §2.1.6).
 var p⃗ as array of f64 in <m/s> = [vx₀, 0.0, vy₀]
 var k⃗ as array of f64 = [0.0, 0.0, 1.0]
-var n⃗ as array of f64 in <m/s> = p⃗ cross k⃗
+var n⃗ as array of f64 in <m/s> = []
+n⃗ = p⃗ cross k⃗
 debug p⃗
 debug n⃗
 

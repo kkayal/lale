@@ -256,36 +256,96 @@ check()
   );
 }
 
-/// A non-constant initialiser is not folded: module load keeps the runtime
-/// construction path, and the program still works (§2.1.6 says such a global
-/// should be rejected; that check is not part of this increment).
+/// A module-level array must initialise to a compile-time constant, so a call
+/// in the initialiser is rejected (LDP-0003 §2.1.6).
 #[test]
-fn non_constant_global_array_still_initialises() {
+fn non_constant_global_array_initialiser_is_rejected() {
   let code = r#"
 fn make() returns i32
     return 5
 end fn
 
 var nums as array of i32 = [make(), 2]
+"#;
+  let (stdout, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(
+    !success,
+    "a non-constant global array initialiser must be rejected; stdout: {stdout}"
+  );
+  assert!(
+    stderr.contains("needs a compile-time constant initialiser"),
+    "expected the §2.1.6 diagnostic, got: {stderr}"
+  );
+}
+
+/// The whole value may be non-constant even when no literal is involved: a
+/// call-producing initialiser is rejected and the diagnostic names it.
+#[test]
+fn non_constant_whole_array_global_is_rejected() {
+  let code = r#"
+fn make() returns array of i32
+    return [1, 2]
+end fn
+
+var nums as array of i32 = make()
+"#;
+  let (stdout, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(
+    !success,
+    "a call-producing global array initialiser must be rejected; stdout: {stdout}"
+  );
+  assert!(
+    stderr.contains("needs a compile-time constant initialiser") && stderr.contains("'make()'"),
+    "expected the §2.1.6 diagnostic naming the call, got: {stderr}"
+  );
+}
+
+/// The rule is recursive: one non-constant element inside an otherwise literal
+/// array is enough to reject the declaration.
+#[test]
+fn non_constant_nested_element_global_is_rejected() {
+  let code = r#"
+fn make() returns i32
+    return 5
+end fn
+
+var grid as 2D array of i32 = [[1, 2], [make(), 4]]
+"#;
+  let (stdout, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(
+    !success,
+    "a nested runtime element must reject the declaration; stdout: {stdout}"
+  );
+  assert!(
+    stderr.contains("part of the array initialiser"),
+    "expected the §2.1.6 diagnostic, got: {stderr}"
+  );
+}
+
+/// Zero-product declarations are compile-time constants too: an empty literal
+/// folds, and a shape-only declaration emits a null-`ptr` descriptor with no
+/// payload (§2.1.6, §2.1.11).
+#[test]
+fn zero_product_global_declarations_are_accepted() {
+  let code = r#"
+var empty as array of i32 = []
+var grid as 2D array of i32 of 3 by 0 elements
 
 fn check() returns nothing
-    write nums.elements
-    write nums[1]
+    write empty.elements
+    write grid.dimensions[1]
+    write grid.dimensions[2]
+    write grid.elements
 end fn
 
 check()
 "#;
-  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
-  assert!(success, "program failed: {ir}");
-  assert_eq!(stdout.trim(), "2\n5");
-  let global = global_line(&ir, "nums").unwrap_or_default();
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "0\n3\n0\n0", "stderr: {stderr}");
   assert!(
-    !global.contains('='),
-    "a non-constant initialiser must keep the runtime path, got: {global}"
-  );
-  assert!(
-    !ir.contains("HEAP LEAK"),
-    "the runtime-constructed payload is released at program exit, got: {ir}"
+    !stderr.contains("HEAP LEAK"),
+    "a zero-product global owns no payload, got: {stderr}"
   );
 }
 

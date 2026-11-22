@@ -3751,6 +3751,97 @@ impl<'a> SemanticAnalyzer<'a> {
     Some(shape)
   }
 
+  /// A declared type whose module-level initialiser must be a compile-time
+  /// constant: a scalar family, `text` / `binary`, or an array of one
+  /// (LDP-0003 §2.1.6). An aggregate keeps its constructor path until aggregate
+  /// constants are folded into static data.
+  fn needs_constant_global_initializer(type_str: &str) -> bool {
+    let base = TypeInference::optional_inner_type(type_str).trim();
+    is_array_type_str(base)
+  }
+
+  /// Whether `expr` is foldable to a module-level constant (ARCHITECTURE §5.29,
+  /// LDP-0003 §2.1.6).
+  ///
+  /// The rule is recursive: a literal is constant when its parts are; a uniform
+  /// fill needs a constant count and a constant value; a type or enum-variant
+  /// constructor is constant when its arguments are; a variable reference is
+  /// constant only when the variable's value is tracked as a constant.
+  fn is_constant_initializer(&mut self, expr: &Expr, expected: Option<&str>) -> bool {
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    match expr {
+      Expr::ArrayLiteral(literal) => {
+        // The declared array type supplies the element type each leaf literal
+        // needs (a bare integer literal has no type on its own).
+        let element_type = expected
+          .and_then(TypeInference::dynamic_array_element_type)
+          .map(str::to_string);
+        if let Some(value) = &literal.fill {
+          let count_ok = literal.fill_count.as_deref().is_none_or(|count| {
+            matches!(
+              self.expr_const_value_typed(count, Some("u64")),
+              EvalResult::Value(_)
+            )
+          });
+          let dims_ok = literal.fill_dims.iter().all(|dimension| {
+            matches!(
+              self.expr_const_value_typed(dimension, Some("u64")),
+              EvalResult::Value(_)
+            )
+          });
+          count_ok && dims_ok && self.is_constant_initializer(value, element_type.as_deref())
+        } else {
+          literal
+            .elements
+            .iter()
+            .all(|element| self.is_constant_initializer(element, element_type.as_deref()))
+        }
+      }
+      Expr::NothingExpr => true,
+      // A character (or boolean) literal is a constant by construction; the
+      // numeric evaluator does not model the `char` type.
+      Expr::CharLiteral(_) | Expr::BoolLiteral(_) => true,
+      Expr::Identifier(id) => {
+        // A constant global can seed another (`var b = a`); an identifier that
+        // is not a variable is a zero-argument enum variant (`Red`).
+        match self.symbols.lookup_var_symbol(id.name()) {
+          Ok(Some(_)) => self
+            .symbols
+            .lookup_variable_const_value(id.name())
+            .is_some(),
+          Ok(None) => true,
+          Err(_) => false,
+        }
+      }
+      Expr::FnCallExpr(call) => {
+        // A type constructor (`Person("a", 1)`) or an enum-variant constructor
+        // (`Named("x")`, stored as `Thing__Named`) is constant when every
+        // argument is; a user function is not.
+        let last = call.target.node.last().map(String::as_str).unwrap_or("");
+        let joined = call.target.node.join("__");
+        let call_type = self.expr_type(expr);
+        let is_constructor = self.symbols.lookup_type(&joined).is_some()
+          || self.symbols.lookup_type(last).is_some()
+          || self
+            .symbols
+            .lookup_type(&format!("{call_type}__{last}"))
+            .is_some();
+        is_constructor
+          && call
+            .arguments
+            .iter()
+            .all(|argument| self.is_constant_initializer(argument, None))
+      }
+      _ => matches!(
+        self.expr_const_value_typed(expr, expected),
+        EvalResult::Value(_)
+      ),
+    }
+  }
+
   /// The statically known shape of an array *value* expression, when there is
   /// one: a tracked variable, or an array literal (LDP-0003 §3.7).
   fn static_array_shape(&mut self, expr: &Expr) -> Option<Vec<u64>> {
@@ -5535,6 +5626,35 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     self.visit_expr(value_expr);
 
+    // A module-level `var` initialises to compile-time constant data
+    // (ARCHITECTURE §5.29, LDP-0003 §2.1.6): the value — and, for an array,
+    // every element — is baked into the program file, so module load performs no
+    // allocation. A value produced by a user function or a runtime operation has
+    // to be built by top-level code instead. An aggregate keeps its constructor
+    // path until aggregate constants are folded to static data.
+    if self.symbols.current_scope() == &VarScope::Global {
+      let type_str = match &def.type_annotation {
+        Some(annotation) => TypeInference::type_name_to_string(annotation),
+        None => self.expr_type(value_expr),
+      };
+      if Self::needs_constant_global_initializer(&type_str)
+        && !self.is_constant_initializer(value_expr, Some(&type_str))
+      {
+        let subject = match value_expr {
+          Expr::ArrayLiteral(_) => "part of the array initialiser".to_string(),
+          other => format!("'{}'", ExpressionAnalyzer::expr_to_string(other)),
+        };
+        self.add_error(
+          format!(
+            "a module-level `var` needs a compile-time constant initialiser; {subject} is \
+             computed when the program runs. Move the setup into top-level code \
+             (ARCHITECTURE §5.29, LDP-0003 §2.1.6)"
+          ),
+          &def.location,
+        );
+      }
+    }
+
     // Binding a reference freezes the origin's root for the rest of the
     // function, and — for a sub-object origin — the referenced path
     // (LDP-0003 §3.1.4, §8.1.2). A `ref to` initialiser always produces a
@@ -6471,6 +6591,38 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_expr(index);
     }
 
+    // Capture the target's statically known shape before the resize forgets it.
+    // A module-level array is skipped: another function may have resized it, and
+    // the per-function shape snapshot would then be stale, so those targets stay
+    // on the runtime check (A-1).
+    let target_shape = if grow.indices.is_empty()
+      && grow.target.node.len() == 1
+      && let Some(name) = grow.target.node.first()
+    {
+      let is_global = match self.symbols.get_all_symbol_tables() {
+        Ok(tables) => tables
+          .get(&VarScope::Global)
+          .is_some_and(|table| table.contains_key(name)),
+        Err(error) => {
+          // The static shape check is an optimisation; the runtime check still
+          // applies. An unreadable table skips it rather than guessing that
+          // the target is local.
+          self.add_error(
+            format!("internal symbol-table failure while checking a literal `grow` value: {error}"),
+            &grow.location,
+          );
+          true
+        }
+      };
+      if is_global {
+        None
+      } else {
+        self.array_var_extents.get(name).cloned().flatten()
+      }
+    } else {
+      None
+    };
+
     // A resize changes an extent, so a previously recorded static shape no
     // longer describes the value (LDP-0003 §3.7).
     if grow.indices.is_empty()
@@ -6593,6 +6745,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           &grow.value,
           &grow.location,
         );
+        if grow.amount_from_value {
+          self.check_rectangular_grow_value_shape(
+            dimension as u64,
+            rank,
+            &grow.value,
+            target_shape.as_deref(),
+            &grow.location,
+          );
+        }
       }
     }
   }
@@ -7823,12 +7984,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   fn visit_debug(&mut self, debug: &DebugStmt) {
     self.visit_expr(&debug.value);
     self.check_expr_type_is_concrete(&debug.value, &debug.location, "debug");
-    // An array literal carries no declared element type of its own; `debug` and
-    // the output statements share one diagnostic for it (LDP-0003 Z1.02).
-    if self.reject_array_literal_operand(&debug.value, &debug.location, "debug") {
-      return;
-    }
-    self.reject_rvalue_dynamic_array_operand(&debug.value, "`debug` of");
+    // An array literal carries no declared element type of its own, so `debug`
+    // and the output statements share one diagnostic for it (LDP-0003 Z1.02).
+    // A typed array operand — a variable, a field read, a partial index, or a
+    // call result — is rendered like `write` renders it (V-12).
+    self.reject_array_literal_operand(&debug.value, &debug.location, "debug");
   }
 
   /// Stdin statement: validates the target is of type text.
@@ -8349,6 +8509,52 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // be an rvalue now: code generation materialises its descriptor and
       // releases it at the end of the statement (LDP-0003 §3.1.2).
       self.visit_expr(&un.operand);
+      if un.operator == UnaryOp::UnitOf {
+        // Fold the unit while the array-shape table is available: `determinant`
+        // raises the element unit to the square extent (LDP-0003 §3.7), and IR
+        // generation has no shape table (T-046). A variable keeps its recorded
+        // unit text — that is what `#unit of` has always reported, including the
+        // `1` a cancelled ratio carries — and every other expression folds
+        // through `UnitComputer`. A unitless or unknown operand yields the empty
+        // text.
+        let recorded = match &*un.operand {
+          Expr::Identifier(id) => {
+            let symbol = match self.symbols.lookup_var_symbol(id.name()) {
+              Ok(symbol) => symbol,
+              Err(error) => {
+                self.add_error(
+                  format!("internal symbol-table failure while folding `#unit of`: {error}"),
+                  &un.location,
+                );
+                None
+              }
+            };
+            symbol
+              .and_then(|symbol| symbol.physical_unit.clone())
+              .map(|unit| {
+                // A declared unit is stored with its brackets; an inferred
+                // dimensionless unit is stored as `1`. Report both in the
+                // canonical `<unit>` form.
+                if unit.is_empty() {
+                  String::new()
+                } else if unit.starts_with('<') {
+                  unit
+                } else {
+                  format!("<{unit}>")
+                }
+              })
+          }
+          _ => None,
+        };
+        let text = match recorded {
+          Some(text) => text,
+          None => match self.expr_unit(&un.operand) {
+            ExprUnit::Unit(unit) => format!("<{unit}>"),
+            ExprUnit::Unitless | ExprUnit::Unknown => String::new(),
+          },
+        };
+        self.symbols.record_unit_of_fold(&un.location, text);
+      }
     } else {
       // Other unary operators (Neg, Not, Invert, etc.)
       self.visit_expr(&un.operand);
@@ -9991,6 +10197,81 @@ impl<'a> SemanticAnalyzer<'a> {
         ),
         location,
       );
+    }
+  }
+
+  /// Statically check a rectangular grow's **value-form** initialiser against
+  /// the target's known shape.
+  ///
+  /// The value supplies the added extent along the grown dimension, so only the
+  /// other dimensions can mismatch. A rank-`(r-1)` value is the singleton-slice
+  /// form and adds one row or plane (LDP-0003 §2.1.8); its dimensions map around
+  /// the grown one. The runtime check covers every case that is not statically
+  /// known.
+  fn check_rectangular_grow_value_shape(
+    &mut self,
+    dimension: u64,
+    rank: u64,
+    value: &Expr,
+    target_shape: Option<&[u64]>,
+    location: &SourceLocation,
+  ) {
+    let Some(target) = target_shape else {
+      return;
+    };
+    let mut operand = value;
+    while let Expr::Grouped(inner) = operand {
+      operand = inner;
+    }
+    let Expr::ArrayLiteral(literal) = operand else {
+      return;
+    };
+    if literal.fill.is_some() {
+      return;
+    }
+    let Some(shape) = Self::array_literal_shape(literal) else {
+      // A ragged literal is reported by the rectangular-literal checks.
+      return;
+    };
+    let dimension_index = (dimension - 1) as usize;
+    let slice = shape.len() + 1 == rank as usize;
+    if !slice && shape.len() != rank as usize {
+      self.add_error(
+        format!(
+          "the initialiser for growing dimension {dimension} must have rank {rank} or be a \
+           rank-{} slice, got rank {} (LDP-0003 §2.1.8)",
+          rank - 1,
+          shape.len()
+        ),
+        location,
+      );
+      return;
+    }
+    for (index, extent) in shape.iter().enumerate() {
+      // The value's own dimension for the grown extent supplies the amount and is
+      // therefore unconstrained; a slice has no such dimension at all.
+      let target_index = if slice && index >= dimension_index {
+        index + 1
+      } else {
+        index
+      };
+      if target_index == dimension_index {
+        continue;
+      }
+      let Some(expected) = target.get(target_index) else {
+        continue;
+      };
+      if extent != expected {
+        self.add_error(
+          format!(
+            "the initialiser's extent along dimension {} is {extent}, but the target's \
+             extent is {expected} (LDP-0003 §2.1.8)",
+            target_index + 1
+          ),
+          location,
+        );
+        return;
+      }
     }
   }
 

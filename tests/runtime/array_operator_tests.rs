@@ -273,19 +273,23 @@ check()
 #[test]
 fn units_follow_the_scalar_rules() {
   let code = r#"
-var a as array of f64 in <m> = [1.0, 2.0]
-var b as array of f64 in <m> = [3.0, 4.0]
-var sum as array of f64 in <m> = a + b
-write sum
-write #unit of sum
-var ratio as array of f64 = a / b
-write #unit of ratio
-var scaled as array of f64 in <m> = 2.0 * a
-write #unit of scaled
+fn check() returns nothing
+    var a as array of f64 in <m> = [1.0, 2.0]
+    var b as array of f64 in <m> = [3.0, 4.0]
+    var sum as array of f64 in <m> = a + b
+    write sum
+    write #unit of sum
+    var ratio as array of f64 = a / b
+    write #unit of ratio
+    var scaled as array of f64 in <m> = 2.0 * a
+    write #unit of scaled
+end fn
+
+check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "[4, 6]\n<m>\n1\n<m>", "stderr: {stderr}");
+  assert_eq!(stdout.trim(), "[4, 6]\n<m>\n<1>\n<m>", "stderr: {stderr}");
   assert_no_leak(&stderr);
 }
 
@@ -492,18 +496,22 @@ check()
 #[test]
 fn dot_product_of_empty_operands_yields_zero() {
   let code = r#"
-var e_m as array of f64 in <m> = []
-var e_s as array of f64 in <s> = []
-var square as f64 in <m*m> = e_m dot e_m
-var cross_unit as f64 in <m*s> = e_m dot e_s
-var empty_i as array of i32 = []
-var also_empty as array of i32 = []
-var zero as i32 = empty_i dot also_empty
-write square
-write cross_unit
-write zero
-write #unit of square
-write #unit of cross_unit
+fn check() returns nothing
+    var e_m as array of f64 in <m> = []
+    var e_s as array of f64 in <s> = []
+    var square as f64 in <m*m> = e_m dot e_m
+    var cross_unit as f64 in <m*s> = e_m dot e_s
+    var empty_i as array of i32 = []
+    var also_empty as array of i32 = []
+    var zero as i32 = empty_i dot also_empty
+    write square
+    write cross_unit
+    write zero
+    write #unit of square
+    write #unit of cross_unit
+end fn
+
+check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
@@ -593,11 +601,15 @@ check()
 #[test]
 fn cross_product_multiplies_units() {
   let code = r#"
-var a as array of f64 in <m> = [1.0, 0.0, 0.0]
-var b as array of f64 in <m> = [0.0, 1.0, 0.0]
-var c as array of f64 in <m*m> = a cross b
-write c
-write #unit of c
+fn check() returns nothing
+    var a as array of f64 in <m> = [1.0, 0.0, 0.0]
+    var b as array of f64 in <m> = [0.0, 1.0, 0.0]
+    var c as array of f64 in <m*m> = a cross b
+    write c
+    write #unit of c
+end fn
+
+check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
@@ -792,13 +804,17 @@ check()
 #[test]
 fn matrix_product_multiplies_units() {
   let code = r#"
-var m as 2D array of f64 in <m> = [[1.0, 2.0], [3.0, 4.0]]
-var s as 2D array of f64 in <s> = [[1.0, 0.0], [0.0, 1.0]]
-var product as 2D array of f64 in <m*s> = m * s
-var v as array of f64 in <m> = [1.0, 2.0]
-var applied as array of f64 in <m*m> = m * v
-write #unit of product
-write #unit of applied
+fn check() returns nothing
+    var m as 2D array of f64 in <m> = [[1.0, 2.0], [3.0, 4.0]]
+    var s as 2D array of f64 in <s> = [[1.0, 0.0], [0.0, 1.0]]
+    var product as 2D array of f64 in <m*s> = m * s
+    var v as array of f64 in <m> = [1.0, 2.0]
+    var applied as array of f64 in <m*m> = m * v
+    write #unit of product
+    write #unit of applied
+end fn
+
+check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
@@ -892,12 +908,16 @@ check()
 #[test]
 fn transpose_copies_owning_elements_and_keeps_units() {
   let code = r#"
-var words as 2D array of text = [["a", "b"], ["c", "d"]]
-var matrix as 2D array of f64 in <m> = [[1.0, 2.0], [3.0, 4.0]]
-var transposed as 2D array of f64 in <m> = transpose(matrix)
-write transpose(words)
-write #unit of transposed
-write transposed
+fn check() returns nothing
+    var words as 2D array of text = [["a", "b"], ["c", "d"]]
+    var matrix as 2D array of f64 in <m> = [[1.0, 2.0], [3.0, 4.0]]
+    var transposed as 2D array of f64 in <m> = transpose(matrix)
+    write transpose(words)
+    write #unit of transposed
+    write transposed
+end fn
+
+check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");

@@ -1767,18 +1767,13 @@ and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is **161**
   `rank_ptr_and_capacity_report_the_descriptor`,
   `capacity_follows_the_rank_one_invariants`,
   `rank_ptr_and_capacity_on_synthesised_descriptors`, and four rejection tests.
-- **Compound assignment to a whole sub-array.** Resolved by **rejecting all
-  operators on dynamic-array operands**, not by implementing element-wise
-  arithmetic: the proposal defines no array operator in 1.0.0 (§3.7's
-  component-wise and matrix operations belong to the vector/matrix migration),
-  and the previous behaviour was worse than the recorded limitation. `a + b`
-  and `a ~ b` passed the "types match exactly" rule and produced garbage IR
-  (`Add: operand type mismatch`, or an ICE for `~`), and a whole-variable
-  `a += b` reached the same runtime error, while only the sub-array form was
-  rejected. Binary operators and compound assignment on an array now report a
-  semantic error naming the alternative (a loop, `grow`, `copy of`);
-  element-level compound assignment still works. Covered by
-  `test_array_addition_rejected`, `test_array_append_rejected`,
+- **Compound assignment to a whole sub-array.** Rejected: `rows[1] += …` and
+  `a += b` on a whole array report a semantic error naming the alternative (a
+  loop, `grow`, `copy of`), while element-level compound assignment still works.
+  Whole-array binary operators are **not** rejected: Phase 6a implemented the
+  element-wise operations of §3.7 (`+`, `-`, `*`, `/`, `%`), so the earlier
+  “all operators are rejected” note is superseded. `~` (append) remains
+  rejected. Covered by `test_array_append_rejected`,
   `test_array_compound_assignment_rejected`,
   `test_subarray_compound_assignment_rejected`, and
   `test_element_compound_assignment_remains_valid`.
@@ -2883,9 +2878,10 @@ V-1–V-4 are correctness or safety failures; V-5–V-9 are diagnostics,
 test-coverage, and documentation items. Each has a reproduction and a proposed
 fix, so the acceptance matrix and the code can be brought back into agreement.
 
-**Status (2026-11-22):** V-1–V-7 are fixed; V-8 and V-9 stay open as [T-050] and
-[T-051] in `TODO.md`. Two further defects surfaced while writing the missing
-matrix tests and are recorded below as V-10 and V-11, both fixed.
+**Status (2026-11-22):** V-1–V-7, V-9–V-12 are fixed. V-8's array half is
+fixed; its scalar half stays open as [T-050] in `TODO.md`. Two further defects
+surfaced while writing the missing matrix tests and are recorded below as V-10
+and V-11, both fixed.
 
 ### V-1 — A byte-size overflow panics instead of failing cleanly (Z4.03)
 
@@ -2997,17 +2993,25 @@ message too.
 
 ### V-8 — Non-constant global initialisers are accepted (§2.1.6)
 
-`var nums as array of i32 = [make(), 2]` at module scope runs; scalars
-(`var x as i32 = make()`) are accepted too. §2.1.6 requires rejection. This is a
-pre-existing leniency, recorded in Phase 3b as a known gap; tracked as
-**[T-050]** in `TODO.md` because it is not array-specific.
+_Status:_ **array half fixed (2026-11-22); scalar half open.** A module-level
+array now needs a compile-time constant initialiser. The semantic analyzer
+folds literals, uniform fills, scalar conversions, struct constructors, and
+tracked scalar constants, and rejects a whole-value call, an element call,
+or a nested element call with the §2.1.6 diagnostic. Tests live in
+`tests/runtime/static_folding_tests.rs`. Scalars (`var x as i32 = make()`)
+still take the runtime path — applying the gate to them invalidates about 290
+fixtures — and two constant forms are rejected conservatively because the IR
+folder cannot bake them into static data (an array seeded from a constant
+array global; an array of enum variants). Tracked as **[T-050]** in `TODO.md`,
+including the options for the scalar half.
 
 ### V-9 — Bounds-check and status documentation is stale
 
-Bounds checks also trap under `--release`, matching §2.1.4 but contradicting
-`ARCHITECTURE.md §5.12` (“debug mode only”). LDP-0003 §4.1 and §8.1.1 still say
-nothing is implemented, and the Phase 8 heading says “(planned)” although 8g is
-complete. Tracked as **[T-051]** in `TODO.md`.
+_Status:_ **fixed (2026-11-22).** `ARCHITECTURE.md §5.12` states that bounds
+checking is always on, in debug and release builds alike. LDP-0003 §4.1 is
+labelled as the historical gap list and §8.1.1 records 1.0.0 completion; the
+plan's Phase 8 heading reads “(implemented)”. Tracked as **[T-051]** in
+`TODO.md`.
 
 ### V-10 — Growing a zero-extent dimension by a nonzero block aborted (Z3.04)
 
@@ -3035,18 +3039,20 @@ _Fix:_ both fill paths release the seed through `release_owned_temp`, which
 materialises a descriptor value in a slot first. D1.03 passes in a function, and
 the heap-leak detector reports no leak.
 
-### V-12 — `debug` rejects array rvalues and stored field arrays (open)
+### V-12 — `debug` rejects array rvalues and stored field arrays
 
 `write` renders every typed array operand: a call result (`write make()`) and a
-stored field (`write b.xs`) both print their bracketed values. `debug` rejects
+stored field (`write b.xs`) both print their bracketed values. `debug` rejected
 the same operands with “`debug` of a dynamic-array value is not implemented yet;
 bind it to a variable first (design: LDP-0003 Phase 3)”. Phase 3 is complete, so
-the wording is stale, and the `generate_debug` array branch already handles a
+the wording was stale, and the `generate_debug` array branch already handles a
 descriptor value.
 
-_Proposed fix:_ drop the rvalue guard for `debug` when the operand has a known
-array type and let the statement-temporary release free a call result. This
-needs a decision because the guard predates the Phase 3 ownership work.
+_Fix:_ the rvalue guard is gone when the operand has a known array type, and
+`generate_debug` resolves `dynamic_array_storage` the way `write` does, so a
+stored field array renders too. A call result is released as a statement
+temporary. Covered by `debug_renders_field_and_rvalue_arrays` in
+`tests/runtime/dynamic_array_tests.rs`.
 
 ### Coverage (2026-11-22)
 
@@ -3055,13 +3061,13 @@ properties), Z1.05, Z1.08, Z2.01, Z2.02, Z2.05, Z2.11, M1.07, M1.13, M1.14,
 P1.03, and P1.04, plus Z1.06's capacity-preservation half. The Z-group tests live
 in `tests/runtime/ldp0003_zero_extent_tests.rs`, Z1.06 in
 `tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
-`tests/runtime/array_operator_tests.rs`. The suite is 3935 tests.
+`tests/runtime/array_operator_tests.rs`. The suite is 3950 tests.
 
 ### Second-pass findings (2026-11-22)
 
 A fresh pass over all 89 rows found one further MEDIUM item and four
-wording/status issues. **M-1 is fixed**; the row-format decisions (L-2…L-5) and
-the stale plan text (D-1) remain open for the proposal owner.
+wording/status issues. All are resolved: M-1 and V-12 in code, L-2…L-5 and D-1
+by restating the rows and the plan text.
 
 - ✅ **M-1 (MEDIUM) — Array source properties were not validated in every
   context.** `write m.capacity` on a rectangular array and `f(m.capacity)`
@@ -3080,20 +3086,20 @@ the stale plan text (D-1) remain open for the proposal owner.
   `test_unknown_array_member_reported_in_a_write_operand`,
   `test_struct_fields_named_rank_and_capacity_are_allowed`, and
   `test_elements_and_dimensions_fields_are_reserved`.
-- **L-2 — Z3.05's row is not a mismatch.** “Same as Z3.04 but the value is shaped
-  3×3” is consistent, because the value supplies the added extent. A genuine
-  mismatch fails correctly but at run time although both extents are static.
-- **L-3 — Z1.09 uses literal equality** (`[] == []`), which the literal-type rule
-  rejects; the intent passes with the bound fixtures.
-- **L-4 — Z1.07's required substring `elements=3`** is not produced; the message
-  is “cannot shrink by 4; the array has 3 elements”.
-- **L-5 — M1.04/05/13/14 are spelled as calls** (`dot(a, b)`) while the language
-  uses infix `dot`/`cross`; the behaviour is correct.
-- **D-1 (docs) — stale plan text.** The “Compound assignment to a whole
-  sub-array” entry still says all array operators are rejected; Phase 6a
+- ✅ **L-2 — Z3.05's row is not a mismatch.** The row now states a 2×2 value
+  for a dimension that is 2, and the genuinely mismatched `3 by 0` case is its
+  own compile-time check (`z3_05_static_value_form_mismatch_is_a_compile_error`).
+- ✅ **L-3 — Z1.09 uses literal equality** (`[] == []`), which the literal-type
+  rule rejects; the row was restated over bound fixtures so the intent passes.
+- ✅ **L-4 — Z1.07's required substring `elements=3`** was not produced; the row
+  now accepts the message “cannot shrink by 4; the array has 3 elements”.
+- ✅ **L-5 — M1.04/05/13/14 were spelled as calls** (`dot(a, b)`) while the
+  language uses infix `dot`/`cross`; the rows were restated in infix form.
+- ✅ **D-1 (docs) — stale plan text.** The “Compound assignment to a whole
+  sub-array” entry no longer says all array operators are rejected; Phase 6a
   implemented element-wise arithmetic.
 
-## Phase 8 — The fill clause (planned)
+## Phase 8 — The fill clause (implemented)
 
 **Status:** syntax decided 2026-11-20; the specification is updated and the change is
 **implemented through 8e**. The rectangular shape-only leak found during migration is
@@ -3101,8 +3107,8 @@ fixed: `resize_initializer` compared the value's inner type against the **target
 spelling, so for a rectangular grow (whose initialiser is a rank-(r-1) slice) the
 optional was never unwrapped and its has-value flag was stored where `ptr` belongs.
 It now compares against the initialiser's own type, and the shape-only path releases
-the seed. 8g is complete: build, 3878 tests, clippy, fmt, doctests, `lale-validate`
-(0 H / 11 M / 139 L), and `complex.lale` byte-identical plain and under `--roundtrip`.
+the seed. 8g is complete: build, the full test suite, clippy, fmt, doctests,
+`lale-validate`, and `complex.lale` byte-identical plain and under `--roundtrip`.
 
 **Goal:** replace the bracketed fill _value_ with a declaration _clause_, and
 remove the explicit-count growth form, so that a count is written exactly once

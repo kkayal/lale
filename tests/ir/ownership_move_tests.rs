@@ -140,7 +140,8 @@ fn make() returns array of text
     return local
 end fn
 
-var got as array of text = make()
+var got as array of text = []
+got = make()
 write "{got[1]}"
 "#;
   let (stdout, ir) = run_lale_full(code, &["--print-ir"]).expect("program should run");

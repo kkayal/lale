@@ -1186,15 +1186,19 @@ write d
     // The cross product is perpendicular to both operands, so dotting it
     // against a and b yields 0; its squared length is 30² = 900.
     let source = r#"
-var a as array of f64 = [10.0, 0.0, 0.0]
-var b as array of f64 = [2.0, 3.0, 0.0]
-var c as array of f64 = a cross b
-var c_dot_a as f64 = c dot a
-var c_dot_b as f64 = c dot b
-var c_dot_c as f64 = c dot c
-write c_dot_a
-write c_dot_b
-write c_dot_c
+fn check() returns nothing
+    var a as array of f64 = [10.0, 0.0, 0.0]
+    var b as array of f64 = [2.0, 3.0, 0.0]
+    var c as array of f64 = a cross b
+    var c_dot_a as f64 = c dot a
+    var c_dot_b as f64 = c dot b
+    var c_dot_c as f64 = c dot c
+    write c_dot_a
+    write c_dot_b
+    write c_dot_c
+end fn
+
+check()
 "#;
     let (success, stdout, stderr) = run_lale_program(source);
     assert!(

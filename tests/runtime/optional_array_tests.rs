@@ -92,17 +92,21 @@ check()
 #[test]
 fn nothing_and_present_are_both_constructible() {
   let code = r#"
-var empty as array of i32? = nothing
-when empty has no value
-    write "none"
-end when
+fn check() returns nothing
+    var empty as array of i32? = nothing
+    when empty has no value
+        write "none"
+    end when
 
-var present as array of i32? = [1, 2, 3]
-when present has value
-    var xs as array of i32 = value of present
-    write xs.elements
-    write xs[2]
-end when
+    var present as array of i32? = [1, 2, 3]
+    when present has value
+        var xs as array of i32 = value of present
+        write xs.elements
+        write xs[2]
+    end when
+end fn
+
+check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
@@ -113,18 +117,22 @@ end when
 #[test]
 fn a_copy_of_an_optional_array_is_independent() {
   let code = r#"
-var original as array of i32? = [1, 2, 3]
-var copy as array of i32? = original
+fn check() returns nothing
+    var original as array of i32? = [1, 2, 3]
+    var copy as array of i32? = original
 
-when copy has value
-    var changed as array of i32 = value of copy
-    changed[1] = 99
-end when
+    when copy has value
+        var changed as array of i32 = value of copy
+        changed[1] = 99
+    end when
 
-when original has value
-    var read_back as array of i32 = value of original
-    write read_back[1]
-end when
+    when original has value
+        var read_back as array of i32 = value of original
+        write read_back[1]
+    end when
+end fn
+
+check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
@@ -139,23 +147,27 @@ end when
 #[test]
 fn reassignment_replaces_and_releases_the_payload() {
   let code = r#"
-var xs as array of i32? = [1, 2, 3]
-xs = [5, 6]
-when xs has value
-    var read_back as array of i32 = value of xs
-    write read_back[2]
-end when
+fn check() returns nothing
+    var xs as array of i32? = [1, 2, 3]
+    xs = [5, 6]
+    when xs has value
+        var read_back as array of i32 = value of xs
+        write read_back[2]
+    end when
 
-xs = nothing
-when xs has no value
-    write "cleared"
-end when
+    xs = nothing
+    when xs has no value
+        write "cleared"
+    end when
 
-xs = [7, 8, 9]
-when xs has value
-    var last as array of i32 = value of xs
-    write last[3]
-end when
+    xs = [7, 8, 9]
+    when xs has value
+        var last as array of i32 = value of xs
+        write last[3]
+    end when
+end fn
+
+check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
@@ -183,10 +195,14 @@ fn count(o as array of i32?) returns u64
     end if
 end fn
 
-var good as array of i32? = try_read(1 as u64)
-var empty as array of i32? = try_read(0 as u64)
-write count(good)
-write count(empty)
+fn check() returns nothing
+    var good as array of i32? = try_read(1 as u64)
+    var empty as array of i32? = try_read(0 as u64)
+    write count(good)
+    write count(empty)
+end fn
+
+check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
@@ -225,16 +241,20 @@ fn try_read(n as u64) returns array of i32?
     return nothing
 end fn
 
-var present as array of i32? = try_read(1 as u64)
-when present has value
-    var xs as array of i32 = value of present
-    write xs[1]
-end when
+fn check() returns nothing
+    var present as array of i32? = try_read(1 as u64)
+    when present has value
+        var xs as array of i32 = value of present
+        write xs[1]
+    end when
 
-var empty as array of i32? = try_read(0 as u64)
-when empty has no value
-    write "none"
-end when
+    var empty as array of i32? = try_read(0 as u64)
+    when empty has no value
+        write "none"
+    end when
+end fn
+
+check()
 "#;
   let plain = run_lale(code);
   let roundtrip = run_lale_roundtrip(code);

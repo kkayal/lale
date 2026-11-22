@@ -1157,9 +1157,12 @@ var s as u64 in <m> = size of xs
 fn test_array_introspection_accepts_matching_units() {
   let code = r#"
 var xs as array of i32 = [1, 2]
-var n as u64 in <elements> = xs.elements
-var d as array of u64 in <elements> = xs.dimensions
-var s as u64 in <bytes> = size of xs
+
+fn check() returns nothing
+    var n as u64 in <elements> = xs.elements
+    var d as array of u64 in <elements> = xs.dimensions
+    var s as u64 in <bytes> = size of xs
+end fn
 "#;
   let analyzer = analyze_code(code);
   assert!(

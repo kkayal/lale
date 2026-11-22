@@ -502,6 +502,25 @@ check()
   );
 }
 
+/// Z3.05: a value-form mismatch that is statically provable is a compile-time
+/// error. The value supplies the grown extent, so the mismatch is in the other
+/// dimension (`[[1, 2], [3, 4]]` is 2 rows for a 3-row target).
+#[test]
+fn z3_05_static_value_form_mismatch_is_a_compile_error() {
+  assert_failure_mentions(
+    r#"
+fn check() returns nothing
+    var m as 2D array of i32 of 3 by 0 elements
+    grow dimension 2 of m by [[1, 2], [3, 4]]
+    write m
+end fn
+
+check()
+"#,
+    "the initialiser's extent along dimension 1 is 2, but the target's extent is 3",
+  );
+}
+
 /// Z3.08: a rank-2 value adds two rows.
 #[test]
 fn z3_08_rectangular_grow_adds_rows() {

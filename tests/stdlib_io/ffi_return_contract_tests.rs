@@ -249,7 +249,12 @@ fn copy_array_call_builds_a_descriptor_and_deep_copies() {
     r#"
 import fn signature lib_ints(n as u64) returns copy array of i8 of n elements
 
-var xs as array of i8 = lib_ints(4 as u64)
+fn check() returns nothing
+    var xs as array of i8 = lib_ints(4 as u64)
+    write xs.elements
+end fn
+
+check()
 "#,
   );
   let ir = print_module(&module);
@@ -298,7 +303,12 @@ fn rectangular_call_binds_one_count_per_dimension() {
     r#"
 import fn signature lib_mat(rows as u64, cols as u64) returns copy 2D array of i8 of rows by cols elements
 
-var m as 2D array of i8 = lib_mat(2 as u64, 3 as u64)
+fn check() returns nothing
+    var m as 2D array of i8 = lib_mat(2 as u64, 3 as u64)
+    write m.elements
+end fn
+
+check()
 "#,
   );
   let ir = print_module(&module);
@@ -526,10 +536,14 @@ fn copy_array_call_owns_a_deep_copy() {
     r#"
 import fn signature malloc(n as u64) returns copy array of i8 of n elements
 
-var xs as array of i8 = malloc(4 as u64)
-write xs.elements
-xs[1] = 7 as i8
-write xs[1]
+fn check() returns nothing
+    var xs as array of i8 = malloc(4 as u64)
+    write xs.elements
+    xs[1] = 7 as i8
+    write xs[1]
+end fn
+
+check()
 "#,
   );
   assert!(ok, "program should run, stderr: {stderr}");
@@ -674,7 +688,12 @@ fn copy_zero_product_selects_a_null_pointer() {
     r#"
 import fn signature lib_ints(n as u64) returns copy array of i8 of n elements
 
-var xs as array of i8 = lib_ints(0 as u64)
+fn check() returns nothing
+    var xs as array of i8 = lib_ints(0 as u64)
+    write xs.elements
+end fn
+
+check()
 "#,
   );
   let ir = print_module(&module);
@@ -719,8 +738,12 @@ fn zero_count_copy_does_not_take_the_foreign_pointer() {
     r#"
 import fn signature malloc(n as u64) returns copy array of i8 of n elements
 
-var xs as array of i8 = malloc(0 as u64)
-write xs.elements
+fn check() returns nothing
+    var xs as array of i8 = malloc(0 as u64)
+    write xs.elements
+end fn
+
+check()
 "#,
   );
   assert!(ok, "program should run, stderr: {stderr}");

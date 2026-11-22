@@ -2688,6 +2688,11 @@ migrated to array-aware operations with the checks above.
 
 ## 4. Implementation boundary
 
+> **Status (2026-11-22):** this section is the historical gap list that drove the
+> implementation. All items except the ranged-view layer and `may fail` are
+> implemented; see `doc/proposals/LDP-0003-implementation-plan.md` for the phase
+> record.
+
 ### 4.1 Implementation gaps
 
 The items below are **not independent**; they should land roughly in
@@ -3745,7 +3750,7 @@ gone; a rectangular shape mismatch is covered by Z3.05.
 
 ### 7.2 Group Z1 — Rank-1 zero semantics
 
-Shared fixtures (reset before each test): `var e as array of i32 = []`; `var a as array of i32 = [1, 2, 3]`.
+Shared fixtures (reset before each test): `var e as array of i32 = []`; `var a as array of i32 = [1, 2, 3]`; `var one as array of i32 = [0]`.
 
 | ID     | Action                                                                                                        | Expected                                                                                                                                                                                | Tier |
 | ------ | ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
@@ -3756,9 +3761,9 @@ Shared fixtures (reset before each test): `var e as array of i32 = []`; `var a a
 | Z1.04  | `grow e by (n as u64) elements filled with counted_zero()` with `n == 0`; read `eval_count`                   | no-op: `e.elements == 0`; `eval_count == 0` (a run-time zero count does not evaluate the value)                                                                                         | A    |
 | Z1.05  | `shrink e by 0` on an empty array                                                                             | no-op, no failure                                                                                                                                                                       | A    |
 | Z1.06  | using the shared `a` (=[1, 2, 3]): `grow a by [4, 5]`; `shrink a by 5`                                        | `a.elements == 0`; after the grow `a.capacity >= 5`, and `shrink` preserves that capacity unchanged — `a` may have a non-null `ptr`; **no valid element access exists** (`a[1]` aborts) | A    |
-| Z1.07  | `shrink a by 4` when `a.elements == 3`                                                                        | abort; message names the shrink and the count; substring `elements=3`                                                                                                                   | A    |
+| Z1.07  | `shrink a by 4` when `a.elements == 3`                                                                        | abort; message names the shrink and the count (substrings `cannot shrink by 4` and `3 elements`)                                                                                        | A    |
 | Z1.08  | `loop var i as u64 from 1 to e.elements` over an empty array                                                  | zero iterations, no bounds failure                                                                                                                                                      | A    |
-| Z1.09  | `[] == []` ; `[0] == []` ; `[0] == [0]`                                                                       | true; false; true (counts compared first)                                                                                                                                               | A    |
+| Z1.09  | `e == e` ; `one == e` ; `one == one`                                                                          | true; false; true (counts compared first)                                                                                                                                               | A    |
 | Z1.10  | reset `a` to `[7]`, then `grow a by [counted_zero(), counted_zero()]`                                         | one evaluation **per listed element** — for a literal list the values are already evaluated, so `eval_count == 2` and result is `[7, 0, 0]`                                             | A    |
 
 ---
@@ -3811,7 +3816,7 @@ initializer is neither evaluated nor shape-checked.
 | Z3.02 | `grow dimension 2 of m05 by 2 elements filled with counted_zero()`                        | shape becomes `[0, 7]`; `eval_count == 0` (added block is 0×2 → zero slots)                                                                                                                                 | A    |
 | Z3.03 | `grow dimension 1 of m22 by (n as u64) elements filled with counted_zero()` with `n == 0` | no-op: shape stays `[2, 2]`; `eval_count == 0` (a run-time zero count short-circuits)                                                                                                                       | A    |
 | Z3.04 | `grow dimension 2 of m30 by [[1, 2], [3, 4], [5, 6]]`                                     | the added block is 3×2 (**nonzero slots**) — the value is shape-checked and its elements moved in; result `[[1, 2], [3, 4], [5, 6]]` (m30 was 3×0 → result 3×2)                                             | A    |
-| Z3.05 | Same as Z3.04 but the value is shaped 3×3                                                 | shape mismatch — a compile-time error when statically provable (literal extents), otherwise a runtime failure; abort before any modification                                                                | A    |
+| Z3.05 | Same as Z3.04 but the value is shaped 2×2 (`[[1, 2], [3, 4]]`) — dimension 1 is 2, not 3  | shape mismatch — a compile-time error when statically provable (as here), otherwise a runtime failure; abort before any modification                                                                        | A    |
 | Z3.06 | `grow dimension 1 of m22 by [7, 8]` (singleton-slice omission)                            | result `[[1, 2], [3, 4], [7, 8]]` — the value is a single rank-1 slice of `.dimensions[2]` elements                                                                                                         | A    |
 | Z3.07 | `grow dimension 2 of m22 by [7, 8]`                                                       | result `[[1, 2, 7], [3, 4, 8]]` — growing columns appends a column (2×2 → 2×3), not replaces one                                                                                                            | A    |
 | Z3.08 | `grow dimension 1 of m22 by [[9, 9], [8, 8]]`                                             | result `[[1,2],[3,4],[9,9],[8,8]]` — a rank-2 `2×2` value adds two rows                                                                                                                                     | A    |
@@ -3866,8 +3871,8 @@ var z00  as 2D array of f64 of 0 by 0 elements        // 0×0, dimensionless
 | M1.01 | `a20 * a03`                                                                       | `2 × 3` matrix of zeros; `.dimensions == [2, 3]`; each zero carries the **product unit `<m·s>`** (verify with `#unit of` at compile time); the empty-sum convention, not a shape error                                 | A    |
 | M1.02 | `a03 * a30` (0×3 times 3×0)                                                       | `0 × 0` result, retaining the shape                                                                                                                                                                                    | A    |
 | M1.03 | Shape mismatch **with** a zero: `a20 * a23` (`2×0` times `2×3`)                   | compile-time error (both shapes statically known) — zero is a valid inner extent, **not a wildcard**; the left column extent (0) must equal the right row extent (2)                                                   | A    |
-| M1.04 | `dot(e_m, e_m)`                                                                   | `0.0` in `<m²>` (the **product unit**, not the element unit); two empty arrays of equal count are valid dot operands                                                                                                   | A    |
-| M1.05 | `dot(e_m, e_s)`                                                                   | `0.0` in `<m·s>` (the product unit); two empty arrays with different units are valid dot operands — units multiply, the empty case does not waive unit propagation                                                     | A    |
+| M1.04 | `e_m dot e_m`                                                                     | `0.0` in `<m²>` (the **product unit**, not the element unit); two empty arrays of equal count are valid dot operands                                                                                                   | A    |
+| M1.05 | `e_m dot e_s`                                                                     | `0.0` in `<m·s>` (the **product unit**); two empty arrays with different units are valid dot operands — units multiply, the empty case does not waive unit propagation                                                 | A    |
 | M1.06 | `a20 * e_m` (2×0 matrix × length-0 vector)                                        | length-2 vector of zeros in **`<m²>`** (matrix `<m>` × vector `<m>` — element units multiply); inner extent 0 == vector length 0 ✓                                                                                     | A    |
 | M1.07 | A `0 × 0` matrix × an empty vector                                                | length-0 vector                                                                                                                                                                                                        | A    |
 | M1.08 | `transpose` of a `3 × 0` matrix                                                   | `0 × 3`; `.dimensions == [0, 3]`; a fresh array value with an **empty** payload (null `ptr`, no allocation) — not a newly allocated block (source preserved)                                                           | A    |
@@ -3875,8 +3880,8 @@ var z00  as 2D array of f64 of 0 by 0 elements        // 0×0, dimensionless
 | M1.10 | `determinant(z00)` (dimensionless)                                                | `1.0` — the empty product                                                                                                                                                                                              | A    |
 | M1.11 | `inverse(z00)`                                                                    | the optional result holds the `0 × 0` matrix itself — **not** `nothing`                                                                                                                                                | A    |
 | M1.12 | `determinant` of a `0×0` matrix in `<m>` declared with a **static** extent clause | accepted (the extent is a compile-time constant, satisfying the unit rule); result unit is `U⁰` = dimensionless. This exercises the boundary of the deliberate over-rejection, which applies only to _runtime_ extents | A    |
-| M1.13 | `cross(e_m, e_m)`                                                                 | rejected — length ≠ 3, and the empty case does not waive it                                                                                                                                                            | A    |
-| M1.14 | `dot(e_m, e_t)`                                                                   | rejected — element type mismatch (`f64` vs `text`); the empty case does not waive element-type checking                                                                                                                | A    |
+| M1.13 | `e_m cross e_m`                                                                   | rejected — length ≠ 3, and the empty case does not waive it                                                                                                                                                            | A    |
+| M1.14 | `e_m dot e_t`                                                                     | rejected — element type mismatch (`f64` vs `text`); the empty case does not waive element-type checking                                                                                                                | A    |
 
 ---
 
@@ -3894,6 +3899,10 @@ Each asserts a **compile error** whose diagnostic contains the named fix
 | M2.05 | `2D array of f64 in <K>` parameter with runtime extent, `determinant(m)` inside the function | both fixes: dimensionless elements, or a compile-time-constant extent              |
 | M2.06 | Element-wise `+` of a `2×3` and a `3×2` (statically known)                                   | identical-dimensions rule                                                          |
 | M2.07 | `ref xs as view of array of i32` parameter                                                   | "a view is already a non-owning handle"; points to `readonly view`                 |
+
+**M2.07 is deferred** with the ranged-view layer: `view of T` is itself rejected
+as unimplemented in 1.0.0 (§4.1, §6.2), so the row becomes testable only when
+views land.
 
 ---
 
@@ -4036,8 +4045,10 @@ complete or the feature is implemented.
 #### 8.1.1 Decisions still to make
 
 **Blocking Lale 1.0.0:** none --- all 1.0.0 design decisions are settled
-and recorded in §8.1.2. The specification is not yet complete (§8.1.3) and
-nothing is implemented (§4.1).
+and recorded in §8.1.2. The 1.0.0 specification is complete and the
+implementation is complete through Phase 8 (see
+`doc/proposals/LDP-0003-implementation-plan.md`); §4.1 is the historical gap
+list that drove that work.
 
 **For the ranged-view layer and later versions:**
 

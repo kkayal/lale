@@ -22,5 +22,6 @@ mod runtime_error_format_tests;
 mod static_folding_tests;
 mod struct_array_field_tests;
 mod struct_layout_tests;
+mod unit_query_tests;
 mod unsigned_underflow_tests;
 mod uptime_tests;

@@ -912,6 +912,49 @@ check()
   );
 }
 
+/// `debug` renders every typed array operand the way `write` does: a stored
+/// field and a call result are materialised for the statement, and the call
+/// result's payload is released afterwards (V-12).
+#[test]
+fn debug_renders_field_and_rvalue_arrays() {
+  let code = r#"
+type Bag
+    xs as array of i32
+end type
+
+fn make() returns array of i32
+    return [4, 5]
+end fn
+
+fn check() returns nothing
+    var b as Bag = Bag([1, 2])
+    debug b.xs
+    debug make()
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert!(stdout.is_empty(), "debug writes to stderr: {stdout}");
+  assert!(
+    stderr.contains(
+      r#"DEBUG: b.xs = {"type": "i32", "unit": "", "dimensions": [2], "values": [1, 2]}"#
+    ),
+    "field array debug form: {stderr}"
+  );
+  assert!(
+    stderr.contains(
+      r#"DEBUG: make() = {"type": "i32", "unit": "", "dimensions": [2], "values": [4, 5]}"#
+    ),
+    "rvalue array debug form: {stderr}"
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the rvalue payload must be released: {stderr}"
+  );
+}
+
 /// §3.4: an empty rank-1 array renders as `[]`, not as a type name or a crash.
 /// Its debug form reports the zero extent explicitly.
 #[test]

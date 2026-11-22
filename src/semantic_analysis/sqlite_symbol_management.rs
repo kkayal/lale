@@ -152,6 +152,15 @@ pub struct SqliteSymbolManager {
   /// to trace return expression units. Parameters and return_unit are persisted in the
   /// database and reconstructed on demand when the cache misses.
   fn_info_cache: HashMap<String, FnInfo>,
+  /// `#unit of` results folded by semantic analysis, keyed by the operator's
+  /// source location.
+  ///
+  /// `UnitComputer` needs the analyzer's array-shape table to resolve a
+  /// shape-dependent unit (`determinant` of a unit-bearing matrix), and IR
+  /// generation has no shape table. The analyzer therefore computes each
+  /// `#unit of` operand once and records the text here; IR generation reads it
+  /// instead of recomputing the unit (LDP-0003 §4.2.14).
+  unit_of_folds: std::cell::RefCell<HashMap<(String, usize, usize), String>>,
 }
 
 impl SqliteSymbolManager {
@@ -168,6 +177,7 @@ impl SqliteSymbolManager {
       current_module_path: String::new(),
       root_file_path: None,
       fn_info_cache: HashMap::new(),
+      unit_of_folds: std::cell::RefCell::new(HashMap::new()),
     };
 
     manager.init_schema();
@@ -2475,6 +2485,29 @@ CREATE TABLE IF NOT EXISTS metadata (
       }
     }
     ExprUnit::Unknown
+  }
+
+  /// Record the text a `#unit of` query folds to at `location`.
+  ///
+  /// Semantic analysis is the only pass with the array-shape table that
+  /// `determinant`'s unit rule needs, so it folds the query once and IR
+  /// generation reads the result instead of recomputing the unit
+  /// (LDP-0003 §4.2.14).
+  pub fn record_unit_of_fold(&self, location: &SourceLocation, text: String) {
+    self.unit_of_folds.borrow_mut().insert(
+      (location.source_file.clone(), location.line, location.col),
+      text,
+    );
+  }
+
+  /// The folded text of the `#unit of` query at `location`, when semantic
+  /// analysis recorded one.
+  pub fn lookup_unit_of_fold(&self, location: &SourceLocation) -> Option<String> {
+    self
+      .unit_of_folds
+      .borrow()
+      .get(&(location.source_file.clone(), location.line, location.col))
+      .cloned()
   }
 
   // ==================== Constant-value tracking ====================

@@ -3057,7 +3057,7 @@ All error paths go through the runtime-error path (see Section 4.8), which emits
 
 #### Decision
 
-Bounds checking follows the same model as all memory safety checks: **debug mode only**. Release builds use raw dereference — out‑of‑bounds access produces an OS segfault, matching future AOT behaviour exactly.
+Bounds checking is **always on**, in debug and release builds alike: an out-of-range index aborts with a diagnostic instead of reading stray memory (LDP-0003 §2.1.4). The check is part of the language's memory-safety guarantee, not a debug aid.
 
 #### Bounds Check Logic
 
@@ -3086,7 +3086,7 @@ The error includes:
 
 - Array indexing emits a dedicated `BoundsCheck(index, length)` IR instruction (see §4.7); the interpreter renders the message and aborts when the index is outside `1..=count`.
 - A literal index below 1 is rejected at compile time (it violates the 1-based rule). A limit against a live extent is a runtime check, because the extent is a value.
-- Release builds skip all checks — performance is identical to AOT-produced code.
+- Release builds keep every check; no build flag disables them.
 
 #### Customization
 
