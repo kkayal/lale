@@ -115,6 +115,49 @@ check()
   assert_no_leak(&stderr);
 }
 
+/// Z1.06: `shrink` preserves the capacity the grow established, the total count
+/// drops to zero, and no element access remains valid.
+#[test]
+fn z1_06_shrink_preserves_capacity_and_clears_the_count() {
+  let code = r#"
+fn check() returns nothing
+    var a as array of i32 = [1, 2, 3]
+    grow a by [4, 5]
+    write a.elements
+    var grown as u64 = a.capacity
+    var enough as bool = grown >= 5
+    shrink a by 5
+    write a.elements
+    var kept as bool = a.capacity >= grown
+    write enough
+    write kept
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "5\n0\ntrue\ntrue", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+
+  let no_element = r#"
+fn check() returns nothing
+    var a as array of i32 = [1, 2, 3]
+    grow a by [4, 5]
+    shrink a by 5
+    write a[1]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(no_element);
+  assert!(!success, "every element was removed; stdout: {stdout}");
+  assert!(
+    stderr.contains("array index out of bounds (index=1, elements=0)"),
+    "stderr: {stderr}"
+  );
+}
+
 // ==================== OPTIONAL INITIALISERS AND EVALUATION ORDER ====================
 
 #[test]

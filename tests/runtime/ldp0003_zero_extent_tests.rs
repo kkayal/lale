@@ -64,6 +64,27 @@ end fn
 
 // ==================== GROUP Z1 — RANK-1 ZERO SEMANTICS ====================
 
+/// Z1.01: the four properties of the shared empty array — count and capacity
+/// zero, rank 1, and a one-element dimension list containing zero.
+#[test]
+fn z1_01_empty_array_properties() {
+  let code = r#"
+fn check() returns nothing
+    var e as array of i32 = []
+    write e.elements
+    write e.capacity
+    write e.rank
+    write e.dimensions
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "0\n0\n1\n[0]", "stderr: {stderr}");
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
+
 /// Z1.02: the debug form of the shared empty and one-element arrays. A literal
 /// carries no element type of its own, so the row is stated over bound
 /// variables; the literal spelling is rejected with a message naming the fix.
@@ -156,6 +177,46 @@ check(0)
   assert_eq!(stdout.trim(), "0\n0", "stderr: {stderr}");
 }
 
+/// Z1.05: shrinking an empty array by zero is a no-op.
+#[test]
+fn z1_05_shrink_empty_by_zero_is_a_no_op() {
+  let code = r#"
+fn check() returns nothing
+    var e as array of i32 = []
+    shrink e by 0
+    write e.elements
+    write e.capacity
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "0\n0", "stderr: {stderr}");
+}
+
+/// Z1.08: a loop bounded by an empty array's `.elements` runs zero times. The
+/// body adds `i` rather than a constant so the loop variable is used (no
+/// unused-variable warning) while the sum still stays zero.
+#[test]
+fn z1_08_loop_over_an_empty_array_runs_zero_times() {
+  let code = r#"
+fn check() returns nothing
+    var e as array of i32 = []
+    var n as u64 = 0
+    loop var i as u64 from 1 to e.elements
+        n = n + i
+    end loop
+    write n
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "0", "stderr: {stderr}");
+}
+
 /// Z1.10: a literal list is already evaluated, so each listed element counts.
 #[test]
 fn z1_10_grow_by_a_literal_list_evaluates_each_element() {
@@ -221,6 +282,47 @@ check()
 
 // ==================== GROUP Z2 — RECTANGULAR ZERO EXTENTS ====================
 
+/// Z2.01: the shape of a `3 by 0` matrix survives although the payload is
+/// empty — count 0, dimensions `[3, 0]`, rank 2.
+#[test]
+fn z2_01_zero_column_shape_survives() {
+  let code = r#"
+fn check() returns nothing
+    var no_columns as 2D array of i32 of 3 by 0 elements
+    write no_columns.elements
+    write no_columns.dimensions
+    write no_columns.rank
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "0\n[3, 0]\n2", "stderr: {stderr}");
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
+
+/// Z2.02: selecting one index of a `3 by 0` matrix is valid and yields a
+/// rank-1 value whose single extent is zero.
+#[test]
+fn z2_02_partial_index_of_a_zero_column_matrix_is_valid() {
+  let code = r#"
+fn check() returns nothing
+    var no_columns as 2D array of i32 of 3 by 0 elements
+    var row as array of i32 = no_columns[1]
+    write row.elements
+    write row.dimensions
+    write row.rank
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "0\n[0]\n1", "stderr: {stderr}");
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
+
 /// Z2.03: the inner access to a rank-1 row with zero elements reports the index
 /// and the row's element count.
 #[test]
@@ -255,6 +357,23 @@ check()
   );
 }
 
+/// Z2.05: a `0 by 0` matrix keeps both zero extents.
+#[test]
+fn z2_05_zero_by_zero_shape() {
+  let code = r#"
+fn check() returns nothing
+    var no_both as 2D array of i32 of 0 by 0 elements
+    write no_both.dimensions
+    write no_both.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "[0, 0]\n0", "stderr: {stderr}");
+}
+
 /// Z2.06: the dimension list distinguishes `3 by 0` from `0 by 5`.
 #[test]
 fn z2_06_debug_preserves_zero_dimensions() {
@@ -273,6 +392,25 @@ check()
     "zero-column debug form: {stderr}"
   );
   assert!(stdout.is_empty(), "`debug` writes to stderr: {stdout}");
+}
+
+/// Z2.11: `[[], [], []]` is accepted — an empty row literal matches a zero
+/// column extent, so the value is a `3 × 0` matrix.
+#[test]
+fn z2_11_empty_rows_are_a_zero_column_matrix() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of i32 = [[], [], []]
+    write m.dimensions
+    write m.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "[3, 0]\n0", "stderr: {stderr}");
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
 }
 
 // ==================== GROUP Z3 — ZERO-EXTENT RESIZING ====================

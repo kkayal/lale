@@ -3048,6 +3048,43 @@ _Proposed fix:_ drop the rvalue guard for `debug` when the operand has a known
 array type and let the statement-temporary release free a call result. This
 needs a decision because the guard predates the Phase 3 ownership work.
 
+### Coverage (2026-11-22)
+
+The matrix rows that had no dedicated test now have one: Z1.01 (the remaining
+properties), Z1.05, Z1.08, Z2.01, Z2.02, Z2.05, Z2.11, M1.07, M1.13, M1.14,
+P1.03, and P1.04, plus Z1.06's capacity-preservation half. The Z-group tests live
+in `tests/runtime/ldp0003_zero_extent_tests.rs`, Z1.06 in
+`tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
+`tests/runtime/array_operator_tests.rs`. The suite is 3935 tests.
+
+### Second-pass findings (open)
+
+A fresh pass over all 89 rows found one further MEDIUM item and four
+wording/status issues. None is fixed; the row-format decisions belong to the
+proposal owner.
+
+- **M-1 (MEDIUM) — Array source properties are not validated in every context.**
+  `write m.capacity` on a rectangular array and `f(m.capacity)` reach IR
+  generation and abort with an internal compiler error; `.rank`/`.ptr`/`.capacity`
+  on a non-array are a runtime `ExtractField` failure in those positions and a
+  misleading “initializer has type 'unknown'” in a typed binding. `.elements` and
+  `.dimensions` already produce the correct compile error. The rank/kind check
+  lives in member typing rather than in `visit_expr`, so contexts that never ask
+  for the type skip it. The existing rank-2 `.capacity` test covers only the
+  typed-binding context.
+- **L-2 — Z3.05's row is not a mismatch.** “Same as Z3.04 but the value is shaped
+  3×3” is consistent, because the value supplies the added extent. A genuine
+  mismatch fails correctly but at run time although both extents are static.
+- **L-3 — Z1.09 uses literal equality** (`[] == []`), which the literal-type rule
+  rejects; the intent passes with the bound fixtures.
+- **L-4 — Z1.07's required substring `elements=3`** is not produced; the message
+  is “cannot shrink by 4; the array has 3 elements”.
+- **L-5 — M1.04/05/13/14 are spelled as calls** (`dot(a, b)`) while the language
+  uses infix `dot`/`cross`; the behaviour is correct.
+- **D-1 (docs) — stale plan text.** The “Compound assignment to a whole
+  sub-array” entry still says all array operators are rejected; Phase 6a
+  implemented element-wise arithmetic.
+
 ## Phase 8 — The fill clause (planned)
 
 **Status:** syntax decided 2026-11-20; the specification is updated and the change is

@@ -630,6 +630,55 @@ check()
   assert!(!stdout.contains('['), "no result after the abort: {stdout}");
 }
 
+/// M1.13: `cross` of empty operands is rejected — the empty case does not waive
+/// the length-3 rule.
+#[test]
+fn m1_13_cross_rejects_empty_operands() {
+  let code = r#"
+fn check() returns nothing
+    var e as array of f64 = []
+    var c as array of f64 = e cross e
+    write c.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(
+    !success,
+    "an empty cross must be rejected; stdout: {stdout}"
+  );
+  assert!(
+    stderr.contains("cross product requires exactly 3 elements on both sides"),
+    "stderr: {stderr}"
+  );
+}
+
+/// M1.14: `dot` of two empty arrays with different element types is rejected —
+/// the empty case does not waive the element-type check.
+#[test]
+fn m1_14_dot_rejects_an_empty_element_type_mismatch() {
+  let code = r#"
+fn check() returns nothing
+    var e_i as array of i32 = []
+    var e_t as array of text = []
+    var d as i32 = e_i dot e_t
+    write d
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(
+    !success,
+    "a mixed-element dot must be rejected; stdout: {stdout}"
+  );
+  assert!(
+    stderr.contains("dot product requires the same element type on both sides"),
+    "stderr: {stderr}"
+  );
+}
+
 // ==================== MATRIX MULTIPLICATION ====================
 
 /// `*` between two rank-2 arrays is matrix multiplication: square, row ×
@@ -716,6 +765,26 @@ check()
     "[2, 3]\n6\n[[0, 0, 0], [0, 0, 0]]\n[0, 0]\n2\n[0, 0]",
     "stderr: {stderr}"
   );
+  assert_no_leak(&stderr);
+}
+
+/// M1.07: a `0 × 0` matrix times an empty vector is a length-0 vector.
+#[test]
+fn m1_07_zero_by_zero_times_an_empty_vector() {
+  let code = r#"
+fn check() returns nothing
+    var z as 2D array of f64 of 0 by 0 elements
+    var e as array of f64 = []
+    var v as array of f64 = z * e
+    write v.elements
+    write v
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "0\n[]", "stderr: {stderr}");
   assert_no_leak(&stderr);
 }
 
@@ -869,6 +938,63 @@ check()
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
   assert_eq!(stdout.trim(), "-2\n0\n7.5\n1\n1\n9", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// P1.03: a magnitude tie in column 1 (`|1| == |1|`) selects the lowest row, so
+/// the elimination is the unswapped one. The black-box contract is the
+/// determinant and the exact inverse; the pivot-row decision itself needs the
+/// deferred `--dump-pivots` hook (P1.12).
+#[test]
+fn p1_03_magnitude_tie_keeps_the_lowest_row() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of f64 = [[1.0, 2.0], [1.0, -3.0]]
+    write determinant(m)
+    var inv as 2D array of f64? = inverse(m)
+    write inv has value
+    when inv has value
+        write value of inv
+    end when
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "-5\ntrue\n[[0.6, 0.4], [0.2, -0.2]]",
+    "stderr: {stderr}"
+  );
+  assert_no_leak(&stderr);
+}
+
+/// P1.04: the tie-break compares magnitudes, not signed values — `|1|` and
+/// `|-1|` tie, so the lowest row wins again. Values are the unswapped
+/// elimination's.
+#[test]
+fn p1_04_opposite_sign_tie_keeps_the_lowest_row() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of f64 = [[1.0, 0.0], [-1.0, 5.0]]
+    write determinant(m)
+    var inv as 2D array of f64? = inverse(m)
+    write inv has value
+    when inv has value
+        write value of inv
+    end when
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "5\ntrue\n[[1, 0], [0.2, 0.2]]",
+    "stderr: {stderr}"
+  );
   assert_no_leak(&stderr);
 }
 

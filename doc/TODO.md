@@ -3041,8 +3041,7 @@ deferred to a later version.
 A check against LDP-0003 itself found four correctness/safety gaps and three
 diagnostic/test gaps, recorded with reproductions and proposed fixes under
 “Open points (proposal verification, 2026-11-22)” in the implementation plan.
-All seven are fixed, and the missing acceptance rows are now covered by
-`tests/runtime/ldp0003_zero_extent_tests.rs` (23 tests):
+All seven are fixed:
 
 - ✅ **V-1** byte-size overflow panics (Z4.03) — checked byte products; oversized
   `Layout` aborts cleanly.
@@ -3058,6 +3057,12 @@ All seven are fixed, and the missing acceptance rows are now covered by
   the fill form instead.
 - ✅ **V-7** `debug` of array literals (Z1.02) — a literal has no element type, so
   `debug` asks for a typed operand and the row uses bound fixtures.
+
+Every acceptance row now has a dedicated test: the Z-group rows in
+`tests/runtime/ldp0003_zero_extent_tests.rs` (32 tests), Z1.06 in
+`tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
+`tests/runtime/array_operator_tests.rs` (Z1.01/05/06/08, Z2.01/02/05/11, M1.07,
+M1.13/14, P1.03/04 were the missing ones).
 
 The fixes also surfaced and closed two defects while the matrix tests were
 written (V-10: growing a zero-extent dimension by a nonzero block; V-11: a
