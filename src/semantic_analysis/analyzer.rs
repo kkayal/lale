@@ -7756,17 +7756,46 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       let type_str = TypeInference::type_name_to_string(&param.type_annotation);
       let name = &param.name.node;
       let fn_name = &fn_def.name.node;
+      // Lead with the option that matches the parameter's type, so the advice
+      // can be followed directly. A count-carrying value (an array or `text`)
+      // has a read-only handle, `readonly ref of T`; a struct or enum does not,
+      // because references are defined only for count-carrying values
+      // (LDP-0003 §3.1.4). A `text` has no writable operations and cannot be
+      // rebound through `ref`, so `ref` buys nothing over `readonly ref` there.
+      let is_text = matches!(param.type_annotation.base_type, BaseType::Text);
+      let is_count_carrying = param.type_annotation.is_array() || is_text;
+      let read_only_advice = if is_count_carrying {
+        format!(
+          "If the function only reads it, take a read-only reference — no copy, and\n\
+           writes through the parameter are rejected:\n\
+               fn {fn_name}({name} as readonly ref of {type_str})      // call: {fn_name}(ref to {name})\n\n\
+           `readonly ref` denies writes through the handle; it does not make the data\n\
+           immutable, because the owner can still change it.\n\n"
+        )
+      } else {
+        "A struct or enum has no read-only handle: `readonly ref` is defined only for\n\
+         count-carrying values (arrays, `text`, `binary`), so it is either copied or\n\
+         aliased with `ref`.\n\n"
+          .to_string()
+      };
+      let alias_advice = if is_text {
+        String::new()
+      } else {
+        format!(
+          "If the function writes through it, `ref` aliases the caller's binding — no\n\
+           copy, and the write is visible to the caller (the callee cannot replace the\n\
+           binding):\n\
+               fn {fn_name}(ref {name} as {type_str})\n\n"
+        )
+      };
       let message = format!(
         "parameter '{name}' of type '{type_str}' is copied by value at every call.\n\n\
-           This performs a deep copy of the whole value (O(n) in its size), which may be\n\
-           slow for large arrays, structs, or strings.\n\n\
-           If this function only reads the parameter, pass it by reference instead:\n\
-               fn {fn_name}(ref {name} as {type_str})\n\n\
-           Be aware: a `ref` parameter is mutable — writing to it inside the function\n\
-           changes the caller's value after the function returns.\n\n\
-           If you deliberately want a copy (so the function cannot affect the caller's\n\
-           data), write `copy` to make the intent explicit and silence this warning:\n\
-               fn {fn_name}(copy {name} as {type_str})"
+         This performs a deep copy of the whole value (O(n) in its size), which may be\n\
+         slow for large arrays, structs, or strings.\n\n\
+         {read_only_advice}{alias_advice}\
+         To keep the copy deliberately (so the function cannot affect the caller's\n\
+         data), write `copy` to make the intent explicit and silence this warning:\n\
+             fn {fn_name}(copy {name} as {type_str})"
       );
       self.add_warning(message, &param.location);
     }

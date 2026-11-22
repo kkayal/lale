@@ -2308,6 +2308,17 @@ To guarantee that backend independence is real and not just syntactic, the IR de
   defines the result as whatever IEEE 754 produces.
 - **Future optimisation passes** must be proven correct against the IR’s own semantics, not LLVM’s. Any transformation that would be valid under LLVM’s UB rules but invalid under our deterministic rules must be rejected.
 
+**Pivot-log hook.** `lale run --dump-pivots` (hidden from `--help`) prints the
+full elimination trace of every `Determinant` / `Inverse` to stderr: one line
+per pivot selection (`pivot column=<c> row=<r> value=<v>`) and one per
+elimination update (`eliminate row=<i> column=<j> value=<v>`). Rows and columns
+are 1-based, matching the language and the acceptance matrix; values use the
+shortest round-trip float spelling (`2.0`, `0.5`, `NaN`, `inf`). A singular
+matrix's exactly-zero pivot is reported before the routine gives up, so the
+classification is visible as well as the arithmetic. This is a white-box test
+facility for P1.12, not part of the language contract; once an AOT backend
+exists, its trace is diffed against the interpreter's.
+
 These rules ensure that the interpreter is the single, golden reference. Any backend that matches its output for all inputs is correct. There is no “it’s UB so anything can happen” escape hatch.
 
 ### 4.8 Interpreter Backend
@@ -2729,6 +2740,22 @@ No explicit `const` keyword for constant declarations, and no `mutability` keywo
 - **No redundant keywords:** Since SSA already captures whether a value is immutable or mutable, explicit `const` or `mutability` keywords are redundant.
 
 By avoiding these annotations, the language is simpler without sacrificing optimization quality. Programmers focus on correctness and logic; the IR and backends handle the rest.
+
+#### Declared capabilities
+
+The “infer, don't declare” rule concerns the mutability of **variables**, which
+SSA makes inferable. A **reference or view whose capability is read-only** is a
+different axis: its read-only-ness is a property of the _handle_, recorded in
+the type, and there is no function body from which to infer it — an FFI
+signature, a struct field, a stored reference, or a separately compiled
+function's parameter. Lale therefore admits a single declared capability
+modifier, `readonly`, on a `ref of T` / `view of T` type.
+
+`readonly` denies _writes through the holder_; it is not an immutability
+guarantee. The referenced data may still change through the owner, another
+(writable) reference, or — at a C FFI boundary — the foreign side, which the
+compiler cannot constrain. It must not be treated as licence to optimise
+assuming the buffer is stable (only a deep copy gives that guarantee).
 
 ### 5.3 No Type Aliases
 
@@ -3321,24 +3348,30 @@ parameter passing (previously a **reference**): both now have value semantics �
 a slice is a copy, and a parameter is a copy. `ref` is written once, at the
 parameter declaration, never at the call site.
 
-#### The Three Modes
+#### The modes
 
-| Modifier | Meaning                                                        | Compiler warning         |
-| -------- | -------------------------------------------------------------- | ------------------------ |
-| _(none)_ | copy (by value)                                                | only for aggregate types |
-| `ref`    | mutable reference — the callee may change the caller's value   | none                     |
-| `copy`   | explicit copy — acknowledges the copy and silences the warning | none                     |
+| Form                                         | Meaning                                                        | Compiler warning         |
+| -------------------------------------------- | -------------------------------------------------------------- | ------------------------ |
+| _(none)_                                     | copy (by value)                                                | only for aggregate types |
+| `ref`                                        | mutable reference — the callee may change the caller's value   | none                     |
+| `copy`                                       | explicit copy — acknowledges the copy and silences the warning | none                     |
+| `readonly ref of T` (a type, not a modifier) | read-only reference — the callee cannot write through it       | none                     |
 
 ```lale
-fn f(x as i32)              // copy (primitive) — no warning
-fn g(data as Point)         // copy (struct)  — warns
-fn g(copy data as Point)    // copy (struct)  — no warning
-fn h(ref data as Point)     // reference      — no warning
+fn f(x as i32)                            // copy (primitive) — no warning
+fn g(data as Point)                       // copy (struct)  — warns
+fn g(copy data as Point)                  // copy (struct)  — no warning
+fn h(ref data as Point)                   // reference      — no warning
+fn k(xs as readonly ref of array of i32)  // read-only ref  — no warning; call k(ref to xs)
 ```
 
 `copy` still means "copy": its role changed from _opt into copying_ (the old
 by-reference default) to _explicitly acknowledge the copy_. Code that wrote
 `copy` keeps its meaning.
+
+`readonly ref of T` is written in the **type** position rather than the modifier
+position, because a reference's read-only capability cannot be inferred — it
+must be declared (see “Read-only references” below).
 
 #### What "copy" means, by type
 
@@ -3398,24 +3431,46 @@ there is no deep copy to warn about. The remaining distinction, for completeness
 
 When an **aggregate** parameter (`text`, array, struct, or enum) is declared with
 no modifier, the compiler emits one warning **at the function definition** — not
-at every call site:
+at every call site. The advice is matched to the parameter's type, so every
+form it prints is one the language accepts. For an array parameter:
 
 ```text
-warning: parameter 'data' of type 'Point' is copied by value at every call.
+warning: parameter 'xs' of type 'array of i32' is copied by value at every call.
 
-  This performs a deep copy of the whole value (O(n) in its size), which may be
-  slow for large arrays, structs, or strings.
+This performs a deep copy of the whole value (O(n) in its size), which may be
+slow for large arrays, structs, or strings.
 
-  If this function only reads the parameter, pass it by reference instead:
-      fn f(ref data as Point)
+If the function only reads it, take a read-only reference — no copy, and
+writes through the parameter are rejected:
+fn total(xs as readonly ref of array of i32)      // call: total(ref to xs)
 
-  Be aware: a `ref` parameter is mutable — writing to it inside the function
-  changes the caller's value after the function returns.
+`readonly ref` denies writes through the handle; it does not make the data
+immutable, because the owner can still change it.
 
-  If you deliberately want a copy (so the function cannot affect the caller's
-  data), write `copy` to make the intent explicit and silence this warning:
-      fn f(copy data as Point)
+If the function writes through it, `ref` aliases the caller's binding — no
+copy, and the write is visible to the caller (the callee cannot replace the
+binding):
+fn total(ref xs as array of i32)
+
+To keep the copy deliberately (so the function cannot affect the caller's
+data), write `copy` to make the intent explicit and silence this warning:
+fn total(copy xs as array of i32)
 ```
+
+A rectangular parameter keeps its rank spelling in the suggestion —
+`readonly ref of 2D array of i32` — and the advertised call form,
+`total(ref to xs)`, is the one the compiler accepts.
+
+Two type-dependent differences:
+
+- **A struct or enum** has no read-only handle: `readonly ref` is defined only
+  for count-carrying values (arrays, `text`, `binary`; LDP-0003 §3.1.4). The
+  warning says so instead of offering one, and `ref` is the only zero-copy form
+  it suggests — for `fn show(p as Point)` the suggestion is
+  `fn show(ref p as Point)`.
+- **A `text`** has no writable operations, and a `ref` parameter of an owning
+  type cannot be rebound, so the `ref` block is omitted entirely:
+  `readonly ref of text` is the only zero-copy form that buys anything.
 
 `pointer` is intentionally excluded (see the pointer exception above). There is
 no cheap fixed-size aggregate to exempt any more: every array copies its payload
@@ -3428,17 +3483,27 @@ when passed by value, so the warning applies to every array parameter.
 - Code that relied on the old implicit by-reference mutation must add `ref`;
   code that already wrote `copy` is unaffected.
 
-#### Deferred to 2.0.0 — read-only reference
+#### Read-only references
 
-A read-only reference ("cheap **and** immutable") is deliberately deferred to
-2.0.0. The definition-site warning above advises `ref` for read-only
-performance, but a `ref` parameter is always mutable — there is no way to
-promise read-only access. Rather than add a `const ref` keyword (rejected in
-§5.2: constness is inferred from SSA, not declared), a future read-only
-reference is **compiler-inferred**: a `ref` parameter that is never written is
-treated as read-only, for optimization and possibly a lint. Enforcement is a
-separate open question; adding it later is additive and non-breaking. See
-`doc/roadmap.md` §3.3 item 8 for the open questions.
+A read-only reference is **declared** with the `readonly` capability modifier
+(§5.2's “Declared capabilities”), because a reference's capability is a property
+of the handle and cannot be inferred: an FFI signature, a struct field, a stored
+reference, or a separately compiled function's parameter has no body to infer
+from. `readonly ref of T` is a **type**, so a parameter declares it as its type
+and the caller passes a reference — `fn f(xs as readonly ref of array of i32)`
+is called as `f(ref to xs)`.
+
+`readonly` denies writes through the holder. It is not an immutability
+guarantee: the owner, another writable reference, or the foreign side at a C
+boundary may still change the data, so the compiler does not optimise on the
+assumption that the buffer is stable. Only a deep copy gives that guarantee.
+
+Independently, the compiler may still **infer** that a `ref` parameter is never
+written and treat it as read-only for optimization and possibly a lint — an
+optimization, not a language guarantee, and one that does not need the
+`readonly` spelling. Enforcement of the inferred form is a separate open
+question; adding it later is additive and non-breaking. See `doc/roadmap.md`
+§3.3 item 8.
 
 ### 5.14e The `binary` Type and the `byte` Type
 
@@ -3645,6 +3710,15 @@ multiplication, `transpose`, `determinant`, and `inverse` are defined on array
 operands (LDP-0003 §3.7). The former `vec2 of T` / `vec3 of T` / `vec4 of T`
 types, their `vecN(...)` constructors, and the matching IR type/instruction set
 were removed once the array operators were complete (LDP-0003 Phase 6e).
+
+#### The `X of T` constructor family
+
+`of` is part of a **two-word type constructor** — `array of T`, `ref of T`, and
+`view of T` — and each constructor takes a **type** as its argument. Chained
+forms therefore nest to the right by construction (`ref of array of i32` is
+`ref of (array of i32)`), so no associativity rule is needed. (`view of T`
+belongs to the 2.0.0 view layer and is only parsed today; see
+`doc/roadmap.md` §3.3 item 10.)
 
 #### Rationale
 

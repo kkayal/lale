@@ -1900,8 +1900,12 @@ double(n)            // n is now 42
 Use `copy` to make an explicit by-value copy. It behaves exactly like the
 default, but it acknowledges the copy and silences the compiler warning that
 fires when a `text`, array, struct, or enum parameter is copied by value at every
-call. For large aggregate values, prefer `ref` when the function only reads the
-parameter.
+call. For a large value that the function only reads, prefer the read-only
+reference `readonly ref of T` (see
+[References as Parameters](#references-as-parameters)) — no copy, and writes
+through the parameter are rejected. A struct or enum has no read-only handle
+(`readonly ref` is defined only for arrays, `text`, and `binary`), so there the
+choice is between copying and the writable `ref`.
 
 What "copy" means, by type:
 

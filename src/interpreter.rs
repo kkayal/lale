@@ -1526,6 +1526,7 @@ fn matrix_descriptor_address(
 /// Returns the recorded row swaps in the order they happened, or `None` when the
 /// matrix is singular.
 fn factorize_matrix(matrix: &mut [f64], n: usize) -> Option<Vec<(usize, usize)>> {
+  let trace = dump_pivots_enabled();
   let mut swaps = Vec::new();
   for k in 0..n {
     let mut pivot = k;
@@ -1544,6 +1545,18 @@ fn factorize_matrix(matrix: &mut [f64], n: usize) -> Option<Vec<(usize, usize)>>
         }
       }
     }
+    if trace {
+      // 1-based column and row, matching the language's index convention and
+      // the acceptance matrix's white-box expectations (P1.03 names pivot row
+      // 1). The pivot is reported *before* the singularity check, so a
+      // singular matrix's exactly-zero pivot appears in the trace.
+      eprintln!(
+        "pivot column={} row={} value={:?}",
+        k + 1,
+        pivot + 1,
+        matrix[pivot * n + k]
+      );
+    }
     if matrix[pivot * n + k] == 0.0 {
       return None;
     }
@@ -1555,8 +1568,24 @@ fn factorize_matrix(matrix: &mut [f64], n: usize) -> Option<Vec<(usize, usize)>>
     }
     for i in (k + 1)..n {
       matrix[i * n + k] /= matrix[k * n + k];
+      if trace {
+        eprintln!(
+          "eliminate row={} column={} value={:?}",
+          i + 1,
+          k + 1,
+          matrix[i * n + k]
+        );
+      }
       for j in (k + 1)..n {
         matrix[i * n + j] -= matrix[i * n + k] * matrix[k * n + j];
+        if trace {
+          eprintln!(
+            "eliminate row={} column={} value={:?}",
+            i + 1,
+            j + 1,
+            matrix[i * n + j]
+          );
+        }
       }
     }
   }
@@ -2920,6 +2949,25 @@ thread_local! {
       any_failed: false,
       ran_any_test: false,
     }) };
+}
+
+thread_local! {
+  /// `--dump-pivots`: print the full Gaussian-elimination trace (LDP-0003
+  /// P1.12). A test facility, not part of the language contract, so the value
+  /// is process-wide rather than carried on the interpreter.
+  static DUMP_PIVOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Enable the `--dump-pivots` elimination trace for this process (LDP-0003
+/// P1.12).
+///
+pub fn set_dump_pivots(enabled: bool) {
+  DUMP_PIVOTS.with(|flag| flag.set(enabled));
+}
+
+/// Whether the elimination trace is enabled.
+fn dump_pivots_enabled() -> bool {
+  DUMP_PIVOTS.with(std::cell::Cell::get)
 }
 
 /// Test facility: make the `index`-th heap allocation fail (1-based).

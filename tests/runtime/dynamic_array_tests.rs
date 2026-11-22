@@ -612,6 +612,44 @@ check()
     stderr.contains("is copied by value at every call"),
     "expected the by-value copy warning, got: {stderr}"
   );
+  assert!(
+    stderr.contains("fn total(xs as readonly ref of array of i32)")
+      && stderr.contains("total(ref to xs)"),
+    "the array advice must offer a read-only reference and its call form, got: {stderr}"
+  );
+  assert!(
+    stderr.contains("fn total(ref xs as array of i32)"),
+    "the array advice must also offer the writable alias, got: {stderr}"
+  );
+}
+
+/// The warning's advice is directly usable: `readonly ref of array of i32`
+/// accepts a `ref to` argument at the call site and copies no payload.
+#[test]
+fn readonly_reference_parameter_accepts_ref_to_argument() {
+  let code = r#"
+fn total(xs as readonly ref of array of i32) returns i32
+    return xs[1] + xs[2] as i32
+end fn
+
+fn check() returns nothing
+    var xs as array of i32 = [3, 4]
+    write total(ref to xs)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "the advertised call form must compile: {stderr}");
+  assert_eq!(stdout.trim(), "7", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("copied by value"),
+    "a read-only reference does not copy, got: {stderr}"
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "a reference parameter owns nothing, got: {stderr}"
+  );
 }
 
 /// By-value parameters and returns work for rectangular arrays: the callee gets
@@ -644,8 +682,12 @@ check()
   assert!(success, "program failed: {stderr}");
   assert_eq!(stdout.trim(), "1\n4\n4", "stderr: {stderr}");
   assert!(
-    stderr.contains("is copied by value at every call"),
+    stderr.contains("parameter 'g' of type '2D array of i32' is copied by value at every call"),
     "the by-value warning must fire for a rectangular parameter, got: {stderr}"
+  );
+  assert!(
+    stderr.contains("fn mutate(g as readonly ref of 2D array of i32)"),
+    "the advice must keep the rank spelling, got: {stderr}"
   );
   assert!(
     !stderr.contains("HEAP LEAK"),
@@ -2852,6 +2894,35 @@ check()
   assert!(
     !stderr.contains("HEAP LEAK"),
     "passing a reference copies no payload, got: {stderr}"
+  );
+}
+
+/// The `text` advice from the copy warning is directly usable: `readonly ref
+/// of text` accepts `ref to` at the call site and stays copy-free.
+#[test]
+fn readonly_text_parameter_accepts_ref_to_argument() {
+  let code = r#"
+fn show_ro(r as readonly ref of text) returns nothing
+    write r
+end fn
+
+fn check() returns nothing
+    var s as text = "hello"
+    show_ro(ref to s)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "the advertised call form must compile: {stderr}");
+  assert_eq!(stdout.trim(), "hello", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("copied by value"),
+    "a read-only reference does not copy, got: {stderr}"
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "a reference parameter owns nothing, got: {stderr}"
   );
 }
 

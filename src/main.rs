@@ -191,6 +191,11 @@ enum Command {
     /// the compiled allocation-failure checks and their cleanup (LDP-0003 Z3.17)
     #[arg(long, hide = true)]
     alloc_fail_at: Option<u64>,
+
+    /// Test facility: print the full matrix-elimination trace, one line per
+    /// pivot selection and per elimination update (LDP-0003 P1.12)
+    #[arg(long, hide = true)]
+    dump_pivots: bool,
   },
 
   /// Run test suites from the source file
@@ -266,6 +271,11 @@ enum Command {
     /// the compiled allocation-failure checks and their cleanup (LDP-0003 Z3.17)
     #[arg(long, hide = true)]
     alloc_fail_at: Option<u64>,
+
+    /// Test facility: print the full matrix-elimination trace, one line per
+    /// pivot selection and per elimination update (LDP-0003 P1.12)
+    #[arg(long, hide = true)]
+    dump_pivots: bool,
   },
 
   /// Run the differential parity harness across registered backends
@@ -338,6 +348,7 @@ fn main() -> Result<(), Box<dyn Error>> {
       redirect_diagnostics_to_stdout,
       no_stdlib_cache,
       alloc_fail_at,
+      dump_pivots,
     } => {
       let stdlib_parsed = StdlibLevel::parse(&stdlib).unwrap_or_else(|e| {
         eprintln!("{}", format!("Error: {}", e).red());
@@ -364,6 +375,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         redirect_diagnostics_to_stdout,
         no_stdlib_cache,
         alloc_fail_at,
+        dump_pivots,
       )?;
     }
     Command::Test {
@@ -384,6 +396,7 @@ fn main() -> Result<(), Box<dyn Error>> {
       filter,
       no_stdlib_cache,
       alloc_fail_at,
+      dump_pivots,
     } => {
       let stdlib_parsed = StdlibLevel::parse(&stdlib).unwrap_or_else(|e| {
         eprintln!("{}", format!("Error: {}", e).red());
@@ -410,6 +423,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         redirect_diagnostics_to_stdout,
         no_stdlib_cache,
         alloc_fail_at,
+        dump_pivots,
       )?;
     }
     Command::Parity {
@@ -459,6 +473,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// - `checked_overflow`: Whether integer overflow traps (true by default)
 /// - `redirect_diagnostics_to_stdout`: Whether program diagnostics
 ///   (`log`/`warn`/`debug`/`alert`) go to stdout instead of stderr
+/// - `dump_pivots`: Print the matrix-elimination trace (test facility)
 #[allow(clippy::too_many_arguments)]
 fn compile_and_execute(
   source_file: &str,
@@ -478,6 +493,7 @@ fn compile_and_execute(
   redirect_diagnostics_to_stdout: bool,
   no_stdlib_cache: bool,
   alloc_fail_at: Option<u64>,
+  dump_pivots: bool,
 ) -> Result<(), Box<dyn Error>> {
   // Read source: from stdin if "-", otherwise from file
   let (input, display_name) = if source_file == "-" {
@@ -845,6 +861,7 @@ fn compile_and_execute(
 
   // Execute the IR module using the interpreter
   lale::interpreter::set_color_enabled(use_color);
+  lale::interpreter::set_dump_pivots(dump_pivots);
   if let Some(index) = alloc_fail_at {
     // Test facility: cap the allocator so the compiled failure checks run.
     lale::interpreter::arm_alloc_failure(index);

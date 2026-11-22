@@ -2460,7 +2460,7 @@ f64 = [1.5, 2.0] dot [2.0, 4.0]` types both literals as `array of f64` from
 - The array-design limits found in this phase are consolidated in
   [Open points (array design)](#open-points-array-design). A-1 (shape table) and
   A-3 (`ref` parameter fed a struct field) were fixed in the follow-up work; A-5
-  (`--dump-pivots`) stays deferred until just before an AOT backend exists.
+  (`--dump-pivots`) is now implemented (2026-11-22).
 - General language limits found in this phase are tracked in `TODO.md`: [T-046]
   (`#unit of` over expressions, which blocks P1.10 / M1.01) and [T-047]
   (reciprocal unit spellings).
@@ -2779,11 +2779,19 @@ with the declaration hint, like the other literal-needs-a-type messages.
 
 ### A-5 — `--dump-pivots` (P1.12) is not implemented
 
-The elimination-trace hook is test-only (§7.8), so it is not a language or
-implementation obligation. Decided: it lands **before an AOT backend exists**, so
-the cross-backend trace diff is available when it first becomes meaningful. The
-numeric results and pivot decisions are already the tested contract
-(P1.01–P1.15).
+**✅ Resolved (2026-11-22).** `lale run --dump-pivots` (and `lale test
+--dump-pivots`, hidden from `--help`) prints the full elimination trace of every
+`Determinant` / `Inverse` to stderr: one line per pivot selection
+(`pivot column=<c> row=<r> value=<v>`) and one per elimination update
+(`eliminate row=<i> column=<j> value=<v>`), 1-based, with the shortest
+round-trip float spelling. A singular matrix's exactly-zero pivot is reported
+before the routine gives up. The hook is off by default. Covered by
+`p1_12_dump_pivots_reports_the_elimination_trace` and
+`p1_12_dump_pivots_shows_the_tie_and_the_singular_pivot` in
+`tests/runtime/array_operator_tests.rs`.
+
+The cross-backend half of P1.12 still activates with the second backend: it must
+reproduce the same trace for each fixture.
 
 ### A-6 — Cross-backend Tier C is unverified until an AOT backend exists
 
@@ -3078,7 +3086,7 @@ properties), Z1.05, Z1.08, Z2.01, Z2.02, Z2.05, Z2.11, M1.07, M1.13, M1.14,
 P1.03, and P1.04, plus Z1.06's capacity-preservation half. The Z-group tests live
 in `tests/runtime/ldp0003_zero_extent_tests.rs`, Z1.06 in
 `tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
-`tests/runtime/array_operator_tests.rs`. The suite is 3975 tests.
+`tests/runtime/array_operator_tests.rs`. The suite is 3977 tests.
 
 ### Constant-initialiser folder extension (2026-11-22)
 

@@ -142,6 +142,50 @@ show(p)
       stderr.contains("parameter 'p' of type 'Point' is copied by value at every call"),
       "expected aggregate copy warning, got: {stderr}"
     );
+    assert!(
+      stderr.contains("A struct or enum has no read-only handle"),
+      "a struct has no read-only handle and the warning must say so, got: {stderr}"
+    );
+    assert!(
+      stderr.contains("fn show(ref p as Point)"),
+      "the struct advice must offer the writable `ref`, got: {stderr}"
+    );
+    assert!(
+      !stderr.contains("readonly ref of Point"),
+      "`readonly ref` is not defined for a struct, got: {stderr}"
+    );
+  }
+
+  /// The advice printed for a struct parameter is directly usable: the `ref`
+  /// form it suggests compiles and lets the callee mutate the caller's value,
+  /// without the by-value copy warning.
+  #[test]
+  fn test_struct_ref_parameter_advice_is_usable() {
+    let code = r#"
+type Point
+    x as i32
+    y as i32
+end type
+
+fn bump(ref p as Point) returns nothing
+    p.x = p.x + 1 as i32
+end fn
+
+fn check() returns nothing
+    var p as Point = Point(1, 2)
+    bump(p)
+    write p.x
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "the `ref` advice must compile: {stderr}");
+    assert_eq!(stdout.trim(), "2", "stderr: {stderr}");
+    assert!(
+      !stderr.contains("copied by value"),
+      "`ref` must not trigger the copy warning, got: {stderr}"
+    );
   }
 
   #[test]
@@ -159,6 +203,14 @@ echo(greeting)
     assert!(
       stderr.contains("parameter 's' of type 'text' is copied by value at every call"),
       "expected str copy warning, got: {stderr}"
+    );
+    assert!(
+      stderr.contains("fn echo(s as readonly ref of text)") && stderr.contains("echo(ref to s)"),
+      "a `text` parameter must be offered a read-only reference and its call form, got: {stderr}"
+    );
+    assert!(
+      !stderr.contains("fn echo(ref s as text)"),
+      "`ref` on a text buys nothing (it cannot be rebound), got: {stderr}"
     );
   }
 

@@ -963,8 +963,8 @@ check()
 
 /// P1.03: a magnitude tie in column 1 (`|1| == |1|`) selects the lowest row, so
 /// the elimination is the unswapped one. The black-box contract is the
-/// determinant and the exact inverse; the pivot-row decision itself needs the
-/// deferred `--dump-pivots` hook (P1.12).
+/// determinant and the exact inverse; the pivot-row decision itself is asserted
+/// by `p1_12_dump_pivots_shows_the_tie_and_the_singular_pivot`.
 #[test]
 fn p1_03_magnitude_tie_keeps_the_lowest_row() {
   let code = r#"
@@ -1016,6 +1016,93 @@ check()
     "stderr: {stderr}"
   );
   assert_no_leak(&stderr);
+}
+
+/// P1.12: `--dump-pivots` records the full elimination trace — every pivot
+/// selection (`column`, `row`, `value`, 1-based) and every elimination update
+/// (`row`, `column`, `new_value`) — so a harness can diff the interpreter's
+/// sequence bit-for-bit, and later a second backend's. The trace is opt-in: a
+/// normal run prints none of it.
+#[test]
+fn p1_12_dump_pivots_reports_the_elimination_trace() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of f64 = [[2.0, 1.0], [1.0, 3.0]]
+    write determinant(m)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale_with(code, &["run", "--no-color", "--dump-pivots", "-"]);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "5", "stderr: {stderr}");
+  let trace: Vec<&str> = stderr
+    .lines()
+    .filter(|line| line.starts_with("pivot ") || line.starts_with("eliminate "))
+    .collect();
+  assert_eq!(
+    trace,
+    [
+      "pivot column=1 row=1 value=2.0",
+      "eliminate row=2 column=1 value=0.5",
+      "eliminate row=2 column=2 value=2.5",
+      "pivot column=2 row=2 value=2.5",
+    ],
+    "unexpected trace:\n{stderr}"
+  );
+  assert_no_leak(&stderr);
+
+  let (_, plain_stderr, plain_success) = run_lale(code);
+  assert!(plain_success, "program failed: {plain_stderr}");
+  assert!(
+    !plain_stderr.contains("pivot ") && !plain_stderr.contains("eliminate "),
+    "the trace must be opt-in, got:\n{plain_stderr}"
+  );
+}
+
+/// P1.12: the trace makes the pivot rule directly assertable. A magnitude tie
+/// reports the lowest row (P1.03), and a singular matrix's exactly-zero pivot
+/// appears before the routine gives up (P1.01).
+#[test]
+fn p1_12_dump_pivots_shows_the_tie_and_the_singular_pivot() {
+  let tie = r#"
+fn check() returns nothing
+    var m as 2D array of f64 = [[1.0, 2.0], [1.0, -3.0]]
+    write determinant(m)
+end fn
+
+check()
+"#;
+  let (_, tie_stderr, tie_success) =
+    run_lale_with(tie, &["run", "--no-color", "--dump-pivots", "-"]);
+  assert!(tie_success, "program failed: {tie_stderr}");
+  let first_pivot = tie_stderr.lines().find(|line| line.starts_with("pivot "));
+  assert_eq!(
+    first_pivot,
+    Some("pivot column=1 row=1 value=1.0"),
+    "the tie must keep row 1, got:\n{tie_stderr}"
+  );
+
+  let singular = r#"
+fn check() returns nothing
+    var m as 2D array of f64 = [[1.0, 2.0], [2.0, 4.0]]
+    write determinant(m)
+end fn
+
+check()
+"#;
+  let (stdout, singular_stderr, singular_success) =
+    run_lale_with(singular, &["run", "--no-color", "--dump-pivots", "-"]);
+  assert!(singular_success, "program failed: {singular_stderr}");
+  assert_eq!(stdout.trim(), "0", "stderr: {singular_stderr}");
+  let last_pivot = singular_stderr
+    .lines()
+    .rfind(|line| line.starts_with("pivot "));
+  assert_eq!(
+    last_pivot,
+    Some("pivot column=2 row=2 value=0.0"),
+    "the singular pivot must appear, got:\n{singular_stderr}"
+  );
 }
 
 /// `inverse` returns the optional matrix: present for an invertible operand

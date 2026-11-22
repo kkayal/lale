@@ -2641,7 +2641,7 @@ help, hinder, or must be amended for the roadmap to be feasible.
 
 - **1.0.0** (function pointers + dynamic arrays) — the typed `fn (...)` code pointer and the typed
   `ref of T` data reference are two exceptions to §5.14's "single pointer primitive", both decided
-  and documented (§5.14, [T-023] §2.12, `dynamic_arrays_and_views.md`).
+  and documented (§5.14, [T-023] §2.12, `doc/proposals/LDP-0003-dynamic-arrays-and-views.md`).
 - **2.0.0** (`usize`) and **6.0.0** (embedded) — still open: revise §5.14's "8 bytes on all
   platforms".
 
@@ -3157,7 +3157,7 @@ acceptance matrix, and per-phase implementation notes are in
 
 #### Status
 
-🟢 Implemented through Phase 7. The whole 1.0.0 array design is in place.
+🟢 Implemented through Phase 8. The whole 1.0.0 array design is in place.
 
 #### Scope
 
