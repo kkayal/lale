@@ -3078,7 +3078,7 @@ properties), Z1.05, Z1.08, Z2.01, Z2.02, Z2.05, Z2.11, M1.07, M1.13, M1.14,
 P1.03, and P1.04, plus Z1.06's capacity-preservation half. The Z-group tests live
 in `tests/runtime/ldp0003_zero_extent_tests.rs`, Z1.06 in
 `tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
-`tests/runtime/array_operator_tests.rs`. The suite is 3973 tests.
+`tests/runtime/array_operator_tests.rs`. The suite is 3975 tests.
 
 ### Constant-initialiser folder extension (2026-11-22)
 
@@ -3093,8 +3093,12 @@ folds into static data, with the gate and the IR folder kept in lockstep:
   (`eval_const_typed`), so nested bare-literal arithmetic folds too.
 - **`size of`.** Mirrors `generate_size_of`: a pure text literal's byte length,
   a constant `text`/`binary` value's byte length, a constant array's
-  `count × element size`, and a scalar's storage size. A struct or enum operand
-  stays rejected: the runtime helper falls back to a placeholder size there.
+  `count × element size`, and any other typed value's storage size from the
+  module's ABI layout — a struct, enum, or optional included. The operand must
+  have a type: a bare array literal or numeric literal is a compile-time error,
+  matching what `write` and `debug` already do (Z1.02). Fixing the layout also
+  fixed a wrong-answer bug: the old scalar table fell back to 8 bytes, so
+  `size of` a 12-byte struct reported 8.
 - **Index and member reads.** An element, a row, and a struct field of an
   element read out of a constant array fold (`Constant::Array` / `Constant::
 Struct`/`Variant` descent). Out-of-range indices and arrays mutated anywhere in
@@ -3109,9 +3113,9 @@ Struct`/`Variant` descent). Out-of-range indices and arrays mutated anywhere in
 
 **§2.1.6 status: complete.** The rule is enforced, every admitted initialiser is
 emitted as static data (module load allocates nothing), and every
-constant-in-principle form the clause covers — arrays included — folds. Three
-exclusions remain, all general (non-array) limitations: an integer `^`, `size of`
-a bare struct/enum, and a member read rooted at a struct/enum global.
+constant-in-principle form the clause covers — arrays included — folds. Two
+exclusions remain, both general (non-array) limitations: an integer `^` and a
+member read rooted at a struct/enum global.
 
 An integer `^` deliberately stays on the runtime path: the interpreter converts
 both operands to `f64` while `Pow` keeps the integer result type, so a folded
@@ -3120,13 +3124,16 @@ folder extension.
 
 Tests live in `tests/runtime/static_folding_tests.rs`
 (`bitwise_shift_power_and_concat_globals_fold`,
-`size_of_constant_initialisers_fold`, `constant_array_reads_fold`,
-`rejected_constant_array_reads`, `constant_optionals_fold_and_unwrap`,
-`optional_aggregate_unwrap_folds`, `value_of_absent_constant_is_rejected`,
+`size_of_constant_initialisers_fold`, `size_of_aggregates_uses_the_abi_layout`,
+`constant_array_reads_fold`, `rejected_constant_array_reads`,
+`constant_optionals_fold_and_unwrap`, `optional_aggregate_unwrap_folds`,
+`value_of_absent_constant_is_rejected`,
 `value_of_absent_optional_aggregate_is_rejected`,
 `value_of_reassigned_constant_is_rejected`,
 `optional_array_literal_folds_to_static_data`,
-`loop_body_declaration_may_compute_per_iteration`).
+`loop_body_declaration_may_compute_per_iteration`) and in
+`tests/runtime/ldp0003_zero_extent_tests.rs`
+(`z1_02_size_of_needs_a_typed_operand`).
 
 ### Second-pass findings (2026-11-22)
 

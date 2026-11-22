@@ -4050,10 +4050,10 @@ impl<'a> SemanticAnalyzer<'a> {
       return self.is_constant_aggregate_read(operand);
     }
 
-    matches!(
-      TypeValidator::get_type_category(&content_type),
-      TypeCategory::Numeric(_) | TypeCategory::Bool | TypeCategory::Char | TypeCategory::Pointer
-    )
+    // Any other operand keeps its declared storage size, which is static for a
+    // scalar, a struct/enum, an optional, or a pointer. An operand with no type
+    // of its own is rejected by `visit_unary` instead.
+    content_type != "unknown"
   }
 
   /// Whether `expr` reads a value out of a constant array global that stays
@@ -9132,6 +9132,25 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // be an rvalue now: code generation materialises its descriptor and
       // releases it at the end of the statement (LDP-0003 §3.1.2).
       self.visit_expr(&un.operand);
+      if un.operator == UnaryOp::SizeOf {
+        // `size of` measures a *typed* value. An array literal has no element
+        // type, and a bare numeric literal has no numeric type, so there is no
+        // size to compute — the same defect `write` and `debug` already reject
+        // for an untyped array literal (LDP-0003 Z1.02). Code generation would
+        // otherwise fall back to a meaningless default.
+        if !self.reject_array_literal_operand(&un.operand, &un.location, "size of") {
+          let operand_type = self.expr_type(&un.operand);
+          if operand_type == "unknown" {
+            self.add_error(
+              "`size of` needs a typed operand: this expression has no type of its own. \
+               Use an explicit conversion (for example `1 as i32`) or bind the value to a \
+               declared variable first"
+                .to_string(),
+              &un.location,
+            );
+          }
+        }
+      }
       if un.operator == UnaryOp::UnitOf {
         // Fold the unit while the array-shape table is available: `determinant`
         // raises the element unit to the square extent (LDP-0003 §3.7), and IR

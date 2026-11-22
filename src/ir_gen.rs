@@ -2015,13 +2015,15 @@ impl<'a> IrGenerator<'a> {
       return count.checked_mul(element_size as u64);
     }
 
-    match TypeValidator::get_type_category(&content_type) {
-      TypeCategory::Numeric(_)
-      | TypeCategory::Bool
-      | TypeCategory::Char
-      | TypeCategory::Pointer => Some(self.compute_type_size(&content_type)),
-      _ => None,
+    // Any other typed operand keeps its declared storage size, from the same
+    // ABI layout the storage uses: a scalar, struct, enum, or optional, and a
+    // pointer too. An operand with no type of its own has no size to compute,
+    // and semantic analysis rejects it before it gets here.
+    if content_type == "unknown" {
+      return None;
     }
+    let operand_ir_type = self.type_string_to_ir_type(&content_type);
+    self.builder.module().type_size(&operand_ir_type)
   }
 
   /// The numeric descriptor of a declared type, for typed folding.
@@ -11778,8 +11780,21 @@ impl<'a> IrGenerator<'a> {
       );
     }
 
-    // Scalars and structs keep their storage size.
-    let size = self.compute_type_size(&type_str);
+    // Scalars, structs, enums, and optionals keep their declared storage size,
+    // from the same ABI layout the storage uses. `compute_type_size` cannot
+    // answer for an aggregate — its table covers scalars and falls back to 8 —
+    // which silently reported 8 bytes for every struct.
+    if content_type == "unknown" {
+      ice!(
+        "`size of` reached IR generation with an untyped operand — semantic analysis should \
+         have rejected it"
+      );
+    }
+    let operand_ir_type = self.type_string_to_ir_type(content_type);
+    let size = match self.builder.module().type_size(&operand_ir_type) {
+      Some(size) => size,
+      None => ice!("`size of` has no ABI layout for '{content_type}' — every named type has one"),
+    };
     Ok(self.builder.const_uint(IrType::U64, size))
   }
 
@@ -11879,33 +11894,6 @@ impl<'a> IrGenerator<'a> {
         // These should be handled by generate_unary_expr
         unreachable!("Type query/pointer ops should be handled by generate_unary_expr")
       }
-    }
-  }
-
-  /// Compute the storage size of a scalar type from its type string.
-  fn compute_type_size(&self, type_str: &str) -> u64 {
-    let base_type = self.extract_base_type(type_str);
-    match base_type {
-      // Signed integers
-      "i8" => 1,
-      "i16" => 2,
-      "i32" => 4,
-      "i64" => 8,
-      // Unsigned integers
-      "u8" | "byte" => 1,
-      "u16" => 2,
-      "u32" => 4,
-      "u64" => 8,
-      // Floating point
-      "f16" => 2,
-      "f32" => 4,
-      "f64" => 8,
-      // Other types
-      "bool" => 1,
-      "char" => 4,
-      "text" => 24, // Text descriptor ({ptr, bytes, chars}: 8 + 8 + 8)
-      "pointer" => 8,
-      _ => 8, // Default for unknown types
     }
   }
 

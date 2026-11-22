@@ -1482,9 +1482,9 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     constant aggregate reads, and `value of` over a present constant optional
     (scalar or aggregate payload).
 
-    Three exclusions remain, all general (non-array) limitations: an integer
-    `^` (a runtime representation bug, tracked under Code Quality), `size of` a
-    bare struct/enum, and a member read rooted at a struct/enum global.
+    Two exclusions remain, both general (non-array) limitations: an integer `^`
+    (a runtime representation bug, tracked under Code Quality) and a member read
+    rooted at a struct/enum global.
 
     #### Source
 
@@ -1516,8 +1516,9 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
       so the `as Enum` conversion is optional there.
     - **Aggregate reads**: `xs[2]`, a row (`m[2]`), a struct field of an element
       (`pts[2].x`), `size of` (text literal / constant text / constant array /
-      scalar storage), and `value of` over a present constant optional all fold.
-      Read mutation is checked at the end of the module, like a seed copy.
+      any typed value's ABI storage size — a struct, enum, or optional
+      included), and `value of` over a present constant optional all fold. Read
+      mutation is checked at the end of the module, like a seed copy.
     - **Optional constants**: `Constant::Optional` (IR model, printer/parser,
       interpreter materialiser) makes an optional global's initialiser static:
       `optional some 5` / `optional none`, including an optional array literal.
@@ -1534,6 +1535,10 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
       a `var` declared inside a loop body no longer keeps its initialiser's
       constant (nor is it gate-checked), because it is re-initialised on every
       iteration.
+    - **`size of` used a scalar default**: the old helper fell back to 8 bytes for
+      any type outside its scalar table, so `size of` a 12-byte struct reported 8. It now reads the module's ABI layout, which also makes aggregate sizes
+      foldable; an operand with no type of its own (a bare array or numeric
+      literal) is a compile-time error instead of a meaningless default.
     - Tests in `tests/runtime/static_folding_tests.rs`: static seed copies, copy
       independence, mutation/alias/grow rejections, enum arrays (text and scalar
       payloads), bit/shift/power/concat folding, `size of`, aggregate reads,
@@ -1543,11 +1548,10 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     An integer `^` is not folded: the interpreter converts both operands to
     `f64` while the instruction keeps the integer result type, so a folded value
-    would disagree with the program. `size of` a struct or enum, and a member
-    read rooted at a struct or enum global (whose initialiser need not be
-    constant), are not folded either. All three are general limitations, not
-    array ones; each needs a semantic fix or folder support before the gate can
-    admit it.
+    would disagree with the program. A member read rooted at a struct or enum
+    global (whose initialiser need not be constant) is not folded either. Both
+    are general limitations, not array ones; each needs a semantic fix or folder
+    support before the gate can admit it.
 
     #### Effort
 

@@ -2350,28 +2350,26 @@ operand type, so nested bare-literal arithmetic such as `(5 + 5) * 2` folds.
 A **read** out of a constant is a constant too: an element (`xs[2]`, `m[2][1]`),
 a row (`m[2]`), a struct field of an element (`pts[2].x`), `size of` (a text
 literal's bytes, a constant text's bytes, an array's `count × element size`, or
-a scalar's storage size), and `value of` over a _present_ optional whose payload
-is foldable — a scalar, `text`, `binary`, an array, or a struct/enum. The read
-folds only while the array is never reassigned, resized (`grow` / `shrink`),
-element-written, aliased (`ref to`, `pointer to`, passing it to a `ref`
-parameter, or reading `.ptr`), or exported anywhere in the module — a write in a
-function declared later still counts, so the check is made at the end of the
-module. `value of` over an _absent_ optional is never folded: the program would
-abort at that point.
+any other typed value's storage size — a struct, enum, or optional included),
+and `value of` over a _present_ optional whose payload is foldable — a scalar,
+`text`, `binary`, an array, or a struct/enum. The read folds only while the
+array is never reassigned, resized (`grow` / `shrink`), element-written, aliased
+(`ref to`, `pointer to`, passing it to a `ref` parameter, or reading `.ptr`), or
+exported anywhere in the module — a write in a function declared later still
+counts, so the check is made at the end of the module. `value of` over an
+_absent_ optional is never folded: the program would abort at that point.
 
 A constant array may also seed another: `var copy as array of i32 = seed` copies
 `seed`'s static payload under the same no-mutation rule. An array of enum
 variants is a constant too, and a uniform fill of a variant works: `of 10
 elements filled with Point` or `[Point as Shape, Circle(2.0) as Shape]`.
 
-Three forms that are constant in principle are still rejected, because the
+Two forms that are constant in principle are still rejected, because the
 runtime does not compute them the way a fold would:
 
 - an **integer** `^` — the interpreter converts the operands to floating point
   but keeps the integer result type, so a folded integer would disagree with the
   program;
-- `size of` a **struct or enum**, where the size query has no exact layout
-  answer yet;
 - a member read rooted at a **struct or enum global** that is not an element of
   a constant array (a struct global's initializer is not required to be a
   constant, so its fields are runtime facts).
@@ -3607,6 +3605,17 @@ Arrays also expose two read-only members: `.elements` is the total element count
 rank-1 `array of u64` holding the per-dimension counts. Both carry the
 `<elements>` unit; `size of` carries `<bytes>`.
 
+`size of` measures **content**: an array's elements (`count × element size`),
+the bytes of a `text` or `binary`, and otherwise the value's storage size — a
+struct is the sum of its field layout, an enum is its discriminant-and-payload
+block, and an optional is its presence flag plus the payload. An array, `text`,
+or `binary` size is a property of the value, so it is read when the query runs;
+every other type's size is a compile-time fact.
+
+The operand must have a type. A bare array literal (`size of [1, 2, 3]`) or a
+bare numeric literal (`size of 1`) has no type of its own, so it is a compile
+error — bind it to a declared variable (or write `1 as i32`) first.
+
 ```lale
 var x as i32 = 42
 write #type of x      // "i32"
@@ -3617,6 +3626,14 @@ var xs as array of i32 = [10, 20, 30]
 write xs.elements     // 3
 write xs.dimensions   // [3]
 write size of xs      // 12
+
+type Point
+    x as f64
+    y as f64
+end type
+
+var p as Point = Point(1.0, 2.0)
+write size of p       // 16
 ```
 
 ---

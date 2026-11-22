@@ -237,6 +237,24 @@ check()
   assert_eq!(stdout.trim(), "2\n[7, 0, 0]", "stderr: {stderr}");
 }
 
+/// Z1.02 (size query): `size of` needs a typed operand. An array literal has
+/// no element type, and a bare numeric literal has no numeric type, so both are
+/// rejected rather than measured with a meaningless default.
+#[test]
+fn z1_02_size_of_needs_a_typed_operand() {
+  for literal in ["[]", "[0]", "[1, 2, 3]"] {
+    let code = format!("fn f() returns nothing\n    write size of {literal}\nend fn\nf()\n");
+    assert_failure_mentions(
+      &code,
+      "`size of` needs a typed array operand: an array literal has no element type",
+    );
+  }
+  assert_failure_mentions(
+    "fn f() returns nothing\n    write size of 1\nend fn\nf()\n",
+    "`size of` needs a typed operand: this expression has no type of its own",
+  );
+}
+
 /// Z1.02 (output statements): `write` / `warn` / `log` apply the same rule as
 /// `debug` to an array literal. Before this guard, `write [0]` and `log [0]`
 /// were internal compiler errors and `write []` printed a null descriptor

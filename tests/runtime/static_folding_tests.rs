@@ -1086,3 +1086,73 @@ var m as array of i32 = value of xs
     "expected the constant-requirement diagnostic, got: {stderr}"
   );
 }
+
+/// `size of` an aggregate uses the ABI layout, not a scalar default: a 12-byte
+/// struct is 12, a 16-byte struct is 16, an enum is its word, and an optional
+/// includes its tag and padding (LDP-0003 §4.2.14). The same values fold into a
+/// module-level initialiser.
+#[test]
+fn size_of_aggregates_uses_the_abi_layout() {
+  let code = r#"
+type P
+    a as i32
+    b as i32
+    c as i32
+end type
+
+type Q
+    a as f64
+    b as f64
+end type
+
+enum Color
+    Red
+    Blue
+end enum
+
+var p as P = P(1, 2, 3)
+var q as Q = Q(1.0, 2.0)
+var c as Color = Red
+var maybe as i64? = nothing
+
+var p_bytes as u64 = size of p
+var q_bytes as u64 = size of q
+var c_bytes as u64 = size of c
+var optional_bytes as u64 = size of maybe
+
+fn check() returns nothing
+    write p_bytes
+    write q_bytes
+    write c_bytes
+    write optional_bytes
+    write size of p
+    write size of q
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(
+    stdout.trim(),
+    "12\n16\n8\n16\n12\n16",
+    "the runtime and the folded values must agree; IR:\n{ir}"
+  );
+  for (name, value) in [
+    ("p_bytes", "12u"),
+    ("q_bytes", "16u"),
+    ("c_bytes", "8u"),
+    ("optional_bytes", "16u"),
+  ] {
+    let global = global_line(&ir, name).unwrap_or_default();
+    assert!(
+      global.contains(value),
+      "'{name}' must fold to {value}, got: {global}"
+    );
+  }
+  let main = function_ir(&ir, "main");
+  assert!(
+    !main.contains("__lale_malloc_u64"),
+    "module load must not allocate; entry point was:\n{main}"
+  );
+}
