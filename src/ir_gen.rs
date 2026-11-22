@@ -1871,13 +1871,13 @@ impl<'a> IrGenerator<'a> {
     let Some((count_words, _rank)) = self.dynamic_array_count_words(expr)? else {
       return Ok(None);
     };
-    let Some(first) = count_words.first() else {
+    if count_words.is_empty() {
       return Ok(None);
-    };
-    let mut count = *first;
-    for word in &count_words[1..] {
-      count = self.builder.mul(count, *word, IrType::U64);
     }
+    // A zero extent makes the count zero without multiplying the extents before
+    // it, so a rectangular array of shape `n by n by 0` reports 0 even when the
+    // product of the earlier extents would overflow (LDP-0003 §2.1.3, Z4.04).
+    let count = self.emit_product_reported(&count_words, String::new(), 0, 0);
     Ok(Some((count, element_size as u64)))
   }
 
@@ -6103,6 +6103,16 @@ impl<'a> IrGenerator<'a> {
     let source_stride = self.builder.bitcast(source_stride, IrType::I64);
     let destination_stride = self.builder.bitcast(destination_stride, IrType::I64);
     let destination_bias = self.builder.bitcast(destination_bias, IrType::I64);
+    // A zero element count per block means every iteration would copy nothing.
+    // Skipping the loop also keeps a null source out of the byte-offset
+    // arithmetic: a zero-product array has a null `ptr`, and `ptr + 0` is not a
+    // valid pointer operation (LDP-0003 §2.1.7).
+    let empty = self.builder.const_uint(IrType::U64, 0);
+    let copy_is_empty = self.builder.eq(count_per_block, empty);
+    let copy_block = self.builder.create_block(format!("{label}.copy"));
+    let copy_done = self.builder.create_block(format!("{label}.copy.done"));
+    self.builder.cond_br(copy_is_empty, copy_done, copy_block);
+    self.builder.position_at(copy_block);
     self.emit_count_loop(blocks, label, move |this, block| {
       let source_elements = this.builder.mul(block, source_stride, IrType::I64);
       let destination_elements = this.builder.mul(block, destination_stride, IrType::I64);
@@ -6123,7 +6133,10 @@ impl<'a> IrGenerator<'a> {
         element,
         &format!("{label}.elements"),
       )
-    })
+    })?;
+    self.builder.br(copy_done);
+    self.builder.position_at(copy_done);
+    Ok(())
   }
 
   /// Destroy removed elements block by block: `count_per_block` elements at
@@ -6156,6 +6169,16 @@ impl<'a> IrGenerator<'a> {
       location.line as i64,
       location.col as i64,
     );
+    // As in `emit_block_element_copy`: a zero count per block destroys nothing,
+    // and a zero-product origin has no payload to address (LDP-0003 §2.1.7).
+    let empty = self.builder.const_uint(IrType::U64, 0);
+    let destroy_is_empty = self.builder.eq(removed_per_block, empty);
+    let destroy_block = self.builder.create_block(format!("{label}.destroy"));
+    let destroy_done = self.builder.create_block(format!("{label}.destroy.done"));
+    self
+      .builder
+      .cond_br(destroy_is_empty, destroy_done, destroy_block);
+    self.builder.position_at(destroy_block);
     self.emit_count_loop(blocks, label, move |this, block| {
       let elements = this.builder.mul(block, source_stride, IrType::I64);
       let elements = this.builder.add(elements, bias, IrType::I64);
@@ -6167,7 +6190,10 @@ impl<'a> IrGenerator<'a> {
         element,
         &format!("{label}.elements"),
       )
-    })
+    })?;
+    self.builder.br(destroy_done);
+    self.builder.position_at(destroy_done);
+    Ok(())
   }
 
   /// A counted loop over `0..count` (`count` is u64); `body` receives the
@@ -6318,19 +6344,69 @@ impl<'a> IrGenerator<'a> {
   }
 
   /// Product of runtime u64 extents, starting at 1.
+  ///
+  /// A zero extent anywhere makes the count zero without multiplying the
+  /// extents before it: a later zero must not be preceded by a spurious
+  /// overflow failure (LDP-0003 §2.1.3, Z4.04).
   fn emit_product(&mut self, extents: &[ValueId], location: &SourceLocation) -> ValueId {
+    self.emit_product_reported(
+      extents,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    )
+  }
+
+  /// `emit_product` for a caller with no source location to attribute.
+  fn emit_product_reported(
+    &mut self,
+    extents: &[ValueId],
+    source_file: String,
+    line: i64,
+    col: i64,
+  ) -> ValueId {
+    if extents.is_empty() {
+      return self.builder.const_uint(IrType::U64, 1);
+    }
+    if let [only] = extents {
+      return *only;
+    }
+
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let mut any_zero = self.builder.const_bool(false);
+    for extent in extents {
+      let is_zero = self.builder.eq(*extent, zero);
+      any_zero = self.builder.or(any_zero, is_zero);
+    }
+
+    let slot = self.builder.alloca_named(IrType::U64, "extent.product");
+    let zero_block = self.builder.create_block("extent.product.zero");
+    let product_block = self.builder.create_block("extent.product.mul");
+    let merge_block = self.builder.create_block("extent.product.done");
+    self.builder.cond_br(any_zero, zero_block, product_block);
+
+    self.builder.position_at(zero_block);
+    let zero_value = self.builder.const_uint(IrType::U64, 0);
+    self.builder.store(zero_value, slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(product_block);
     let mut product = self.builder.const_uint(IrType::U64, 1);
     for extent in extents {
       product = self.builder.checked_mul(
         product,
         *extent,
         IrType::U64,
-        location.source_file.clone(),
-        location.line as i64,
-        location.col as i64,
+        source_file.clone(),
+        line,
+        col,
       );
     }
-    product
+    self.builder.store(product, slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(merge_block);
+    self.builder.load(slot, IrType::U64)
   }
 
   /// Offset of a named descriptor field.
@@ -7090,14 +7166,20 @@ impl<'a> IrGenerator<'a> {
         "no dynamic-array descriptor layout for rank {rank}"
       ))
     })?;
-    let count = extents
-      .iter()
-      .try_fold(1u64, |product, extent| product.checked_mul(*extent))
-      .ok_or_else(|| {
-        CompileError::Generic(format!(
-          "the product of the extents of a rank-{rank} array overflows u64"
-        ))
-      })?;
+    // A zero extent anywhere makes the count zero; it must be seen before any
+    // earlier nonzero extents are multiplied (LDP-0003 §2.1.3, Z4.04).
+    let count = if extents.contains(&0) {
+      0
+    } else {
+      extents
+        .iter()
+        .try_fold(1u64, |product, extent| product.checked_mul(*extent))
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "the product of the extents of a rank-{rank} array overflows u64"
+          ))
+        })?
+    };
     let mut words = Vec::with_capacity(fields.len());
     for field in fields {
       let value = match field.name.as_str() {
@@ -7187,7 +7269,14 @@ impl<'a> IrGenerator<'a> {
 
     self.builder.position_at(alloc_block);
     let element_size = self.builder.const_uint(IrType::U64, element_size as u64);
-    let bytes = self.builder.mul(count, element_size, IrType::U64);
+    let bytes = self.builder.checked_mul(
+      count,
+      element_size,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
     let payload =
       self.emit_checked_alloc(bytes, "declaring uninitialised array storage", location)?;
     self.builder.store(payload, payload_slot);
@@ -11393,7 +11482,11 @@ impl<'a> IrGenerator<'a> {
     // A dynamic array's content size is a runtime fact: count × element size.
     if let Some((count, element_size)) = self.try_load_dynamic_array_count(operand)? {
       let element_size = self.builder.const_uint(IrType::U64, element_size);
-      return Ok(self.builder.mul(count, element_size, IrType::U64));
+      return Ok(
+        self
+          .builder
+          .checked_mul(count, element_size, IrType::U64, String::new(), 0, 0),
+      );
     }
 
     let type_str = self.lookup_expr_type(operand);
@@ -15425,14 +15518,18 @@ impl<'a> IrGenerator<'a> {
     // so ragged rows are a compile error here even if a produce site other
     // than a `var` declaration reached code generation.
     let (extents, elements) = Self::rectangular_literal_shape(rank, arr_lit)?;
-    let count = extents
-      .iter()
-      .try_fold(1u64, |acc, extent| acc.checked_mul(*extent))
-      .ok_or_else(|| {
-        CompileError::Generic(format!(
-          "dynamic array payload of {extents:?} elements overflows u64"
-        ))
-      })?;
+    let count = if extents.contains(&0) {
+      0
+    } else {
+      extents
+        .iter()
+        .try_fold(1u64, |acc, extent| acc.checked_mul(*extent))
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic array payload of {extents:?} elements overflows u64"
+          ))
+        })?
+    };
 
     // The descriptor layout is shared with the ABI, so offsets come from the one
     // canonical field table rather than being spelled here.
@@ -15691,7 +15788,9 @@ impl<'a> IrGenerator<'a> {
       ));
     }
     let elem_size = self.builder.const_uint(IrType::U64, element_size as u64);
-    let bytes = self.builder.mul(count, elem_size, IrType::U64);
+    let bytes = self
+      .builder
+      .checked_mul(count, elem_size, IrType::U64, String::new(), 0, 0);
     let payload =
       self.emit_checked_alloc_at(bytes, "building a filled array", None, 0, 0, outer)?;
 
@@ -15734,8 +15833,10 @@ impl<'a> IrGenerator<'a> {
     // copy, so the seed's buffer is no longer needed — release it here, on the
     // non-zero path only (a zero count never evaluates the seed, and a
     // statement-end release cannot name a value a skipped branch never defined).
+    // A descriptor *value* must be materialised in a slot first, because the
+    // destructor takes an address (`Destroy` rejects a descriptor value).
     if self.type_owns_heap_data(element) {
-      self.builder.destroy(value, element.clone());
+      self.release_owned_temp(value, element.clone());
     }
     self.builder.br(done);
 
@@ -15834,7 +15935,9 @@ impl<'a> IrGenerator<'a> {
       ));
     }
     let elem_size = self.builder.const_uint(IrType::U64, element_size as u64);
-    let bytes = self.builder.mul(product, elem_size, IrType::U64);
+    let bytes = self
+      .builder
+      .checked_mul(product, elem_size, IrType::U64, String::new(), 0, 0);
     let payload =
       self.emit_checked_alloc_at(bytes, "building a filled array", None, 0, 0, outer)?;
 
@@ -15868,7 +15971,7 @@ impl<'a> IrGenerator<'a> {
     self.builder.position_at(exit);
     self.builder.store(payload, allocation);
     if self.type_owns_heap_data(element) {
-      self.builder.destroy(value, element.clone());
+      self.release_owned_temp(value, element.clone());
     }
     self.builder.br(done);
 
@@ -15978,9 +16081,13 @@ impl<'a> IrGenerator<'a> {
       Ok(shape) => shape,
       Err(_) => return None,
     };
-    let count = extents
-      .iter()
-      .try_fold(1u64, |product, extent| product.checked_mul(*extent))?;
+    let count = if extents.contains(&0) {
+      0
+    } else {
+      extents
+        .iter()
+        .try_fold(1u64, |product, extent| product.checked_mul(*extent))?
+    };
     if count > Self::MAX_FOLDED_ELEMENTS || flat.len() as u64 != count {
       return None;
     }
@@ -16273,7 +16380,11 @@ impl<'a> IrGenerator<'a> {
       if field.name == "count" || field.name.starts_with("count_") {
         count = Some(match count {
           None => words[index],
-          Some(product) => self.builder.mul(product, words[index], IrType::U64),
+          Some(product) => {
+            self
+              .builder
+              .checked_mul(product, words[index], IrType::U64, String::new(), 0, 0)
+          }
         });
       }
     }
@@ -16310,7 +16421,9 @@ impl<'a> IrGenerator<'a> {
       );
     }
     let element_size_u64 = self.builder.const_uint(IrType::U64, element_size as u64);
-    let bytes = self.builder.mul(count, element_size_u64, IrType::U64);
+    let bytes = self
+      .builder
+      .checked_mul(count, element_size_u64, IrType::U64, String::new(), 0, 0);
     let allocation = match self.emit_checked_alloc_at(bytes, "copying an array", None, 0, 0, outer)
     {
       Ok(allocation) => allocation,
@@ -16924,6 +17037,42 @@ impl<'a> IrGenerator<'a> {
     Ok((current, current_type))
   }
 
+  /// Check one consumed index of a rectangular partial index.
+  ///
+  /// The failure names the whole shape — the consumed indices as a list and
+  /// every dimension of the origin — so `m[1]` on a `0 by 5` matrix reports
+  /// `index=[1], dimensions=[0,5]` rather than the bare extent it compared
+  /// against (LDP-0003 Z2.04).
+  fn emit_partial_index_bounds_check(
+    &mut self,
+    index: ValueId,
+    extent: ValueId,
+    indices: &[ValueId],
+    dimensions: &[ValueId],
+    location: &SourceLocation,
+  ) {
+    use crate::ir::RenderPart;
+    let mut parts = vec![RenderPart::Text(format!(
+      "ERROR at {}:{}:{}: array index out of bounds (index=[",
+      location.source_file, location.line, location.col
+    ))];
+    for (position, value) in indices.iter().enumerate() {
+      if position > 0 {
+        parts.push(RenderPart::Text(", ".to_string()));
+      }
+      parts.push(RenderPart::Value(*value));
+    }
+    parts.push(RenderPart::Text("], dimensions=[".to_string()));
+    for (position, value) in dimensions.iter().enumerate() {
+      if position > 0 {
+        parts.push(RenderPart::Text(", ".to_string()));
+      }
+      parts.push(RenderPart::Value(*value));
+    }
+    parts.push(RenderPart::Text("])".to_string()));
+    self.builder.bounds_check_with_parts(index, extent, parts);
+  }
+
   /// Synthesise a borrowed descriptor for a rectangular partial index.
   ///
   /// `m[i]` on a `2D array of T` designates the stored row: one contiguous block
@@ -16970,21 +17119,21 @@ impl<'a> IrGenerator<'a> {
       )));
     }
 
+    // Every extent is loaded once: the bounds diagnostic below names the whole
+    // shape, and the offset and stride arithmetic reuse the same words.
+    let mut counts: Vec<ValueId> = Vec::with_capacity(rank as usize);
+    for dimension in 1..=rank {
+      let count_field = format!("count_{dimension}");
+      let count_address = self.add_descriptor_offset(descriptor, field_offset(&count_field)?);
+      counts.push(self.builder.load(count_address, IrType::U64));
+    }
+
     // Offset of the sub-block start, in elements: the row-major position of the
     // consumed indices, scaled by the product of the remaining extents.
     let mut offset: Option<ValueId> = None;
     for (dimension, index_val) in index_values.iter().enumerate() {
-      let count_field = format!("count_{}", dimension + 1);
-      let count_address = self.add_descriptor_offset(descriptor, field_offset(&count_field)?);
-      let count = self.builder.load(count_address, IrType::U64);
-      self.builder.bounds_check(
-        *index_val,
-        count,
-        "array index out of bounds",
-        location.source_file.clone(),
-        location.line as i64,
-        location.col as i64,
-      );
+      let count = counts[dimension];
+      self.emit_partial_index_bounds_check(*index_val, count, index_values, &counts, location);
       let index_i64 = self.index_value_as_i64(*index_val)?;
       let one = self.builder.const_int(IrType::I64, 1);
       let zero_based = self.builder.sub(index_i64, one, IrType::I64);
@@ -17009,9 +17158,7 @@ impl<'a> IrGenerator<'a> {
     let mut remaining_extents = Vec::with_capacity((rank - consumed) as usize);
     let mut stride: Option<ValueId> = None;
     for dimension in (consumed + 1)..=rank {
-      let count_field = format!("count_{dimension}");
-      let count_address = self.add_descriptor_offset(descriptor, field_offset(&count_field)?);
-      let count = self.builder.load(count_address, IrType::U64);
+      let count = counts[(dimension - 1) as usize];
       remaining_extents.push(count);
       stride = Some(match stride {
         None => count,

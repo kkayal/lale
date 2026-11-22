@@ -250,12 +250,21 @@ array_type_core = {
   (rank ~ ms_ln)? ~ array_word ~ ms_ln ~ "of" ~ ms_ln ~ array_element_type ~ extent_clause?
 }
 
+// The element type of an array may itself be an array, which is the explicit
+// *jagged* spelling. A nested array never carries an extent clause of its own:
+// its length is a property of each row value, not of the type, and the clause
+// belongs to the **outermost** array (LDP-0003 §2.1.7, §4.2.12).
 array_element_type = {
   ownership_type |
-  array_type_core |
+  nested_array_type |
   ((u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
     f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier))
 }
+
+// An array used as an element type: the same shape as `array_type_core` minus
+// the extent clause, so `array of array of i32 of 3 elements` gives the extent
+// to the outer array rather than to the inner one.
+nested_array_type = { (rank ~ ms_ln)? ~ array_word ~ ms_ln ~ "of" ~ ms_ln ~ array_element_type }
 
 array_word = _{ "array" ~ !identifier_continue }
 

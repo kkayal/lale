@@ -2876,6 +2876,178 @@ Effort: Small.
 - **[T-049]** the module API is not enforced at call sites, which is why the
   C/Lale split is enforced through `use` only.
 
+## Open points (proposal verification, 2026-11-22)
+
+Found while checking the implementation against LDP-0003 itself (not this plan).
+V-1–V-4 are correctness or safety failures; V-5–V-9 are diagnostics,
+test-coverage, and documentation items. Each has a reproduction and a proposed
+fix, so the acceptance matrix and the code can be brought back into agreement.
+
+**Status (2026-11-22):** V-1–V-7 are fixed; V-8 and V-9 stay open as [T-050] and
+[T-051] in `TODO.md`. Two further defects surfaced while writing the missing
+matrix tests and are recorded below as V-10 and V-11, both fixed.
+
+### V-1 — A byte-size overflow panics instead of failing cleanly (Z4.03)
+
+`unsafe decl m as 2D array of i64 of 2000000000 by 2000000000 elements` (and the
+`filled with 0` form) exits **101** with
+`internal error: entered unreachable code: alignment 8 is always valid` at
+`src/interpreter.rs:208`. The element product fits `u64`, but `× 8` does not; the
+resulting huge `usize` makes `Layout::from_size_align` fail, and the code treats
+every `Layout` error as an impossible alignment error. Z4.03 requires a clean
+failure before allocation.
+
+_Fix:_ compute the byte size with checked multiplication before the allocation,
+and make `AllocLog::alloc_log` / `dealloc_log` report an oversized `Layout` as a
+clean runtime failure instead of `unreachable!`.
+
+_Status:_ **fixed.** Every byte-size product uses `checked_mul`, and an
+unrepresentable `Layout` aborts with the runtime error path. Z4.03 now fails
+before allocating on both the `unsafe decl` and the `filled with` form.
+
+### V-2 — Zero-before-product is not implemented (Z4.04)
+
+`var m as 3D array of i64 of 4294967296 by 4294967296 by 0 elements` is rejected
+with “the product of the extents … overflows u64”, and
+`unsafe decl m as 3D array of i64 of n by n by 0 elements` aborts at run time
+with `integer overflow in unsigned multiplication`. Z4.04 requires both to be
+accepted: any zero extent must be seen before the earlier nonzero extents are
+multiplied. The count must be 0 with a null `ptr` and no allocation.
+
+_Cause:_ `emit_product` (`src/ir_gen.rs:6320`) and `descriptor_constant`
+(`:7093`) multiply left-to-right. _Fix:_ scan all extents for zero first, in both
+the static fold and the emitted IR.
+
+_Status:_ **fixed.** `emit_product` branches on any-zero before multiplying,
+`descriptor_constant` and the literal folds short-circuit, and
+`try_load_dynamic_array_count` uses the same zero-aware product. Z4.01 and Z4.04
+pass with the static and the run-time shape.
+
+### V-3 — `unsafe decl` accepts owning element types (D1.02)
+
+`unsafe decl xs as array of text of 10 elements` compiles and reports
+`.elements == 10`. §2.1.2 restricts `unsafe decl` to **cleanup-free** element
+types; an uninitialised `text`, nested array, `binary`, optional, or struct with
+one of these would later be destructed from garbage bytes.
+
+_Cause:_ `visit_unsafe_decl` (`src/semantic_analysis/analyzer.rs:5864`) checks
+the extent count but not the element type. _Fix:_ reject when the element type
+needs destruction, using the same predicate as array destruction.
+
+_Status:_ **fixed.** `visit_unsafe_decl` now rejects an owning element type with a
+message naming the cleanup-free rule; a struct with an owning field is rejected
+too, while `array of i32` still works.
+
+### V-4 — Jagged extent clauses bind to the inner array (D1.03)
+
+`var m as array of array of i32 of 3 elements filled with [1, 2]` is rejected
+with “a `var` without an initialiser …”, and
+`unsafe decl xs as array of array of i32 of 3 elements` is rejected for the same
+reason. D1.03 expects the first form to be accepted with a deep copy per
+element.
+
+_Cause:_ `array_element_type` includes `array_type_core`, so the inner array
+greedily consumes `extent_clause` (`src/grammar/lale.pest:249-258`); the outer
+jagged array never receives its extent, and the fill clause is not lowered.
+_Fix:_ make the nested element type extent-free; the outermost array owns the
+clause.
+
+_Status:_ **fixed.** A nested array uses `nested_array_type`, which has no extent
+clause, so `array of array of i32 of 3 elements` gives the extent to the outer
+array. D1.03 passes for ranks 2 and 3, including the per-element deep copy (see
+V-11).
+
+### V-5 — A zero-row rectangular partial-index diagnostic loses the shape (Z2.04)
+
+`var m as 2D array of i32 of 0 by 5 elements; m[1]` aborts with
+`index=1, elements=0`; Z2.04 requires `index=[1], dimensions=[0,5]`. The abort is
+correct, but the diagnostic loses the rectangular shape. _Fix:_ carry the
+dimension list into the bounds check for rectangular partial indices.
+
+_Status:_ **fixed.** The partial-index path loads every extent once and reports
+`index=[…], dimensions=[…]`; the full-index path keeps Z2.03's
+`index=1, elements=0`.
+
+### V-6 — `grow xs by 3` reports an internal IR error
+
+`grow xs by 3` (no value and no fill clause) reaches IR generation and reports
+`ConstInt: unsupported type DynamicArray …`; §2.1.8 says there is no
+amount-without-value form. _Fix:_ when the value form is used, require an array
+or optional-array value; a scalar literal must be a semantic error naming
+`grow xs by 3 elements filled with …`.
+
+_Status:_ **fixed.** A non-array value in the value form is a semantic error; a
+literal or `nothing` still takes its type from the grow's context.
+
+### V-7 — `debug` of array literals (Z1.02)
+
+`debug []` prints `DEBUG: [] = null as unknown`; `debug [0]` is rejected with
+“not implemented yet; bind it to a variable first”. Bound variables produce the
+correct JSON. Z1.02 names the literal forms. Decide whether 1.0.0 supports them
+or the row is restated with bound variables; if supported, give the empty
+literal a type context and lower it like a bound array.
+
+_Status:_ **resolved by restating the row.** An array literal has no element type
+of its own, and this language may not invent a default one. `debug` now reports
+“needs a typed array operand” for both spellings, and Z1.02 uses the shared bound
+fixtures (`e` and `one`). The same diagnostic covers the output statements:
+`write [0]`, `warn [0]`, and `log [0]` were internal compiler errors (and
+`write []` printed a null descriptor field); they now report the typed-operand
+message too.
+
+### V-8 — Non-constant global initialisers are accepted (§2.1.6)
+
+`var nums as array of i32 = [make(), 2]` at module scope runs; scalars
+(`var x as i32 = make()`) are accepted too. §2.1.6 requires rejection. This is a
+pre-existing leniency, recorded in Phase 3b as a known gap; tracked as
+**[T-050]** in `TODO.md` because it is not array-specific.
+
+### V-9 — Bounds-check and status documentation is stale
+
+Bounds checks also trap under `--release`, matching §2.1.4 but contradicting
+`ARCHITECTURE.md §5.12` (“debug mode only”). LDP-0003 §4.1 and §8.1.1 still say
+nothing is implemented, and the Phase 8 heading says “(planned)” although 8g is
+complete. Tracked as **[T-051]** in `TODO.md`.
+
+### V-10 — Growing a zero-extent dimension by a nonzero block aborted (Z3.04)
+
+`grow dimension 2 of m by [[1, 2], [3, 4], [5, 6]]` on a `3 by 0` matrix aborted
+with `Add: operand type mismatch. Got Some("Null") + Some("Int(0)")`. The
+survivor copy loop ran once per row and computed `ptr + 0` from the origin's
+null payload: `block_old` (the elements per block) was zero, so the loop body had
+no work but still formed the address. The same shape applied to dimension 1 of a
+`0 by 5` matrix.
+
+_Fix:_ `emit_block_element_copy` and `emit_block_element_destroy` skip the loop
+when the per-block element count is zero. Z3.04 and the `0 by 5` dimension-1
+case now copy the added block; the guarded zero-slot paths are unchanged.
+
+### V-11 — A function-local jagged fill destroyed a descriptor value (D1.03)
+
+`var m as array of array of i32 of 3 elements filled with [1, 2]` inside a
+function aborted at scope exit with
+`Destroy: dynamic-array value must be a descriptor pointer, got Struct("array<i32>", …)`.
+The rank-N fill released its seed with a raw `Destroy`, but an array element's
+seed is a descriptor **value**; the destructor takes an address. A module-scope
+declaration was unaffected because it lowers to static data.
+
+_Fix:_ both fill paths release the seed through `release_owned_temp`, which
+materialises a descriptor value in a slot first. D1.03 passes in a function, and
+the heap-leak detector reports no leak.
+
+### V-12 — `debug` rejects array rvalues and stored field arrays (open)
+
+`write` renders every typed array operand: a call result (`write make()`) and a
+stored field (`write b.xs`) both print their bracketed values. `debug` rejects
+the same operands with “`debug` of a dynamic-array value is not implemented yet;
+bind it to a variable first (design: LDP-0003 Phase 3)”. Phase 3 is complete, so
+the wording is stale, and the `generate_debug` array branch already handles a
+descriptor value.
+
+_Proposed fix:_ drop the rvalue guard for `debug` when the operand has a known
+array type and let the statement-temporary release free a call result. This
+needs a decision because the guard predates the Phase 3 ownership work.
+
 ## Phase 8 — The fill clause (planned)
 
 **Status:** syntax decided 2026-11-20; the specification is updated and the change is

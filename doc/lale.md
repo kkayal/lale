@@ -3195,6 +3195,17 @@ debug 0.5 * m * v^2      // value, type, unit, source location → stderr
 
 `write` is the only output statement with an inline form. `write inline expr` writes without a trailing line feed — useful for building a line piece by piece. The diagnostic statements (`log`, `warn`, `alert`) and `debug` always emit a complete line (level token, UTC timestamp, absolute uptime, delta, message), so they have no inline form.
 
+An output statement needs an operand whose type is already known. A literal takes
+its type from its surroundings, and a bare array literal has no element type of
+its own, so the output statements (`write`, `log`, `warn`) and `debug` reject it
+with “needs a typed array operand”. Bind the literal to a declared variable
+first:
+
+```lale
+var xs as array of i32 = [0]
+write xs          // [0]
+```
+
 Each `log`, `warn`, and `alert` entry is a tab-separated line on stderr:
 
 ```text

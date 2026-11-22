@@ -42,6 +42,8 @@ convenience only and may change.
 30. Review error reporting pipeline — Large (~1–2 w)
 31. Resource types with destructors — Large (~1–2 w)
 32. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #30 (soft)_
+33. Non-constant global initialisers are accepted — Medium (~1–2 d) — [T-050]
+34. Stale bounds-check and implementation-status documentation — Small (~0.5 d) — [T-051]
 
 Notes on the non-obvious placements:
 
@@ -1449,6 +1451,72 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     [T-007] (the lookup key) and [T-031] item 5 (the `use` / `import fn`
     decision).
+
+21. **[T-050] Non-constant global initialisers are accepted**
+
+    #### Status
+
+    🟢 Not started — pre-existing; recorded by the 2026-11-22 LDP-0003
+    verification
+
+    #### Source
+
+    `src/semantic_analysis/analyzer.rs` (module-scope `var` registration) and the
+    constant folder.
+
+    #### Problem
+
+    §2.1.6 requires a module-level `var` initialiser to be a compile-time
+    constant. `var nums as array of i32 = [make(), 2]` and
+    `var x as i32 = make()` are accepted and constructed at module load. The
+    array test `non_constant_global_array_still_initialises` documents the
+    leniency. It is not array-specific; the array work inherits it.
+
+    #### Fix
+    - Reject a module-scope `var` whose initialiser is not foldable, with a
+      diagnostic naming the constant requirement and the top-level-code
+      alternative.
+    - Keep the runtime construction path only for function-local declarations.
+    - Tests: scalar and array non-constant globals rejected; literal globals
+      accepted; zero-product extent declarations accepted.
+
+    #### Effort
+
+    Medium (~1–2 d).
+
+    #### Depends on
+
+    Nothing.
+
+22. **[T-051] Bounds-check and implementation-status documentation is stale**
+
+    #### Status
+
+    🟢 Not started — documentation only
+
+    #### Source
+
+    `doc/ARCHITECTURE.md §5.12`; `doc/proposals/LDP-0003-dynamic-arrays-and-views.md`
+    §4.1 / §8.1.1; the Phase 8 heading in the implementation plan.
+
+    #### Problem
+
+    `ARCHITECTURE.md §5.12` says bounds checks are debug-only, but the
+    interpreter also traps under `--release` (matching LDP-0003 §2.1.4). The
+    proposal's §4.1 and §8.1.1 still say nothing is implemented, and the plan's
+    Phase 8 heading says “(planned)” although 8g is complete.
+
+    #### Fix
+    - State the bounds-check policy once, matching the implemented behaviour.
+    - Update the proposal's status paragraphs and retitle Phase 8.
+
+    #### Effort
+
+    Small (~0.5 d).
+
+    #### Depends on
+
+    Nothing.
 
 ---
 
@@ -2967,6 +3035,39 @@ deferred to a later version.
   plain C symbol name, and the C/Lale export split (`use` does not import a C export).
 - ⬜ Deferred to 2.0.0: ranged views, `readonly view`, view rendering, the view freeze rule,
   `may fail`, zero-copy + own at the FFI boundary.
+
+#### Open verification findings (2026-11-22)
+
+A check against LDP-0003 itself found four correctness/safety gaps and three
+diagnostic/test gaps, recorded with reproductions and proposed fixes under
+“Open points (proposal verification, 2026-11-22)” in the implementation plan.
+All seven are fixed, and the missing acceptance rows are now covered by
+`tests/runtime/ldp0003_zero_extent_tests.rs` (23 tests):
+
+- ✅ **V-1** byte-size overflow panics (Z4.03) — checked byte products; oversized
+  `Layout` aborts cleanly.
+- ✅ **V-2** zero-before-product not implemented (Z4.04) — the static fold and the
+  emitted IR scan every extent for zero first.
+- ✅ **V-3** `unsafe decl` accepts owning element types (D1.02) — rejected with the
+  cleanup-free message.
+- ✅ **V-4** jagged extent clauses bind to the inner array (D1.03) — a nested array
+  type no longer takes an extent clause.
+- ✅ **V-5** zero-row rectangular partial-index diagnostic (Z2.04) — reports
+  `index=[…], dimensions=[…]`.
+- ✅ **V-6** `grow xs by 3` reports an internal IR error — a semantic error names
+  the fill form instead.
+- ✅ **V-7** `debug` of array literals (Z1.02) — a literal has no element type, so
+  `debug` asks for a typed operand and the row uses bound fixtures.
+
+The fixes also surfaced and closed two defects while the matrix tests were
+written (V-10: growing a zero-extent dimension by a nonzero block; V-11: a
+function-local jagged fill destroying a descriptor value). The output statements
+(`write`, `warn`, `log`) share `debug`'s array-literal rule, so `write [0]` is a
+clear semantic error instead of an internal compiler error.
+
+V-8 (non-constant globals) and V-9 (stale bounds/status docs) remain open as
+[T-050] and [T-051]. V-12 is open: `debug` still rejects array rvalues and stored
+field arrays that `write` renders, with a stale “Phase 3” message.
 
 #### Design
 

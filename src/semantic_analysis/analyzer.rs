@@ -3946,10 +3946,16 @@ impl<'a> SemanticAnalyzer<'a> {
        known when the program is compiled"
     };
     let extents = self.constant_array_extents(declared_type, reason)?;
-    match extents
-      .iter()
-      .try_fold(1u64, |product, extent| product.checked_mul(*extent))
-    {
+    // A zero extent anywhere yields a zero count; do not multiply the earlier
+    // nonzero extents first (LDP-0003 §2.1.3, Z4.04).
+    let product = if extents.contains(&0) {
+      Some(0)
+    } else {
+      extents
+        .iter()
+        .try_fold(1u64, |product, extent| product.checked_mul(*extent))
+    };
+    match product {
       Some(0) => Some(extents),
       Some(_) if module_level => {
         self.add_error(
@@ -4316,14 +4322,56 @@ impl<'a> SemanticAnalyzer<'a> {
     result
   }
 
+  /// True when `expr` is an array literal, looking through grouping.
+  ///
+  /// Such a literal has no element type of its own, and an output, log, or debug
+  /// statement supplies no context, so it must not reach code generation: it
+  /// would either print a meaningless value or produce an internal compiler
+  /// error (LDP-0003 Z1.02).
+  fn is_array_literal_operand(expr: &Expr) -> bool {
+    match expr {
+      Expr::ArrayLiteral(_) => true,
+      Expr::Grouped(inner) => Self::is_array_literal_operand(inner),
+      _ => false,
+    }
+  }
+
+  /// Report an array literal where a typed array operand is required.
+  ///
+  /// Returns whether it reported, so the caller can skip its remaining checks.
+  fn reject_array_literal_operand(
+    &mut self,
+    expr: &Expr,
+    location: &SourceLocation,
+    context: &str,
+  ) -> bool {
+    if !Self::is_array_literal_operand(expr) {
+      return false;
+    }
+    self.add_error(
+      format!(
+        "`{context}` needs a typed array operand: an array literal has no element type \
+         of its own. Bind it to a declared variable first, for example \
+         `var xs as array of i32 = []`, then `{context} xs` (LDP-0003 Z1.02)"
+      ),
+      location,
+    );
+    true
+  }
+
   /// Helper: Analyze output expression (stdout/stderr/log).
   ///
   /// Output statements require a concrete, self-typing expression. A bare
   /// numeric literal has no type without an explicit cast, so it is rejected
   /// here (mirroring `visit_var_def`) rather than reaching IR generation, where
-  /// it would otherwise produce an internal compiler error.
+  /// it would otherwise produce an internal compiler error. An array literal has
+  /// the same defect one level up — no element type — so `write [0]` and
+  /// `write []` are rejected the same way `debug` rejects them.
   fn visit_output_expr(&mut self, expr: &Expr, location: &SourceLocation, context: &str) {
     self.visit_expr(expr);
+    if self.reject_array_literal_operand(expr, location, context) {
+      return;
+    }
     if is_bare_numeric_literal(expr) {
       self.add_error(
         format!(
@@ -5881,6 +5929,20 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           "an `unsafe decl` of a dynamic array",
           false,
         );
+        // `unsafe decl` requests uninitialised storage, so an element type whose
+        // destructor would follow garbage bytes is rejected (LDP-0003 §2.1.2).
+        if let Some(element) = TypeInference::dynamic_array_element_type(&declared_str)
+          && self.type_owns_heap_data(element)
+        {
+          self.add_error(
+            format!(
+              "`unsafe decl` of a dynamic array requires a cleanup-free element type; \
+               '{element}' owns a buffer and would be destroyed from uninitialised bytes \
+               (LDP-0003 §2.1.2)"
+            ),
+            &decl.location,
+          );
+        }
       }
       if let Some(storage) = self.declaration_storage() {
         let storage_desc = storage.description();
@@ -6440,7 +6502,48 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // Value form (`grow xs by <array>`): the value's own element count *is* the
       // amount, so there is no amount expression to check. For a rectangular target
       // the added extent comes from the value's shape along the grown dimension
-      // (LDP-0003 §2.1.8).
+      // (LDP-0003 §2.1.8). A literal is typed by the grow's own context and
+      // `nothing` skips the grow, so neither needs a resolved type; any other
+      // value must be an array, because a value that carries no count — a scalar
+      // or a scalar literal — cannot supply the amount. Lale has no
+      // amount-without-value form, so `grow xs by 3` is a static error rather than
+      // an IR failure.
+      let mut operand = &grow.value;
+      while let Expr::Grouped(inner) = operand {
+        operand = inner;
+      }
+      if !matches!(operand, Expr::ArrayLiteral(_) | Expr::NothingExpr) {
+        let value_type = self.expr_type_with_context(&grow.value, Some(&target_type));
+        let inner = TypeInference::optional_inner_type(&value_type);
+        let is_array = TypeInference::dynamic_array_rank(inner).is_some();
+        let is_scalar_literal = matches!(
+          &grow.value,
+          Expr::IntLiteral(_)
+            | Expr::UintLiteral(_)
+            | Expr::FloatLiteral(_)
+            | Expr::HexLiteral(_)
+            | Expr::BoolLiteral(_)
+            | Expr::CharLiteral(_)
+            | Expr::StringLiteral(_)
+        );
+        if !is_array && (is_scalar_literal || inner != "unknown") {
+          let location = self.expr_location(&grow.value);
+          let described = if is_scalar_literal {
+            "a scalar literal".to_string()
+          } else {
+            format!("'{value_type}'")
+          };
+          self.add_error(
+            format!(
+              "`grow` takes the added elements as a value: expected an array, got {described}. \
+               Lale has no amount-without-value form; write \
+               `grow xs by k elements filled with v` (LDP-0003 §2.1.8)"
+            ),
+            &location,
+          );
+          return;
+        }
+      }
     } else {
       self.check_resize_amount(&grow.amount, &grow.location);
     }
@@ -7730,6 +7833,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   fn visit_debug(&mut self, debug: &DebugStmt) {
     self.visit_expr(&debug.value);
     self.check_expr_type_is_concrete(&debug.value, &debug.location, "debug");
+    // An array literal carries no declared element type of its own; `debug` and
+    // the output statements share one diagnostic for it (LDP-0003 Z1.02).
+    if self.reject_array_literal_operand(&debug.value, &debug.location, "debug") {
+      return;
+    }
     self.reject_rvalue_dynamic_array_operand(&debug.value, "`debug` of");
   }
 

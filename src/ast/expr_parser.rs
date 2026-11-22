@@ -670,6 +670,9 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
         return Ok(array);
       }
       Rule::array_type_core => return build_array_type(inner),
+      // A nested array used as an element type (the jagged spelling). It has the
+      // same shape minus the extent clause, so the same builder applies.
+      Rule::nested_array_type => return build_array_type(inner),
       _ => {
         // optional_marker is silent — detected via pair text below
       }

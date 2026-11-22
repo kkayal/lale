@@ -899,6 +899,24 @@ impl IrBuilder {
     });
   }
 
+  /// Emit a bounds check whose diagnostic is assembled from explicit parts.
+  ///
+  /// The rectangular partial-index path names the whole shape (consumed indices
+  /// and every dimension), which a fixed `(index=…, elements=…)` spelling cannot
+  /// express (LDP-0003 Z2.04).
+  pub fn bounds_check_with_parts(
+    &mut self,
+    index: ValueId,
+    length: ValueId,
+    parts: Vec<RenderPart>,
+  ) {
+    self.emit(Instruction::BoundsCheck {
+      index,
+      length,
+      parts,
+    });
+  }
+
   /// Emit a zero check before division or modulo.
   /// Verifies that operand != 0; calls __lale_error if violated.
   pub fn zero_check(

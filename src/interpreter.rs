@@ -202,10 +202,14 @@ impl AllocLog {
     file: Option<&str>,
     line: Option<i64>,
   ) -> *mut u8 {
-    // Alignment 8 is always a power of two, so layout construction is infallible.
+    // Alignment 8 is a valid power of two, but `Layout` also rejects a size
+    // whose rounded value exceeds `isize::MAX`. A byte-size overflow must fail
+    // cleanly, never reach `unreachable!` (LDP-0003 Z4.03).
     let layout = match Layout::from_size_align(size, 8) {
-      Ok(l) => l,
-      Err(_) => unreachable!("alignment 8 is always valid"),
+      Ok(layout) => layout,
+      Err(_) => write_error_and_abort(&format!(
+        "ERROR: an allocation of {size} bytes exceeds the addressable size\n"
+      )),
     };
     let ptr = unsafe { alloc(layout) };
     if ptr.is_null() {
@@ -225,10 +229,14 @@ impl AllocLog {
   fn dealloc_log(&mut self, ptr: *mut u8) {
     self.entries.retain(|e| {
       if std::ptr::eq(e.ptr, ptr) {
-        // Alignment 8 is always a power of two, so layout construction is infallible.
+        // Alignment 8 is valid, but a recorded size whose rounded value
+        // exceeds `isize::MAX` is corrupt bookkeeping (LDP-0003 Z4.03).
         let layout = match Layout::from_size_align(e.size, 8) {
-          Ok(l) => l,
-          Err(_) => unreachable!("alignment 8 is always valid"),
+          Ok(layout) => layout,
+          Err(_) => write_error_and_abort(&format!(
+            "ERROR: allocator bookkeeping is corrupt (allocated size {})\n",
+            e.size
+          )),
         };
         unsafe { dealloc(e.ptr, layout) };
         false
@@ -513,12 +521,18 @@ impl MemoryManager {
               "folded dynamic-array initialiser does not nest {rank} levels deep with equal rows"
             )
           })?;
-        let count = extents
-          .iter()
-          .try_fold(1u64, |product, extent| product.checked_mul(*extent))
-          .ok_or_else(|| {
-            "folded dynamic-array initialiser overflows its element count".to_string()
-          })?;
+        // A zero extent anywhere yields a zero count; do not multiply the
+        // earlier nonzero extents first (LDP-0003 §2.1.3, Z4.04).
+        let count = if extents.contains(&0) {
+          0
+        } else {
+          extents
+            .iter()
+            .try_fold(1u64, |product, extent| product.checked_mul(*extent))
+            .ok_or_else(|| {
+              "folded dynamic-array initialiser overflows its element count".to_string()
+            })?
+        };
         let element_size = Self::compute_type_size(element.as_ref(), module);
         let payload = if count == 0 {
           0
