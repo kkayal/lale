@@ -3980,6 +3980,16 @@ impl<'a> IrGenerator<'a> {
       // `initialize_dynamic_array_from_literal`.
       if Self::is_array_literal_target(&ty) && matches!(value_expr, Expr::ArrayLiteral(_)) {
         (ty, None)
+      } else if matches!(ty, IrType::DynamicArray { .. })
+        && let Expr::Identifier(id) = value_expr
+        && !self.in_user_function
+        && !var_def.is_loop_var
+        && self.array_global_constant(id.name(), &ty).is_some()
+      {
+        // A module-level seed copy folds into the destination global below;
+        // generating a temporary would deep-copy it at module load (LDP-0003
+        // §2.1.6).
+        (ty, None)
       } else {
         let val = self.try_generate_expr_with_resolved_type(value_expr, Some(&ty))?;
         (ty, Some(val))
@@ -4083,34 +4093,40 @@ impl<'a> IrGenerator<'a> {
 
     // A dynamic array is a descriptor in the variable's slot; its payload lives
     // in a separate buffer the descriptor owns (LDP-0003 §4.2.4).
-    if let IrType::DynamicArray { element, rank } = &ir_type
-      && let Expr::ArrayLiteral(arr_lit) = value_expr
-    {
-      let element = (**element).clone();
-      let rank = *rank;
+    if let IrType::DynamicArray { element, rank } = &ir_type {
       // A module-level initialiser must be a compile-time constant, so when the
       // literal is fully constant its descriptor and every payload are folded
       // into static storage and module load performs no allocation
-      // (LDP-0003 §2.1.6). A non-constant initialiser keeps the runtime
-      // construction below.
+      // (LDP-0003 §2.1.6). The same applies to a copy of another constant array
+      // global (`var copy as array of T = seed`). A non-constant initialiser
+      // keeps the runtime construction below.
+      let folded = match value_expr {
+        Expr::ArrayLiteral(arr_lit) => self.dynamic_array_constant(element, *rank, arr_lit),
+        Expr::Identifier(id) => self.array_global_constant(id.name(), &ir_type),
+        _ => None,
+      };
       if let Some(gid) = global_id
-        && let Some(constant) = self.dynamic_array_constant(&element, rank, arr_lit)
+        && let Some(constant) = folded
       {
         self.builder.set_global_init(gid, constant);
         self.define_var(var_name, allocation, ir_type, global_id);
         return Ok(());
       }
-      // A `var` inside a loop body reuses one slot, so this construction
-      // overwrites whatever the previous iteration left there. Releasing that
-      // payload first is what makes repeated execution leak-free; on the first
-      // execution the slot is zeroed, which the destructor treats as "nothing to
-      // release". Globals are not released at all in this increment.
-      if global_id.is_none() {
-        self.emit_dynamic_array_destroy(allocation, ir_type.clone());
+      if let Expr::ArrayLiteral(arr_lit) = value_expr {
+        let element = (**element).clone();
+        let rank = *rank;
+        // A `var` inside a loop body reuses one slot, so this construction
+        // overwrites whatever the previous iteration left there. Releasing that
+        // payload first is what makes repeated execution leak-free; on the first
+        // execution the slot is zeroed, which the destructor treats as "nothing to
+        // release". Globals are not released at all in this increment.
+        if global_id.is_none() {
+          self.emit_dynamic_array_destroy(allocation, ir_type.clone());
+        }
+        self.initialize_dynamic_array_from_literal(allocation, &element, rank, arr_lit, &[])?;
+        self.define_var(var_name, allocation, ir_type, global_id);
+        return Ok(());
       }
-      self.initialize_dynamic_array_from_literal(allocation, &element, rank, arr_lit, &[])?;
-      self.define_var(var_name, allocation, ir_type, global_id);
-      return Ok(());
     }
 
     // Use the pre-generated value (from above) to avoid redundant regeneration.
@@ -16117,6 +16133,11 @@ impl<'a> IrGenerator<'a> {
         }
         Some(Constant::String(text))
       }
+      // An enum value is written as a variant constructor under an explicit
+      // `as Enum` conversion: `Nothing as Thing`, `Named("x") as Thing`.
+      IrType::Struct { name } if self.enum_types.contains(name) => {
+        self.enum_variant_constant(expr, name)
+      }
       IrType::Struct { name } => {
         // A struct value is written as its constructor call: `Person("ann", 30)`.
         let Expr::FnCallExpr(call) = expr else {
@@ -16139,15 +16160,15 @@ impl<'a> IrGenerator<'a> {
         Some(Constant::Struct(values))
       }
       // A nested dynamic array is the jagged form (Phase 3c); it folds through
-      // the same literal path as a top-level array global. An optional has no
+      // the same literal path as a top-level array global. An identifier seeds
+      // the value from another constant array global. An optional has no
       // constant spelling yet, and an inline fixed-array field has no
       // single-value representation to fold into.
-      IrType::DynamicArray { element, rank } => {
-        let Expr::ArrayLiteral(literal) = expr else {
-          return None;
-        };
-        self.dynamic_array_constant(element, *rank, literal)
-      }
+      IrType::DynamicArray { element, rank } => match expr {
+        Expr::ArrayLiteral(literal) => self.dynamic_array_constant(element, *rank, literal),
+        Expr::Identifier(id) => self.array_global_constant(id.name(), ty),
+        _ => None,
+      },
       IrType::Array { .. } | IrType::Optional(_) | IrType::Void => None,
       _ => {
         if let Expr::CharLiteral(literal) = expr {
@@ -16161,6 +16182,86 @@ impl<'a> IrGenerator<'a> {
         }
       }
     }
+  }
+
+  /// The static initialiser of another constant module-level array
+  /// (`var copy as array of T = seed`).
+  ///
+  /// The analyzer admits this form only when `seed` is never reassigned or
+  /// aliased anywhere in the program, so its declared initial value is its value
+  /// at every use. The folder therefore copies that constant (LDP-0003 §2.1.6).
+  fn array_global_constant(&self, name: &str, expected: &IrType) -> Option<Constant> {
+    let info = self.lookup_var(name)?;
+    let global = self.builder.module().global(info.global_id?)?;
+    if &global.ty != expected || !matches!(global.ty, IrType::DynamicArray { .. }) {
+      return None;
+    }
+    global.initializer.clone()
+  }
+
+  /// The constant for one enum value: a variant constructor under an explicit
+  /// conversion to the enum type (LDP-0003 §2.1.6).
+  ///
+  /// The variant's IR type carries the discriminant at field 0 and the payload
+  /// fields after it, so the constant names that type and copies the fields by
+  /// name. Materialisation then lays it out with the variant's own offsets.
+  fn enum_variant_constant(&self, expr: &Expr, enum_name: &str) -> Option<Constant> {
+    let expr = match expr {
+      Expr::Grouped(inner) => inner.as_ref(),
+      other => other,
+    };
+    let Expr::Conversion(conversion) = expr else {
+      return None;
+    };
+    if TypeInference::type_name_to_string(&conversion.target_type) != enum_name {
+      return None;
+    }
+    let operand = match &*conversion.operand {
+      Expr::Grouped(inner) => inner.as_ref(),
+      other => other,
+    };
+    let (variant_name, arguments): (&str, &[Expr]) = match operand {
+      Expr::Identifier(id) => (id.name(), &[]),
+      Expr::FnCallExpr(call) => {
+        let name = call.target.node.last()?;
+        (name.as_str(), call.arguments.as_slice())
+      }
+      _ => return None,
+    };
+    let discriminant = self
+      .enum_variants
+      .get(enum_name)?
+      .iter()
+      .find(|(name, _)| name == variant_name)?
+      .1;
+    let variant_type = format!("{enum_name}__{variant_name}");
+    let fields = self
+      .builder
+      .module()
+      .struct_def(&variant_type)?
+      .fields
+      .clone();
+    // Field 0 is `__discriminant`; the rest are the payload, in declaration
+    // order.
+    let payload = fields.get(1..)?;
+    if payload.len() != arguments.len() {
+      return None;
+    }
+    let mut values = Vec::with_capacity(fields.len());
+    values.push((
+      "__discriminant".to_string(),
+      Constant::Int(discriminant as i64),
+    ));
+    for ((field_name, field_ty), argument) in payload.iter().zip(arguments) {
+      values.push((
+        field_name.clone(),
+        self.element_constant(argument, field_ty)?,
+      ));
+    }
+    Some(Constant::Variant {
+      variant_type,
+      fields: values,
+    })
   }
 
   /// Map a folded scalar onto the constant form its declared type stores.

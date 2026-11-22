@@ -42,7 +42,7 @@ convenience only and may change.
 30. Review error reporting pipeline — Large (~1–2 w)
 31. Resource types with destructors — Large (~1–2 w)
 32. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #30 (soft)_
-33. Module-level constants: two array forms are rejected conservatively — Small (~0.5–1 d) — [T-050]
+33. ✅ ~~Module-level constants: both array forms fold~~ — [T-050]
 34. ✅ ~~Stale bounds-check and implementation-status documentation~~ — Small (~0.5 d) — [T-051]
 
 Notes on the non-obvious placements:
@@ -1452,17 +1452,18 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     [T-007] (the lookup key) and [T-031] item 5 (the `use` / `import fn`
     decision).
 
-21. **[T-050] Module-level constants: two array forms are rejected conservatively**
+21. **[T-050] Module-level constants: both array forms fold**
 
     #### Status
 
-    🟡 Mostly fixed (2026-11-22) — the scalar and array gates are enforced. Two
-    constant array forms are still rejected.
+    ✅ Done (2026-11-22) — the scalar/array gate is enforced and both array
+    forms fold into static data.
 
     #### Source
 
     `src/semantic_analysis/analyzer.rs` (`needs_constant_global_initializer` /
-    `is_constant_initializer`) and the IR constant folder.
+    `is_constant_initializer`, seed mutation tracking) and the IR constant
+    folder (`element_constant` / `dynamic_array_constant` in `src/ir_gen.rs`).
 
     #### Problem
 
@@ -1471,51 +1472,36 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     `var x as i32 = make()` were both accepted and constructed at module load.
 
     #### Done (2026-11-22)
-    - `needs_constant_global_initializer` gates the scalar family, `text`,
-      `binary`, optional variants of those, and arrays.
-    - `is_constant_initializer` folds literals, uniform fills, scalar
-      conversions, struct constructors, `nothing`, and references to tracked
-      constants.
-    - A rejected declaration reports: “a module-level `var` needs a compile-time
-      constant initialiser; … Move the setup into top-level code
-      (ARCHITECTURE §5.29, LDP-0003 §2.1.6)”.
-    - Fixtures were migrated in one increment: a non-constant global declares a
-      constant default and assigns the original expression immediately after the
-      declaration, or the fixture wraps the code in a function when the
-      declaration itself carries the property under test.
-    - Tests in `tests/runtime/static_folding_tests.rs` cover a rejected array
-      whole value, element, nested element, scalar, and `text`; accepted
-      literal, fill, zero-product, scalar, and optional forms.
-    - `examples/complex.lale` was migrated the same way. Its stdout is unchanged
-      except the `#source_line` directive, which now reports line 52 instead of
-      line 47 (the migration added lines above it).
+    - Gate: the scalar family, `text`, `binary`, optional variants, and arrays.
+    - Fixture migration: about 240 fixtures migrated in one increment.
+    - **Array seed copies**: `var copy as array of T = seed` folds by copying the
+      seed's static initialiser. The analyzer admits it only when `seed` is a
+      constant array global that is never reassigned, grown, shrunk, aliased
+      (`ref to` / `pointer to` / a `ref` argument / reading `.ptr`),
+      element-written, or exported anywhere in the module. The check is deferred
+      to the end of the module, so a write in a later function still counts.
+    - **Enum arrays**: `[Nothing as Thing, Named("x") as Thing]` folds through a
+      new `Constant::Variant` (IR model, printer/parser, interpreter
+      materialiser). The variant's discriminant and payload words match the
+      runtime constructor's layout, so a folded value reads back identically.
+    - **Latent bug fixed**: an element or field write stored the written value as
+      the root variable's constant (`seed[1] = 9` made `seed` look like
+      `Int(9)`); only a whole-variable assignment updates the constant now.
+    - Tests in `tests/runtime/static_folding_tests.rs`: static seed copies, copy
+      independence, mutation/alias/grow rejections, enum arrays (text and scalar
+      payloads), and the IR round-trip.
 
-    #### Remaining (array-only)
+    #### Not folded (conservative)
 
-    **Two semantically constant array forms are rejected because the IR folder
-    cannot bake them into static data yet:**
-
-    - a global seeded from a constant array global
-      (`var seed as array of i32 = [1, 2]`, then
-      `var copy as array of i32 = seed`);
-    - an array of enum variants
-      (`[Nothing as Thing, Named("x") as Thing]`). A bare variant inside an
-      array literal is separately rejected by the element-type rule
-      (`%Thing__Nothing` vs `%Thing`).
-
-    Accepting them before the folder supports array identifiers and enum
-    variants would reintroduce module-load runtime work. Fix together with that
-    folder support.
-
-    Other initialisers that are constant in principle but not foldable today are
-    rejected as well — for example `size of`, text concatenation (`~`), power,
+    Initialisers that are constant in principle but that the folder does not
+    evaluate are still rejected: `size of`, text concatenation (`~`), power,
     shifts, bitwise operators, `value of` over a constant, and an index or
-    member read of a constant. They follow §2.1.6's “the compiler can fold”
-    wording; each needs folder support before the gate can admit it.
+    member read of a constant. Each needs folder support before the gate can
+    admit it.
 
     #### Effort
 
-    Small (~0.5–1 d) — folder work for the two array forms.
+    Done.
 
     #### Depends on
 
@@ -3099,11 +3085,11 @@ function-local jagged fill destroying a descriptor value). The output statements
 (`write`, `warn`, `log`) share `debug`'s array-literal rule, so `write [0]` is a
 clear semantic error instead of an internal compiler error.
 
-V-8 is fixed for the scalar family, `text`, `binary`, and arrays; two constant
-array forms stay open as [T-050]. V-9 and V-12 are fixed, so [T-051] is closed.
-A second pass found and fixed **M-1** (array source properties are now validated
-in every member-access position); every L-/D- item from that pass has also been
-resolved (rows restated, plan text corrected).
+V-8 is fully fixed, including the two constant array forms (seed copies and
+enum-variant arrays), so [T-050] is closed. V-9 and V-12 are fixed, so [T-051]
+is closed too. A second pass found and fixed **M-1** (array source properties are
+now validated in every member-access position); every L-/D- item from that pass
+has also been resolved (rows restated, plan text corrected).
 
 #### Design
 

@@ -322,6 +322,204 @@ var grid as 2D array of i32 = [[1, 2], [make(), 4]]
   );
 }
 
+/// A global may copy another constant array global; the seed's static payload
+/// becomes the copy's initialiser, so module load performs no allocation and no
+/// deep copy (LDP-0003 §2.1.6).
+#[test]
+fn constant_array_seed_folds_to_static_data() {
+  let code = r#"
+var seed as array of i32 = [1, 2]
+var copy as array of i32 = seed
+
+fn check() returns nothing
+    write copy.elements
+    write copy[2]
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "2\n2");
+  let global = global_line(&ir, "copy").unwrap_or_default();
+  assert!(
+    global.contains("= [1, 2]"),
+    "the seed copy must fold to static data, got: {global}"
+  );
+  let main = function_ir(&ir, "main");
+  assert!(
+    !main.contains("deepcopy") && !main.contains("__lale_malloc"),
+    "module load must not copy or allocate, got:\n{main}"
+  );
+}
+
+/// A copied constant owns its own static payload: writing the copy leaves the
+/// seed untouched.
+#[test]
+fn constant_array_seed_copy_is_independent() {
+  let code = r#"
+var seed as array of text = ["a", "b"]
+var copy as array of text = seed
+copy[1] = "z"
+write copy[1]
+write seed[1]
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "z\na", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "static payloads need no release, got: {stderr}"
+  );
+}
+
+/// A seed is only a constant while nothing writes or aliases it. A write in a
+/// function body counts even when it appears before the copy (LDP-0003 §2.1.6).
+#[test]
+fn mutated_array_seed_is_rejected() {
+  let code = r#"
+var seed as array of i32 = [1, 2]
+fn mutate() returns nothing
+    seed[1] = 9
+end fn
+mutate()
+var copy as array of i32 = seed
+"#;
+  let (stdout, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(
+    !success,
+    "a mutated seed must be rejected; stdout: {stdout}"
+  );
+  assert!(
+    stderr.contains("'seed' is reassigned or aliased"),
+    "expected the seed diagnostic, got: {stderr}"
+  );
+}
+
+/// A reference aliases the seed, so writes through it make the copy a runtime
+/// value.
+#[test]
+fn aliased_array_seed_is_rejected() {
+  let code = r#"
+var seed as array of i32 = [1, 2]
+
+fn look() returns nothing
+    var r as ref of array of i32 = ref to seed
+    write r.elements
+end fn
+
+var copy as array of i32 = seed
+look()
+"#;
+  let (stdout, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(
+    !success,
+    "an aliased seed must be rejected; stdout: {stdout}"
+  );
+  assert!(
+    stderr.contains("'seed' is reassigned or aliased"),
+    "expected the seed diagnostic, got: {stderr}"
+  );
+}
+
+/// Reading `.ptr` exposes the payload address; a write through it changes the
+/// seed, so the copy is a runtime value.
+#[test]
+fn ptr_exposed_array_seed_is_rejected() {
+  let code = r#"
+var seed as array of i32 = [1, 2]
+var p as pointer = seed.ptr
+unsafe value at p = 9 as i32
+var copy as array of i32 = seed
+"#;
+  let (stdout, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(
+    !success,
+    "a pointer-exposed seed must be rejected; stdout: {stdout}"
+  );
+  assert!(
+    stderr.contains("'seed' is reassigned or aliased"),
+    "expected the seed diagnostic, got: {stderr}"
+  );
+}
+
+/// A `grow` changes the seed's value, so a later copy is not constant.
+#[test]
+fn grown_array_seed_is_rejected() {
+  let code = r#"
+var seed as array of i32 = [1, 2]
+grow seed by 1 elements filled with 3
+var copy as array of i32 = seed
+"#;
+  let (stdout, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(!success, "a grown seed must be rejected; stdout: {stdout}");
+  assert!(
+    stderr.contains("'seed' is reassigned or aliased"),
+    "expected the seed diagnostic, got: {stderr}"
+  );
+}
+
+/// An array of enum variants is a compile-time constant: the discriminant and
+/// payload are baked into static storage, and the words match the runtime
+/// constructor's layout (LDP-0003 §2.1.6).
+#[test]
+fn enum_variant_array_folds_to_static_data() {
+  let code = r#"
+enum Thing
+    Nothing
+    Named(text)
+end enum
+
+var things as array of Thing = [Nothing as Thing, Named("x") as Thing]
+
+fn check() returns nothing
+    write things.elements
+    switch things[2]
+        case Named(n): write n
+        case Nothing: write "nothing"
+    end switch
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "2\nx");
+  let global = global_line(&ir, "things").unwrap_or_default();
+  assert!(
+    global.contains("variant Thing__Nothing") && global.contains("variant Thing__Named"),
+    "enum elements must fold to variant constants, got: {global}"
+  );
+  assert!(
+    !function_ir(&ir, "main").contains("__lale_malloc"),
+    "module load must not allocate, got:\n{}",
+    function_ir(&ir, "main")
+  );
+}
+
+/// A scalar payload folds too, and the constant survives the IR text round-trip.
+#[test]
+fn enum_variant_array_roundtrips() {
+  let code = r#"
+enum Shape
+    Point
+    Circle(f64)
+end enum
+
+var shapes as array of Shape = [Point as Shape, Circle(1.5) as Shape]
+
+write shapes.elements
+switch shapes[2]
+    case Circle(r): write r
+    case Point: write "point"
+end switch
+"#;
+  let (stdout, stderr, success) =
+    run_lale_with_args(&["run", "--no-color", "--roundtrip", "-"], code);
+  assert!(success, "roundtrip failed: {stderr}");
+  assert_eq!(stdout.trim(), "2\n1.5", "stderr: {stderr}");
+}
+
 /// §2.1.6 applies to the scalar family too: a call-producing initialiser is
 /// rejected for a scalar and for `text`, and each diagnostic names its subject.
 #[test]

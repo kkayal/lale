@@ -2878,10 +2878,9 @@ V-1–V-4 are correctness or safety failures; V-5–V-9 are diagnostics,
 test-coverage, and documentation items. Each has a reproduction and a proposed
 fix, so the acceptance matrix and the code can be brought back into agreement.
 
-**Status (2026-11-22):** V-1–V-7, V-9–V-12 are fixed. V-8 is fixed for the
-scalar family, `text`, `binary`, and arrays; two constant array forms remain
-open as [T-050] in `TODO.md`. Two further defects surfaced while writing the
-missing matrix tests and are recorded below as V-10 and V-11, both fixed.
+**Status (2026-11-22):** V-1–V-12 are fixed, and [T-050] / [T-051] are
+closed. Two further defects surfaced while writing the missing matrix tests and
+are recorded below as V-10 and V-11, both fixed.
 
 ### V-1 — A byte-size overflow panics instead of failing cleanly (Z4.03)
 
@@ -2993,20 +2992,32 @@ message too.
 
 ### V-8 — Non-constant global initialisers are accepted (§2.1.6)
 
-_Status:_ **fixed (2026-11-22) for the scalar family, `text`, `binary`, and
-arrays; two constant array forms remain rejected conservatively.** A
-module-level `var` now needs a compile-time constant initialiser. The semantic
-analyzer folds literals, uniform fills, scalar conversions, struct constructors,
-and tracked scalar constants, and rejects a whole-value call, an element call,
-a nested element call, a scalar call, and a `text` call with the §2.1.6
-diagnostic. About 240 fixtures were migrated in one increment: a non-constant
-global declares a constant default and assigns the original expression
-immediately after the declaration, or the fixture wraps the code in a function
-when the declaration itself is what the test inspects. Tests live in
-`tests/runtime/static_folding_tests.rs`. The two remaining forms — an array
-seeded from a constant array global and an array of enum variants — are
-rejected because the IR folder cannot yet bake them into static data; tracked
-as **[T-050]** in `TODO.md`.
+_Status:_ **fixed (2026-11-22).** A module-level `var` now needs a compile-time
+constant initialiser. The semantic analyzer folds literals, uniform fills,
+scalar conversions, struct and enum-variant constructors, and tracked scalar
+constants, and rejects a whole-value call, an element call, a nested element
+call, a scalar call, and a `text` call with the §2.1.6 diagnostic. About 240
+fixtures were migrated in one increment: a non-constant global declares a
+constant default and assigns the original expression immediately after the
+declaration, or the fixture wraps the code in a function when the declaration
+itself is what the test inspects. Tests live in
+`tests/runtime/static_folding_tests.rs`.
+
+The two array forms that the first pass rejected now fold as well:
+
+- **A seed copy** (`var copy as array of T = seed`) reuses the seed's static
+  initialiser. The analyzer admits it only when the seed is never reassigned,
+  grown, shrunk, element-written, aliased (`ref to` / `pointer to` / a `ref`
+  argument / reading `.ptr`), or exported anywhere in the module; the check is
+  deferred to the end of the module so a write in a later function still counts.
+- **An array of enum variants** folds through a new `Constant::Variant` in the
+  IR constant model (plus the printer, parser, and interpreter materialiser).
+  It names the variant's struct type and copies the discriminant and payload
+  fields by name, so the static words match the runtime constructor's layout.
+
+A latent bug surfaced on the way: an element or field write stored the written
+value as the root variable's constant (`seed[1] = 9` made the array `seed` look
+like `Int(9)`). Only a whole-variable assignment updates the constant now.
 
 ### V-9 — Bounds-check and status documentation is stale
 
@@ -3064,7 +3075,7 @@ properties), Z1.05, Z1.08, Z2.01, Z2.02, Z2.05, Z2.11, M1.07, M1.13, M1.14,
 P1.03, and P1.04, plus Z1.06's capacity-preservation half. The Z-group tests live
 in `tests/runtime/ldp0003_zero_extent_tests.rs`, Z1.06 in
 `tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
-`tests/runtime/array_operator_tests.rs`. The suite is 3952 tests.
+`tests/runtime/array_operator_tests.rs`. The suite is 3960 tests.
 
 ### Second-pass findings (2026-11-22)
 

@@ -495,6 +495,36 @@ impl MemoryManager {
         }
         Ok(Value::Struct(name.clone(), fields))
       }
+      (
+        IrType::Struct { name },
+        Constant::Variant {
+          variant_type,
+          fields,
+        },
+      ) => {
+        // An enum slot stores the variant's words: the discriminant at word 0
+        // and the payload from word 1. Build the variant's own struct value so
+        // `store_value` lays it out with the variant's field offsets.
+        if !variant_type.starts_with(&format!("{name}__")) {
+          return Err(
+            format!("folded enum value '{variant_type}' does not belong to '{name}'").into(),
+          );
+        }
+        let field_defs = match module.struct_def(variant_type) {
+          Some(def) => def.fields.clone(),
+          None => {
+            return Err(format!("folded variant '{variant_type}' has no struct definition").into());
+          }
+        };
+        let mut field_values = Vec::with_capacity(field_defs.len());
+        for (field_name, field_ty) in &field_defs {
+          match fields.iter().find(|(candidate, _)| candidate == field_name) {
+            Some((_, value)) => field_values.push(self.constant_value(field_ty, value, module)?),
+            None => field_values.push(Value::Int(0)),
+          }
+        }
+        Ok(Value::Struct(variant_type.clone(), field_values))
+      }
       (IrType::Struct { name }, Constant::Struct(values)) => {
         let fields = match module.struct_def(name) {
           Some(def) => def.fields.clone(),

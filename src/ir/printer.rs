@@ -230,6 +230,16 @@ impl IrPrinter {
           .collect();
         format!("{{ {} }}", items.join(", "))
       }
+      Constant::Variant {
+        variant_type,
+        fields,
+      } => {
+        let items: Vec<String> = fields
+          .iter()
+          .map(|(n, v)| format!("{}: {}", n, Self::format_constant(v)))
+          .collect();
+        format!("variant {} {{ {} }}", variant_type, items.join(", "))
+      }
     }
   }
 

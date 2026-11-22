@@ -1564,7 +1564,25 @@ fn parse_u32_ident(s: &str) -> Result<u32, String> {
 fn parse_constant(cursor: &mut Cursor) -> Result<Constant, String> {
   match cursor.next() {
     Some(Tok::Ident(s)) => {
-      if s == "null" {
+      if s == "variant" {
+        let variant_type = cursor.expect_ident()?;
+        cursor.expect_punct('{')?;
+        let mut fields = Vec::new();
+        while !matches!(cursor.peek(), Some(Tok::Punct('}'))) {
+          let name = cursor.expect_ident()?;
+          cursor.expect_punct(':')?;
+          let value = parse_constant(cursor)?;
+          fields.push((name, value));
+          if matches!(cursor.peek(), Some(Tok::Punct(','))) {
+            cursor.next();
+          }
+        }
+        cursor.expect_punct('}')?;
+        Ok(Constant::Variant {
+          variant_type,
+          fields,
+        })
+      } else if s == "null" {
         Ok(Constant::Null)
       } else if s == "zeroinit" {
         Ok(Constant::Zero)

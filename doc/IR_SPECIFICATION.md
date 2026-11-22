@@ -174,17 +174,18 @@ Nested pointer and array types use nested angle brackets, e.g.
 
 `constant` (used only in global initializers):
 
-| Form               | Meaning                             |
-| ------------------ | ----------------------------------- |
-| `N`                | signed integer (`Constant::Int`)    |
-| `Nu`               | unsigned integer (`Constant::Uint`) |
-| `N.N` / `Ne±N`     | float (`Constant::Float`)           |
-| `true` / `false`   | boolean (`Constant::Bool`)          |
-| `"..."`            | string (`Constant::String`)         |
-| `null`             | null pointer (`Constant::Null`)     |
-| `zeroinit`         | zero-initialized (`Constant::Zero`) |
-| `[ c, c, ... ]`    | array (`Constant::Array`)           |
-| `{ name: c, ... }` | struct literal (`Constant::Struct`) |
+| Form                         | Meaning                                                                               |
+| ---------------------------- | ------------------------------------------------------------------------------------- |
+| `N`                          | signed integer (`Constant::Int`)                                                      |
+| `Nu`                         | unsigned integer (`Constant::Uint`)                                                   |
+| `N.N` / `Ne±N`               | float (`Constant::Float`)                                                             |
+| `true` / `false`             | boolean (`Constant::Bool`)                                                            |
+| `"..."`                      | string (`Constant::String`)                                                           |
+| `null`                       | null pointer (`Constant::Null`)                                                       |
+| `zeroinit`                   | zero-initialized (`Constant::Zero`)                                                   |
+| `[ c, c, ... ]`              | array (`Constant::Array`)                                                             |
+| `{ name: c, ... }`           | struct literal (`Constant::Struct`)                                                   |
+| `variant T { name: c, ... }` | enum value (`Constant::Variant`); `T` is the variant struct type, e.g. `Thing__Named` |
 
 ---
 

@@ -29,6 +29,19 @@ pub enum Constant {
   Array(Vec<Constant>),
   /// Struct literal
   Struct(Vec<(String, Constant)>),
+  /// A compile-time enum value (LDP-0003 §2.1.6).
+  ///
+  /// An enum's storage is a flat block of 8-byte words: word 0 is the
+  /// discriminant and the payload follows. The value names the *variant's*
+  /// struct type (for example `Thing__Named`) so the materialiser can lay it
+  /// out with the variant's own field offsets; storing that value into an
+  /// enum-typed slot copies exactly those words.
+  Variant {
+    /// The variant's struct type, for example `Thing__Named`.
+    variant_type: String,
+    /// Field values by name, including `__discriminant`.
+    fields: Vec<(String, Constant)>,
+  },
   /// Zero-initialized (all bytes zero)
   Zero,
 }

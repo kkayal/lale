@@ -827,6 +827,14 @@ pub struct SemanticAnalyzer<'a> {
   /// the IR has one flat name space, so it may not collide with another
   /// function's IR name (LDP-0003 §3.3).
   defined_ir_names: std::collections::HashMap<String, (String, bool)>,
+  /// Module-level array variables whose own initialiser is a compile-time
+  /// constant (LDP-0003 §2.1.6). A later global may seed its value from one.
+  constant_array_globals: std::collections::HashSet<String>,
+  /// Seed copies awaiting the whole-module mutation check.
+  pending_seed_initializers: Vec<PendingArraySeed>,
+  /// Module-level array names written or aliased anywhere in the program. A
+  /// seed with a mutated name is not a compile-time constant.
+  mutated_array_globals: std::collections::HashSet<String>,
 }
 
 /// Moved-from and reachability state along one linear path (LDP-0003 §3.1.2).
@@ -840,6 +848,21 @@ pub struct SemanticAnalyzer<'a> {
 struct FlowState {
   moved: std::collections::HashSet<String>,
   terminated: bool,
+}
+
+/// A `var copy as array of T = seed` declaration whose fold depends on `seed`
+/// never being written or aliased anywhere in the module (LDP-0003 §2.1.6).
+///
+/// The mutation set is only complete after the whole program has been visited —
+/// a write may sit in a function declared later — so the check is deferred to
+/// the end of `visit_program`.
+struct PendingArraySeed {
+  /// The declaration being checked.
+  target: String,
+  /// The constant array global it copies.
+  seed: String,
+  /// Where to report a rejection.
+  location: SourceLocation,
 }
 
 /// A sub-object a live reference points at: the origin's root variable plus its
@@ -1011,6 +1034,9 @@ impl<'a> SemanticAnalyzer<'a> {
       inline_array_fields: std::collections::HashMap::new(),
       array_var_extents: std::collections::HashMap::new(),
       defined_ir_names: std::collections::HashMap::new(),
+      constant_array_globals: std::collections::HashSet::new(),
+      pending_seed_initializers: Vec::new(),
+      mutated_array_globals: std::collections::HashSet::new(),
     }
   }
 
@@ -3266,6 +3292,9 @@ impl<'a> SemanticAnalyzer<'a> {
         && let Some(name) = lvalue_root_name(arg)
       {
         self.symbols.mark_variable_shared(&name);
+        // The callee can write through the parameter, so the argument is no
+        // longer a compile-time constant seed (LDP-0003 §2.1.6).
+        self.mutated_array_globals.insert(name);
       }
     }
   }
@@ -3832,6 +3861,13 @@ impl<'a> SemanticAnalyzer<'a> {
           Err(_) => false,
         }
       }
+      // A conversion of a constant is constant. This also admits an enum
+      // variant under its explicit `as Enum` spelling, and mirrors the IR
+      // folder, which folds a conversion's operand.
+      Expr::Conversion(conversion) => {
+        let target = TypeInference::type_name_to_string(&conversion.target_type);
+        self.is_constant_initializer(&conversion.operand, Some(&target))
+      }
       Expr::FnCallExpr(call) => {
         // A type constructor (`Person("a", 1)`) or an enum-variant constructor
         // (`Named("x")`, stored as `Thing__Named`) is constant when every
@@ -3839,12 +3875,20 @@ impl<'a> SemanticAnalyzer<'a> {
         let last = call.target.node.last().map(String::as_str).unwrap_or("");
         let joined = call.target.node.join("__");
         let call_type = self.expr_type(expr);
+        let is_variant_constructor = expected.is_some_and(|enum_name| {
+          last != enum_name
+            && self
+              .symbols
+              .lookup_type(&format!("{enum_name}__{last}"))
+              .is_some()
+        });
         let is_constructor = self.symbols.lookup_type(&joined).is_some()
           || self.symbols.lookup_type(last).is_some()
           || self
             .symbols
             .lookup_type(&format!("{call_type}__{last}"))
-            .is_some();
+            .is_some()
+          || is_variant_constructor;
         is_constructor
           && call
             .arguments
@@ -3855,6 +3899,77 @@ impl<'a> SemanticAnalyzer<'a> {
         self.expr_const_value_typed(expr, expected),
         EvalResult::Value(_)
       ),
+    }
+  }
+
+  /// Record a `var copy as array of T = seed` declaration for the end-of-module
+  /// mutation check (LDP-0003 §2.1.6).
+  ///
+  /// Returns false when the initialiser is not a bare array-global identifier,
+  /// so the caller reports the ordinary constant-requirement diagnostic.
+  fn defer_array_seed_initializer(
+    &mut self,
+    target: &str,
+    target_type: &str,
+    value: &Expr,
+    location: &SourceLocation,
+  ) -> bool {
+    if !is_array_type_str(target_type) || target_type.trim_end().ends_with('?') {
+      return false;
+    }
+    let mut value = value;
+    while let Expr::Grouped(inner) = value {
+      value = inner;
+    }
+    let Expr::Identifier(id) = value else {
+      return false;
+    };
+    if id.is_qualified() || !self.constant_array_globals.contains(id.name()) {
+      return false;
+    }
+    self.pending_seed_initializers.push(PendingArraySeed {
+      target: target.to_string(),
+      seed: id.name().to_string(),
+      location: location.clone(),
+    });
+    // A validated seed may itself seed a later global (`c = b`); the targets are
+    // checked in source order at the end of the module.
+    self.constant_array_globals.insert(target.to_string());
+    true
+  }
+
+  /// Validate seed copies once every statement (including later functions) has
+  /// been visited. A seed that is written or aliased anywhere has a runtime
+  /// value at the copy, so the copy cannot be folded (LDP-0003 §2.1.6).
+  ///
+  /// Seeds may chain (`b = a`, then `c = b`). The checks run in source order, so
+  /// a target is valid only when the seed before it is.
+  fn resolve_pending_seed_initializers(&mut self) {
+    let pending = std::mem::take(&mut self.pending_seed_initializers);
+    let pending_targets: std::collections::HashSet<String> =
+      pending.iter().map(|seed| seed.target.clone()).collect();
+    // Literal-initialised arrays are valid unless they are mutated.
+    let mut valid: std::collections::HashSet<String> = self
+      .constant_array_globals
+      .iter()
+      .filter(|name| !pending_targets.contains(*name))
+      .filter(|name| !self.mutated_array_globals.contains(name.as_str()))
+      .cloned()
+      .collect();
+    for seed in pending {
+      if valid.contains(&seed.seed) {
+        valid.insert(seed.target);
+      } else {
+        self.add_error(
+          format!(
+            "a module-level `var` needs a compile-time constant initialiser; '{}' is \
+             reassigned or aliased elsewhere in the program, so its value here is a runtime \
+             fact. Move the setup into top-level code (ARCHITECTURE §5.29, LDP-0003 §2.1.6)",
+            seed.seed
+          ),
+          &seed.location,
+        );
+      }
     }
   }
 
@@ -4988,6 +5103,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // has been visited (LDP-0003 §3.1.4, §8.1.2; open point O2).
     self.check_shared_storage_borrows();
 
+    // Seed copies (`var copy as array of T = seed`) need the whole module's
+    // mutation set too: the write that disqualifies a seed may sit in a
+    // function visited after the declaration (LDP-0003 §2.1.6).
+    self.resolve_pending_seed_initializers();
+
     // Emit warnings for unused symbols
     self.emit_unused_warnings();
 
@@ -5653,21 +5773,40 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         Some(annotation) => TypeInference::type_name_to_string(annotation),
         None => self.expr_type(value_expr),
       };
-      if Self::needs_constant_global_initializer(&type_str)
-        && !self.is_constant_initializer(value_expr, Some(&type_str))
-      {
-        let subject = match value_expr {
-          Expr::ArrayLiteral(_) => "part of the array initialiser".to_string(),
-          other => format!("'{}'", ExpressionAnalyzer::expr_to_string(other)),
-        };
-        self.add_error(
-          format!(
-            "a module-level `var` needs a compile-time constant initialiser; {subject} is \
-             computed when the program runs. Move the setup into top-level code \
-             (ARCHITECTURE §5.29, LDP-0003 §2.1.6)"
-          ),
+      if Self::needs_constant_global_initializer(&type_str) {
+        if self.is_constant_initializer(value_expr, Some(&type_str)) {
+          // A plain array constant may seed a later global. An optional array
+          // has no static spelling yet, so it is not recorded.
+          if is_array_type_str(&type_str) && !type_str.trim_end().ends_with('?') {
+            self.constant_array_globals.insert(def.name.node.clone());
+          }
+        } else if self.defer_array_seed_initializer(
+          &def.name.node,
+          &type_str,
+          value_expr,
           &def.location,
-        );
+        ) {
+          // The seed's mutation set is only complete after the whole module has
+          // been visited; `resolve_pending_seed_initializers` decides.
+        } else {
+          let subject = match value_expr {
+            Expr::ArrayLiteral(_) => "part of the array initialiser".to_string(),
+            other => format!("'{}'", ExpressionAnalyzer::expr_to_string(other)),
+          };
+          self.add_error(
+            format!(
+              "a module-level `var` needs a compile-time constant initialiser; {subject} is \
+               computed when the program runs. Move the setup into top-level code \
+               (ARCHITECTURE §5.29, LDP-0003 §2.1.6)"
+            ),
+            &def.location,
+          );
+        }
+      }
+      // An exported global can be written by another module, so it is not a
+      // usable constant seed.
+      if def.is_export {
+        self.mutated_array_globals.insert(def.name.node.clone());
       }
     }
 
@@ -6306,7 +6445,17 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // A write inside a branch/loop body leaves the value unknown at the join, so
     // it conservatively clears the constant rather than re-establishing it.
     self.symbols.mark_variable_reassigned(target_name);
-    let const_value = if self.sibling_defined_stack.is_empty() {
+    if let Some(root) = assign.target.node.first() {
+      self.mutated_array_globals.insert(root.clone());
+    }
+    // Only a whole-variable assignment replaces the variable's value. An
+    // element or field write changes one part, so the whole value is no longer
+    // known (storing the field's value as the root's constant made an array look
+    // like a scalar constant).
+    let const_value = if assign.indices.is_empty()
+      && assign.target.node.len() == 1
+      && self.sibling_defined_stack.is_empty()
+    {
       self.expr_const_value(&assign.value)
     } else {
       None
@@ -6598,6 +6747,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// runtime extent, and code generation checks the rest before committing.
   fn visit_grow(&mut self, grow: &GrowStmt) {
     self.visit_expr(&grow.value);
+    // A resize makes the target a runtime value; a global seeded from it can no
+    // longer be folded (LDP-0003 §2.1.6).
+    if let Some(root) = grow.target.node.first() {
+      self.mutated_array_globals.insert(root.clone());
+    }
     // A `grow` initialiser consumes the optional: an absent value skips the grow
     // (LDP-0003 §2.1.8), so passing one here *is* handling the absent case and
     // must not be reported as an unchecked optional.
@@ -6777,6 +6931,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// Analyze a `shrink` statement (LDP-0003 §2.1.8).
   fn visit_shrink(&mut self, shrink: &ShrinkStmt) {
     self.visit_expr(&shrink.amount);
+    // A resize makes the target a runtime value; a global seeded from it can no
+    // longer be folded (LDP-0003 §2.1.6).
+    if let Some(root) = shrink.target.node.first() {
+      self.mutated_array_globals.insert(root.clone());
+    }
     for index in &shrink.indices {
       self.visit_expr(index);
     }
@@ -6827,6 +6986,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// Analyze compound assignment statement.
   fn visit_compound_assign(&mut self, compound: &CompoundAssignStmt) {
     self.visit_expr(&compound.value);
+    if let Some(root) = compound.target.node.first() {
+      self.mutated_array_globals.insert(root.clone());
+    }
 
     // A `readonly` reference denies writes through it, including compound
     // updates (LDP-0003 §3.1.4).
@@ -8425,6 +8587,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // can no longer be treated as a compile-time constant for div-zero analysis.
       if let Some(name) = lvalue_root_name(&un.operand) {
         self.symbols.mark_variable_shared(&name);
+        // Writes through the pointer mutate the origin, so it is no longer a
+        // compile-time constant seed (LDP-0003 §2.1.6).
+        self.mutated_array_globals.insert(name);
       }
       self.visit_expr(&un.operand);
     } else if matches!(un.operator, UnaryOp::RefTo) {
@@ -8436,6 +8601,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // whole module (O2); the obligation is checked after the module is
       // visited, because a write may sit in a later function.
       self.record_shared_borrow(&un.operand, &un.location);
+      // Writes through the reference mutate the origin, so it is no longer a
+      // compile-time constant seed (LDP-0003 §2.1.6).
+      if let Some(root) = lvalue_root_name(&un.operand) {
+        self.mutated_array_globals.insert(root);
+      }
       // An `inline` field already reads as a reference over its own bytes, so
       // `ref to s.values` is the explicit spelling of that same reference — it
       // is not `ref of ref` (LDP-0003 §3.2.3). The view addresses the object's
@@ -9132,7 +9302,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // the statement (LDP-0003 §3.1.2).
     if is_array_type_str(effective_type) {
       match acc.member.node.as_str() {
-        "elements" | "dimensions" | "rank" | "ptr" => {}
+        "elements" | "dimensions" | "rank" => {}
+        // `.ptr` hands out the payload's address, so a write through it can
+        // change the value; the array is no longer a constant seed
+        // (LDP-0003 §2.1.6).
+        "ptr" => {
+          if let Some(root) = lvalue_root_name(&acc.object) {
+            self.mutated_array_globals.insert(root);
+          }
+        }
         "capacity" if TypeInference::dynamic_array_rank(effective_type) == Some(1) => {}
         "capacity" => self.add_error(
           format!(
