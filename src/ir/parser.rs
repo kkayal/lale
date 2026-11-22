@@ -1582,6 +1582,16 @@ fn parse_constant(cursor: &mut Cursor) -> Result<Constant, String> {
           variant_type,
           fields,
         })
+      } else if s == "optional" {
+        // `optional none` is an absent `T?`; `optional some <const>` is a
+        // present one (LDP-0003 §2.1.6).
+        match cursor.next() {
+          Some(Tok::Ident(tag)) if tag == "none" => Ok(Constant::Optional(None)),
+          Some(Tok::Ident(tag)) if tag == "some" => {
+            Ok(Constant::Optional(Some(Box::new(parse_constant(cursor)?))))
+          }
+          other => Err(format!("expected 'none' or 'some', found {:?}", other)),
+        }
       } else if s == "null" {
         Ok(Constant::Null)
       } else if s == "zeroinit" {

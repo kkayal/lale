@@ -63,7 +63,7 @@ use crate::error::{CompileError, CompileResult, IrGenError};
 use crate::semantic_analysis::ConstValue;
 use crate::semantic_analysis::VarScope;
 use crate::semantic_analysis::const_eval::{
-  EvalResult, NumericFoldOp, fold_binary, fold_cmp, fold_neg, numeric_fold_op,
+  EvalResult, fold_binary_op, fold_bit_not, fold_concat, fold_neg, operator_fold,
 };
 use crate::semantic_analysis::expression_analysis::ExpressionAnalyzer;
 use crate::semantic_analysis::type_compatibility::{TypeChecker, TypeInference, is_array_type_str};
@@ -1618,6 +1618,12 @@ impl<'a> IrGenerator<'a> {
   /// integer literal `5` becomes `Constant::Uint(5)` for a `u32` global.
   fn const_value_to_constant(cv: &ConstValue, ty: &IrType) -> Option<crate::ir::module::Constant> {
     use crate::ir::module::Constant;
+    // A present optional wraps the payload; the declared inner type decides the
+    // payload's spelling.
+    if let IrType::Optional(inner) = ty {
+      return Self::const_value_to_constant(cv, inner)
+        .map(|value| Constant::Optional(Some(Box::new(value))));
+    }
     let is_unsigned = matches!(ty, IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64);
     match cv {
       ConstValue::Bool(b) => Some(Constant::Bool(*b)),
@@ -1646,17 +1652,29 @@ impl<'a> IrGenerator<'a> {
   /// *effectively constant* module-globals (never reassigned, never shared).
   ///
   /// This is the IR-generation counterpart to the analyzer's
-  /// `expr_const_value_typed`. It folds arithmetic, comparison, and logical
-  /// operations with `const_eval`, keyed off the declared numeric type. Unlike
-  /// the analyzer, IR generation has no flow-sensitive information, so an
-  /// identifier only folds when it is *effectively constant* (a true
-  /// program-wide constant) and a module-global — mirroring the constraints of
-  /// [`Self::emit_const_value`].
+  /// `expr_const_value_typed`. It folds arithmetic, comparison, logical,
+  /// shift, bitwise, power, and text-concatenation operations with `const_eval`,
+  /// keyed off the declared numeric type. Unlike the analyzer, IR generation has
+  /// no flow-sensitive information, so an identifier only folds when it is
+  /// *effectively constant* (a true program-wide constant) and a module-global —
+  /// mirroring the constraints of [`Self::emit_const_value`].
   ///
   /// The result is three-valued: `Value` (folded), `Unknown` (an operand is not
   /// a known constant, or the operation is not foldable), or `Trap` (the
   /// operation would trap at runtime).
   fn eval_const(&self, expr: &Expr) -> EvalResult {
+    self.eval_const_typed(expr, None)
+  }
+
+  /// [`Self::eval_const`] with the expression's declared type available.
+  ///
+  /// `ty_hint` is what lets `var x as i32 = 5 + 5` fold: neither operand is
+  /// typed on its own, so without the declaration the operand type is unknown
+  /// and the arithmetic cannot be folded. The hint is the *whole expression's*
+  /// declared type, so it is consulted only when that type is numeric — a
+  /// comparison's declared type is `bool` and must be ignored. An optional
+  /// declaration (`T?`) uses `T`: a present optional's payload has that type.
+  fn eval_const_typed(&self, expr: &Expr, ty_hint: Option<&IrType>) -> EvalResult {
     match expr {
       Expr::BoolLiteral(l) => EvalResult::Value(ConstValue::Bool(l.value)),
       Expr::StringLiteral(l) => {
@@ -1701,21 +1719,63 @@ impl<'a> IrGenerator<'a> {
           None => EvalResult::Unknown,
         }
       }
-      Expr::Grouped(inner) => self.eval_const(inner),
-      Expr::Conversion(conv) => self.eval_const(&conv.operand),
+      Expr::Grouped(inner) => self.eval_const_typed(inner, ty_hint),
+      Expr::Conversion(conv) => self.eval_const_typed(&conv.operand, ty_hint),
       Expr::Unary(un) => match un.operator {
         UnaryOp::Not => match self.eval_const(&un.operand) {
           EvalResult::Value(ConstValue::Bool(b)) => EvalResult::Value(ConstValue::Bool(!b)),
           other => other,
         },
         UnaryOp::Neg => {
-          let info = match self.numeric_type_of(&un.operand) {
-            Some(info) => info,
-            None => return EvalResult::Unknown,
-          };
-          match self.eval_const(&un.operand) {
+          let info =
+            match Self::numeric_type_hint(ty_hint).or_else(|| self.numeric_type_of(&un.operand)) {
+              Some(info) => info,
+              None => return EvalResult::Unknown,
+            };
+          match self.eval_const_typed(&un.operand, ty_hint) {
             EvalResult::Value(v) => fold_neg(&info, self.checked_overflow, &v),
             other => other,
+          }
+        }
+        UnaryOp::Invert => {
+          let info =
+            match Self::numeric_type_hint(ty_hint).or_else(|| self.numeric_type_of(&un.operand)) {
+              Some(info) => info,
+              None => return EvalResult::Unknown,
+            };
+          match self.eval_const_typed(&un.operand, ty_hint) {
+            EvalResult::Value(v) => fold_bit_not(&info, &v),
+            other => other,
+          }
+        }
+        UnaryOp::SizeOf => match self.size_of_constant(&un.operand) {
+          Some(bytes) => EvalResult::Value(ConstValue::Uint(bytes)),
+          None => EvalResult::Unknown,
+        },
+        UnaryOp::ValueOf => {
+          // `value of o` reads the payload out of a stored optional. Only an
+          // effectively constant global has a payload known at compile time; an
+          // absent optional aborts at runtime, which is not a value.
+          let mut operand = &*un.operand;
+          while let Expr::Grouped(inner) = operand {
+            operand = inner;
+          }
+          let Expr::Identifier(id) = operand else {
+            return EvalResult::Unknown;
+          };
+          if self.suite_scope_name.is_some() || id.is_qualified() {
+            return EvalResult::Unknown;
+          }
+          let name = id.name();
+          let Some(stack_entry) = self.lookup_var(name) else {
+            return EvalResult::Unknown;
+          };
+          if stack_entry.global_id.is_none() {
+            return EvalResult::Unknown;
+          }
+          match self.lookup_effectively_constant(name) {
+            Some(value) => EvalResult::Value(value),
+            None => EvalResult::Unknown,
           }
         }
         _ => EvalResult::Unknown,
@@ -1741,40 +1801,247 @@ impl<'a> IrGenerator<'a> {
           return EvalResult::Value(ConstValue::Bool(b));
         }
 
-        let fold_op = match numeric_fold_op(bin.operator) {
-          Some(op) => op,
+        // Text concatenation folds when both sides are text constants.
+        if matches!(bin.operator, BinaryOp::Append) {
+          let l = match self.eval_const_typed(&bin.left, ty_hint) {
+            EvalResult::Value(v) => v,
+            other => return other,
+          };
+          let r = match self.eval_const_typed(&bin.right, ty_hint) {
+            EvalResult::Value(v) => v,
+            other => return other,
+          };
+          return fold_concat(&l, &r);
+        }
+
+        let fold = match operator_fold(bin.operator) {
+          Some(fold) => fold,
           None => return EvalResult::Unknown,
         };
 
         // The fold key is the *operand* type: for arithmetic it equals the
-        // result type, and for a comparison it is the numeric operand type (the
-        // expression's own result type would be `bool`).
-        let operand_type = self.lookup_expr_type(&bin.left);
-        let operand_type = if operand_type == "unknown" {
-          self.lookup_expr_type(&bin.right)
-        } else {
-          operand_type
-        };
-        let info = match TypeValidator::get_type_category(&operand_type) {
-          TypeCategory::Numeric(info) => info,
-          _ => return EvalResult::Unknown,
+        // result type, for a comparison it is the numeric operand type (the
+        // expression's own result type would be `bool`), and a bare literal has
+        // no type of its own — the declaration supplies it.
+        let info = match Self::numeric_type_hint(ty_hint) {
+          Some(info) => info,
+          None => {
+            let operand_type = self.lookup_expr_type(&bin.left);
+            let operand_type = if operand_type == "unknown" {
+              self.lookup_expr_type(&bin.right)
+            } else {
+              operand_type
+            };
+            match TypeValidator::get_type_category(&operand_type) {
+              TypeCategory::Numeric(info) => info,
+              _ => return EvalResult::Unknown,
+            }
+          }
         };
 
-        let l = match self.eval_const(&bin.left) {
+        let l = match self.eval_const_typed(&bin.left, ty_hint) {
           EvalResult::Value(v) => v,
           other => return other,
         };
-        let r = match self.eval_const(&bin.right) {
+        let r = match self.eval_const_typed(&bin.right, ty_hint) {
           EvalResult::Value(v) => v,
           other => return other,
         };
 
-        match fold_op {
-          NumericFoldOp::Arith(op) => fold_binary(op, &info, self.checked_overflow, &l, &r),
-          NumericFoldOp::Cmp(op) => fold_cmp(op, &info, &l, &r),
+        fold_binary_op(fold, &info, self.checked_overflow, &l, &r)
+      }
+      // A read out of a folded aggregate constant is itself constant: an element
+      // of a constant array, or a field of a constant struct value (LDP-0003
+      // §2.1.6). Only a scalar result has a `ConstValue` spelling; an aggregate
+      // result folds through `element_constant` instead.
+      Expr::ArrayIndex(_) | Expr::MemberAccess(_) => {
+        match self
+          .constant_aggregate(expr)
+          .as_ref()
+          .and_then(Self::constant_scalar)
+        {
+          Some(value) => EvalResult::Value(value),
+          None => EvalResult::Unknown,
         }
       }
       _ => EvalResult::Unknown,
+    }
+  }
+
+  /// The scalar value of a folded `Constant`, if it has one.
+  fn constant_scalar(constant: &Constant) -> Option<ConstValue> {
+    match constant {
+      Constant::Int(value) => Some(ConstValue::Int(*value)),
+      Constant::Uint(value) => Some(ConstValue::Uint(*value)),
+      Constant::Float(value) => Some(ConstValue::float(*value)),
+      Constant::Bool(value) => Some(ConstValue::Bool(*value)),
+      Constant::String(value) => Some(ConstValue::Text(value.clone())),
+      _ => None,
+    }
+  }
+
+  /// The static value of a constant place expression: an identifier bound to a
+  /// folded module-global, or an index/field read out of one (LDP-0003 §2.1.6).
+  ///
+  /// Only a global that *has* a folded initialiser qualifies — a global built at
+  /// module load has no value known at compile time. Indices are 1-based, as in
+  /// the language; a read past the folded extent returns `None`.
+  fn constant_aggregate(&self, expr: &Expr) -> Option<Constant> {
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    match expr {
+      Expr::Identifier(id) => {
+        // A suite-scoped variable shadows the module global and is invisible to
+        // the symbol manager's global lookup.
+        if self.suite_scope_name.is_some() {
+          return None;
+        }
+        let name = id.path.join(".");
+        // Only a binding that is never written or aliased has its declared
+        // initialiser as its value at every use (LDP-0003 §2.1.6).
+        if !self
+          .symbol_manager
+          .is_some_and(|manager| manager.is_effectively_constant_binding(&name))
+        {
+          return None;
+        }
+        let stack_entry = self.lookup_var(&name)?;
+        let global = self.builder.module().global(stack_entry.global_id?)?;
+        global.initializer.clone()
+      }
+      Expr::ArrayIndex(index) => {
+        let mut current = self.constant_aggregate(&index.array)?;
+        for subscript in &index.indices {
+          let position = match self.eval_const_typed(subscript, Some(&IrType::U64)) {
+            EvalResult::Value(ConstValue::Uint(value)) => value,
+            EvalResult::Value(ConstValue::Int(value)) if value > 0 => value as u64,
+            _ => return None,
+          };
+          // The language indexes from 1; the constant's vector from 0.
+          let offset = position.checked_sub(1)?;
+          let index = match usize::try_from(offset) {
+            Ok(index) => index,
+            // An offset this large cannot index a folded payload: the folder
+            // bounds every constant to `MAX_FOLDED_ELEMENTS`.
+            Err(_) => return None,
+          };
+          current = match current {
+            Constant::Array(elements) => elements.get(index)?.clone(),
+            _ => return None,
+          };
+        }
+        Some(current)
+      }
+      Expr::MemberAccess(access) => {
+        // `xs.elements` and friends are array properties, not struct fields; the
+        // descriptor constant would answer with the wrong word.
+        if TypeInference::dynamic_array_rank(&self.lookup_expr_type(&access.object)).is_some() {
+          return None;
+        }
+        let current = self.constant_aggregate(&access.object)?;
+        match current {
+          Constant::Struct(fields) | Constant::Variant { fields, .. } => fields
+            .into_iter()
+            .find(|(field, _)| field == &access.member.node)
+            .map(|(_, value)| value),
+          _ => None,
+        }
+      }
+      _ => None,
+    }
+  }
+
+  /// The element count of a folded array constant of the given rank.
+  ///
+  /// A zero extent anywhere makes the count zero: the folder keeps the literal's
+  /// nesting, so an empty level is an empty `Constant::Array` (or inner arrays of
+  /// empty rows) and the product stops there (LDP-0003 §2.1.3, Z4.04).
+  fn constant_element_count(constant: &Constant, rank: u64) -> Option<u64> {
+    let Constant::Array(elements) = constant else {
+      return None;
+    };
+    let extent = elements.len() as u64;
+    if rank <= 1 {
+      return Some(extent);
+    }
+    let inner = match elements.first() {
+      Some(first) => Self::constant_element_count(first, rank - 1)?,
+      // No rows: the leading extent is zero, so the whole count is zero.
+      None => 0,
+    };
+    extent.checked_mul(inner)
+  }
+
+  /// The compile-time content size of `size of <operand>` (LDP-0003 §4.2.14).
+  ///
+  /// This mirrors [`Self::generate_size_of`] rule for rule: a pure text literal
+  /// has its byte length, a constant `text`/`binary` value has the length of its
+  /// static bytes, a constant array has `count × element size`, and any other
+  /// scalar uses its declared storage size. A content length that is a runtime
+  /// fact — an un-folded array, a string with embedded values — has no constant.
+  ///
+  /// A struct or enum operand is excluded: the runtime helper falls back to an
+  /// 8-byte default for them, so folding would bake a placeholder rather than a
+  /// size.
+  fn size_of_constant(&self, operand: &Expr) -> Option<u64> {
+    if let Some(bytes) = Self::text_literal_byte_len(operand) {
+      return Some(bytes);
+    }
+
+    let type_str = self.lookup_expr_type(operand);
+    // A reference is read through: `size of r` measures the target's content.
+    let content_type = match TypeInference::strip_reference_prefix(&type_str) {
+      Some((_readonly, inner)) => inner.to_string(),
+      None => type_str,
+    };
+
+    if content_type == "text" || content_type == "binary" {
+      return match self.constant_aggregate(operand)? {
+        Constant::String(bytes) => Some(bytes.len() as u64),
+        _ => None,
+      };
+    }
+
+    if is_array_type_str(&content_type) {
+      let rank = TypeInference::dynamic_array_rank(&content_type)?;
+      let element = TypeInference::dynamic_array_element_type(&content_type)?;
+      let count = Self::constant_element_count(&self.constant_aggregate(operand)?, rank)?;
+      let element_size = self.ir_type_size(&self.type_string_to_ir_type(element));
+      if element_size <= 0 {
+        return None;
+      }
+      return count.checked_mul(element_size as u64);
+    }
+
+    match TypeValidator::get_type_category(&content_type) {
+      TypeCategory::Numeric(_)
+      | TypeCategory::Bool
+      | TypeCategory::Char
+      | TypeCategory::Pointer => Some(self.compute_type_size(&content_type)),
+      _ => None,
+    }
+  }
+
+  /// The numeric descriptor of a declared type, for typed folding.
+  ///
+  /// `None` when the declaration is absent, non-numeric (`bool`, `text`, an
+  /// aggregate), or a comparison's `bool` result type — in those cases the
+  /// operand's own type has to supply the fold key.
+  fn numeric_type_hint(
+    ty_hint: Option<&IrType>,
+  ) -> Option<crate::semantic_analysis::NumericTypeInfo> {
+    let ty = ty_hint?;
+    let ty = match ty {
+      // A present optional's payload has the inner type, and a folded
+      // initialiser is always "present".
+      IrType::Optional(inner) => inner.as_ref(),
+      other => other,
+    };
+    match TypeValidator::get_type_category(&ty.to_string()) {
+      TypeCategory::Numeric(info) => Some(info),
+      _ => None,
     }
   }
 
@@ -4080,6 +4347,17 @@ impl<'a> IrGenerator<'a> {
       let inner_type = (**inner).clone();
       let element = (**element).clone();
       let rank = *rank;
+      // A fully constant literal folds as a present optional whose payload is
+      // the array's own static data (LDP-0003 §2.1.6).
+      if let Some(gid) = global_id
+        && let Some(constant) = self.dynamic_array_constant(&element, rank, arr_lit)
+      {
+        self
+          .builder
+          .set_global_init(gid, Constant::Optional(Some(Box::new(constant))));
+        self.define_var(var_name, allocation, ir_type, global_id);
+        return Ok(());
+      }
       let temporary = self
         .builder
         .alloca_named(inner_type.clone(), "optional_array_literal");
@@ -4274,13 +4552,12 @@ impl<'a> IrGenerator<'a> {
     if let Some(gid) = global_id {
       // Aggregates (structs with array/text fields) fold through
       // `element_constant`; the scalar fold remains as a fallback.
-      let constant =
-        self
-          .element_constant(value_expr, &ir_type)
-          .or_else(|| match self.eval_const(value_expr) {
-            EvalResult::Value(cv) => Self::const_value_to_constant(&cv, &ir_type),
-            EvalResult::Unknown | EvalResult::Trap => None,
-          });
+      let constant = self.element_constant(value_expr, &ir_type).or_else(|| {
+        match self.eval_const_typed(value_expr, Some(&ir_type)) {
+          EvalResult::Value(cv) => Self::const_value_to_constant(&cv, &ir_type),
+          EvalResult::Unknown | EvalResult::Trap => None,
+        }
+      });
       if let Some(constant) = constant {
         self.builder.set_global_init(gid, constant);
       }
@@ -7151,7 +7428,7 @@ impl<'a> IrGenerator<'a> {
   ) -> CompileResult<Vec<u64>> {
     let mut extents = Vec::with_capacity(dimensions.len());
     for dimension in dimensions {
-      match self.eval_const(dimension) {
+      match self.eval_const_typed(dimension, Some(&IrType::U64)) {
         EvalResult::Value(ConstValue::Uint(value)) => extents.push(value),
         EvalResult::Value(ConstValue::Int(value)) if value >= 0 => extents.push(value as u64),
         EvalResult::Value(_) | EvalResult::Unknown | EvalResult::Trap => {
@@ -9202,8 +9479,15 @@ impl<'a> IrGenerator<'a> {
         // inner expression. This ensures that `10 as u64` generates `const u64`
         // instead of `const i64`, avoiding mixed-type arithmetic bugs.
         let target_ir_type = self.type_name_to_ir_type(&conv.target_type);
+        // A conversion to `T?` wraps the value with `some`, so the operand has
+        // type `T`. Passing `T?` down would make a literal emit `const i32? 5`,
+        // which no store or materialiser can place (LDP-0003 §2.1.2).
+        let operand_ir_type = match &target_ir_type {
+          IrType::Optional(inner) => inner.as_ref().clone(),
+          other => other.clone(),
+        };
         let src_value =
-          self.try_generate_expr_with_resolved_type(&conv.operand, Some(&target_ir_type))?;
+          self.try_generate_expr_with_resolved_type(&conv.operand, Some(&operand_ir_type))?;
         let source_ir_type = self.get_value_type(src_value);
         self.generate_type_conversion(src_value, source_ir_type, target_ir_type)
       }
@@ -16040,7 +16324,7 @@ impl<'a> IrGenerator<'a> {
       if rank != 1 {
         return None;
       }
-      let count = match self.eval_const(count_expr) {
+      let count = match self.eval_const_typed(count_expr, Some(&IrType::U64)) {
         EvalResult::Value(ConstValue::Uint(count)) => count,
         EvalResult::Value(ConstValue::Int(count)) if count >= 0 => count as u64,
         _ => return None,
@@ -16110,14 +16394,52 @@ impl<'a> IrGenerator<'a> {
 
   /// The constant for one element expression of the declared element type.
   ///
-  /// A `text` element is its bytes (materialised in static storage), and a struct
-  /// element is its constructor call folded field by field, so an owning element
-  /// type folds as completely as a scalar one (LDP-0003 §2.1.6).
+  /// A `text` element is its bytes (materialised in static storage), a struct
+  /// element is its constructor call folded field by field, and a read out of a
+  /// folded aggregate already has that element's constant spelling — so an
+  /// owning element type folds as completely as a scalar one (LDP-0003 §2.1.6).
   fn element_constant(&self, expr: &Expr, ty: &IrType) -> Option<Constant> {
     let expr = match expr {
       Expr::Grouped(inner) => inner.as_ref(),
       other => other,
     };
+    // A read out of a constant aggregate: `m[2]` is a row, `pts[2]` is a struct
+    // value. The constant already has the element's shape; only an aggregate
+    // declared type can take it (a scalar read folds through `eval_const`).
+    if matches!(expr, Expr::ArrayIndex(_) | Expr::MemberAccess(_))
+      && let Some(constant) = self.constant_aggregate(expr)
+    {
+      // A constant whose element shape matches an aggregate declared type.
+      let fits = matches!(
+        (&constant, ty),
+        (Constant::Array(_), IrType::DynamicArray { .. })
+          | (
+            Constant::Struct(_) | Constant::Variant { .. },
+            IrType::Struct { .. }
+          )
+      );
+      if fits {
+        return Some(constant);
+      }
+    }
+    // `value of o` over a folded optional aggregate yields that payload. An
+    // absent optional would abort at runtime, so it has no constant.
+    if let Expr::Unary(un) = expr
+      && matches!(un.operator, UnaryOp::ValueOf)
+      && let Some(Constant::Optional(Some(payload))) = self.constant_aggregate(&un.operand)
+    {
+      let fits = matches!(
+        (payload.as_ref(), ty),
+        (Constant::Array(_), IrType::DynamicArray { .. })
+          | (
+            Constant::Struct(_) | Constant::Variant { .. },
+            IrType::Struct { .. }
+          )
+      );
+      if fits {
+        return Some(*payload);
+      }
+    }
     match ty {
       IrType::Struct { name } if name == "text" => {
         let Expr::StringLiteral(literal) = expr else {
@@ -16169,14 +16491,22 @@ impl<'a> IrGenerator<'a> {
         Expr::Identifier(id) => self.array_global_constant(id.name(), ty),
         _ => None,
       },
-      IrType::Array { .. } | IrType::Optional(_) | IrType::Void => None,
+      IrType::Optional(inner) => match expr {
+        // `nothing` is the absent optional. Its payload is never read, so no
+        // inner constant is needed (LDP-0003 §2.1.6).
+        Expr::NothingExpr => Some(Constant::Optional(None)),
+        other => self
+          .element_constant(other, inner)
+          .map(|value| Constant::Optional(Some(Box::new(value)))),
+      },
+      IrType::Array { .. } | IrType::Void => None,
       _ => {
         if let Expr::CharLiteral(literal) = expr {
           // A `char` is its code point in the IR (a `u32`), so a character
           // literal folds into any integer element type.
           return Self::scalar_constant(&ConstValue::Uint(literal.value as u64), ty);
         }
-        match self.eval_const(expr) {
+        match self.eval_const_typed(expr, Some(ty)) {
           EvalResult::Value(value) => Self::scalar_constant(&value, ty),
           EvalResult::Unknown | EvalResult::Trap => None,
         }

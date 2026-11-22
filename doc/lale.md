@@ -2338,23 +2338,51 @@ source order), so a runtime initializer that reads another global would depend o
 invisible initialization order. Restricting initializers to constants eliminates that
 ordering by construction.
 
-The compiler emits static data for the forms it can fold. An aggregate (`type` or
-enum) or pointer initializer is accepted, but it is not yet guaranteed to be static;
-an _optional_ array literal is constructed at load time rather than folded.
+The compiler emits static data for the forms it can fold: scalars, `text`,
+`binary`, arrays (including seed copies and enum-variant arrays), a present or
+absent optional, and a read out of one of those. A struct, enum, or pointer
+initializer is accepted, but it is not yet guaranteed to be static.
+
+Bitwise operators, shifts, `invert`, floating-point power, and text
+concatenation with `~` fold like arithmetic. A declaration also supplies the
+operand type, so nested bare-literal arithmetic such as `(5 + 5) * 2` folds.
+
+A **read** out of a constant is a constant too: an element (`xs[2]`, `m[2][1]`),
+a row (`m[2]`), a struct field of an element (`pts[2].x`), `size of` (a text
+literal's bytes, a constant text's bytes, an array's `count × element size`, or
+a scalar's storage size), and `value of` over a _present_ optional whose payload
+is foldable — a scalar, `text`, `binary`, an array, or a struct/enum. The read
+folds only while the array is never reassigned, resized (`grow` / `shrink`),
+element-written, aliased (`ref to`, `pointer to`, passing it to a `ref`
+parameter, or reading `.ptr`), or exported anywhere in the module — a write in a
+function declared later still counts, so the check is made at the end of the
+module. `value of` over an _absent_ optional is never folded: the program would
+abort at that point.
 
 A constant array may also seed another: `var copy as array of i32 = seed` copies
-`seed`'s static payload. This is allowed only while `seed` is never reassigned,
-resized (`grow` / `shrink`), element-written, aliased (`ref to`, `pointer to`,
-passing it to a `ref` parameter, or reading `.ptr`), or exported anywhere in the
-module. An array of enum variants is a constant too, and a uniform fill of a
-variant works: `of 10 elements filled with Point` or
-`[Point as Shape, Circle(2.0) as Shape]`.
+`seed`'s static payload under the same no-mutation rule. An array of enum
+variants is a constant too, and a uniform fill of a variant works: `of 10
+elements filled with Point` or `[Point as Shape, Circle(2.0) as Shape]`.
 
-The folder is deliberately conservative: an initializer that is constant in
-principle but that it does not evaluate is rejected as well. Today that includes
-`size of`, text concatenation with `~`, power, shifts, bitwise operators,
-`value of` over a constant, and an index or member read of a constant. Use
-top-level code for those.
+Three forms that are constant in principle are still rejected, because the
+runtime does not compute them the way a fold would:
+
+- an **integer** `^` — the interpreter converts the operands to floating point
+  but keeps the integer result type, so a folded integer would disagree with the
+  program;
+- `size of` a **struct or enum**, where the size query has no exact layout
+  answer yet;
+- a member read rooted at a **struct or enum global** that is not an element of
+  a constant array (a struct global's initializer is not required to be a
+  constant, so its fields are runtime facts).
+
+Use top-level code for those.
+
+A declaration nested in top-level control flow (`if`, `when`, `match`, `switch`,
+`loop`) is not one of these globals: it runs in source order inside the entry
+point, so it may compute a per-iteration value (`loop … var vel = v * i …`). It
+is still stored in a module global, but no other module's constant initializer
+can read it, because a non-constant global is not a constant seed.
 
 If you need runtime values, write the initialization explicitly as top-level code (which
 runs in source order) or in the entry point:

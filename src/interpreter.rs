@@ -525,6 +525,20 @@ impl MemoryManager {
         }
         Ok(Value::Struct(variant_type.clone(), field_values))
       }
+      // A folded optional: the tag is the constant's shape and the payload is
+      // materialised with the inner type's own rules (LDP-0003 §2.1.6).
+      (IrType::Optional(inner), Constant::Optional(payload)) => {
+        let value = match payload {
+          Some(payload) => self.constant_value(inner, payload, module)?,
+          // An absent optional's payload is never read; the runtime's `None`
+          // carries the same zero word, so both shapes agree.
+          None => Value::Int(0),
+        };
+        Ok(Value::Optional {
+          is_some: payload.is_some(),
+          value: Box::new(value),
+        })
+      }
       (IrType::Struct { name }, Constant::Struct(values)) => {
         let fields = match module.struct_def(name) {
           Some(def) => def.fields.clone(),

@@ -661,3 +661,428 @@ check()
     "the re-materialised payload is still static, got: {stderr}"
   );
 }
+
+// ===========================================================================
+// Bit-oriented, textual, size, optional, and aggregate-read initialisers
+// ===========================================================================
+
+/// Shifts, bitwise operators, `invert`, floating-point power, and text
+/// concatenation fold into the global's static initialiser (LDP-0003 §2.1.6).
+/// The shared declaration also folds nested bare-literal arithmetic, which
+/// needs the declared type as its operand type.
+#[test]
+fn bitwise_shift_power_and_concat_globals_fold() {
+  let code = r#"
+var shifted as u32 = 1 unsigned left shift 4
+var masked as u32 = 0xF0 bitwise and 0x0F
+var flipped as u32 = invert shifted
+var squared as f64 = 2.0 ^ 10
+var joined as text = "foo" ~ "bar"
+var nested as i32 = (5 + 5) * 2
+
+fn check() returns nothing
+    write shifted
+    write masked
+    write flipped
+    write squared
+    write joined
+    write nested
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(
+    stdout.trim(),
+    "16\n0\n4294967279\n1024\nfoobar\n20",
+    "IR:\n{ir}"
+  );
+
+  for (name, literal) in [
+    ("shifted", "16u"),
+    ("masked", "0u"),
+    ("flipped", "4294967279u"),
+    ("squared", "1024.0"),
+    ("joined", "\"foobar\""),
+    ("nested", "20"),
+  ] {
+    let global = global_line(&ir, name).unwrap_or_default();
+    assert!(
+      global.contains(literal),
+      "'{name}' must fold to {literal}, got: {global}"
+    );
+  }
+  let main = function_ir(&ir, "main");
+  assert!(
+    !main.contains("__lale_malloc_u64"),
+    "module load must not allocate; entry point was:\n{main}"
+  );
+}
+
+/// An integer `^` is not folded: the interpreter's `Pow` converts to `f64` while
+/// the instruction keeps the integer result type, so folding would bake a
+/// representation the runtime does not produce. The initialiser is rejected.
+#[test]
+fn integer_power_initialiser_is_rejected() {
+  let code = r#"
+var p as i32 = 2 ^ 3
+"#;
+  let (stdout, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(
+    !success,
+    "an integer `^` must stay on the runtime path; stdout: {stdout}"
+  );
+  assert!(
+    stderr.contains("compile-time constant initialiser"),
+    "expected the constant-requirement diagnostic, got: {stderr}"
+  );
+}
+
+/// `size of` folds when the content length is static: a text literal, a
+/// constant `text` value, and a constant array's `count × element size`
+/// (LDP-0003 §4.2.14, §2.1.6).
+#[test]
+fn size_of_constant_initialisers_fold() {
+  let code = r#"
+var xs as array of i32 = [10, 20, 30]
+var grid as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+var label as text = "abc"
+var literal_bytes as u64 = size of "hello"
+var text_bytes as u64 = size of label
+var array_bytes as u64 = size of xs
+var grid_bytes as u64 = size of grid
+var scalar_bytes as u64 = size of 1 as i32
+
+fn check() returns nothing
+    write literal_bytes
+    write text_bytes
+    write array_bytes
+    write grid_bytes
+    write scalar_bytes
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "5\n3\n12\n24\n4", "IR:\n{ir}");
+  let main = function_ir(&ir, "main");
+  assert!(
+    !main.contains("__lale_malloc_u64"),
+    "module load must not allocate; entry point was:\n{main}"
+  );
+}
+
+/// An element, a row, and a struct field read out of a constant array fold into
+/// the reader's static initialiser (LDP-0003 §2.1.6).
+#[test]
+fn constant_array_reads_fold() {
+  let code = r#"
+type Point
+    x as i32
+    y as i32
+end type
+
+var xs as array of i32 = [10, 20, 30]
+var grid as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]
+var pts as array of Point = [Point(1, 2), Point(3, 4)]
+
+var second as i32 = xs[2]
+var corner as i32 = grid[2][3]
+var row as array of i32 = grid[2]
+var point as Point = pts[2]
+var field as i32 = pts[2].x
+
+fn check() returns nothing
+    write second
+    write corner
+    write row
+    write point.x
+    write field
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "20\n6\n[4, 5, 6]\n3\n3", "IR:\n{ir}");
+  assert_eq!(
+    global_line(&ir, "second").unwrap_or_default().trim(),
+    "@second: i32 = 20"
+  );
+  assert!(
+    global_line(&ir, "row")
+      .unwrap_or_default()
+      .contains("[4, 5, 6]"),
+    "the row must fold to its own array constant, got: {:?}",
+    global_line(&ir, "row")
+  );
+  assert!(
+    global_line(&ir, "point")
+      .unwrap_or_default()
+      .contains("x: 3, y: 4"),
+    "the struct read must fold field by field, got: {:?}",
+    global_line(&ir, "point")
+  );
+}
+
+/// A read past the folded extent, and a read of an array that is written
+/// anywhere in the module, are runtime facts and stay rejected. The mutation may
+/// sit in a function declared after the reader (LDP-0003 §2.1.6).
+#[test]
+fn rejected_constant_array_reads() {
+  let out_of_range = r#"
+var xs as array of i32 = [10, 20, 30]
+var bad as i32 = xs[5]
+"#;
+  let (_, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], out_of_range);
+  assert!(!success, "an out-of-range index must be rejected");
+  assert!(
+    stderr.contains("compile-time constant initialiser"),
+    "expected the constant-requirement diagnostic, got: {stderr}"
+  );
+
+  let mutated = r#"
+var xs as array of i32 = [10, 20, 30]
+var second as i32 = xs[2]
+var count as u64 = size of xs
+
+fn mutate() returns nothing
+    xs[1] = 99
+end fn
+"#;
+  let (_, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], mutated);
+  assert!(!success, "a mutated array's read must be rejected");
+  assert!(
+    stderr.matches("compile-time constant initialiser").count() >= 2,
+    "both the element read and `size of` must be rejected, got: {stderr}"
+  );
+
+  let grown = r#"
+var xs as array of i32 = [10, 20, 30]
+var count as u64 = size of xs
+
+fn mutate() returns nothing
+    grow xs by 2 elements filled with 0
+end fn
+"#;
+  let (_, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], grown);
+  assert!(!success, "a resized array's `size of` must be rejected");
+  assert!(
+    stderr.contains("compile-time constant initialiser"),
+    "expected the constant-requirement diagnostic, got: {stderr}"
+  );
+}
+
+/// A constant optional folds as a presence tag plus payload, `value of` over it
+/// is its payload, and the pair survives an IR round trip (LDP-0003 §2.1.6).
+#[test]
+fn constant_optionals_fold_and_unwrap() {
+  let code = r#"
+var present as i32? = 5 as i32?
+var absent as i32? = nothing
+var x as i32 = value of present
+
+fn check() returns nothing
+    write x
+    when present has value
+        write value of present
+    end when
+    when absent has no value
+        write "none"
+    end when
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "5\n5\nnone", "IR:\n{ir}");
+  assert_eq!(
+    global_line(&ir, "present").unwrap_or_default().trim(),
+    "@present: i32? = optional some 5"
+  );
+  assert_eq!(
+    global_line(&ir, "absent").unwrap_or_default().trim(),
+    "@absent: i32? = optional none"
+  );
+  assert_eq!(
+    global_line(&ir, "x").unwrap_or_default().trim(),
+    "@x: i32 = 5"
+  );
+
+  let (stdout, stderr, success) =
+    run_lale_with_args(&["run", "--no-color", "--roundtrip", "-"], code);
+  assert!(success, "round-trip failed: {stderr}");
+  assert_eq!(stdout.trim(), "5\n5\nnone", "stderr: {stderr}");
+}
+
+/// `value of` on an absent constant optional is not a value: the program would
+/// abort at runtime, so the initialiser is rejected rather than folded.
+#[test]
+fn value_of_absent_constant_is_rejected() {
+  let code = r#"
+var absent as i32? = nothing
+var x as i32 = value of absent
+"#;
+  let (_, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(
+    !success,
+    "unwrapping `nothing` at module level must be rejected"
+  );
+  assert!(
+    stderr.contains("compile-time constant initialiser"),
+    "expected the constant-requirement diagnostic, got: {stderr}"
+  );
+}
+
+/// A declaration nested in top-level control flow runs in source order inside
+/// the synthetic `main`, so it may compute a per-iteration value; its reader is
+/// not a constant and is rejected only if it claims to be one.
+#[test]
+fn loop_body_declaration_may_compute_per_iteration() {
+  let code = r#"
+var v as f64 = 2.0
+var total as f64 = 0.0
+
+loop var i as u32 from 1 to 3
+    var vel as f64 = v * (i as f64)
+    total = total + vel
+end loop
+
+fn check() returns nothing
+    write total
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "12", "stderr: {stderr}");
+}
+
+/// An optional array literal folds as a present optional whose payload is the
+/// array's own static data, so module load allocates nothing (LDP-0003 §2.1.6).
+#[test]
+fn optional_array_literal_folds_to_static_data() {
+  let code = r#"
+var xs as array of i32? = [1, 2, 3]
+
+fn check() returns nothing
+    when xs has value
+        var m as array of i32 = value of xs
+        write m
+        write m.elements
+    end when
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "[1, 2, 3]\n3", "IR:\n{ir}");
+  assert!(
+    global_line(&ir, "xs")
+      .unwrap_or_default()
+      .contains("optional some [1, 2, 3]"),
+    "the optional array must fold, got: {:?}",
+    global_line(&ir, "xs")
+  );
+  let main = function_ir(&ir, "main");
+  assert!(
+    !main.contains("__lale_malloc_u64"),
+    "module load must not allocate; entry point was:\n{main}"
+  );
+}
+
+/// `value of` folds only while the optional binding is a program-wide constant:
+/// a write in a later function makes the payload a runtime fact (LDP-0003
+/// §2.1.6).
+#[test]
+fn value_of_reassigned_constant_is_rejected() {
+  let code = r#"
+var maybe as i32? = 5 as i32?
+var x as i32 = value of maybe
+
+fn change() returns nothing
+    maybe = nothing
+end fn
+"#;
+  let (_, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(
+    !success,
+    "unwrapping a reassigned optional at module level must be rejected"
+  );
+  assert!(
+    stderr.contains("'maybe' is reassigned or aliased"),
+    "expected the deferred binding diagnostic, got: {stderr}"
+  );
+}
+
+/// `value of` over an optional *aggregate* constant yields that payload: an
+/// array's static block and a struct's fields both fold (LDP-0003 §2.1.6).
+#[test]
+fn optional_aggregate_unwrap_folds() {
+  let code = r#"
+type Point
+    x as i32
+    y as i32
+end type
+
+var xs as array of i32? = [1, 2, 3]
+var p as Point? = Point(4, 5)
+
+var m as array of i32 = value of xs
+var q as Point = value of p
+
+fn check() returns nothing
+    write m
+    write q.x
+    write q.y
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "[1, 2, 3]\n4\n5", "IR:\n{ir}");
+  assert!(
+    global_line(&ir, "m")
+      .unwrap_or_default()
+      .contains("[1, 2, 3]"),
+    "the unwrapped array must fold, got: {:?}",
+    global_line(&ir, "m")
+  );
+  assert!(
+    global_line(&ir, "q")
+      .unwrap_or_default()
+      .contains("x: 4, y: 5"),
+    "the unwrapped struct must fold, got: {:?}",
+    global_line(&ir, "q")
+  );
+  let main = function_ir(&ir, "main");
+  assert!(
+    !main.contains("__lale_malloc_u64"),
+    "module load must not allocate; entry point was:\n{main}"
+  );
+}
+
+/// An absent optional aggregate has no payload, so unwrapping it at module level
+/// would abort at run time; the initialiser is rejected rather than folded.
+#[test]
+fn value_of_absent_optional_aggregate_is_rejected() {
+  let code = r#"
+var xs as array of i32? = nothing
+var m as array of i32 = value of xs
+"#;
+  let (_, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(
+    !success,
+    "unwrapping an absent optional aggregate must be rejected"
+  );
+  assert!(
+    stderr.contains("compile-time constant initialiser"),
+    "expected the constant-requirement diagnostic, got: {stderr}"
+  );
+}

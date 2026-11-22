@@ -20,7 +20,7 @@ convenience only and may change.
 8. LSP code actions — Small (~1–2 d)
 9. Nested field-assignment target diagnostics — Small (~0.5–1 d) — [T-048]
 10. `pointer to` behind `unsafe` — Small–Medium (~1–2 d)
-11. Integer power (integer fast path) — Small–Medium (~1–2 d)
+11. Integer `^` stores a float under an integer result type — Small–Medium (~1–2 d) — [T-005]
 12. Dependency-module semantic diagnostics are dropped — Small–Medium (~0.5–1 d) — [T-045]
 13. `#unit of` over any expression — Medium (~1–2 d) — [T-046]
 14. Reciprocal unit spellings — Medium (~1–2 d) — [T-047] — _after #13_
@@ -237,37 +237,54 @@ None required — standalone via teaching `MemoryManager` to truncate.
    - Documented in `doc/lale.md` (Operators) and `doc/ARCHITECTURE.md` (§4.5.7a).
    - Tests: const-eval unit test `signed_rem_is_euclidean` and integration test `test_remainder_is_euclidean` cover `-5 % 3 == 1`, `5 % -3 == 2`, `5 % 3 == 2`, `-5 % -3 == 1`.
 
-5. **[T-005] Integer power returns integer and traps on negative exponent**
+5. **[T-005] Integer `^` stores a float value under an integer result type**
 
 #### Status
 
-🔴 Not started
+🔴 Not started — correctness
 
 #### Problem
 
-`^` is already exponentiation (not XOR), but `Pow` always produces an
-`f64`, so `2 ^ 3` yields `8.0`. A mathematically oriented language should
-return an integer for an integer base and non-negative integer exponent, and
-trap on a negative exponent for integer bases (which would otherwise be a
-fraction).
+`^` is exponentiation (not XOR). IR generation emits `Pow` with the **integer
+result type**, while the interpreter converts both operands to `f64` and
+produces a `Float`. An integer-typed power therefore stores the
+floating-point bit pattern: `var p as i32 = 2 ^ 3` reads back as `1090519040`,
+not `8`. The declared type and the runtime value disagree, so the result is not
+merely imprecise — it is unrelated to the operands. A floating-point base is
+unaffected (`2.0 ^ 3.0` is `8`).
+
+This also blocks integer `^` in a module-level constant initialiser
+(LDP-0003 §2.1.6): folding it would bake the wrong value, so the gate keeps
+rejecting it. Once the result type is fixed, the folder can admit it.
 
 #### Fix
 
-Add integer fast-path semantics to `Pow` (or a distinct integer-power path in
-IR gen), and reject/trap negative exponents on integer operands.
+Two coherent options; they differ in language surface, not in effort:
+
+1. **Integer result for an integer base** (recommended). Add an integer power
+   path (checked exponentiation by squaring, `O(log n)`), trap on a negative
+   exponent for an integer base, and keep `Pow` for floating-point operands.
+   Then `2 ^ 3` is `8`, and integer `^` becomes foldable.
+2. **Floating-point only.** Reject an integer base for `^` at semantic
+   analysis. Cheaper, but removes integer exponentiation from the language.
 
 #### Tests
 
-- `2 ^ 3` has integer type and value `8`.
-- `2 ^ -1` traps for integer base.
+- `2 ^ 3` in an `i32` context has value `8` (not `8.0`, not `1090519040`).
+- `2 ^ -1` traps for an integer base.
+- `2 ^ 3` in an `f64` context still yields `8`.
+- A module-level `var p as i32 = 2 ^ 3` folds to `8` once the result type is
+  fixed (the gate's admission then follows the folder).
 
 #### Effort
 
-Small–Medium (~1–2 days) — integer fast path for `Pow` plus a negative-exponent trap across IR, interpreter, and const-eval.
+Small–Medium (~1–2 days) — integer fast path for `Pow` plus a negative-exponent
+trap across IR, interpreter, and const-eval.
 
 #### Depends on
 
-None required. Should stay consistent with `pow` folding in [T-019].
+None required. The const-eval `pow` fold ([T-019]) should mirror whichever
+option is chosen; option 1 also unblocks the integer-`^` initialiser.
 
 6. **[T-006] `abs` of a signed minimum must trap or widen**
 
@@ -836,11 +853,12 @@ Not registered — basic indentation and spacing rules
      JSON-style encoding.
    - **`f16` precision** — the fold core and interpreter treat `f16` as `f64`
      (no half-precision rounding). Proper half-precision semantics are deferred.
-   - **`pow` folding** — `numeric_fold_op` covers `+ - * / % dot` and comparisons,
-     but not `^`; a constant `base ^ exp` is not folded at compile time.
    - **`eval_const_value` consolidation** — the `#switch` compile-time evaluator
      (duplicated in `SemanticAnalyzer` and `OwnedAnalyzer`) overlaps with
      `expr_const_value` and has not been merged.
+
+   Integer `^` is **not** an item here: it is blocked by the runtime
+   representation defect in [T-005], not by the folder.
 
    #### Cross-reference
    - `doc/ARCHITECTURE.md` §4.5.7a (typed folding, "Type coverage", "Still to be wired up")
@@ -850,7 +868,7 @@ Not registered — basic indentation and spacing rules
 
    #### Effort
 
-   Medium–Large (~3–7 days) — aggregate constants (recursive `ConstValue` + encoding) is the bulk; the other four are small.
+   Medium–Large (~3–7 days) — aggregate constants (recursive `ConstValue` + encoding) is the bulk; the other three are small.
 
    #### Depends on
 
@@ -1456,8 +1474,17 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Status
 
-    ✅ Done (2026-11-22) — the scalar/array gate is enforced and both array
-    forms fold into static data.
+    ✅ Done (2026-11-22) — **§2.1.6 is complete**: the rule is enforced, every
+    admitted initialiser is emitted as static data (module load allocates
+    nothing), and every constant-in-principle form the clause covers — arrays
+    included — folds. The folder extension of the same date added shifts,
+    bitwise operators, `invert`, floating-point `^`, text `~`, `size of`,
+    constant aggregate reads, and `value of` over a present constant optional
+    (scalar or aggregate payload).
+
+    Three exclusions remain, all general (non-array) limitations: an integer
+    `^` (a runtime representation bug, tracked under Code Quality), `size of` a
+    bare struct/enum, and a member read rooted at a struct/enum global.
 
     #### Source
 
@@ -1487,19 +1514,39 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
       uniform fill of a variant (`of 10 elements filled with Point`) folds
       through the same path; a typed element position supplies the enum type,
       so the `as Enum` conversion is optional there.
-    - **Latent bug fixed**: an element or field write stored the written value as
-      the root variable's constant (`seed[1] = 9` made `seed` look like
-      `Int(9)`); only a whole-variable assignment updates the constant now.
+    - **Aggregate reads**: `xs[2]`, a row (`m[2]`), a struct field of an element
+      (`pts[2].x`), `size of` (text literal / constant text / constant array /
+      scalar storage), and `value of` over a present constant optional all fold.
+      Read mutation is checked at the end of the module, like a seed copy.
+    - **Optional constants**: `Constant::Optional` (IR model, printer/parser,
+      interpreter materialiser) makes an optional global's initialiser static:
+      `optional some 5` / `optional none`, including an optional array literal.
+      That fixed a latent crash: `var o as i32? = 5 as i32?` used to emit
+      `const i32? 5`, which no store can place.
+    - **Bit-oriented and textual folds**: shifts, bitwise `and`/`or`/`xor`,
+      `invert`, floating-point `^`, and text `~` fold through the shared
+      `const_eval` core in both folders, so the gate and the IR agree. The
+      declared type is threaded into the IR folder, so nested bare-literal
+      arithmetic (`(5 + 5) * 2`) folds too.
+    - **Latent bugs fixed**: an element or field write stored the written value
+      as the root variable's constant (`seed[1] = 9` made `seed` look like
+      `Int(9)`); only a whole-variable assignment updates the constant now. And
+      a `var` declared inside a loop body no longer keeps its initialiser's
+      constant (nor is it gate-checked), because it is re-initialised on every
+      iteration.
     - Tests in `tests/runtime/static_folding_tests.rs`: static seed copies, copy
       independence, mutation/alias/grow rejections, enum arrays (text and scalar
-      payloads), and the IR round-trip.
+      payloads), bit/shift/power/concat folding, `size of`, aggregate reads,
+      constant optionals, and the IR round-trip.
 
     #### Not folded (conservative)
 
-    Initialisers that are constant in principle but that the folder does not
-    evaluate are still rejected: `size of`, text concatenation (`~`), power,
-    shifts, bitwise operators, `value of` over a constant, and an index or
-    member read of a constant. Each needs folder support before the gate can
+    An integer `^` is not folded: the interpreter converts both operands to
+    `f64` while the instruction keeps the integer result type, so a folded value
+    would disagree with the program. `size of` a struct or enum, and a member
+    read rooted at a struct or enum global (whose initialiser need not be
+    constant), are not folded either. All three are general limitations, not
+    array ones; each needs a semantic fix or folder support before the gate can
     admit it.
 
     #### Effort

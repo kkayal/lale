@@ -106,7 +106,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use super::const_eval::{
-  ArithOp, EvalResult, NumericFoldOp, fold_binary, fold_cmp, fold_neg, numeric_fold_op,
+  ArithOp, EvalResult, fold_binary, fold_binary_op, fold_bit_not, fold_concat, fold_neg,
+  operator_fold,
 };
 use super::const_value::ConstValue;
 use super::error_types::SemanticError;
@@ -832,9 +833,20 @@ pub struct SemanticAnalyzer<'a> {
   constant_array_globals: std::collections::HashSet<String>,
   /// Seed copies awaiting the whole-module mutation check.
   pending_seed_initializers: Vec<PendingArraySeed>,
+  /// Element, field, and `size of` reads of constant array globals awaiting the
+  /// whole-module mutation check (LDP-0003 §2.1.6).
+  pending_constant_reads: Vec<PendingConstantRead>,
+  /// Optional aggregate globals whose own initialiser is a compile-time
+  /// constant, so `value of` over them can fold to that payload (LDP-0003
+  /// §2.1.6).
+  constant_optional_aggregates: std::collections::HashSet<String>,
   /// Module-level array names written or aliased anywhere in the program. A
   /// seed with a mutated name is not a compile-time constant.
   mutated_array_globals: std::collections::HashSet<String>,
+  /// Nesting depth of the `loop` bodies being visited. A `var` declared inside a
+  /// loop is re-initialised on every iteration, so its initialiser's constant is
+  /// not its value at a use site (LDP-0003 §2.1.6).
+  loop_depth: usize,
 }
 
 /// Moved-from and reachability state along one linear path (LDP-0003 §3.1.2).
@@ -863,6 +875,57 @@ struct PendingArraySeed {
   seed: String,
   /// Where to report a rejection.
   location: SourceLocation,
+}
+
+/// A read out of a constant array global — `xs[2]`, `rows[1].total`, or
+/// `size of xs` — whose fold depends on the global never being written,
+/// resized, or aliased anywhere in the module (LDP-0003 §2.1.6).
+///
+/// Like a seed copy, the read is a compile-time fact only if the array's value
+/// or shape is fixed for the whole program, so the check is deferred to the end
+/// of `visit_program`.
+struct PendingConstantRead {
+  /// The global the read is rooted at.
+  base: String,
+  /// Where to report a rejection.
+  location: SourceLocation,
+  /// What the read needs from the binding.
+  kind: ConstantReadKind,
+}
+
+/// What a deferred constant read needs from its binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstantReadKind {
+  /// An element, field, or `size of` read: the array's value and shape, which
+  /// the array mutation set already tracks.
+  Array,
+  /// `value of o` where the payload is a scalar, `text`, or `binary`: the
+  /// binding must also carry a tracked value (an absent optional aborts at run
+  /// time, so it is not a value).
+  OptionalScalarPayload,
+  /// `value of o` where the payload is an array or a struct/enum: the binding's
+  /// own initialiser must be structurally constant, which is what lets the IR
+  /// folder return the payload's static constant.
+  OptionalAggregatePayload,
+}
+
+/// One step of a read out of a constant array global: a 1-based index, or a
+/// struct field name.
+#[derive(Debug, Clone)]
+enum ConstantReadStep {
+  Index(u64),
+  Field(String),
+}
+
+/// How `value of <optional>` folds, by the payload's declared type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionalPayloadKind {
+  /// Not foldable: a pointer, a vector, or a type with no constant spelling.
+  Unsupported,
+  /// A scalar, `text`, or `binary` payload folds from the tracked value.
+  Scalar,
+  /// An array or struct/enum payload folds from the binding's static constant.
+  Aggregate,
 }
 
 /// A sub-object a live reference points at: the origin's root variable plus its
@@ -1036,7 +1099,10 @@ impl<'a> SemanticAnalyzer<'a> {
       defined_ir_names: std::collections::HashMap::new(),
       constant_array_globals: std::collections::HashSet::new(),
       pending_seed_initializers: Vec::new(),
+      pending_constant_reads: Vec::new(),
+      constant_optional_aggregates: std::collections::HashSet::new(),
       mutated_array_globals: std::collections::HashSet::new(),
+      loop_depth: 0,
     }
   }
 
@@ -1570,7 +1636,8 @@ impl<'a> SemanticAnalyzer<'a> {
   ///
   /// * `EvalResult::Value` — the expression folded to a concrete constant.
   /// * `EvalResult::Unknown` — some operand is not a known constant, or the
-  ///   operation is not a numeric fold (logical/bitwise/shift/vector/string).
+  ///   operation is not foldable here (logical operators, array `~`, vector
+  ///   `dot`/`cross`, or an integer `^`).
   /// * `EvalResult::Trap` — the operation would trap at runtime (integer
   ///   overflow/underflow, division by zero, or a floating-point `NaN`).
   ///
@@ -1588,6 +1655,18 @@ impl<'a> SemanticAnalyzer<'a> {
   /// `emit_int_mul`/`emit_int_neg` in `src/ir_gen.rs`.
   pub fn expr_const_value_typed(&mut self, expr: &Expr, ty_hint: Option<&str>) -> EvalResult {
     match expr {
+      // Text concatenation folds when both sides are text constants. An array
+      // `~` has array operands, which are never `ConstValue`s, so it stays on
+      // the runtime path.
+      Expr::Binary(bin) if matches!(bin.operator, BinaryOp::Append) => {
+        let lhs = self.expr_const_value_typed(&bin.left, ty_hint);
+        let rhs = self.expr_const_value_typed(&bin.right, ty_hint);
+        match (lhs, rhs) {
+          (EvalResult::Value(l), EvalResult::Value(r)) => fold_concat(&l, &r),
+          (EvalResult::Trap, _) | (_, EvalResult::Trap) => EvalResult::Trap,
+          _ => EvalResult::Unknown,
+        }
+      }
       Expr::Binary(bin) => {
         // The fold key is the *operand* type: for arithmetic it equals the
         // result type, and for comparisons it is the numeric operand type
@@ -1598,8 +1677,8 @@ impl<'a> SemanticAnalyzer<'a> {
           _ => return EvalResult::Unknown,
         };
 
-        let fold_op = match numeric_fold_op(bin.operator) {
-          Some(op) => op,
+        let fold = match operator_fold(bin.operator) {
+          Some(fold) => fold,
           None => return EvalResult::Unknown,
         };
 
@@ -1611,22 +1690,31 @@ impl<'a> SemanticAnalyzer<'a> {
           _ => return EvalResult::Unknown,
         };
 
-        match fold_op {
-          NumericFoldOp::Arith(op) => fold_binary(op, &info, self.checked_overflow(), &l, &r),
-          NumericFoldOp::Cmp(op) => fold_cmp(op, &info, &l, &r),
-        }
+        fold_binary_op(fold, &info, self.checked_overflow(), &l, &r)
       }
-      Expr::Unary(un) if matches!(un.operator, UnaryOp::Neg) => {
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::Neg | UnaryOp::Invert) => {
         let operand_type = self.expr_type_with_context(&un.operand, ty_hint);
         let info = match TypeValidator::get_type_category(&operand_type) {
           TypeCategory::Numeric(info) => info,
           _ => return EvalResult::Unknown,
         };
         match self.expr_const_value_typed(&un.operand, Some(&operand_type)) {
-          EvalResult::Value(v) => fold_neg(&info, self.checked_overflow(), &v),
+          EvalResult::Value(v) => {
+            if matches!(un.operator, UnaryOp::Neg) {
+              fold_neg(&info, self.checked_overflow(), &v)
+            } else {
+              fold_bit_not(&info, &v)
+            }
+          }
           EvalResult::Trap => EvalResult::Trap,
           EvalResult::Unknown => EvalResult::Unknown,
         }
+      }
+      // `value of o` unwraps a constant optional. The analyzer stores an
+      // optional variable's tracked constant as its payload, so the unfolded
+      // operand's constant *is* the value (LDP-0003 §2.1.6).
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::ValueOf) => {
+        self.expr_const_value_typed(&un.operand, ty_hint)
       }
       // `Grouped` and `Conversion` are transparent: recurse with the typed
       // evaluator so a wrapped binary expression (e.g. `100 / (a + b)`) still
@@ -3846,6 +3934,20 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::Unary(un) if matches!(un.operator, UnaryOp::Not) => {
         self.is_constant_initializer(&un.operand, Some("bool"))
       }
+      // `size of` is a compile-time fact when the operand's content length is
+      // static (LDP-0003 §4.2.14); `is_constant_size_of` mirrors the IR folder.
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::SizeOf) => {
+        self.is_constant_size_of(&un.operand)
+      }
+      // A read out of a constant array global — `xs[2]`, `rows[1].total` — is
+      // itself constant when the index (or field) stays inside the folded value
+      // and the global is never mutated anywhere (LDP-0003 §2.1.6).
+      Expr::ArrayIndex(_) | Expr::MemberAccess(_) => self.is_constant_aggregate_read(expr),
+      // `value of o` is the optional's payload, which is a compile-time constant
+      // only while `o` itself is one.
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::ValueOf) => {
+        self.is_constant_optional_unwrap(&un.operand)
+      }
       // A character (or boolean) literal is a constant by construction; the
       // numeric evaluator does not model the `char` type.
       Expr::CharLiteral(_) | Expr::BoolLiteral(_) => true,
@@ -3902,6 +4004,257 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
+  /// Whether `size of <operand>` is a compile-time fact (LDP-0003 §4.2.14).
+  ///
+  /// This mirrors the IR folder's `size_of_constant`: a pure text literal, a
+  /// constant `text`/`binary` value, a constant array's `count × element size`,
+  /// and any scalar's storage size are static; a runtime content length is not.
+  /// A struct or enum operand is excluded on both sides, because the runtime
+  /// helper falls back to a placeholder size for them.
+  fn is_constant_size_of(&mut self, operand: &Expr) -> bool {
+    // A pure text literal has a byte length even though it is not a `ConstValue`
+    // in the symbol table.
+    let mut inner = operand;
+    while let Expr::Grouped(grouped) = inner {
+      inner = grouped;
+    }
+    if let Expr::StringLiteral(literal) = inner
+      && literal
+        .parts
+        .iter()
+        .all(|part| matches!(part, StringPart::Text(_)))
+    {
+      return true;
+    }
+
+    let type_str = self.expr_type(operand);
+    // A reference is read through: `size of r` measures the target's content.
+    let content_type = match TypeInference::strip_reference_prefix(&type_str) {
+      Some((_readonly, inner)) => inner.to_string(),
+      None => type_str,
+    };
+
+    if content_type == "text" || content_type == "binary" {
+      // The length is the folded string's byte length, so the operand has to be
+      // a constant text value.
+      return matches!(
+        self.expr_const_value_typed(operand, Some(&content_type)),
+        EvalResult::Value(ConstValue::Text(_))
+      );
+    }
+
+    if is_array_type_str(&content_type) {
+      // The count (and hence the size) is static only for a constant array that
+      // is never resized or reassigned; that check is deferred to the end of the
+      // module, like a seed copy.
+      return self.is_constant_aggregate_read(operand);
+    }
+
+    matches!(
+      TypeValidator::get_type_category(&content_type),
+      TypeCategory::Numeric(_) | TypeCategory::Bool | TypeCategory::Char | TypeCategory::Pointer
+    )
+  }
+
+  /// Whether `expr` reads a value out of a constant array global that stays
+  /// inside the folded value (LDP-0003 §2.1.6).
+  ///
+  /// The check is structural: the root is a module-level array whose own
+  /// initialiser is constant, every index is a literal within the declared
+  /// extent, and every field exists on the declared struct type. Whether the
+  /// array is *mutated* somewhere in the module is checked at the end of
+  /// `visit_program`, because the write may sit in a function declared later.
+  fn is_constant_aggregate_read(&mut self, expr: &Expr) -> bool {
+    let mut steps = Vec::new();
+    let Some(root) = Self::constant_read_steps(expr, &mut steps) else {
+      return false;
+    };
+    if root.is_qualified() || !self.constant_array_globals.contains(root.name()) {
+      return false;
+    }
+    let Some(declared) = self.symbols.lookup_var_type(root.name()) else {
+      return false;
+    };
+    let Some(Some(extents)) = self.array_var_extents.get(root.name()) else {
+      return false;
+    };
+    let mut extents = extents.clone();
+
+    // The result type is not needed: the IR folder materialises the value from
+    // the folded constant, and the gate only has to know the read stays inside
+    // it. The walk is what proves that.
+    if self
+      .constant_read_result_type(&declared, &mut extents, &steps)
+      .is_none()
+    {
+      return false;
+    }
+
+    self.pending_constant_reads.push(PendingConstantRead {
+      base: root.name().to_string(),
+      location: root.location.clone(),
+      kind: ConstantReadKind::Array,
+    });
+    true
+  }
+
+  /// Walk `steps` over the declared type `declared`, consuming an extent per
+  /// index, and return the type the read yields. `None` when a step leaves the
+  /// value: an index out of range, an index of a non-array, or a field a struct
+  /// does not have.
+  fn constant_read_result_type(
+    &self,
+    declared: &str,
+    extents: &mut Vec<u64>,
+    steps: &[ConstantReadStep],
+  ) -> Option<String> {
+    let mut ty = declared.to_string();
+    for step in steps {
+      match step {
+        ConstantReadStep::Index(position) => {
+          let extent = extents.first().copied()?;
+          // 1-based indexing: 0 and anything past the extent is out of range.
+          if *position == 0 || *position > extent {
+            return None;
+          }
+          extents.remove(0);
+          let rank = TypeInference::dynamic_array_rank(&ty)?;
+          let element = TypeInference::dynamic_array_element_type(&ty)?;
+          // One index step peels one array level: a rectangular rank-N type
+          // drops to rank N−1, and a rank-1 type yields its element (which is
+          // itself an array in a jagged type).
+          ty = if rank <= 1 {
+            element.to_string()
+          } else {
+            TypeInference::render_array_type((rank - 1) as usize, element)
+          };
+        }
+        ConstantReadStep::Field(field) => {
+          let definition = self.symbols.lookup_type(&ty)?;
+          let (_, field_type, _, _, _) = definition
+            .fields
+            .iter()
+            .find(|(name, _, _, _, _)| name == field)?;
+          ty = field_type.clone();
+        }
+      }
+    }
+    Some(ty)
+  }
+
+  /// Whether `value of <operand>` yields a compile-time constant (LDP-0003
+  /// §2.1.6).
+  ///
+  /// The operand must be a module-level optional binding whose payload has a
+  /// scalar or `text`/`binary` spelling, and the binding must be a program-wide
+  /// constant — never reassigned or shared anywhere in the module. That last
+  /// part is checked at the end of `visit_program`, because the write may sit in
+  /// a function declared later.
+  fn is_constant_optional_unwrap(&mut self, operand: &Expr) -> bool {
+    let mut inner = operand;
+    while let Expr::Grouped(grouped) = inner {
+      inner = grouped;
+    }
+    let Expr::Identifier(id) = inner else {
+      return false;
+    };
+    if id.is_qualified() {
+      return false;
+    }
+    let Some(ty) = self.symbols.lookup_var_type(id.name()) else {
+      return false;
+    };
+    if !TypeInference::is_optional_type(&ty) {
+      return false;
+    }
+    // The payload has to have a constant spelling: a scalar, `text`,
+    // `binary`, or an aggregate whose own initialiser folded.
+    let kind = self.optional_payload_kind(&ty);
+    match kind {
+      OptionalPayloadKind::Unsupported => return false,
+      OptionalPayloadKind::Scalar => {}
+      OptionalPayloadKind::Aggregate => {
+        if !self.constant_optional_aggregates.contains(id.name()) {
+          return false;
+        }
+      }
+    }
+
+    self.pending_constant_reads.push(PendingConstantRead {
+      base: id.name().to_string(),
+      location: id.location.clone(),
+      kind: match kind {
+        OptionalPayloadKind::Aggregate => ConstantReadKind::OptionalAggregatePayload,
+        _ => ConstantReadKind::OptionalScalarPayload,
+      },
+    });
+    true
+  }
+
+  /// Whether an expression is `nothing`, possibly grouped.
+  fn is_nothing_expr(expr: &Expr) -> bool {
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    matches!(expr, Expr::NothingExpr)
+  }
+
+  /// Classify an optional type by how `value of` over it folds.
+  /// `Unsupported` for a non-optional type, an unsupported payload, or an
+  /// optional of another optional. An aggregate payload is `Aggregate` even
+  /// when no global of that type has a constant initialiser; the caller decides
+  /// whether the particular binding qualifies.
+  fn optional_payload_kind(&self, type_str: &str) -> OptionalPayloadKind {
+    if !TypeInference::is_optional_type(type_str) {
+      return OptionalPayloadKind::Unsupported;
+    }
+    let payload = TypeInference::optional_inner_type(type_str)
+      .trim()
+      .to_string();
+    if matches!(
+      TypeValidator::get_type_category(&payload),
+      TypeCategory::Numeric(_) | TypeCategory::Bool | TypeCategory::Char
+    ) || payload == "text"
+      || payload == "binary"
+    {
+      return OptionalPayloadKind::Scalar;
+    }
+    if is_array_type_str(&payload) || self.symbols.lookup_type(&payload).is_some() {
+      return OptionalPayloadKind::Aggregate;
+    }
+    OptionalPayloadKind::Unsupported
+  }
+
+  /// Split a read expression into its root identifier and the index/field steps
+  /// applied to it, outermost last. `None` when any part is not an index or a
+  /// member access over such a root (a call result, a literal, …).
+  fn constant_read_steps<'e>(
+    expr: &'e Expr,
+    steps: &mut Vec<ConstantReadStep>,
+  ) -> Option<&'e IdentifierExpr> {
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    match expr {
+      Expr::ArrayIndex(index) => {
+        let root = Self::constant_read_steps(&index.array, steps)?;
+        for subscript in &index.indices {
+          steps.push(ConstantReadStep::Index(constant_index_value(subscript)?));
+        }
+        Some(root)
+      }
+      Expr::MemberAccess(access) => {
+        let root = Self::constant_read_steps(&access.object, steps)?;
+        steps.push(ConstantReadStep::Field(access.member.node.clone()));
+        Some(root)
+      }
+      Expr::Identifier(identifier) => Some(identifier),
+      _ => None,
+    }
+  }
+
   /// Record a `var copy as array of T = seed` declaration for the end-of-module
   /// mutation check (LDP-0003 §2.1.6).
   ///
@@ -3946,6 +4299,7 @@ impl<'a> SemanticAnalyzer<'a> {
   /// a target is valid only when the seed before it is.
   fn resolve_pending_seed_initializers(&mut self) {
     let pending = std::mem::take(&mut self.pending_seed_initializers);
+    let pending_reads = std::mem::take(&mut self.pending_constant_reads);
     let pending_targets: std::collections::HashSet<String> =
       pending.iter().map(|seed| seed.target.clone()).collect();
     // Literal-initialised arrays are valid unless they are mutated.
@@ -3968,6 +4322,46 @@ impl<'a> SemanticAnalyzer<'a> {
             seed.seed
           ),
           &seed.location,
+        );
+      }
+    }
+    // An element, field, or `size of` read has the same requirement: the array's
+    // value (or shape) must be fixed for the whole program. `value of` needs the
+    // optional's payload, so it asks for a program-wide constant binding.
+    for read in pending_reads {
+      let base_is_constant = match read.kind {
+        ConstantReadKind::Array => valid.contains(&read.base),
+        // A scalar payload needs a tracked value; an absent optional has none
+        // and would abort at run time, so it is not a constant.
+        ConstantReadKind::OptionalScalarPayload => {
+          self.symbols.is_effectively_constant_binding(&read.base)
+            && self
+              .symbols
+              .lookup_effectively_constant_value(&read.base)
+              .is_some()
+        }
+        // An aggregate payload folds from the binding's static initialiser, so
+        // only the never-mutated binding matters here.
+        ConstantReadKind::OptionalAggregatePayload => {
+          self.symbols.is_effectively_constant_binding(&read.base)
+            && self.constant_optional_aggregates.contains(&read.base)
+        }
+      };
+      if !base_is_constant {
+        let activity = match read.kind {
+          ConstantReadKind::Array => "reassigned, resized, or aliased",
+          ConstantReadKind::OptionalScalarPayload | ConstantReadKind::OptionalAggregatePayload => {
+            "reassigned or aliased"
+          }
+        };
+        self.add_error(
+          format!(
+            "a module-level `var` needs a compile-time constant initialiser; '{}' is \
+             {activity} elsewhere in the program, so this read is a runtime fact. Move the \
+             setup into top-level code (ARCHITECTURE §5.29, LDP-0003 §2.1.6)",
+            read.base
+          ),
+          &read.location,
         );
       }
     }
@@ -5766,9 +6160,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // (ARCHITECTURE §5.29, LDP-0003 §2.1.6): the value — and, for an array,
     // every element — is baked into the program file, so module load performs no
     // allocation. A value produced by a user function or a runtime operation has
-    // to be built by top-level code instead. An aggregate keeps its constructor
-    // path until aggregate constants are folded to static data.
-    if self.symbols.current_scope() == &VarScope::Global {
+    // to be built by top-level code instead.
+    //
+    // A declaration nested in top-level control flow is not such a global: it
+    // runs in source order inside the synthetic `main`, so a per-iteration value
+    // is well defined (`loop … var vel = v * i …`). No other module's constant
+    // initialiser can read it either, because a non-constant global is not a
+    // constant seed.
+    if self.symbols.current_scope() == &VarScope::Global && self.sibling_defined_stack.is_empty() {
       let type_str = match &def.type_annotation {
         Some(annotation) => TypeInference::type_name_to_string(annotation),
         None => self.expr_type(value_expr),
@@ -5776,9 +6175,18 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       if Self::needs_constant_global_initializer(&type_str) {
         if self.is_constant_initializer(value_expr, Some(&type_str)) {
           // A plain array constant may seed a later global. An optional array
-          // has no static spelling yet, so it is not recorded.
+          // is not a seed, but its payload is already a folded constant, so
+          // `value of` over it can fold too (LDP-0003 §2.1.6). `nothing` has no
+          // payload, and unwrapping it would abort at run time, so it does not
+          // qualify.
           if is_array_type_str(&type_str) && !type_str.trim_end().ends_with('?') {
             self.constant_array_globals.insert(def.name.node.clone());
+          } else if self.optional_payload_kind(&type_str) == OptionalPayloadKind::Aggregate
+            && !Self::is_nothing_expr(value_expr)
+          {
+            self
+              .constant_optional_aggregates
+              .insert(def.name.node.clone());
           }
         } else if self.defer_array_seed_initializer(
           &def.name.node,
@@ -6134,12 +6542,29 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // later straight-line write re-establishes one).
     if def.is_export || def.is_import {
       self.symbols.mark_variable_shared(&def.name.node);
+    } else if def.is_loop_var || self.loop_depth > 0 {
+      // A loop variable takes a new value on every iteration, and a declaration
+      // inside a loop body is re-executed on every pass, so neither initial
+      // value is the variable's value at a use site inside the body.
+      self
+        .symbols
+        .update_variable_const_value(&def.name.node, None);
     } else if self.is_sibling_join(&def.name.node) {
       self
         .symbols
         .update_variable_const_value(&def.name.node, None);
     } else {
-      let const_value = self.expr_const_value(value_expr);
+      // Fold with the declared type so a shift, bitwise operation, power, or text
+      // concatenation is tracked exactly like the runtime would compute it. The
+      // fold traps on overflow and division by zero, which clears the constant
+      // rather than recording a value the program would never reach.
+      let declared = final_type_annotation
+        .as_ref()
+        .map(TypeInference::type_name_to_string);
+      let const_value = match self.expr_const_value_typed(value_expr, declared.as_deref()) {
+        EvalResult::Value(value) => Some(value),
+        EvalResult::Unknown | EvalResult::Trap => None,
+      };
       self
         .symbols
         .update_variable_const_value(&def.name.node, const_value);
@@ -6456,7 +6881,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       && assign.target.node.len() == 1
       && self.sibling_defined_stack.is_empty()
     {
-      self.expr_const_value(&assign.value)
+      let declared = self.symbols.lookup_var_type(target_name);
+      match self.expr_const_value_typed(&assign.value, declared.as_deref()) {
+        EvalResult::Value(value) => Some(value),
+        EvalResult::Unknown | EvalResult::Trap => None,
+      }
     } else {
       None
     };
@@ -6750,6 +7179,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // A resize makes the target a runtime value; a global seeded from it can no
     // longer be folded (LDP-0003 §2.1.6).
     if let Some(root) = grow.target.node.first() {
+      self.symbols.mark_variable_reassigned(root);
       self.mutated_array_globals.insert(root.clone());
     }
     // A `grow` initialiser consumes the optional: an absent value skips the grow
@@ -6934,6 +7364,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // A resize makes the target a runtime value; a global seeded from it can no
     // longer be folded (LDP-0003 §2.1.6).
     if let Some(root) = shrink.target.node.first() {
+      self.symbols.mark_variable_reassigned(root);
       self.mutated_array_globals.insert(root.clone());
     }
     for index in &shrink.indices {
@@ -6987,6 +7418,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   fn visit_compound_assign(&mut self, compound: &CompoundAssignStmt) {
     self.visit_expr(&compound.value);
     if let Some(root) = compound.target.node.first() {
+      self.symbols.mark_variable_reassigned(root);
       self.mutated_array_globals.insert(root.clone());
     }
 
@@ -8008,9 +8440,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.enter_construct();
     let flow_entry = self.flow_snapshot();
     self.begin_branch();
+    self.loop_depth += 1;
     for stmt in &loop_stmt.body {
       self.visit_stmt(stmt);
     }
+    self.loop_depth -= 1;
     let body_defs = self.end_branch();
     self.join_branch_defs(vec![body_defs, BranchDefs::default()]);
     // A `return` in the body moves on that path only; the loop may also run
@@ -8602,8 +9036,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // visited, because a write may sit in a later function.
       self.record_shared_borrow(&un.operand, &un.location);
       // Writes through the reference mutate the origin, so it is no longer a
-      // compile-time constant seed (LDP-0003 §2.1.6).
+      // compile-time constant seed (LDP-0003 §2.1.6). The reference is a borrow,
+      // not an address escape, so it does not mark the origin `is_shared` (which
+      // would also make it un-borrowable).
       if let Some(root) = lvalue_root_name(&un.operand) {
+        self.symbols.mark_variable_reassigned(&root);
         self.mutated_array_globals.insert(root);
       }
       // An `inline` field already reads as a reference over its own bytes, so
@@ -9308,6 +9745,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         // (LDP-0003 §2.1.6).
         "ptr" => {
           if let Some(root) = lvalue_root_name(&acc.object) {
+            // A write through the payload pointer changes the value, so the
+            // declared initialiser is not the value at every use.
+            self.symbols.mark_variable_reassigned(&root);
             self.mutated_array_globals.insert(root);
           }
         }

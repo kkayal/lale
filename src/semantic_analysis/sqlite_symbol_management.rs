@@ -2707,6 +2707,37 @@ CREATE TABLE IF NOT EXISTS metadata (
     const_value.as_deref().and_then(ConstValue::from_db)
   }
 
+  /// Whether a variable is a *binding-level* constant: never reassigned and
+  /// never shared, regardless of whether its value has a scalar spelling.
+  ///
+  /// [`Self::lookup_effectively_constant_value`] answers the stronger question
+  /// "…and its value is a tracked scalar constant". A module-level array never
+  /// has such a spelling, yet its declared initialiser is its value at every use
+  /// while the binding is never written or aliased — which is what element,
+  /// field, and `size of` folding need (LDP-0003 §2.1.6).
+  pub fn is_effectively_constant_binding(&self, name: &str) -> bool {
+    let (fqn, is_global) = match self.resolve_variable_key(name) {
+      Ok(Some(key)) => key,
+      Ok(None) => return false,
+      Err(e) => ice!("is_effectively_constant_binding: {}", e),
+    };
+
+    let mut stmt = match self.conn.prepare_cached(
+      "SELECT NOT is_shared AND NOT is_reassigned FROM variables \
+       WHERE simple_name = ?1 AND function_qualified_name IS ?2 AND is_global = ?3 \
+         LIMIT 1",
+    ) {
+      Ok(s) => s,
+      Err(e) => ice!("is_effectively_constant_binding prepare: {}", e),
+    };
+
+    match stmt.query_row(params![name, fqn, is_global], |row| row.get(0)) {
+      Ok(binding_is_constant) => binding_is_constant,
+      Err(rusqlite::Error::QueryReturnedNoRows) => false,
+      Err(e) => ice!("is_effectively_constant_binding query: {}", e),
+    }
+  }
+
   /// Create and switch to a function's local scope, register parameters.
   pub fn enter_function(&mut self, fn_def: &FnDefStmt) {
     let scope_key = FnScopeKey {

@@ -1118,10 +1118,13 @@ branches happen to assign the same value). Tracking the exact point where a join
 was judged not worth the complexity.
 
 **Type coverage.** All scalar kinds are tracked — `Bool`, `Int`, `Uint`, `Float`, and `Text`.
-Aggregate values (structs, enums, arrays, optionals) are intentionally **not** tracked:
-no consumer needs aggregate constants today, and supporting them would require a recursive
-`ConstValue`, recursive literal folding, and a JSON-style encoding. This is a scoped, additive
-extension for if/when a consumer appears.
+Aggregate values (structs, enums, arrays, optionals) are intentionally **not** tracked in the
+flow-sensitive store: no consumer needs an aggregate's value there, and supporting it would require
+a recursive `ConstValue`, recursive literal folding, and a JSON-style encoding. This is a scoped,
+additive extension for if/when a consumer appears. (A module global's _static initialiser_ is a
+different mechanism — `IrGenerator` builds an `ir::module::Constant`, which does model arrays,
+structs, variants, and optionals — so an aggregate can be baked into the program without being
+tracked as a `ConstValue`.)
 
 The same store also backs the unsigned-subtraction underflow check (§6.1): when both operands of
 `u8..u64 − u8..u64` resolve to known constants, their values are compared at compile time instead
@@ -1162,17 +1165,30 @@ supports _typed_ binary folding, not just leaves. Two layers make this sound:
    `expr_type_with_context`, recursively evaluates the operands through itself, and dispatches to
    `const_eval`. For a comparison it folds with the **operand** type (the expression's own result
    type would be `bool`); for a bare literal it honours the caller's `ty_hint`. `Trap` propagates
-   from a subexpression, and `Unknown` is returned when any operand is unknown or the operator is
-   not a numeric fold (logical/bitwise/shift/pow/string operations).
+   from a subexpression, and `Unknown` is returned when any operand is unknown or the operator has
+   no fold (the logical operators and array `dot`/`cross`). Beyond arithmetic and comparison the
+   core covers **shifts** (`fold_shift`), **bitwise** `and`/`or`/`xor` (`fold_bitwise`), **`invert`**
+   (`fold_bit_not`), **floating-point `^`** (`fold_pow`), and **text `~`** (`fold_concat`);
+   `operator_fold` maps an operator to the right one. An integer `^` deliberately stays `Unknown`:
+   the interpreter converts both operands to `f64` while `Pow` keeps the integer result type, so a
+   folded integer would disagree with the program.
 
 3. **`IrGenerator::eval_const` + dead-branch elimination** — the IR-generation consumer (in
    `src/ir_gen.rs`). `eval_const` is the IR-side counterpart of `expr_const_value_typed`: it folds
-   the same literal/arithmetic/comparison/logical operations, but resolves identifiers through
-   `lookup_effectively_constant_value` (a _program-wide_ constant — IR generation has no
-   flow-sensitive information) and only for module-globals. `fold_condition` reduces the guard of an
-   `if`/`when`/`match`/`loop` to a compile-time boolean: a proven `true`/`false` emits only the
-   live branch and drops the dead one's code entirely; `Unknown`/`Trap` emit both branches as
-   before. Only the _leading_ condition of each construct is folded today (see below).
+   the same literal/arithmetic/comparison/logical/bit-oriented operations, but resolves identifiers
+   through `lookup_effectively_constant_value` (a _program-wide_ constant — IR generation has no
+   flow-sensitive information) and only for module-globals. `eval_const_typed` additionally takes
+   the declared type as a hint, which is what lets `var x as i32 = 5 + 5` fold: neither operand has
+   a type of its own. `fold_condition` reduces the guard of an `if`/`when`/`match`/`loop` to a
+   compile-time boolean: a proven `true`/`false` emits only the live branch and drops the dead one's
+   code entirely; `Unknown`/`Trap` emit both branches as before. Only the _leading_ condition of
+   each construct is folded today (see below).
+
+   The same folder supplies a module global's **static initialiser** (§5.29, LDP-0003 §2.1.6),
+   including an element/field read out of a constant aggregate (`constant_aggregate`), `size of`
+   (`size_of_constant`), and `value of` over a constant optional. A read is folded only while its
+   binding is never written or aliased anywhere in the module
+   (`SqliteSymbolManager::is_effectively_constant_binding`).
 
 4. **`SemanticAnalyzer::fold_compound_assign_const` — compound-assignment folding** (in
    `src/semantic_analysis/analyzer.rs`). When `x += rhs` (also `-=`, `*=`, `/=`, `%=`) has a known

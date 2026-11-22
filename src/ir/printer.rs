@@ -240,6 +240,12 @@ impl IrPrinter {
           .collect();
         format!("variant {} {{ {} }}", variant_type, items.join(", "))
       }
+      // `optional none` / `optional some <const>` keeps an absent optional
+      // distinguishable from a null pointer.
+      Constant::Optional(None) => "optional none".to_string(),
+      Constant::Optional(Some(value)) => {
+        format!("optional some {}", Self::format_constant(value))
+      }
     }
   }
 

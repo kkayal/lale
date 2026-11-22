@@ -42,6 +42,12 @@ pub enum Constant {
     /// Field values by name, including `__discriminant`.
     fields: Vec<(String, Constant)>,
   },
+  /// A compile-time optional (`T?`, LDP-0003 §2.1.6).
+  ///
+  /// `Some` carries the payload; `None` is `nothing`. The IR lays an optional out
+  /// as `{ is_present: bool, value: T }`, so materialisation builds a
+  /// `Value::Optional` and the normal store writes the tag and the payload.
+  Optional(Option<Box<Constant>>),
   /// Zero-initialized (all bytes zero)
   Zero,
 }

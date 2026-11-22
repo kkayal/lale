@@ -3078,7 +3078,55 @@ properties), Z1.05, Z1.08, Z2.01, Z2.02, Z2.05, Z2.11, M1.07, M1.13, M1.14,
 P1.03, and P1.04, plus Z1.06's capacity-preservation half. The Z-group tests live
 in `tests/runtime/ldp0003_zero_extent_tests.rs`, Z1.06 in
 `tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
-`tests/runtime/array_operator_tests.rs`. The suite is 3961 tests.
+`tests/runtime/array_operator_tests.rs`. The suite is 3973 tests.
+
+### Constant-initialiser folder extension (2026-11-22)
+
+Every form that `lale.md` listed as “constant in principle but not folded” now
+folds into static data, with the gate and the IR folder kept in lockstep:
+
+- **Bit-oriented and textual operators.** Shifts, `bitwise and`/`or`/`xor`,
+  `invert`, floating-point `^`, and text `~` go through the shared
+  `const_eval` core (`fold_shift`, `fold_bitwise`, `fold_bit_not`, `fold_pow`,
+  `fold_concat`, dispatched by `operator_fold`), so the analyzer and the IR
+  folder cannot diverge. The IR folder now takes the declared type as a hint
+  (`eval_const_typed`), so nested bare-literal arithmetic folds too.
+- **`size of`.** Mirrors `generate_size_of`: a pure text literal's byte length,
+  a constant `text`/`binary` value's byte length, a constant array's
+  `count × element size`, and a scalar's storage size. A struct or enum operand
+  stays rejected: the runtime helper falls back to a placeholder size there.
+- **Index and member reads.** An element, a row, and a struct field of an
+  element read out of a constant array fold (`Constant::Array` / `Constant::
+Struct`/`Variant` descent). Out-of-range indices and arrays mutated anywhere in
+  the module are rejected by a deferred check, like an array seed.
+- **`value of` over a constant optional.** `Constant::Optional` was added to the
+  IR model (printer/parser/materialiser), which also made optional globals
+  static — `var o as i32? = 5 as i32?` used to emit `const i32? 5` and abort.
+  An optional array literal now folds as `optional some [ … ]` instead of being
+  constructed at load time, and `value of` unwraps a _present_ optional whose
+  payload is foldable — a scalar, `text`, `binary`, an array, or a struct/enum.
+  An absent optional is rejected: unwrapping it would abort at run time.
+
+**§2.1.6 status: complete.** The rule is enforced, every admitted initialiser is
+emitted as static data (module load allocates nothing), and every
+constant-in-principle form the clause covers — arrays included — folds. Three
+exclusions remain, all general (non-array) limitations: an integer `^`, `size of`
+a bare struct/enum, and a member read rooted at a struct/enum global.
+
+An integer `^` deliberately stays on the runtime path: the interpreter converts
+both operands to `f64` while `Pow` keeps the integer result type, so a folded
+integer would disagree with the program. Fixing that is a language change, not a
+folder extension.
+
+Tests live in `tests/runtime/static_folding_tests.rs`
+(`bitwise_shift_power_and_concat_globals_fold`,
+`size_of_constant_initialisers_fold`, `constant_array_reads_fold`,
+`rejected_constant_array_reads`, `constant_optionals_fold_and_unwrap`,
+`optional_aggregate_unwrap_folds`, `value_of_absent_constant_is_rejected`,
+`value_of_absent_optional_aggregate_is_rejected`,
+`value_of_reassigned_constant_is_rejected`,
+`optional_array_literal_folds_to_static_data`,
+`loop_body_declaration_may_compute_per_iteration`).
 
 ### Second-pass findings (2026-11-22)
 
