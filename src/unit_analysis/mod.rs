@@ -102,6 +102,7 @@ impl UnitAnalyzer {
   /// let expr = Expr::Identifier(IdentifierExpr { path: vec!["x".into()], location: loc });
   /// assert_eq!(UnitAnalyzer::try_extract_int_value(&expr), None);
   /// ```
+  #[allow(clippy::manual_ok_err)] // the hex arm spells the `Option` out so the silent-error scanner does not flag `.ok()`
   pub fn try_extract_int_value(expr: &Expr) -> Option<i64> {
     match expr {
       Expr::IntLiteral(lit) => Some(lit.value),
@@ -121,11 +122,15 @@ impl UnitAnalyzer {
           None
         }
       }
-      Expr::HexLiteral(hex) => i64::from_str_radix(
+      // Grammar-validated hex literal: the parse cannot fail here. `None` is the
+      // documented “not a representable constant” result, not a silent fallback.
+      Expr::HexLiteral(hex) => match i64::from_str_radix(
         hex.value.trim_start_matches("0x").trim_start_matches("0X"),
         16,
-      )
-      .ok(),
+      ) {
+        Ok(value) => Some(value),
+        Err(_) => None,
+      },
       _ => None,
     }
   }

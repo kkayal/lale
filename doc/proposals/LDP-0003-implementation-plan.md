@@ -900,12 +900,12 @@ global-eligibility analyses (4a-iii). Each increment is independently green; the
 are **not** each independently safe, and the open points below say exactly which
 guarantee a later increment supplies.
 
-The two 4b prerequisites are not optional polish. `grow xs by n = init` may take
-an optional initialiser that evaluates to `nothing` (§2.1.8, Annex B), which needs
-`array of T?` to be a usable type — and the same type is the result of `inverse`
-in Phase 6. `grow s.items by 2` and `s.items[1] = v` are 1.0.0 requirements
-(§2.1.8), which need dynamic-array struct fields; today only
-`inline array of T of N elements` fields exist.
+The two 4b prerequisites are not optional polish. `grow xs by <value>` may
+be given an optional value that evaluates to `nothing` (§2.1.8, Annex B), which
+needs `array of T?` to be a usable type — and the same type is the result of
+`inverse` in Phase 6. `grow s.items by [x]` and `s.items[1] = v` are 1.0.0
+requirements (§2.1.8), which need dynamic-array struct fields; before 4b-1 only
+`inline array of T of N elements` fields existed.
 
 > **Do not release between increments.** 4a-i ended with three explicitly
 > tracked open points (O1–O3). O1 (escape through a `type`) and O2 (borrowing a
@@ -1417,7 +1417,7 @@ clippy are clean; `examples/complex.lale` is byte-identical plain and
 ### Phase 4b-0 — Optional dynamic arrays
 
 **Goal.** Make `array of T?` a usable type. It is required by 4b-2 (`grow xs by
-n = init` where `init` evaluates to `nothing` skips the grow, §2.1.8 / Annex B)
+<value>` where the value evaluates to `nothing` skips the grow, §2.1.8 / Annex B)
 and by Phase 6 (`inverse` returns the optional form of a rank-2 array and yields
 `nothing` when singular).
 
@@ -1490,7 +1490,7 @@ rank parse now reports a malformed rank instead of falling back to 1.
 ### Phase 4b-1 — Dynamic-array struct fields
 
 **Goal.** Let a `type` field be an owning dynamic array, so
-§2.1.8's field mutation targets exist (`grow s.items by 2`, `s.items[1] = v`,
+§2.1.8's field mutation targets exist (`grow s.items by [x]`, `s.items[1] = v`,
 `ref to s.items`). Enum variant fields remain gated until the enum payload slot
 can hold a descriptor (see the Work items note).
 
@@ -1599,14 +1599,16 @@ byte-identical plain and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is
 ### Phase 4b-2 — `grow` / `shrink`
 
 **Goal.** Land the resizing statements against the now-sound freeze model, with
-optional initialisers (4b-0) and field targets (4b-1) available.
+optional values (4b-0) and field targets (4b-1) available.
 
 **Work items.**
 
-- **Grammar and AST.** `grow <target> by <n> = <init>`, `shrink <target> by <n>`,
-  `grow dimension <d> of <target> by <k> = <init>`, and
-  `shrink dimension <d> of <target> by <k>`. Attach comments and spans like
-  every other statement.
+- **Grammar and AST.** `grow <target> by <value>`, `grow <target> by <extent>
+elements filled with <value>`, `shrink <target> by <n>`, and the
+  `dimension <d> of` forms of both. A growth value carries its own count; a
+  uniform fill states the extent before `elements`. (Phase 8 removed the
+  explicit-count form `by <n> = <value>`.) Attach comments and spans like every
+  other statement.
 - **Target forms.** A variable, a jagged row (`rows[1]`), a struct field
   (`s.items`, `bag.rows[1]`), and nested chains. A rectangular partial index
   (`m[2]`) is a borrowed view, not an owning array, so resizing it is rejected;
@@ -1614,32 +1616,44 @@ optional initialisers (4b-0) and field targets (4b-1) available.
   designates the **stored** element, never a temporary read (§8.1.2).
   `rows[1] = other` (whole-sub-array assignment) lands here too, on the same
   target machinery.
-- **Amount.** `u64 in <elements>`; a literal infers that type and unit from the
-  `by` context; no implicit conversion (`grow xs by (n as u64)`); a negative
-  literal is a type error; `by 0` is a no-op and does not evaluate `init`.
-- **Rank-1 ordinary grow.** The initialiser supplies exactly `n` elements
-  (including `[fill n elements with v]`); a statically known count mismatch is a
-  compile error, a runtime mismatch a failure; an initialiser that evaluates to
-  `nothing` skips the grow (4b-0). Capacity grows amortised; survivors **move**
-  without running destructors; the old buffer is released after the transfer.
+- **Extent and value.** In the uniform clause the extent is `u64 in <elements>`;
+  a literal infers that type and unit from the `elements` context; there is no
+  implicit conversion (`grow xs by (n as u64) elements filled with 0`), and a
+  negative literal is a type error. There is no amount-without-value form:
+  `grow xs by 3` is an error. `grow xs by []` and a runtime extent of `0` are
+  no-ops; in the uniform clause the fill value is not evaluated.
+- **Rank-1 ordinary grow.** The value supplies the new elements and, in the
+  value form, its own count (`grow xs by [7, 8]`); a uniform fill states the
+  count in the clause (`grow xs by 3 elements filled with 0`). That leaves no
+  count to mismatch: removing the explicit-count form also removed the
+  count-mismatch error class. A value that evaluates to `nothing` skips the grow
+  (4b-0). Capacity grows amortised; survivors **move** without running
+  destructors; the old buffer is released after the transfer.
 - **Rectangular grow / shrink.** `d` is a compile-time constant in `1..rank`;
-  rank 1 keeps `grow m by k`. The initialiser is a rank-`r` block with extent `k`
-  along `d` and the current extents elsewhere; `k == 1` may omit the singleton
-  extent (a rank-`(r-1)` slice). Static shape mismatch = compile error, runtime = failure.
-  Survivors move to their corresponding row-major indices, removed
-  elements are destructed once, and the buffer is rebuilt compact (rectangular
-  arrays have no spare capacity). A new shape with a zero extent has `ptr == null`
-  and no payload.
+  rank 1 keeps `grow m by <value>` / `grow m by k elements filled with v`. For a
+  dimension growth the value is a rank-`r` block whose extent along `d` is the
+  added extent and whose extent along every other dimension equals the array's
+  current extent there; the `k == 1` singleton may be written as a
+  rank-`(r-1)` slice. A statically known shape mismatch is a compile error;
+  otherwise a mismatch between the value's shape and the current extents is a
+  runtime failure. Survivors move to their corresponding row-major indices,
+  removed elements are destructed once, and the buffer is rebuilt compact
+  (rectangular arrays have no spare capacity). A new shape with a zero extent
+  has `ptr == null` and no payload.
 - **Zero-extent rules.** If the added slice has zero element slots because
   another extent is zero, change the shape only: do not evaluate or shape-check
-  `init`, allocate nothing, and copy/destruct nothing. A zero → non-empty resize
-  requires an explicit `init`; a runtime shape mismatch is a failure before any
-  modification.
-- **Normative evaluation order** (§2.1.8). Evaluate the amount once; `0` is a
-  no-op; otherwise evaluate `init` once; `nothing` skips; check the count/shape;
-  allocate and commit last. A failure leaves the target unchanged (never
-  corrupted); side effects of evaluating the amount or initialiser are not
-  undone.
+  a uniform clause's value (a value-form array is already evaluated, because its
+  shape _is_ the amount), allocate nothing, and copy/destruct nothing. A zero →
+  non-empty resize requires a value or a uniform fill; a runtime shape mismatch
+  is a failure before any modification.
+- **Normative evaluation order** (§2.1.8). Value form: evaluate the value once;
+  `nothing` skips the grow; an empty value is a no-op; otherwise allocate and
+  commit last. Uniform clause: evaluate the extent once; a runtime zero is a
+  no-op and the value is not evaluated; otherwise evaluate the value once and
+  replicate it; allocate and commit last. A rectangular resize follows the same
+  shape, with the added extent taken from the value's shape or from the clause.
+  A failure leaves the target unchanged (never corrupted); side effects of
+  evaluating the extent or value are not undone.
 - **Failure handling.** Allocation failure is fatal; a partially completed deep
   copy cleans up before the abort; survivors and removed elements are moved and
   destructed exactly once.
@@ -1654,22 +1668,23 @@ optional initialisers (4b-0) and field targets (4b-1) available.
   (including indexed elements and struct fields), so the O2 whole-module check
   sees it. Without this, a borrow can survive a resize performed in another
   function.
-- **Diagnostics.** Amount type/unit, an extent check that names the dimension
-  and extent, a shape mismatch that names the expected and actual extents, and
-  the failure messages.
+- **Diagnostics.** Extent type/unit, a statically zero fill extent (there is no
+  element to fill), an extent check that names the dimension and extent, a shape
+  mismatch that names the expected and actual extents, and the failure messages.
 
 **Exit criteria.**
 
 - Z3.01–Z3.13 pass, including the shape-only zero-extent cases and the exact
   evaluation counts.
-- Z3.14 (`nothing` initialiser) passes — enabled by 4b-0.
-- Z3.15 / Z3.15w (runtime count mismatch; target unchanged before the abort),
-  Z3.16 (initialiser evaluated once), Z3.17 (partial-copy cleanup), and Z3.18
+- Z3.14 (`nothing` value) passes — enabled by 4b-0.
+- Z3.16 (value evaluated once), Z3.17 (partial-copy cleanup), and Z3.18
   (survivor move with resource-owning elements) pass under the leak detector.
+  Z3.15 / Z3.15w no longer exist: the explicit-count form was removed, so a
+  runtime count mismatch is not expressible.
 - A `grow`/`shrink`/reassignment of any borrowed path is rejected, including a
   write performed in another function.
-- `grow s.items by 2` and an indexed target such as `m[i]` work (4b-1), and an
-  allocation failure leaves the target unchanged and leaks nothing.
+- `grow s.items by [1, 2]` and an indexed target such as `m[i]` work (4b-1), and
+  an allocation failure leaves the target unchanged and leaks nothing.
 
 **Done (4b-2).** `grow` / `shrink` are live for rank-1 arrays, jagged rows,
 struct fields (including nested field rows), and selected rectangular
@@ -1677,15 +1692,16 @@ dimensions. What landed:
 
 - **Grammar, AST, builder, visitor, printer, exit paths.** `grow <target> by n =
 init`, `shrink <target> by n`, and the `dimension d of` forms, with comments
-  and spans.
-- **Semantic checks.** Dimension range, `u64 in <elements>` amount (explicit
+  and spans. (Phase 8 later replaced the growth spelling; the Work items above
+  state the final surface.)
+- **Semantic checks.** Dimension range, `u64 in <elements>` extent (explicit
   widening, unit, no negative literal), the rank-1 vs `dimension` split,
-  literal count/shape checks, and the singleton-slice form for `k == 1`
-  (including a non-literal rank-`(r-1)` initialiser). Rejections: `ref` /
+  literal shape checks, and the singleton-slice form for `k == 1`
+  (including a non-literal rank-`(r-1)` value). Rejections: `ref` /
   `readonly ref` / `ref of` targets, frozen paths, `inline` fields, rectangular
   views, and resize targets in another function (the O2 hook).
 - **IR.** A new `FailUnless { condition, parts }` instruction renders the
-  count/shape/allocation diagnostics; the interpreter returns an error for a
+  shape/allocation diagnostics; the interpreter returns an error for a
   non-bool/int/uint condition instead of treating it as false. Rank-1 growth
   reuses spare capacity and doubles otherwise; rectangular resizing always
   rebuilds a compact block. Survivors move without destructors, dropped elements
@@ -1811,16 +1827,14 @@ and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is **161**
   exactly the source's residual — a mutation check (dropping the chain) raises
   the residual from 7 to 8.
 
-**Still open:**
-
-- **Allocation-failure injection covers `__lale_malloc_u64` only.** Allocations
-  the interpreter makes on its own behalf — notably inside a `DeepCopy`
-  instruction, which is how a scalar-element array's buffer and a `text`
-  element's bytes are copied — are invisible to the cap. Those paths have no
-  compiled failure check and no cleanup, so a nested `array of array of i32`
-  copy is only cap-testable at its outermost allocation. Closing this needs
-  either a checked copy primitive or the same treatment for the interpreter's
-  internal allocations; recorded rather than attempted here.
+**Resolved after 4b-2:** allocation-failure injection used to cover
+`__lale_malloc_u64` only. Allocations the interpreter made on its own behalf —
+notably inside a `DeepCopy` instruction, which is how a scalar-element array's
+buffer and a `text` element's bytes are copied — were invisible to
+`--alloc-fail-at`, and those paths had no compiled failure check or cleanup. A-2
+closed this: the cap is shared by `__lale_malloc_u64` and the interpreter's copy
+allocations, and every nesting level allocates through a checked site with a
+cleanup chain.
 
 ### Phase 4c — Documentation
 

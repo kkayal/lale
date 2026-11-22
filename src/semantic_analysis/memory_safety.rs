@@ -103,14 +103,7 @@ impl<'a> MemorySafetyChecker<'a> {
         // Look up the pointer's source type in the symbol table
         let ptr_symbol = match self.symbols.lookup_var_symbol(ptr_ident.name()) {
           Ok(sym) => sym,
-          Err(e) => {
-            eprintln!(
-              "WARNING: symbol lookup failed for '{}': {}",
-              ptr_ident.name(),
-              e
-            );
-            None
-          }
+          Err(e) => ice!("symbol lookup failed for '{}': {}", ptr_ident.name(), e),
         };
         if let Some(ptr_symbol) = ptr_symbol {
           // pointer_to_type contains the NAME of the variable the pointer points to
@@ -118,13 +111,7 @@ impl<'a> MemorySafetyChecker<'a> {
             // Look up the original variable to get its type and unit
             let source_symbol = match self.symbols.lookup_var_symbol(source_var_name) {
               Ok(sym) => sym,
-              Err(e) => {
-                eprintln!(
-                  "WARNING: symbol lookup failed for '{}': {}",
-                  source_var_name, e
-                );
-                None
-              }
+              Err(e) => ice!("symbol lookup failed for '{}': {}", source_var_name, e),
             };
             if let Some(source_symbol) = source_symbol {
               // Check 1: Source must be unitless

@@ -972,17 +972,20 @@ CREATE TABLE IF NOT EXISTS metadata (
   }
 
   /// Returns the symbol table for a specific scope.
+  ///
+  /// A query failure is a database failure, not an empty scope: returning an
+  /// empty table would turn every symbol in it into “undefined”.
   pub fn get_symbol_table(&self, scope: VarScope) -> SymbolTable {
-    match scope {
-      VarScope::Global => self.get_symbols_for_scope("").unwrap_or_default(),
+    let key = match scope {
+      VarScope::Global => String::new(),
       VarScope::Function { scope_key } => {
-        let qualified_name =
-          Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types);
-        self
-          .get_symbols_for_scope(&qualified_name)
-          .unwrap_or_default()
+        Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types)
       }
-      VarScope::Suite { suite_name } => self.get_symbols_for_scope(&suite_name).unwrap_or_default(),
+      VarScope::Suite { suite_name } => suite_name,
+    };
+    match self.get_symbols_for_scope(&key) {
+      Ok(table) => table,
+      Err(e) => ice!("get_symbol_table('{}'): {}", key, e),
     }
   }
 
@@ -1763,12 +1766,13 @@ CREATE TABLE IF NOT EXISTS metadata (
       .prepare_cached("SELECT qualified_name FROM functions WHERE simple_name = ?1 LIMIT 1")
     {
       Ok(s) => s,
-      Err(_) => return None,
+      Err(e) => ice!("lookup_function prepare for '{}': {}", name, e),
     };
 
     let qualified_name: String = match stmt.query_row([name], |row| row.get(0)) {
       Ok(qn) => qn,
-      Err(_) => return None,
+      Err(rusqlite::Error::QueryReturnedNoRows) => return None,
+      Err(e) => ice!("lookup_function query for '{}': {}", name, e),
     };
 
     // Query return_unit from functions table
@@ -1787,7 +1791,11 @@ CREATE TABLE IF NOT EXISTS metadata (
           source_file: String::new(),
         },
       }),
-      Err(_) => None,
+      Err(e) => ice!(
+        "lookup_function return_unit for '{}': {}",
+        qualified_name,
+        e
+      ),
     };
 
     // Query parameters for this function from the variables table
@@ -1799,7 +1807,11 @@ CREATE TABLE IF NOT EXISTS metadata (
        ORDER BY param_index ASC",
     ) {
       Ok(s) => s,
-      Err(_) => return None,
+      Err(e) => ice!(
+        "lookup_function prepare parameters for '{}': {}",
+        qualified_name,
+        e
+      ),
     };
 
     let params_result = param_stmt.query_map([&qualified_name], |row| {
@@ -1857,15 +1869,19 @@ CREATE TABLE IF NOT EXISTS metadata (
               };
               parameters.push(parameter);
             }
-            Err(_) => {
-              // Ignore errors reading parameter row
-            }
+            Err(e) => ice!(
+              "lookup_function parameter row for '{}': {}",
+              qualified_name,
+              e
+            ),
           }
         }
       }
-      Err(_) => {
-        // Ignore errors querying parameters
-      }
+      Err(e) => ice!(
+        "lookup_function query parameters for '{}': {}",
+        qualified_name,
+        e
+      ),
     }
 
     // Return FnInfo with reconstructed parameters and return_unit
@@ -2015,7 +2031,7 @@ CREATE TABLE IF NOT EXISTS metadata (
       "SELECT qualified_name, line_number, col_number, module_path, start_pos, end_pos FROM type_defs WHERE qualified_name = ?1 LIMIT 1",
     ) {
       Ok(s) => s,
-      Err(_) => return None,
+      Err(e) => ice!("lookup_type prepare for '{}': {}", name, e),
     };
 
     let found = stmt.query_row(params![name], |row| {
@@ -2028,26 +2044,31 @@ CREATE TABLE IF NOT EXISTS metadata (
       Ok((qual_name, line, col, module_path, start_pos, end_pos))
     });
 
-    if let Ok((qual_name, line, col, module_path, start_pos, end_pos)) = found {
-      // Query the type's fields (needed for MemberAccess type resolution)
-      // Empty field list is correct for types with no fields (opaque types, extern types).
-      let fields = self.lookup_type_fields(&qual_name).unwrap_or_default();
+    let (qual_name, line, col, module_path, start_pos, end_pos) = match found {
+      Ok(row) => row,
+      Err(rusqlite::Error::QueryReturnedNoRows) => return None,
+      Err(e) => ice!("lookup_type query for '{}': {}", name, e),
+    };
 
-      Some(TypeDefInfo {
-        name: qual_name,
-        location: SourceLocation {
-          line: line as usize,
-          col: col as usize,
-          start_pos: start_pos as usize,
-          end_pos: end_pos as usize,
-          source_file: "<unknown>".to_string(),
-        },
-        fields,
-        module_path,
-      })
-    } else {
-      None
-    }
+    // Query the type's fields (needed for MemberAccess type resolution).
+    // Empty field list is correct for types with no fields (opaque types, extern types).
+    let fields = match self.lookup_type_fields(&qual_name) {
+      Ok(fields) => fields,
+      Err(e) => ice!("lookup_type fields for '{}': {}", qual_name, e),
+    };
+
+    Some(TypeDefInfo {
+      name: qual_name,
+      location: SourceLocation {
+        line: line as usize,
+        col: col as usize,
+        start_pos: start_pos as usize,
+        end_pos: end_pos as usize,
+        source_file: "<unknown>".to_string(),
+      },
+      fields,
+      module_path,
+    })
   }
 
   /// Get all variant type names for an enum.
@@ -2059,20 +2080,26 @@ CREATE TABLE IF NOT EXISTS metadata (
       .prepare("SELECT qualified_name FROM type_defs WHERE qualified_name LIKE ?1")
     {
       Ok(s) => s,
-      Err(_) => return Vec::new(),
+      Err(e) => ice!("get_enum_variants prepare for '{}': {}", enum_name, e),
     };
 
-    let rows = stmt.query_map(params![pattern], |row| {
+    let rows = match stmt.query_map(params![pattern], |row| {
       let qname: String = row.get(0)?;
       Ok(qname)
-    });
+    }) {
+      Ok(rows) => rows,
+      Err(e) => ice!("get_enum_variants query for '{}': {}", enum_name, e),
+    };
 
+    let prefix = format!("{}__", enum_name);
     let mut variants = Vec::new();
-    if let Ok(mapped) = rows {
-      for row in mapped.flatten() {
-        if let Some(suffix) = row.strip_prefix(&format!("{}__", enum_name)) {
-          variants.push((row.clone(), suffix.to_string()));
-        }
+    for row in rows {
+      let row = match row {
+        Ok(row) => row,
+        Err(e) => ice!("get_enum_variants row for '{}': {}", enum_name, e),
+      };
+      if let Some(suffix) = row.strip_prefix(&prefix) {
+        variants.push((row.clone(), suffix.to_string()));
       }
     }
     variants
@@ -2431,7 +2458,10 @@ CREATE TABLE IF NOT EXISTS metadata (
     }
     // Fall back: search all function scopes (needed during IR generation
     // where current_scope is Global but the expression contains parameters)
-    let all_tables = self.get_all_symbol_tables().unwrap_or_default();
+    let all_tables = match self.get_all_symbol_tables() {
+      Ok(tables) => tables,
+      Err(e) => ice!("lookup_var_unit get_all_symbol_tables: {}", e),
+    };
     for (scope, table) in &all_tables {
       if matches!(scope, VarScope::Function { .. })
         && let Some(symbol) = table.get(name)

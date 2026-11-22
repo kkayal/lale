@@ -923,14 +923,17 @@ the storage after the borrowing function's per-function freeze pass has finished
    borrow is rejected when a recorded write path is the borrowed path or an
    **ancestor** of it. A write to a _descendant_ is permitted.
 
-The path rule is deliberately **structural**, matching the reference freeze rule:
-writing an element neither moves the buffer nor changes the count, so it does not
-invalidate a reference to the enclosing array. Descendant writes matter only to a
-reference that names the written sub-object itself.
+The path rule is deliberately **structural**, matching the reference freeze rule
+of LDP-0003 §3.1.4: writing an element neither moves the buffer nor changes the
+count, so it does not invalidate a reference to the enclosing array. Descendant
+writes matter only to a reference that names the written sub-object itself.
+
+**What the rule permits.** A borrow is legal when no recorded write replaces the
+borrowed object or one of its ancestors:
 
 | Borrow                      | Write         | Result                                              |
 | --------------------------- | ------------- | --------------------------------------------------- |
-| `ref to g`                  | `g = …`       | **rejected** (the empty path is an ancestor)        |
+| `ref to g`                  | `g = …`       | **rejected** (the whole variable is an ancestor)    |
 | `ref to g`                  | `g[1] = v`    | allowed (descendant write)                          |
 | `ref to g[1]`               | `g[1] = v`    | **rejected** (same path)                            |
 | `ref to g[1]`               | `g[2] = v`    | allowed (sibling)                                   |
@@ -939,6 +942,40 @@ reference that names the written sub-object itself.
 | `ref to s.name`             | `s.name = …`  | **rejected** (same path)                            |
 | `ref to g[i]` (runtime `i`) | `g[2] = …`    | **rejected** (an unknown index matches any element) |
 
+**Which statements record a write.** Each statement that writes into long-lived
+storage contributes the path it can replace. A borrow is rejected when a recorded
+path is the borrowed path or a prefix of it; a longer recorded path writes
+_inside_ the borrowed object and is allowed.
+
+| Statement                      | Recorded path | Note                                        |
+| ------------------------------ | ------------- | ------------------------------------------- |
+| `g = v`, `g = nothing`         | `g`           | whole-variable replacement                  |
+| `grow g by n`, `shrink g by n` | `g`           | the descriptor moves or is rebuilt          |
+| `grow dimension d of g by n`   | `g`           | one descriptor covers the whole rectangle   |
+| `s.items = v`                  | `s.items`     | field replacement                           |
+| `g[1] = v`, `g[1] += v`        | `g[1]`        | element replacement                         |
+| `grow g[1] by n`               | `g[1]`        | jagged-row replacement                      |
+| `s.items[1] = v`               | `s.items[1]`  | element inside a field                      |
+| `g[i] = v` (runtime `i`)       | `g[?]`        | an unknown index matches any index          |
+| read, `copy of`, by-value call | —             | nothing is replaced                         |
+| `r[1] = v` through `ref to g`  | —             | element write through the copied descriptor |
+
+Two rows need their own explanation:
+
+- **An unknown index matches any index, in both directions.** `ref to g[i]` with a
+  runtime `i` is rejected when any write replaces a `g[<constant>]`, and a write
+  `g[i] = v` with a runtime `i` rejects a borrow of any `g[<constant>]`.
+- **A write through a reference is not a replacement.** `r` is a local copy of
+  the descriptor whose `ptr` addresses `g`'s payload, so `r[1] = v` changes an
+  element in place: it neither moves the buffer nor changes the count. The write
+  is recorded against the local `r`, not against `g`, so a borrow of `g` stays
+  valid.
+
+Exposure is separate from the path rule: passing `g` by `ref`, taking
+`pointer to g`, or exporting or importing it records no write, but it sets
+`is_shared`, which rejects every borrow rooted at `g` (condition 2 above),
+whatever this table permits.
+
 The analysis is **conservative** in ways that are documented rather than silent:
 
 - It is **order-free**: a write that happens before the borrow still disqualifies
@@ -946,8 +983,6 @@ The analysis is **conservative** in ways that are documented rather than silent:
   replaced after this point” (LDP-0003 §8.1.2).
 - **Exposure disqualifies absolutely**: a global whose address is ever taken, or
   that is ever passed by `ref`, is un-borrowable even when no write is visible.
-- **Unknown indices match anything**: `g[i]` and `g[2]` may denote the same
-  element, so the borrow is rejected.
 - The scan is **per module** and needs no cross-module pass: exported and
   imported globals are rejected categorically, so no other module can invalidate
   a borrow that survives the check.

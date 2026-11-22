@@ -845,21 +845,25 @@ impl IrBuilder {
   }
 
   /// Emit a store to memory. Looks up the value type from the current function.
-  /// Falls back to `IrType::I64` with a diagnostic if the type cannot be determined.
+  ///
+  /// A missing function or value type is an IR-builder invariant violation, not
+  /// a reason to guess `I64`: a wrong-typed store silently corrupts the value.
   pub fn store(&mut self, val: ValueId, ptr: ValueId) {
-    let ty = match self
-      .current_func
-      .and_then(|fid| self.module.try_function(fid).ok())
-      .and_then(|f| f.value_type(val).cloned())
-    {
-      Some(ty) => ty,
-      None => {
-        eprintln!(
-          "WARNING: store value type lookup failed; defaulting to I64. \
-           This may emit wrong-typed IR."
-        );
-        IrType::I64
-      }
+    let func_id = match self.current_func {
+      Some(id) => id,
+      None => ice!("Builder::store called without a current function"),
+    };
+    let func = match self.module.try_function(func_id) {
+      Ok(func) => func,
+      Err(e) => ice!("Builder::store: function {} not found: {}", func_id.0, e),
+    };
+    let ty = match func.value_type(val) {
+      Some(ty) => ty.clone(),
+      None => ice!(
+        "Builder::store: value {} has no type in function {}",
+        val.0,
+        func_id.0
+      ),
     };
     self.emit(Instruction::Store { val, ptr, ty });
   }

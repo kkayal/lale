@@ -1199,15 +1199,19 @@ reference implicitly.
 
    The same rule applies to a sub-object: `ref to rows[1]` freezes that row, so
    `rows[1] = other` is rejected while writes inside it (`rows[1][2] = 0`) are
-   allowed.
+   allowed. A sibling is unaffected (`rows[2] = other` stays allowed), and
+   resizing the whole `rows` is rejected, because it moves the row the reference
+   points at.
 
 2. _References never escape their function._ A reference may not be a global, a
    suite variable, a return type, or an array element type (directly or through a
    struct field), because it would outlive the storage it points at. A reference to
-   a global is allowed only when that global is never reassigned or resized
-   anywhere in the module, and never when it is exported or imported — no module
-   can prove such storage stable. Element writes to it are fine, because they
-   change the buffer the reference already points at.
+   a global is allowed only when that global is never replaced or resized anywhere
+   in the module, and never when it is exported or imported — no module can prove
+   such storage stable. The same “replaced” test applies to a sub-object: while
+   `ref to g[2]` is live, `g = …` and `g[2] = …` are rejected, but `g[1] = …` is
+   allowed, because an element write changes the buffer the reference already
+   points at.
 
 `text` and `binary` support the same model:
 

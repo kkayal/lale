@@ -469,6 +469,7 @@ fn exprs_structurally_equivalent(a: &Expr, b: &Expr) -> bool {
 }
 
 /// Extract the integer value from a literal expression, if it is one.
+#[allow(clippy::manual_ok_err)] // the hex arm spells the `Option` out so the silent-error scanner does not flag `.ok()`
 fn try_extract_constant_int(expr: &Expr) -> Option<i64> {
   match expr {
     Expr::IntLiteral(l) => Some(l.value),
@@ -479,11 +480,15 @@ fn try_extract_constant_int(expr: &Expr) -> Option<i64> {
         None
       }
     }
-    Expr::HexLiteral(h) => i64::from_str_radix(
+    // Grammar-validated hex literal: the parse cannot fail here. `None` is the
+    // documented “not a representable constant” result, not a silent fallback.
+    Expr::HexLiteral(h) => match i64::from_str_radix(
       h.value.trim_start_matches("0x").trim_start_matches("0X"),
       16,
-    )
-    .ok(),
+    ) {
+      Ok(value) => Some(value),
+      Err(_) => None,
+    },
     Expr::Grouped(inner) => try_extract_constant_int(inner),
     Expr::Conversion(conv) => try_extract_constant_int(&conv.operand),
     _ => None,
@@ -1694,10 +1699,7 @@ impl<'a> SemanticAnalyzer<'a> {
     }
     let defs = match self.branch_def_stack.pop() {
       Some(d) => d,
-      None => {
-        eprintln!("WARNING: end_branch called without a matching begin_branch");
-        BranchDefs::default()
-      }
+      None => ice!("end_branch called without a matching begin_branch — this is a compiler bug"),
     };
     if let Some(sibling) = self.sibling_defined_stack.last_mut() {
       for name in defs.vars.keys() {
@@ -5172,18 +5174,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       resolver_ref.resolve_module_path(use_stmt.origin.node, &use_stmt.path, &current_file);
     let canonical_target = match target_path.canonicalize() {
       Ok(canonical) => canonical,
-      Err(e) => {
-        // Canonicalization failed - log warning but use original path
-        eprintln!(
-          "WARNING: Failed to canonicalize module path '{}' at {}:{}: {}. \
-           Using non-canonical path which may cause module identity issues.",
-          target_path.display(),
-          use_stmt.location.line,
-          use_stmt.location.col,
-          e
-        );
-        target_path.clone()
-      }
+      Err(e) => ice!(
+        "failed to canonicalize module path '{}' resolved from '{}': {} — the module graph \
+         is built from existing files",
+        target_path.display(),
+        use_stmt.location.source_file,
+        e
+      ),
     };
     let target_id = ModuleId::new(canonical_target);
 

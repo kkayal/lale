@@ -126,3 +126,36 @@ fn infinity_never_is_plain() {
     "ERROR: float multiplication produced infinity — Lale treats infinity as an error\n";
   assert_abort_stderr(code, &["--color", "never"], expected);
 }
+
+// ==================== Fatal instruction errors ====================
+
+/// A failing instruction must abort the run. `execute_block_with_return` used
+/// to print `Runtime error: …` and continue, so the process exited 0 after a
+/// failed argument copy (silent-errors audit, HIGH).
+#[test]
+fn instruction_error_aborts_instead_of_continuing() {
+  let code = r#"
+fn f(copy s as text) returns nothing
+    write "inside f"
+end fn
+
+var t as text = "x"
+f(t)
+write "done"
+"#;
+  let (stdout, stderr, success) = run_lale_stderr(&["--no-color", "--alloc-fail-at", "1"], code);
+  let stderr_text = String::from_utf8_lossy(&stderr);
+  let stdout_text = String::from_utf8_lossy(&stdout);
+  assert!(
+    !success,
+    "an instruction error must abort the run, not continue: {stderr_text}"
+  );
+  assert!(
+    stderr_text.contains("allocation failed while copying a text value"),
+    "the failing copy must be reported: {stderr_text}"
+  );
+  assert!(
+    !stdout_text.contains("inside f") && !stdout_text.contains("done"),
+    "execution must stop at the failing instruction; stdout: {stdout_text:?}"
+  );
+}

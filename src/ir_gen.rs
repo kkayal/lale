@@ -11267,9 +11267,14 @@ impl<'a> IrGenerator<'a> {
               None
             }
           };
-          let load_type = actual_target
-            .clone()
-            .unwrap_or_else(|| resolved_type.cloned().unwrap_or(IrType::I64));
+          let load_type = match actual_target.clone().or_else(|| resolved_type.cloned()) {
+            Some(ty) => ty,
+            None => ice!(
+              "`value at` could not determine the pointee type: neither the pointer's IR type, \
+               the symbol table, nor the expression context supplied one — semantic analysis \
+               should have rejected this expression"
+            ),
+          };
           let target_type = resolved_type.cloned().unwrap_or_else(|| load_type.clone());
           // Load with the actual type, then bitcast to the target type if different
           let ptr_type = self.get_value_type(operand);
@@ -17307,7 +17312,10 @@ impl<'a> IrGenerator<'a> {
   /// For [[1,2], [3,4]], returns [2 x i32] (inner array type)
   fn infer_array_type_from_literal(&self, arr_lit: &ArrayLiteral) -> IrType {
     if arr_lit.elements.is_empty() {
-      return IrType::I32; // Default fallback
+      ice!(
+        "infer_array_type_from_literal: an empty literal has no element type — semantic \
+         analysis must supply the array type"
+      );
     }
 
     if let Expr::ArrayLiteral(inner_lit) = &arr_lit.elements[0] {
@@ -17322,7 +17330,10 @@ impl<'a> IrGenerator<'a> {
         Expr::UintLiteral(_) => IrType::array(IrType::U32, arr_lit.elements.len() as u64),
         Expr::FloatLiteral(_) => IrType::array(IrType::F64, arr_lit.elements.len() as u64),
         Expr::BoolLiteral(_) => IrType::array(IrType::Bool, arr_lit.elements.len() as u64),
-        _ => IrType::array(IrType::I32, arr_lit.elements.len() as u64),
+        _ => ice!(
+          "infer_array_type_from_literal: the first element is not a literal, so the element \
+           type cannot be inferred — semantic analysis must supply the array type"
+        ),
       }
     }
   }
@@ -17379,19 +17390,17 @@ impl<'a> IrGenerator<'a> {
 
   /// Generate code for fill pattern: [value fill count]
   fn generate_array_fill(&mut self, value_expr: &Expr, resolved_type: Option<&IrType>) -> ValueId {
-    let elem_type = if let Some(IrType::Array { element, .. }) = resolved_type {
-      element.as_ref().clone()
-    } else {
-      IrType::I64
+    let Some(IrType::Array { element, size }) = resolved_type else {
+      ice!(
+        "generate_array_fill: a fill requires a resolved array type — semantic analysis must \
+         supply it"
+      );
     };
+    let elem_type = element.as_ref().clone();
     let value = self.generate_expr_with_resolved_type(value_expr, Some(&elem_type));
 
     // Count comes from the resolved array type, not from the fill syntax.
-    let count = if let Some(IrType::Array { size, .. }) = resolved_type {
-      *size
-    } else {
-      1
-    };
+    let count = *size;
 
     // Create array type
     let array_type = IrType::array(elem_type.clone(), count);

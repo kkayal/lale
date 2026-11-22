@@ -922,7 +922,12 @@ impl MemoryManager {
     );
     for (i, &b) in bytes.iter().enumerate() {
       if let Err(e) = self.store(base + i as i64, Value::Uint(b as u64)) {
-        eprintln!("WARNING: alloc_static_string failed to store byte: {}", e);
+        ice!(
+          "alloc_static_string failed to store byte {} of {}: {}",
+          i,
+          bytes.len(),
+          e
+        );
       }
     }
     base
@@ -3143,7 +3148,16 @@ fn execute_block_with_return(
           Value::Uint(u) => *u != 0,
           Value::Bool(b) => *b,
           Value::Optional { is_some, .. } => *is_some,
-          _ => false,
+          other => {
+            return Err(
+              format!(
+                "Condition value {} has type {other:?}; a branch condition must be an int, \
+                 uint, bool, or optional",
+                cond.0
+              )
+              .into(),
+            );
+          }
         };
 
         let target = if is_true { *then_block } else { *else_block };
@@ -3154,49 +3168,24 @@ fn execute_block_with_return(
         return Ok((ControlFlow::Return(None), None));
       }
       Instruction::Ret { val } => {
-        // Return value
-        let ret_val = values.get(val).cloned();
-        return Ok((ControlFlow::Return(ret_val.clone()), ret_val));
-      }
-      Instruction::Call {
-        dst: _,
-        func: _,
-        args: _,
-        source_file: _,
-        source_line: _,
-        source_col: _,
-      } => {
-        match execute_instruction_with_memory(
-          ir_module,
-          instr,
-          values,
-          mem_manager,
-          struct_field_counts,
-          error_stack,
-        ) {
-          Ok(()) => {}
-          Err(e) => {
-            eprintln!("Runtime error: {}", e);
-            print_call_stack();
-          }
-        }
+        let ret_val = values
+          .get(val)
+          .cloned()
+          .ok_or_else(|| format!("Return value {} not found", val.0))?;
+        return Ok((ControlFlow::Return(Some(ret_val.clone())), Some(ret_val)));
       }
       _ => {
-        // Regular instruction
-        match execute_instruction_with_memory(
+        // Every other instruction, calls included, propagates its error. A
+        // runtime failure must abort the run: continuing would hide a missing
+        // or wrong value (silent-errors audit, HIGH).
+        execute_instruction_with_memory(
           ir_module,
           instr,
           values,
           mem_manager,
           struct_field_counts,
           error_stack,
-        ) {
-          Ok(()) => {}
-          Err(e) => {
-            eprintln!("Runtime error: {}", e);
-            print_call_stack();
-          }
-        }
+        )?;
       }
     }
   }
@@ -6395,5 +6384,91 @@ mod tests {
   fn ffi_text_scan_zero_count_dereferences_nothing() {
     let mem = MemoryManager::new();
     assert_eq!(ffi_text_scan_bytes(&mem, 0, 0, 0), 0);
+  }
+
+  /// A missing `Ret` operand is an internal error, not a silent `None` that the
+  /// caller turns into a default return value (silent-errors audit, HIGH).
+  #[test]
+  fn block_execution_rejects_a_missing_return_value() {
+    let module = Module::new_empty("test");
+    let mut block = BasicBlock::new(BlockId::new(0), "entry");
+    block.push(Instruction::Ret {
+      val: ValueId::new(7),
+    });
+    let mut values = HashMap::new();
+    let mut mem = MemoryManager::new();
+    let mut error_stack = Vec::new();
+
+    let result = execute_block_with_return(
+      &module,
+      &block,
+      &mut values,
+      &mut mem,
+      &HashMap::new(),
+      &mut error_stack,
+    );
+    assert!(
+      result.is_err(),
+      "a missing Ret operand must fail instead of returning a default"
+    );
+  }
+
+  /// An unexpected branch-condition type is a runtime error, not `false`.
+  #[test]
+  fn block_execution_rejects_a_non_boolean_branch_condition() {
+    let module = Module::new_empty("test");
+    let mut block = BasicBlock::new(BlockId::new(0), "entry");
+    block.push(Instruction::CondBr {
+      cond: ValueId::new(1),
+      then_block: BlockId::new(0),
+      else_block: BlockId::new(0),
+    });
+    let mut values = HashMap::new();
+    values.insert(ValueId::new(1), Value::Float(1.0));
+    let mut mem = MemoryManager::new();
+    let mut error_stack = Vec::new();
+
+    let result = execute_block_with_return(
+      &module,
+      &block,
+      &mut values,
+      &mut mem,
+      &HashMap::new(),
+      &mut error_stack,
+    );
+    assert!(
+      result.is_err(),
+      "a float branch condition must fail instead of taking the else path"
+    );
+  }
+
+  /// A failing non-call instruction propagates its error out of the block.
+  #[test]
+  fn block_execution_propagates_a_non_call_instruction_error() {
+    let module = Module::new_empty("test");
+    let mut block = BasicBlock::new(BlockId::new(0), "entry");
+    block.push(Instruction::Add {
+      dst: ValueId::new(2),
+      lhs: ValueId::new(0),
+      rhs: ValueId::new(1),
+    });
+    let mut values = HashMap::new();
+    values.insert(ValueId::new(0), Value::Bool(true));
+    values.insert(ValueId::new(1), Value::Bool(false));
+    let mut mem = MemoryManager::new();
+    let mut error_stack = Vec::new();
+
+    let result = execute_block_with_return(
+      &module,
+      &block,
+      &mut values,
+      &mut mem,
+      &HashMap::new(),
+      &mut error_stack,
+    );
+    assert!(
+      result.is_err(),
+      "an Add type mismatch must propagate instead of being printed and ignored"
+    );
   }
 }
