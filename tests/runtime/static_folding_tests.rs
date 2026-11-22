@@ -497,6 +497,42 @@ check()
   );
 }
 
+/// An enum-valued fill folds: a typed element position supplies the enum type,
+/// so the `as Enum` conversion is optional there (LDP-0003 §2.1.6).
+#[test]
+fn enum_fill_folds_to_static_data() {
+  let code = r#"
+enum Shape
+    Point
+    Circle(f64)
+end enum
+
+var dots as array of Shape of 3 elements filled with Point
+var discs as array of Shape of 3 elements filled with Circle(2)
+
+write dots.elements
+write discs.elements
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "3\n3");
+  let dots = global_line(&ir, "dots").unwrap_or_default();
+  let discs = global_line(&ir, "discs").unwrap_or_default();
+  assert!(
+    dots.contains("variant Shape__Point"),
+    "a fieldless variant fill must fold, got: {dots}"
+  );
+  assert!(
+    discs.contains("variant Shape__Circle"),
+    "a payload-carrying variant fill must fold, got: {discs}"
+  );
+  assert!(
+    !function_ir(&ir, "main").contains("__lale_malloc"),
+    "module load must not allocate, got:\n{}",
+    function_ir(&ir, "main")
+  );
+}
+
 /// A scalar payload folds too, and the constant survives the IR text round-trip.
 #[test]
 fn enum_variant_array_roundtrips() {

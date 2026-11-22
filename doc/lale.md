@@ -23,13 +23,14 @@ Lale takes a deliberate stance: features that make code safer or more readable b
 
 ```lale
 // Optional types — no import needed, no method calls
-fn parse_float(input as text) returns f64?
-var result as f64? = parse_float(userInput)
-if result has value          // reads like English
-    var m as f64 = value of result
-else
-    alert "invalid input"    // red "Alert" prefix, to stderr
-end if
+fn show(input as text) returns nothing
+    var result as f64? = parse_float(input)
+    if result has value          // reads like English
+        var m as f64 = value of result
+    else
+        alert "invalid input"    // red "Alert" prefix, to stderr
+    end if
+end fn
 
 // Error stack — collect diagnostics without ceremony
 add error "config file not found"
@@ -114,7 +115,8 @@ Superscript digits are also supported — not as identifier characters, but as a
 ```lale
 var m as f64 = 2.0
 var v as f64 = 5.0
-var E as f64 = 0.5⋅m⋅v²    // v² = v ^ 2, ⋅ = scalar multiply
+var E as f64 = 0
+E = 0.5⋅m⋅v²    // v² = v ^ 2, ⋅ = scalar multiply
 write "Kinetic energy: {E} J"
 ```
 
@@ -463,18 +465,22 @@ For detailed documentation on all available functions, see **[stdlib.md](stdlib.
 Measure an interval by guarding the subtraction:
 
 ```lale
-var t0 as u64 in <ns> = __lale_read_uptime()
+var t0 as u64 in <ns> = 0
+t0 = __lale_read_uptime()
 do_work()
-var t1 as u64 in <ns> = __lale_read_uptime()
+var t1 as u64 in <ns> = 0
+t1 = __lale_read_uptime()
 when t1 >= t0
-    var dt as u64 in <ns> = t1 - t0  // elapsed time
+    var dt as u64 in <ns> = 0
+    dt = t1 - t0  // elapsed time
 end when
 ```
 
 Or set a deadline with addition:
 
 ```lale
-var started as u64 in <ns> = __lale_read_uptime()
+var started as u64 in <ns> = 0
+started = __lale_read_uptime()
 
 loop
     when __lale_read_uptime() >= started + 1000000000 <ns>  // 1 s elapsed
@@ -531,6 +537,9 @@ var active as bool = true
 ```
 
 Lale has **no default numeric type** — unlike C (`int`), Rust (`i32`), or Python (`int`). When `var` has no `as type` annotation, the type is inferred from the right-hand side expression. A bare literal like `42` has no type of its own, so `var x = 42` is a compile error (no type to infer from). The programmer must provide context: `var x as u8 = 42`, `var x = 42 as i32`, or `var x = someExpression` where `someExpression` has a known type. Optional variables are declared with the `?` modifier (`var v as f64? = nothing`) and values are auto-wrapped: `var v as f64? = 42 as f64` produces a present optional.
+
+At module scope, the initializer must also be a compile-time constant; see
+[Global Variable Initializers](#global-variable-initializers).
 
 #### Variables Inside Loops
 
@@ -593,7 +602,8 @@ Byte literals are written in hexadecimal with exactly two uppercase digits:
 var a as byte = 0x50
 write a            // outputs 0x50
 
-var b as byte = a bitwise and 0x0F as byte
+var b as byte = 0x00
+b = a bitwise and 0x0F as byte
 var n as u8 = a as u8    // explicit conversion to a number
 var c as byte = n as byte // explicit conversion back
 ```
@@ -613,32 +623,36 @@ counter and **no** null terminator.
 ```lale
 use openFile, readBytes, writeBytes, closeFile from std.file_io
 
-// Write four raw bytes to a file.
-var fd as i32? = openFile("data.bin", "w")
-var f as i32 = value of fd
+fn write_and_read_bytes() returns nothing
+    // Write four raw bytes to a file.
+    var fd as i32? = openFile("data.bin", "w")
+    var f as i32 = value of fd
 
-var payload as binary = binary(__lale_malloc(4 as u64), 4 as u64)
-unsafe value at payload.ptr = 0x41 as u8
-var p1 as pointer = payload.ptr + 1 as u64
-unsafe value at p1 = 0x42 as u8
-var p2 as pointer = payload.ptr + 2 as u64
-unsafe value at p2 = 0x43 as u8
-var p3 as pointer = payload.ptr + 3 as u64
-unsafe value at p3 = 0x44 as u8
+    var payload as binary = binary(__lale_malloc(4 as u64), 4 as u64)
+    unsafe value at payload.ptr = 0x41 as u8
+    var p1 as pointer = payload.ptr + 1 as u64
+    unsafe value at p1 = 0x42 as u8
+    var p2 as pointer = payload.ptr + 2 as u64
+    unsafe value at p2 = 0x43 as u8
+    var p3 as pointer = payload.ptr + 3 as u64
+    unsafe value at p3 = 0x44 as u8
 
-var written as i64 = writeBytes(f, payload)   // writes 0x41 0x42 0x43 0x44
-var _ as i32 = closeFile(f)
+    var written as i64 = writeBytes(f, payload)   // writes 0x41 0x42 0x43 0x44
+    var _ as i32 = closeFile(f)
 
-// Read the raw bytes back.
-var fd2 as i32? = openFile("data.bin", "r")
-var g as i32 = value of fd2
-var data as binary = readBytes(g, 4 as i64)
-var _ as i32 = closeFile(g)
+    // Read the raw bytes back.
+    var fd2 as i32? = openFile("data.bin", "r")
+    var g as i32 = value of fd2
+    var data as binary = readBytes(g, 4 as i64)
+    var _ as i32 = closeFile(g)
 
-write data.bytes   // 4
-var q0 as pointer = data.ptr
-var first as u8 = unsafe value at q0 unsafe bitcast
-write first        // 65
+    write data.bytes   // 4
+    var q0 as pointer = data.ptr
+    var first as u8 = unsafe value at q0 unsafe bitcast
+    write first        // 65
+end fn
+
+write_and_read_bytes()
 ```
 
 Like `text`, a `binary` is owned and managed by the compiler: it is freed at scope
@@ -910,7 +924,8 @@ produces the matrix that undoes its multiplication:
 var m as 2D array of f64 = [[1.0, 2.0], [3.0, 4.0]]
 write determinant(m)                       // -2
 
-var undoing as 2D array of f64? = inverse(m)
+var undoing as 2D array of f64? = nothing
+undoing = inverse(m)
 when undoing has value
     write value of undoing                 // [[-2, 1], [1.5, -0.5]]
     write m * (value of undoing)           // [[1, 0], [0, 1]] — up to rounding
@@ -1028,8 +1043,12 @@ the number of allocations stays predictable.
     return xs
   end fn
 
-  var c as array of i32 = make()   // move, no copy
-  write c[3]                       // 3
+  fn take_result() returns nothing
+    var c as array of i32 = make()   // move, no copy
+    write c[3]                       // 3
+  end fn
+
+  take_result()
   ```
 
   Returning a local also moves it: the caller receives the buffer and the callee
@@ -1096,7 +1115,8 @@ to `nothing` is **skipped** rather than failing, which is how an optional read
 decides whether to append:
 
 ```lale
-var more as array of i32? = try_read(3 as u64)
+var more as array of i32? = nothing
+more = try_read(3 as u64)
 grow xs by more        // appends only if `more` has a value
 ```
 
@@ -1136,24 +1156,33 @@ fn summarise(r as ref of array of i32) returns u64
 end fn
 
 var xs as array of i32 = [1, 2, 3]
-var total as u64 = summarise(ref to xs)   // `xs` is not copied
+var total as u64 = 0
+total = summarise(ref to xs)   // `xs` is not copied
 ```
 
 The type is written `ref of T`, where `T` is an array, `text`, or `binary`.
 `readonly ref of T` adds a promise not to write through it:
 
 ```lale
-var r as ref of array of i32 = ref to xs             // writable
-var ro as readonly ref of array of i32 = ref to xs   // read-only
+fn use_references() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var r as ref of array of i32 = ref to xs             // writable
+    write r.elements
+    var ro as readonly ref of array of i32 = ref to xs   // read-only
+    write ro.elements
+end fn
 ```
 
 `ref to x` requires a **stored** value — a variable, an element, or a field. A
 literal or a call result has no stable address, so it cannot be referenced:
 
 ```lale
-// var bad as ref of array of i32 = ref to [1, 2, 3]   // ❌ a temporary
-var ys as array of i32 = [1, 2, 3]
-var good as ref of array of i32 = ref to ys            // ✅
+fn bind_a_reference() returns nothing
+    var ys as array of i32 = [1, 2, 3]
+    // var bad as ref of array of i32 = ref to [1, 2, 3]   // ❌ a temporary
+    var good as ref of array of i32 = ref to ys            // ✅
+    write good.elements
+end fn
 ```
 
 A reference reads exactly like the array it points at: indexing, `.elements`,
@@ -1163,8 +1192,12 @@ work. `write r` prints the origin's elements.
 Writing through a writable reference changes the origin:
 
 ```lale
-r[1] = 99
-write xs[1]        // 99
+fn write_through_reference() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var r as ref of array of i32 = ref to xs
+    r[1] = 99
+    write xs[1]        // 99
+end fn
 ```
 
 `readonly ref` rejects writes through it — `r[1] = 99` is a compile error — but
@@ -1176,8 +1209,14 @@ rejected.
 also accepts an owned array as an explicit deep copy:
 
 ```lale
-var owned as array of i32 = copy of r
-var independent as array of i32 = copy of xs
+fn copy_back_to_owned() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var r as ref of array of i32 = ref to xs
+    var owned as array of i32 = copy of r
+    var independent as array of i32 = copy of xs
+    write owned.elements
+    write independent.elements
+end fn
 ```
 
 That is the only way between the two: an owning array never converts from a
@@ -1191,10 +1230,14 @@ reference implicitly.
    stay allowed, because they change the buffer both descriptors point at.
 
    ```lale
-   var rr as ref of array of i32 = ref to xs
-   // xs = [7, 8]       // ❌ cannot reassign 'xs' while a reference to it is live
-   // shrink xs by 1    // ❌ cannot resize 'xs' while a reference to it is live
-   xs[1] = 5            // ✅ element writes are fine
+   fn frozen_while_borrowed() returns nothing
+       var xs as array of i32 = [1, 2, 3]
+       var rr as ref of array of i32 = ref to xs
+       // xs = [7, 8]       // ❌ cannot reassign 'xs' while a reference to it is live
+       // shrink xs by 1    // ❌ cannot resize 'xs' while a reference to it is live
+       xs[1] = 5            // ✅ element writes are fine
+       write rr.elements
+   end fn
    ```
 
    The same rule applies to a sub-object: `ref to rows[1]` freezes that row, so
@@ -1216,10 +1259,13 @@ reference implicitly.
 `text` and `binary` support the same model:
 
 ```lale
-var s as text = "hello"
-var rs as ref of text = ref to s
-write rs.bytes        // 5, without copying the string
-var copied as text = copy of rs
+fn copy_text_through_reference() returns nothing
+    var s as text = "hello"
+    var rs as ref of text = ref to s
+    write rs.bytes        // 5, without copying the string
+    var copied as text = copy of rs
+    write copied          // hello
+end fn
 ```
 
 #### Pointers
@@ -1229,8 +1275,10 @@ Lale has a single `pointer` type for data—all data pointers are raw (untyped):
 ```lale
 var bar as f32 = 42.0
 var p as pointer = pointer to bar      // create pointer
-var val as f32 = unsafe value at p     // dereference (type from context)
-var bits as u32 = unsafe value at p    // same pointer, different interpretation
+var val as f32 = 0
+val = unsafe value at p     // dereference (type from context)
+var bits as u32 = 0
+bits = unsafe value at p    // same pointer, different interpretation
 ```
 
 ##### Why Is `unsafe value at` Unsafe?
@@ -1281,7 +1329,8 @@ var ptr_next as pointer = ptr + offset      // Move pointer forward by 8 bytes
 var ptr_prev as pointer = ptr - offset      // Move pointer backward by 8 bytes
 
 // Pointer difference (returns signed i64)
-var diff as i64 = ptr_next - ptr_prev       // Distance between pointers (can be negative)
+var diff as i64 = 0
+diff = ptr_next - ptr_prev       // Distance between pointers (can be negative)
 ```
 
 ##### Operations Allowed
@@ -1528,7 +1577,8 @@ or a variable) is a compile error.
 
 ```lale
 // Compile-time error: cannot add meters and seconds
-var bad = distance + time  // ERROR
+var bad as f64 = 0
+bad = distance + time  // ERROR
 ```
 
 #### Unit Normalization
@@ -1581,8 +1631,10 @@ var calc as f64 = raw * 2  // unitless (arithmetic on unitless value)
 Values from I/O (e.g., `parse_float`) are unitless. To attach a unit, multiply by a dimensional literal of value `1.0`:
 
 ```lale
-var input as f64 = value of parse_float(userInput)  // unitless
-var m as f64 in <kg> = input * (1.0 <kg>)          // now has unit <kg>
+var input as f64 = 0
+input = value of parse_float(userInput)  // unitless
+var m as f64 in <kg> = 0 <kg>
+m = input * (1.0 <kg>)                   // now has unit <kg>
 ```
 
 This leverages the arithmetic rules (unitless ⋅ `<kg>` → `<kg>`) without requiring dedicated syntax. It is explicit about intent: the programmer is choosing to interpret a raw number as having physical dimensions.
@@ -1594,7 +1646,8 @@ When the exponent in a power operation is a variable (not a compile-time constan
 ```lale
 var base as f64 = 5 <m>
 var n as i32 = 2
-var result as f64 in <m^2> = base ^ n  // Unit of 'base ^ n' unknown at compile time
+var result as f64 in <m^2> = 0 <m^2>
+result = base ^ n  // Unit of 'base ^ n' unknown at compile time
 ```
 
 In such cases, **Lale generates runtime assertions** to verify unit compatibility. These assertions:
@@ -1629,8 +1682,10 @@ character, enabling the standard mathematical notation for vectors:
 ```lale
 var F⃗ as array of f64 in <N>  = [10.0, 0.0, 0.0]
 var d⃗ as array of f64 in <m>  = [2.0, 3.0, 0.0]
-var τ⃗ as array of f64 in <N*m> = d⃗ cross F⃗
-var W  as f64 in <J>           = F⃗ dot d⃗
+var τ⃗ as array of f64 in <N*m> = []
+τ⃗ = d⃗ cross F⃗
+var W  as f64 in <J>           = 0 <J>
+W = F⃗ dot d⃗
 ```
 
 #### Dot Product
@@ -1642,7 +1697,8 @@ units multiply:
 ```lale
 var force as array of f64 in <N> = [10.0, 0.0, 0.0]
 var displacement as array of f64 in <m> = [2.0, 3.0, 0.0]
-var work as f64 in <J> = force ⋅ displacement     // <N⋅m> = <J>
+var work as f64 in <J> = 0 <J>
+work = force ⋅ displacement     // <N⋅m> = <J>
 ```
 
 Two empty arrays are valid: a sum of no terms is `0`.
@@ -1663,7 +1719,8 @@ the middle dot `·` (U+00B7) are **completely excluded from Lale**. Use `⋅`
 multiplication" between vectors; use `dot`, `cross`, or `transpose(m) * v`).
 
 ```lale
-var torque as array of f64 in <N⋅m> = displacement ⨯ force
+var torque as array of f64 in <N⋅m> = []
+torque = displacement ⨯ force
 ```
 
 #### Scalar–Vector Multiplication
@@ -1673,7 +1730,8 @@ product. The scalar must have the array's element type — Lale never converts
 numbers implicitly.
 
 ```lale
-var doubled as array of f64 = 2.0 * velocity
+var doubled as array of f64 = []
+doubled = 2.0 * velocity
 ```
 
 Scalar-to-vector _assignment_ is rejected: `var v as array of f64 = 500` is a
@@ -1938,7 +1996,8 @@ fn parse_float(input as text) returns f64?
     return strtod(input.ptr, 0 as pointer)  // present optional
 end fn
 
-var val as f64? = parse_float("42.5")
+var val as f64? = nothing
+val = parse_float("42.5")
 if val has value
     write value of val   // unwrap: prints 42.5
 else
@@ -1965,18 +2024,21 @@ end if
   end fn
 
   // Top-level scripts also work:
-  var val as f64 = parse_float(input)?
+  var val as f64 = 0
+  val = parse_float(input)?
   write "{val}"
   ```
 
   The `?` operator is sugar for:
 
   ```lale
-  var tmp as f64? = parse_float(input)
+  var tmp as f64? = nothing
+  tmp = parse_float(input)
   if tmp has no value
       return nothing  // (or exit 1 at top level)
   end if
-  var val as f64 = value of tmp
+  var val as f64 = 0
+  val = value of tmp
   ```
 
   In debug mode (default), propagation prints full diagnostics via `__lale_error`. In release mode (`--release`), a brief message like `error: function 'parse_float' returned nothing` is written to stderr. This can be customised using `#if #debug`.
@@ -1988,7 +2050,8 @@ either `nothing` or one owned array. Assigning an array literal wraps it,
 ```lale
 var xs as array of i32? = [1, 2, 3]
 when xs has value
-    var owned as array of i32 = value of xs
+    var owned as array of i32 = []
+    owned = value of xs
     write owned.elements
 end when
 
@@ -2009,14 +2072,16 @@ Lale provides a built-in error stack for collecting diagnostic messages without 
 
 ```lale
 read input as text
-var val as f64? = parse_float(input)
+var val as f64? = nothing
+val = parse_float(input)
 if val has no value
     add error "Invalid input"              // push a message
 end if
 
 // Pop and inspect the most recent message (also removes it)
 if errors has messages
-    var msg as text = last error            // pops the most recent
+    var msg as text = ""
+    msg = last error                        // pops the most recent
     warn "Problem: {msg}"
 end if
 
@@ -2264,13 +2329,32 @@ end fn
 
 ##### Global Variable Initializers
 
-Module-level `var` initializers must fold to compile-time constants (a literal, or an
-expression over other constants). A non-constant initializer such as `var x = read()` is a
-compile error. The reason is the C/C++ "static initialization order fiasco": a global is
-shared across modules by reference, its initializer runs once at module-load time in
-dependency order (not source order), so a runtime initializer that reads another global
-would depend on an invisible initialization order. Restricting initializers to constants
-eliminates that ordering by construction.
+Module-level `var` initializers for scalars, `text`, `binary`, and arrays must fold to
+compile-time constants (a literal, or an expression over other constants). A
+non-constant initializer such as `var x = read()` is a compile error. The reason is
+the C/C++ "static initialization order fiasco": a global is shared across modules by
+reference, its initializer runs once at module-load time in dependency order (not
+source order), so a runtime initializer that reads another global would depend on an
+invisible initialization order. Restricting initializers to constants eliminates that
+ordering by construction.
+
+The compiler emits static data for the forms it can fold. An aggregate (`type` or
+enum) or pointer initializer is accepted, but it is not yet guaranteed to be static;
+an _optional_ array literal is constructed at load time rather than folded.
+
+A constant array may also seed another: `var copy as array of i32 = seed` copies
+`seed`'s static payload. This is allowed only while `seed` is never reassigned,
+resized (`grow` / `shrink`), element-written, aliased (`ref to`, `pointer to`,
+passing it to a `ref` parameter, or reading `.ptr`), or exported anywhere in the
+module. An array of enum variants is a constant too, and a uniform fill of a
+variant works: `of 10 elements filled with Point` or
+`[Point as Shape, Circle(2.0) as Shape]`.
+
+The folder is deliberately conservative: an initializer that is constant in
+principle but that it does not evaluate is rejected as well. Today that includes
+`size of`, text concatenation with `~`, power, shifts, bitwise operators,
+`value of` over a constant, and an index or member read of a constant. Use
+top-level code for those.
 
 If you need runtime values, write the initialization explicitly as top-level code (which
 runs in source order) or in the entry point:
@@ -2415,8 +2499,9 @@ count.
 // C: const int32_t *lib_ints(size_t n);   // library-owned; the library retains it
 import fn signature lib_ints(n as u64) returns copy array of i32 of n elements
 
-var xs as array of i32 = lib_ints(5 as u64)   // Lale owns an independent copy
-write xs.elements                               // 5
+var xs as array of i32 = []
+xs = lib_ints(5 as u64)   // Lale owns an independent copy
+write xs.elements          // 5
 ```
 
 There are two ownership modes:
@@ -2439,8 +2524,12 @@ changing the buffer.
 import fn signature lib_alloc_ints(n as u64) returns ref of array of i32 of n elements
 import fn signature lib_free(p as pointer) returns nothing
 
-var ys as ref of array of i32 = lib_alloc_ints(5 as u64)
-lib_free(ys.ptr)   // ✅ the library's deallocator — never free(ys.ptr)
+fn use_library_buffer() returns nothing
+    var ys as ref of array of i32 = lib_alloc_ints(5 as u64)
+    lib_free(ys.ptr)   // ✅ the library's deallocator — never free(ys.ptr)
+end fn
+
+use_library_buffer()
 ```
 
 Rectangular results name one extent per dimension, outermost first:
@@ -2955,7 +3044,8 @@ The `assert` statement checks a condition at runtime. If the condition is false,
 
 ```lale
 read divisor_input as text
-var divisor as i32 = value of parse_int(divisor_input)
+var divisor as i32 = 0
+divisor = value of parse_int(divisor_input)
 assert divisor != 0      // aborts if zero, ignored in release builds
 ```
 
@@ -3103,12 +3193,14 @@ Triple-quoted strings (`"""…"""`) span multiple lines and may contain
 unescaped quotes. They support the same embedded expressions as regular strings:
 
 ```lale
-var report as text = """
+fn print_report(date as text, count as i32, error_count as i32) returns nothing
+    var report as text = """
 Report for {date}
    Items processed: {count}
-   Errors encountered: {errors}
+   Errors encountered: {error_count}
 """
-write report
+    write report
+end fn
 ```
 
 A triple-quoted string is an ordinary string expression — it can be passed to
@@ -3155,12 +3247,13 @@ Lale supports Unicode in identifiers:
 // Greek letters
 var α as f64 = 3.14159
 var β as f64 = 2.71828
-var Δx as f64 = x₁ - x₀
 
 // Subscript digits (within identifiers, not at start)
 var x₀ as f64 = 0
 var x₁ as f64 = 1
 var v₂ as f64 = 9.8
+
+var Δx as f64 = x₁ - x₀
 
 // Hiragana
 var こんにちは as text = "hello"
@@ -3264,12 +3357,14 @@ Multi-line text is expressed with **triple-quoted strings**, which support
 embedded expressions:
 
 ```lale
-var report as text = """
+fn print_report(date as text, count as i32, error_count as i32) returns nothing
+    var report as text = """
 Report for {date}
    Items processed: {count}
-   Errors encountered: {errors}
+   Errors encountered: {error_count}
 """
-write report
+    write report
+end fn
 ```
 
 A triple-quoted string is an ordinary string expression — it can be passed to
@@ -3283,7 +3378,8 @@ The `read` statement auto-defines its target as `text` — no `var` is needed:
 ```lale
 read userInput as text
 // Type conversion with error handling via optional types:
-var val as f64? = parse_float(userInput)
+var val as f64? = nothing
+val = parse_float(userInput)
 if val has value
     write value of val
 else
@@ -3509,8 +3605,10 @@ in an `f32` or `f16` calculation it takes that width automatically. When there i
 no context to infer from — for example `write π` — it defaults to `f64`.
 
 ```lale
+var r as f64 in <m> = 2.0
 var circumference as f64 in <m> = 2.0 ⋅ π ⋅ r
-var area as f64 in <m^2> = π ⋅ r²
+var area as f64 in <m^2> = 0 <m^2>
+area = π ⋅ r²
 var quarter as f32 = π / 2.0   // π infers f32 — no cast required
 ```
 
@@ -3604,7 +3702,8 @@ var emoji as char = 0x1F600 as char   // 😀
 
 // Practical use: integer-to-string conversion
 var num as u64 = 123
-var str_num as text = __lale_u64_to_str(num)  // "123"
+var str_num as text = ""
+str_num = __lale_u64_to_str(num)  // "123"
 ```
 
 ##### Why This Is Allowed
@@ -3620,6 +3719,7 @@ Unicode codepoints must be in the valid range (0x00000000 to 0x10FFFF).
 This distinction enables integer-to-string conversion in the standard library. For example, `__lale_u64_to_str()` converts digit values (0-9) to ASCII characters ('0'-'9') using semantic conversion:
 
 ```lale
+var n as u64 = 123
 var digit as u64 = n % 10               // 0-9, type u64
 var char_code as u64 = 48 as u64 + digit  // ASCII code for '0'-'9'
 var char_val as char = char_code as char  // ✓ Semantic conversion
@@ -3671,9 +3771,10 @@ When performing subtraction with unsigned integer types (`u8`, `u16`, `u32`, `u6
 ```lale
 var a as u32 = 5
 var b as u32 = 10
-var c as u32 = a - b    // ❌ ERROR: underflow risk (5 - 10 cannot fit in u32)
-                        // Solution: use a wider signed type
-                        // var c as i64 = (a as i64) - (b as i64)
+var c as u32 = 0
+c = a - b    // ❌ ERROR: underflow risk (5 - 10 cannot fit in u32)
+             // Solution: use a wider signed type
+             // var c as i64 = (a as i64) - (b as i64)
 
 // Literal subtraction: compiler can compare values at compile time
 var safe as u32 = 100 - 50    // ✅ OK: 100 > 50, no underflow
@@ -3698,7 +3799,8 @@ underflow the declared type, the compiler rejects the program:
 
 ```lale
 var a as i8 = 127
-var b as i8 = a + 1    // ❌ ERROR: `a` is a known constant 127, so `a + 1` overflows i8
+var b as i8 = 0
+b = a + 1    // ❌ ERROR: `a` is a known constant 127, so `a + 1` overflows i8
 ```
 
 Non-constant operands (e.g. function parameters) trap at runtime instead.
@@ -3714,8 +3816,10 @@ rather than letting them silently corrupt a result, the float counterpart of
 integer-overflow trapping.
 
 ```lale
-var a as f64 = 1e308 * 1e308    // ❌ infinity — aborts with an error
-var b as f64 = (-1.0) ^ 0.5     // ❌ NaN — aborts with an error
+var a as f64 = 0
+a = 1e308 * 1e308    // ❌ infinity — aborts with an error
+var b as f64 = 0
+b = (-1.0) ^ 0.5     // ❌ NaN — aborts with an error
 ```
 
 #### Division by Zero Detection
@@ -3751,9 +3855,12 @@ var result as f64 = x as i64 as f64         // i32 → i64 → f64
 For readability, intermediate variables can document the conversion strategy:
 
 ```lale
-var x as i32 = 42
-var as_u32 as u32 = unsafe bitcast x as u32     // Step 1: bit reinterpretation
-var result as f64 = as_u32 as f64            // Step 2: unsigned → float
+fn widening_chain() returns nothing
+    var x as i32 = 42
+    var as_u32 as u32 = unsafe bitcast x as u32     // Step 1: bit reinterpretation
+    var result as f64 = as_u32 as f64            // Step 2: unsigned → float
+    write result
+end fn
 ```
 
 Helper functions encapsulate frequent patterns:
@@ -3817,7 +3924,8 @@ bits at a pointer as the target type:
 ```lale
 var bar as f32 = 42.0
 var p as pointer = pointer to bar
-var bits as u32 = unsafe value at p unsafe bitcast    // reinterprets f32 bits as u32
+var bits as u32 = 0
+bits = unsafe value at p unsafe bitcast    // reinterprets f32 bits as u32
 ```
 
 **Numeric bitcast** (prefix): `unsafe bitcast expr as T` reinterprets the bits of a
@@ -3825,7 +3933,8 @@ numeric value as `T` (source and target must have the same bit width):
 
 ```lale
 var i as i64 = -5
-var j as u64 = unsafe bitcast i as u64    // reinterprets the i64 bits as u64
+var j as u64 = 0
+j = unsafe bitcast i as u64    // reinterprets the i64 bits as u64
 ```
 
 The `unsafe bitcast` operator makes the dangerous bit-reinterpretation operation
@@ -3840,12 +3949,14 @@ The source variable must be unitless. Bit reinterpretation is meaningless for di
 // ❌ ERROR: source has physical unit
 var distance as f32 in <m> = 5.0
 var p as pointer = pointer to distance
-var bits as u32 = unsafe value at p unsafe bitcast    // Error: cannot unsafe bitcast value with unit <m>
+var bits as u32 = 0
+bits = unsafe value at p unsafe bitcast    // Error: cannot unsafe bitcast value with unit <m>
 
 // ✅ OK: use a unitless value
 var raw as f32 = 42.0                       // no unit declared or inferred
-var p as pointer = pointer to raw
-var bits as u32 = unsafe value at p unsafe bitcast    // OK: source is unitless
+var p2 as pointer = pointer to raw
+var bits2 as u32 = 0
+bits2 = unsafe value at p2 unsafe bitcast    // OK: source is unitless
 ```
 
 Note: Lale infers units from the right-hand side. If you assign a value with a unit to a variable without a declared unit, the unit is inferred (not stripped). There is currently no syntax to strip units from a value.
@@ -3883,7 +3994,9 @@ Warnings are **not** emitted for:
 - **Variables named `_`** — the underscore name explicitly signals an intentionally discarded value, commonly used when calling functions that return a value you don't need:
 
   ```lale
-  var _ as i32 = closeFile(fd)  // no warning: intentionally discarded
+  fn close_quietly(fd as i32) returns nothing
+    var _ as i32 = closeFile(fd)  // no warning: intentionally discarded
+  end fn
   ```
 
 ---
@@ -3928,12 +4041,14 @@ end fn
 var m as f64 = 10
 var v as f64 = 5
 
-var energy as f64 = kineticEnergy(m, v)
+var energy as f64 = 0
+energy = kineticEnergy(m, v)
 write "Kinetic energy: {energy} Joules"
 
 loop var i as u32 from 1 to 5
-    var scaled as f64 = kineticEnergy(m, v * i)
-    write "At velocity {v * i}: {scaled} J"
+    var scaled as f64 = 0
+    scaled = kineticEnergy(m, v * (i as f64))
+    write "At velocity {v * (i as f64)}: {scaled} J"
 end loop
 ```
 
@@ -3950,7 +4065,8 @@ end fn
 
 var m as f64 = 10 <g>
 var v as f64 = 5 <m/s>
-var energy as f64 in <kg*m^2/s^2> = kineticEnergy(m, v)  // ERROR: unit mismatch
+var energy as f64 in <kg*m^2/s^2> = 0 <kg*m^2/s^2>
+energy = kineticEnergy(m, v)  // ERROR: unit mismatch
 // Function returns <g*m^2/s^2>, not <kg*m^2/s^2>
 ```
 
@@ -3994,7 +4110,7 @@ write b.items[1]              // 10 — `b` is untouched
 ```
 
 `ref to b.items` gives a reference to the field's array. A field is resized the
-same way as a variable: `grow b.items by 2 = [6, 7]`.
+same way as a variable: `grow b.items by [6, 7]`.
 
 A field may also be written `inline array of T of n elements`. It stores exactly
 `n` elements inside the type with no descriptor at all, so `n` must be a
@@ -4007,8 +4123,7 @@ type Grid
 end type
 
 var g as Grid = Grid([7, 8, 9])
-var v as ref of array of i32 = g.values
-write v[1]                    // 7
+write g.values[1]             // 7 — the field reads as a reference
 ```
 
 ### Fields with Physical Units
@@ -4028,8 +4143,14 @@ var m as Measurement = Measurement(5.0 <m>, 0.1 <mm>)   // ✅ units match
 Field reads infer the field’s declared unit — `m.value` has type `f64` in `<m>`. A variable without a declared unit picks it up automatically:
 
 ```lale
-var v as f64 = m.value       // v infers unit <m> from m.value
-var w as f64 in <s> = m.value // ❌ ERROR: inferred <m> doesn’t match declared <s>
+fn read_measurement() returns nothing
+    var v as f64 = m.value       // v infers unit <m> from m.value
+    write v
+end fn
+
+fn bad_unit() returns nothing
+    var w as f64 in <s> = m.value // ❌ ERROR: inferred <m> doesn’t match declared <s>
+end fn
 ```
 
 ### Field Visibility
@@ -4043,7 +4164,8 @@ type Config
 end type
 
 var cfg as Config = Config("sk-12345", 30)
-var timeout as i32 = cfg.timeout       // ✅ public field: always accessible
+var timeout as i32 = 0
+timeout = cfg.timeout       // ✅ public field: always accessible
 // var key as text = cfg.api_key         // ❌ ERROR: private field (outside defining module)
 ```
 
@@ -4137,7 +4259,7 @@ Enum values format automatically in strings using the same `VariantName(val1, ..
 
 ```lale
 write "Current shape: {s1}"  // outputs: Current shape: Circle(3.14)
-write "Color picked: {c}"    // outputs: Color picked: Red
+write "Color picked: {c}"    // outputs: Color picked: red
 ```
 
 A variant field may be an `array of T`; it is formatted like any other array

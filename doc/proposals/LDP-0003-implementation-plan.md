@@ -3014,6 +3014,9 @@ The two array forms that the first pass rejected now fold as well:
   IR constant model (plus the printer, parser, and interpreter materialiser).
   It names the variant's struct type and copies the discriminant and payload
   fields by name, so the static words match the runtime constructor's layout.
+  A uniform fill of a variant (`of 10 elements filled with Point`) folds through
+  the same path; the typed element position supplies the enum type, so the
+  `as Enum` conversion is optional in a fill.
 
 A latent bug surfaced on the way: an element or field write stored the written
 value as the root variable's constant (`seed[1] = 9` made the array `seed` look
@@ -3075,7 +3078,7 @@ properties), Z1.05, Z1.08, Z2.01, Z2.02, Z2.05, Z2.11, M1.07, M1.13, M1.14,
 P1.03, and P1.04, plus Z1.06's capacity-preservation half. The Z-group tests live
 in `tests/runtime/ldp0003_zero_extent_tests.rs`, Z1.06 in
 `tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
-`tests/runtime/array_operator_tests.rs`. The suite is 3960 tests.
+`tests/runtime/array_operator_tests.rs`. The suite is 3961 tests.
 
 ### Second-pass findings (2026-11-22)
 

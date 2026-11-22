@@ -16206,18 +16206,25 @@ impl<'a> IrGenerator<'a> {
   /// fields after it, so the constant names that type and copies the fields by
   /// name. Materialisation then lays it out with the variant's own offsets.
   fn enum_variant_constant(&self, expr: &Expr, enum_name: &str) -> Option<Constant> {
-    let expr = match expr {
-      Expr::Grouped(inner) => inner.as_ref(),
-      other => other,
-    };
-    let Expr::Conversion(conversion) = expr else {
-      return None;
-    };
-    if TypeInference::type_name_to_string(&conversion.target_type) != enum_name {
-      return None;
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
     }
-    let operand = match &*conversion.operand {
-      Expr::Grouped(inner) => inner.as_ref(),
+    // A typed element position supplies the enum type, so the explicit
+    // `as Enum` conversion is optional here (an array literal still needs it,
+    // because a literal has no element type of its own). When present, the
+    // conversion must name this same enum.
+    let operand = match expr {
+      Expr::Conversion(conversion) => {
+        if TypeInference::type_name_to_string(&conversion.target_type) != enum_name {
+          return None;
+        }
+        let mut inner = &*conversion.operand;
+        while let Expr::Grouped(grouped) = inner {
+          inner = grouped;
+        }
+        inner
+      }
       other => other,
     };
     let (variant_name, arguments): (&str, &[Expr]) = match operand {

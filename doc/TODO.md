@@ -1483,7 +1483,10 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     - **Enum arrays**: `[Nothing as Thing, Named("x") as Thing]` folds through a
       new `Constant::Variant` (IR model, printer/parser, interpreter
       materialiser). The variant's discriminant and payload words match the
-      runtime constructor's layout, so a folded value reads back identically.
+      runtime constructor's layout, so a folded value reads back identically. A
+      uniform fill of a variant (`of 10 elements filled with Point`) folds
+      through the same path; a typed element position supplies the enum type,
+      so the `as Enum` conversion is optional there.
     - **Latent bug fixed**: an element or field write stored the written value as
       the root variable's constant (`seed[1] = 9` made `seed` look like
       `Int(9)`); only a whole-variable assignment updates the constant now.
