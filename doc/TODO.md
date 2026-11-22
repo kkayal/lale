@@ -42,7 +42,7 @@ convenience only and may change.
 30. Review error reporting pipeline — Large (~1–2 w)
 31. Resource types with destructors — Large (~1–2 w)
 32. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #30 (soft)_
-33. Non-constant global initialisers are accepted — Medium (~1–2 d) — [T-050] — _array half done; scalar half and two folder limits open_
+33. Module-level constants: two array forms are rejected conservatively — Small (~0.5–1 d) — [T-050]
 34. ✅ ~~Stale bounds-check and implementation-status documentation~~ — Small (~0.5 d) — [T-051]
 
 Notes on the non-obvious placements:
@@ -1452,64 +1452,70 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     [T-007] (the lookup key) and [T-031] item 5 (the `use` / `import fn`
     decision).
 
-21. **[T-050] Non-constant global initialisers are accepted**
+21. **[T-050] Module-level constants: two array forms are rejected conservatively**
 
     #### Status
 
-    🟡 Partially fixed (2026-11-22) — the array half is enforced; the scalar
-    half and two conservative false rejections remain.
+    🟡 Mostly fixed (2026-11-22) — the scalar and array gates are enforced. Two
+    constant array forms are still rejected.
 
     #### Source
 
-    `src/semantic_analysis/analyzer.rs` (module-scope `var` registration) and the
-    constant folder.
+    `src/semantic_analysis/analyzer.rs` (`needs_constant_global_initializer` /
+    `is_constant_initializer`) and the IR constant folder.
 
     #### Problem
 
     §2.1.6 requires a module-level `var` initialiser to be a compile-time
-    constant. Historically both `var nums as array of i32 = [make(), 2]` and
-    `var x as i32 = make()` were accepted and constructed at module load.
-    Arrays now reject this (see Done); scalars still accept it (see Remaining).
-    The proposal's parenthetical claim that scalars are already rejected is not
-    true today.
+    constant. Historically `var nums as array of i32 = [make(), 2]` and
+    `var x as i32 = make()` were both accepted and constructed at module load.
 
-    #### Done (array half)
-    - `SemanticAnalyzer::needs_constant_global_initializer` gates every
-      module-level variable whose declared or inferred type is an array.
+    #### Done (2026-11-22)
+    - `needs_constant_global_initializer` gates the scalar family, `text`,
+      `binary`, optional variants of those, and arrays.
     - `is_constant_initializer` folds literals, uniform fills, scalar
       conversions, struct constructors, `nothing`, and references to tracked
-      scalar constants.
+      constants.
     - A rejected declaration reports: “a module-level `var` needs a compile-time
       constant initialiser; … Move the setup into top-level code
       (ARCHITECTURE §5.29, LDP-0003 §2.1.6)”.
-    - Tests in `tests/runtime/static_folding_tests.rs`: a whole-value call, an
-      element call, and a nested element call are rejected; an empty literal, a
-      shape-only zero-product declaration, a uniform fill, and the folded
-      literal forms are accepted.
+    - Fixtures were migrated in one increment: a non-constant global declares a
+      constant default and assigns the original expression immediately after the
+      declaration, or the fixture wraps the code in a function when the
+      declaration itself carries the property under test.
+    - Tests in `tests/runtime/static_folding_tests.rs` cover a rejected array
+      whole value, element, nested element, scalar, and `text`; accepted
+      literal, fill, zero-product, scalar, and optional forms.
+    - `examples/complex.lale` was migrated the same way. Its stdout is unchanged
+      except the `#source_line` directive, which now reports line 52 instead of
+      line 47 (the migration added lines above it).
 
-    #### Remaining
-    - **Scalars keep the leniency** (`var x as i32 = make()`). Applying the gate
-      to every module-level `var` invalidates about 290 fixtures that declare a
-      scalar global from a call. Options:
-      1. apply the gate and migrate the fixtures in one increment;
-      2. keep scalars lenient for 1.0.0 and record the deviation in §2.1.6;
-      3. add a compile-time warning first, and make it an error later.
-    - **Two constant shapes are rejected conservatively** because the IR folder
-      cannot bake them into static data yet:
-      - a global seeded from a constant array global
-        (`var seed as array of i32 = [1, 2]`, then
-        `var copy as array of i32 = seed`);
-      - an array of enum variants (`[Nothing as Thing, Named("x") as Thing]`).
-        A bare variant inside an array literal is separately rejected by the
-        element-type rule (`%Thing__Nothing` vs `%Thing`).
+    #### Remaining (array-only)
 
-      Both values are semantically constant under §2.1.6; accepting them before
-      the folder supports array identifiers and enum variants would reintroduce
-      module-load runtime work. Fix together with that folder support.
+    **Two semantically constant array forms are rejected because the IR folder
+    cannot bake them into static data yet:**
+
+    - a global seeded from a constant array global
+      (`var seed as array of i32 = [1, 2]`, then
+      `var copy as array of i32 = seed`);
+    - an array of enum variants
+      (`[Nothing as Thing, Named("x") as Thing]`). A bare variant inside an
+      array literal is separately rejected by the element-type rule
+      (`%Thing__Nothing` vs `%Thing`).
+
+    Accepting them before the folder supports array identifiers and enum
+    variants would reintroduce module-load runtime work. Fix together with that
+    folder support.
+
+    Other initialisers that are constant in principle but not foldable today are
+    rejected as well — for example `size of`, text concatenation (`~`), power,
+    shifts, bitwise operators, `value of` over a constant, and an index or
+    member read of a constant. They follow §2.1.6's “the compiler can fold”
+    wording; each needs folder support before the gate can admit it.
 
     #### Effort
 
-    Medium (~1–2 d) for the remaining scalar half and folder limits.
+    Small (~0.5–1 d) — folder work for the two array forms.
 
     #### Depends on
 
@@ -3093,11 +3099,11 @@ function-local jagged fill destroying a descriptor value). The output statements
 (`write`, `warn`, `log`) share `debug`'s array-literal rule, so `write [0]` is a
 clear semantic error instead of an internal compiler error.
 
-V-8's array half is fixed; its scalar half stays open as [T-050]. V-9 and V-12
-are fixed, so [T-051] is closed. A second pass found and fixed **M-1** (array
-source properties are now validated in every member-access position); every
-L-/D- item from that pass has also been resolved (rows restated, plan text
-corrected).
+V-8 is fixed for the scalar family, `text`, `binary`, and arrays; two constant
+array forms stay open as [T-050]. V-9 and V-12 are fixed, so [T-051] is closed.
+A second pass found and fixed **M-1** (array source properties are now validated
+in every member-access position); every L-/D- item from that pass has also been
+resolved (rows restated, plan text corrected).
 
 #### Design
 

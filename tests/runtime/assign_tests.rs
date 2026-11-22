@@ -389,7 +389,8 @@ var arr as array of i64 = [1, 2, 3, 4, 5]
 arr[1] = 10
 arr[3] = 30
 arr[5] = 50
-var sum as i64 = arr[1] + arr[3] + arr[5]
+var sum as i64 = 0
+sum = arr[1] + arr[3] + arr[5]
 write sum
 "#;
     let result = run_interpreter(code);
@@ -455,7 +456,8 @@ fn modify_array() returns i64
     return arr[2]
 end fn
 
-var result as i64 = modify_array()
+var result as i64 = 0
+result = modify_array()
 write result
 "#;
     let result = run_interpreter(code);
@@ -518,7 +520,8 @@ arr[1] = 1
 arr[2] = 2
 arr[3] = 3
 arr[4] = 4
-var sum as i64 = arr[1] + arr[2] + arr[3] + arr[4]
+var sum as i64 = 0
+sum = arr[1] + arr[2] + arr[3] + arr[4]
 write sum
 "#;
     let result = run_interpreter(code);
@@ -626,7 +629,8 @@ write matrix[1][2]
 var matrix as 2D array of i64 = [[(1 as i64), (2 as i64)], [(3 as i64), (4 as i64)]]
 matrix[1][1] = (10 as i64)
 matrix[2][2] = (40 as i64)
-var sum as i64 = matrix[1][1] + matrix[2][2]
+var sum as i64 = 0
+sum = matrix[1][1] + matrix[2][2]
 write sum
 "#;
     let result = run_interpreter(code);
@@ -663,7 +667,8 @@ write arr[2]
   fn test_array_swap_elements() {
     let code = r#"
 var arr as array of i64 = [1, 2, 3]
-var temp as i64 = arr[1]
+var temp as i64 = 0
+temp = arr[1]
 arr[1] = arr[3]
 arr[3] = temp
 write arr[1]
@@ -840,7 +845,8 @@ write arr[5]
   fn test_array_swap_elements() {
     let code = r#"
 var arr as array of i64 = [100, 200, 300]
-var temp as i64 = arr[1]
+var temp as i64 = 0
+temp = arr[1]
 arr[1] = arr[3]
 arr[3] = temp
 write arr[1]
@@ -1191,7 +1197,8 @@ write arr[3]
     // Test summing 1D array elements (2D array access has separate issues)
     let code = r#"
 var arr as array of i64 = [1 as i64, 2 as i64, 3 as i64]
-var sum as i64 = arr[1] + arr[2] + arr[3]
+var sum as i64 = 0
+sum = arr[1] + arr[2] + arr[3]
 write sum
 "#;
     let result = run_interpreter(code);
@@ -1203,7 +1210,8 @@ write sum
   fn test_array_swap_first_last() {
     let code = r#"
 var arr as array of i64 = [1 as i64, 2 as i64, 3 as i64]
-var temp as i64 = arr[1]
+var temp as i64 = 0
+temp = arr[1]
 arr[1] = arr[3]
 arr[3] = temp
 write arr[1]

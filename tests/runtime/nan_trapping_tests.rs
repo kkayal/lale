@@ -58,7 +58,8 @@ write a
 fn test_nan_traps() {
   // `(-1.0) ^ 0.5` is `NaN` (square root of a negative number) and must abort.
   let code = r#"
-var a as f64 = (-1.0) ^ 0.5
+var a as f64 = 0
+a = (-1.0) ^ 0.5
 write a
 "#;
   let err = run_lale_full(code).expect_err("NaN must trap at runtime");

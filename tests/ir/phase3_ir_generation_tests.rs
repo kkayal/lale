@@ -49,7 +49,8 @@ fn test_phase3_1_function_call_simple() {
             return a + b
         end fn
 
-        var result as i32 = add(5, 3)
+        var result as i32 = 0
+        result = add(5, 3)
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -66,7 +67,8 @@ fn test_phase3_1_function_call_no_args() {
             return 42
         end fn
 
-        var result as i32 = get_value()
+        var result as i32 = 0
+        result = get_value()
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -82,7 +84,8 @@ fn test_phase3_1_function_call_multiple_args() {
             return a + b + c
         end fn
 
-        var result as i32 = calculate(1, 2, 3)
+        var result as i32 = 0
+        result = calculate(1, 2, 3)
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -100,7 +103,8 @@ fn test_phase3_1_function_call_with_expressions() {
 
         var x as i32 = 5
         var y as i32 = 10
-        var result as i32 = multiply(x + 2 as i32, y - 3 as i32)
+        var result as i32 = 0
+        result = multiply(x + 2 as i32, y - 3 as i32)
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -120,7 +124,8 @@ fn test_phase3_1_nested_function_calls() {
             return a * b
         end fn
 
-        var result as i32 = multiply(add(2, 3), add(4, 5))
+        var result as i32 = 0
+        result = multiply(add(2, 3), add(4, 5))
     "#;
   let result = generate_ir_for_source(source);
   assert!(result.is_ok(), "Nested function calls should generate IR");
@@ -133,7 +138,8 @@ fn test_phase3_1_function_call_in_expression() {
             return 10
         end fn
 
-        var result as i32 = get_value() + 5 as i32
+        var result as i32 = 0
+        result = get_value() + 5 as i32
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -151,7 +157,8 @@ fn test_phase3_2_left_shift_operator() {
   let source = r#"
         var x as i32 = 4
         var shift_amount as i32 = 2
-        var shifted as i32 = x unsigned left shift shift_amount
+        var shifted as i32 = 0
+        shifted = x unsigned left shift shift_amount
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -166,7 +173,8 @@ fn test_phase3_2_right_shift_operator() {
   let source = r#"
         var x as i32 = 16
         var shift_amount as i32 = 2
-        var shifted as i32 = x unsigned right shift shift_amount
+        var shifted as i32 = 0
+        shifted = x unsigned right shift shift_amount
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -181,10 +189,12 @@ fn test_phase3_2_shift_with_expressions() {
   let source = r#"
         var x as i32 = 8
         var shift_amount as i32 = 2
-        var result1 as i32 = x unsigned left shift shift_amount
+        var result1 as i32 = 0
+        result1 = x unsigned left shift shift_amount
         var one as i32 = 1
         var adjusted as i32 = shift_amount + one
-        var result2 as i32 = x unsigned right shift adjusted
+        var result2 as i32 = 0
+        result2 = x unsigned right shift adjusted
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -199,7 +209,8 @@ fn test_phase3_2_multiple_shifts() {
   let source = r#"
         var x as i32 = 1
         var four as i32 = 4
-        var result as i32 = x unsigned left shift four
+        var result as i32 = 0
+        result = x unsigned left shift four
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -216,9 +227,12 @@ fn test_phase3_2_shift_in_arithmetic() {
         var y as i32 = 3
         var three as i32 = 3
         var one as i32 = 1
-        var left_shifted as i32 = x unsigned left shift three
-        var right_shifted as i32 = y unsigned right shift one
-        var result as i32 = left_shifted + right_shifted
+        var left_shifted as i32 = 0
+        left_shifted = x unsigned left shift three
+        var right_shifted as i32 = 0
+        right_shifted = y unsigned right shift one
+        var result as i32 = 0
+        result = left_shifted + right_shifted
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -299,7 +313,8 @@ fn test_phase3_3_dereference_chain() {
 fn test_phase3_4_size_of_operator() {
   let source = r#"
         var x as i32 = 42
-        var sz as u32 = size of x
+        var sz as u32 in <bytes> = 0
+        sz = size of x
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -313,7 +328,8 @@ fn test_phase3_4_size_of_operator() {
 fn test_phase3_4_type_of_operator() {
   let source = r#"
         var x as i32 = 42
-        var typ as text = #type of x
+        var typ as text = ""
+        typ = #type of x
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -327,7 +343,8 @@ fn test_phase3_4_type_of_operator() {
 fn test_phase3_4_unit_of_operator() {
   let source = r#"
         var x as i32 = 42
-        var unit as text = #unit of x
+        var unit as text = ""
+        unit = #unit of x
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -341,9 +358,12 @@ fn test_phase3_4_unit_of_operator() {
 fn test_phase3_4_query_operators_combined() {
   let source = r#"
         var x as i32 = 42
-        var sz as u32 = size of x
-        var typ as text = #type of x
-        var unit as text = #unit of x
+        var sz as u32 in <bytes> = 0
+        sz = size of x
+        var typ as text = ""
+        typ = #type of x
+        var unit as text = ""
+        unit = #unit of x
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -358,7 +378,8 @@ fn test_phase3_4_size_of_in_expression() {
   let source = r#"
         var x as i32 = 42
         var y as i32 = 10
-        var result as u32 = size of x
+        var result as u32 in <bytes> = 0
+        result = size of x
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -377,7 +398,8 @@ fn test_phase3_5_string_append() {
   let source = r#"
         var str1 as text = "Hello"
         var str2 as text = "World"
-        var result as text = str1 ~ str2
+        var result as text = ""
+        result = str1 ~ str2
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -390,7 +412,8 @@ fn test_phase3_5_string_append() {
 #[test]
 fn test_phase3_5_string_append_with_literals() {
   let source = r#"
-        var result as text = "Hello" ~ "World"
+        var result as text = ""
+        result = "Hello" ~ "World"
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -403,8 +426,10 @@ fn test_phase3_5_string_append_with_literals() {
 #[test]
 fn test_phase3_5_multiple_string_appends() {
   let source = r#"
-        var str1 as text = "Hello" ~ " "
-        var result as text = str1 ~ "World"
+        var str1 as text = ""
+        str1 = "Hello" ~ " "
+        var result as text = ""
+        result = str1 ~ "World"
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -422,7 +447,8 @@ fn test_phase3_5_array_append() {
   let source = r#"
         var str1 as text = "arr1"
         var str2 as text = "arr2"
-        var result as text = str1 ~ str2
+        var result as text = ""
+        result = str1 ~ str2
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -444,7 +470,8 @@ fn test_phase3_integration_function_with_shifts() {
             return x unsigned left shift two
         end fn
 
-        var value as i32 = shift_left_twice(5)
+        var value as i32 = 0
+        value = shift_left_twice(5)
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -459,9 +486,12 @@ fn test_phase3_integration_mixed_operators() {
   let source = r#"
         var x as i32 = 8
         var y as i32 = 2
-        var left as i32 = x unsigned left shift y
-        var right as i32 = x unsigned right shift y
-        var result as i32 = left + right
+        var left as i32 = 0
+        left = x unsigned left shift y
+        var right as i32 = 0
+        right = x unsigned right shift y
+        var result as i32 = 0
+        result = left + right
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -481,9 +511,12 @@ fn test_phase3_integration_complex_expression() {
         var x as i32 = 5
         var y as i32 = 3
         var one as i32 = 1
-        var x_shifted as i32 = x unsigned left shift one
-        var y_shifted as i32 = y unsigned right shift one
-        var result as i32 = compute(x_shifted, y_shifted)
+        var x_shifted as i32 = 0
+        x_shifted = x unsigned left shift one
+        var y_shifted as i32 = 0
+        y_shifted = y unsigned right shift one
+        var result as i32 = 0
+        result = compute(x_shifted, y_shifted)
     "#;
   let result = generate_ir_for_source(source);
   assert!(

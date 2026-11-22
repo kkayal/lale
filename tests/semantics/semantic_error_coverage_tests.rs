@@ -352,7 +352,8 @@ fn compute(mass as f64 in <kg>, vel as f64 in <m/s>) returns f64 in <kg*m^2/s^2>
     debug 0.5 * mass * vel^2\n\
     return 0.5 as f64 * mass * vel ^ 2\n\
 end fn\n\
-var result as f64 in <kg*m^2/s^2> = compute(10.0 <kg>, 5.0 <m/s>)\n\
+var result as f64 in <kg*m^2/s^2> = 0.0\n\
+result = compute(10.0 <kg>, 5.0 <m/s>)\n\
 write result\n";
   let stderr = run_debug_snippet(code);
   assert!(
@@ -1030,7 +1031,8 @@ fn test_dot_product_multiplies_units() {
     r#"
 var e_m as array of f64 in <m> = []
 var e_s as array of f64 in <s> = []
-var ok as f64 in <m*s> = e_m dot e_s
+var ok as f64 in <m*s> = 0.0
+ok = e_m dot e_s
 "#,
   );
   assert!(
@@ -1041,9 +1043,11 @@ var ok as f64 in <m*s> = e_m dot e_s
 
   assert_error(
     r#"
+fn check() returns nothing
 var e_m as array of f64 in <m> = []
 var e_s as array of f64 in <s> = []
 var bad as f64 in <m> = e_m dot e_s
+end fn
 "#,
     "Unit mismatch for 'bad'",
   );

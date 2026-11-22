@@ -108,7 +108,7 @@ fn test_byte_ordering_rejected() {
 #[test]
 fn test_byte_bitwise_and_invert() {
   let (stdout, stderr, success) =
-    run_lale("var a as byte = 0x0F\nvar b as byte = invert a\nwrite b\n");
+    run_lale("var a as byte = 0x0F\nvar b as byte = 0x00\nb = invert a\nwrite b\n");
   assert!(success, "byte bitwise should compile: {stderr}");
   assert_eq!(stdout, "0xF0\n");
 }
@@ -138,9 +138,12 @@ fn test_byte_to_u8_and_back() {
 fn test_integer_bitwise_and_or_xor_execution() {
   // x = 3 (0b11): and 1 → 1, or 4 → 7, xor 1 → 2.
   let code = "var x as u8 = 3\n\
-               var a as u8 = x bitwise and 1 as u8\n\
-               var o as u8 = x bitwise or 4 as u8\n\
-               var xo as u8 = x bitwise xor 1 as u8\n\
+               var a as u8 = 0\n\
+               a = x bitwise and 1 as u8\n\
+               var o as u8 = 0\n\
+               o = x bitwise or 4 as u8\n\
+               var xo as u8 = 0\n\
+               xo = x bitwise xor 1 as u8\n\
                write a\n\
                write o\n\
                write xo\n";
@@ -157,7 +160,7 @@ fn test_integer_bitwise_and_or_xor_execution() {
 #[test]
 fn test_binary_constructor_and_member_access() {
   let (stdout, stderr, success) = run_lale(
-    "use all from std.full\nvar b as binary = binary(__lale_malloc(3 as u64), 3 as u64)\nwrite b.bytes\n",
+    "use all from std.full\nfn check() returns nothing\nvar b as binary = binary(__lale_malloc(3 as u64), 3 as u64)\nwrite b.bytes\nend fn\n\ncheck()\n",
   );
   assert!(success, "binary construction should compile: {stderr}");
   assert_eq!(stdout, "3\n");
@@ -171,6 +174,7 @@ fn test_binary_read_bytes_write_bytes_roundtrip() {
 
   let write_code = format!(
     "use openFile, writeBytes, closeFile from std.file_io\n\
+     fn check() returns nothing\n\
      var fd as i32? = openFile(\"{path_str}\", \"w\")\n\
      var f as i32 = value of fd\n\
      var payload as binary = binary(__lale_malloc(4 as u64), 4 as u64)\n\
@@ -183,7 +187,9 @@ fn test_binary_read_bytes_write_bytes_roundtrip() {
      unsafe value at p3 = 68 as u8\n\
      var written as i64 = writeBytes(f, payload)\n\
      var c as i32 = closeFile(f)\n\
-     write written\n"
+     write written\n\
+     end fn\n\
+     check()\n"
   );
   let (stdout, stderr, success) = run_lale(&write_code);
   assert!(success, "writeBytes should succeed: {stderr}");
@@ -191,6 +197,7 @@ fn test_binary_read_bytes_write_bytes_roundtrip() {
 
   let read_code = format!(
     "use openFile, readBytes, closeFile from std.file_io\n\
+     fn check() returns nothing\n\
      var fd as i32? = openFile(\"{path_str}\", \"r\")\n\
      var f as i32 = value of fd\n\
      var data as binary = readBytes(f, 4 as i64)\n\
@@ -207,7 +214,9 @@ fn test_binary_read_bytes_write_bytes_roundtrip() {
      write b1\n\
      write b2\n\
      write b3\n\
-     var c as i32 = closeFile(f)\n"
+     var c as i32 = closeFile(f)\n\
+     end fn\n\
+     check()\n"
   );
   let (stdout, stderr, success) = run_lale(&read_code);
   assert!(success, "readBytes should succeed: {stderr}");
@@ -226,12 +235,15 @@ fn test_binary_by_value_param_deep_copy() {
        var p as pointer = b.ptr\n\
        unsafe value at p = 88 as u8\n\
      end fn\n\
+     fn check() returns nothing\n\
      var data as binary = binary(__lale_malloc(1 as u64), 1 as u64)\n\
      unsafe value at data.ptr = 65 as u8\n\
      mutate(data)\n\
      var q as pointer = data.ptr\n\
      var v as u8 = unsafe value at q unsafe bitcast\n\
-     write v\n",
+     write v\n\
+     end fn\n\
+     check()\n",
   );
   assert!(success, "binary deep-copy should compile: {stderr}");
   // The caller's byte must remain 'A' (65), not the callee's 'X' (88).

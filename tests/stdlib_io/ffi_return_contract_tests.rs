@@ -604,8 +604,12 @@ fn binary_copy_and_ref_report_the_declared_length() {
     r#"
 import fn signature malloc(n as u64) returns copy binary of n bytes
 
-var b as binary = malloc(3 as u64)
-write b.bytes
+fn check() returns nothing
+    var b as binary = malloc(3 as u64)
+    write b.bytes
+end fn
+
+check()
 "#,
   );
   assert!(copy_ok, "copy run failed: {copy_stderr}");
@@ -633,7 +637,8 @@ fn zero_count_text_return_builds_an_empty_text() {
     r#"
 import fn signature malloc(n as u64) returns copy text of n chars
 
-var t as text = malloc(0 as u64)
+var t as text = ""
+t = malloc(0 as u64)
 write t.bytes
 write t.chars
 "#,
@@ -794,7 +799,8 @@ fn text_scan_rejects_a_buffer_shorter_than_declared() {
     r#"
 import fn signature malloc(n as u64) returns copy text of n chars
 
-var t as text = malloc(4 as u64)
+var t as text = ""
+t = malloc(4 as u64)
 write t.bytes
 "#,
   );

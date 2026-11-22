@@ -94,10 +94,14 @@ write c
 fn test_zero_sum_divisor_warns() {
   // `a + b` folds to 0, so `100 / (a + b)` is a division by zero and must warn.
   let code = r#"
+fn check() returns nothing
 var a as i32 = 5
 var b as i32 = -5
 var c as i32 = 100 / (a + b)
 write c
+end fn
+
+check()
 "#;
   let err = run_lale_full(code).expect_err("division by a zero sum must trap");
   assert!(

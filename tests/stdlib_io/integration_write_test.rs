@@ -139,7 +139,8 @@ fn get_value() returns f64
     return 3.14
 end fn
 
-var result as f64 = get_value()
+var result as f64 = 0.0
+result = get_value()
 write result
         "#;
     let ir = get_ir(code);

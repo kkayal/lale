@@ -272,7 +272,8 @@ fn test_triple_quoted_multiline_with_embedded_values() {
   let code = r#"
 var date as text = "2026-08-30"
 var count as i32 = 3
-var report as text = """
+var report as text = ""
+report = """
 Report for {date}
    Items processed: {count}
 """
@@ -325,9 +326,11 @@ fn test_error_stack_core_ops_still_work() {
   let code = r#"
 add error "alpha"
 add error "beta"
-var first as text = last error
+var first as text = ""
+first = last error
 write first
-var second as text = last error
+var second as text = ""
+second = last error
 write second
 when not (errors has messages)
     write "drained"

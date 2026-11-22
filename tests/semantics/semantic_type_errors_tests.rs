@@ -652,7 +652,8 @@ fn test_semantic_shift_left_same_types() {
   let code = r#"
 var x as u32 = 5
 var y as u32 = 2
-var result as u32 = x unsigned left shift y
+var result as u32 = 0
+result = x unsigned left shift y
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -684,7 +685,8 @@ fn test_semantic_shift_right_same_types() {
   let code = r#"
 var x as i32 = 20
 var y as i32 = 2
-var result as i32 = x signed right shift y
+var result as i32 = 0
+result = x signed right shift y
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -716,7 +718,8 @@ fn test_semantic_shift_unsigned_right_same_types() {
   let code = r#"
 var x as u32 = 20
 var y as u32 = 2
-var result as u32 = x unsigned right shift y
+var result as u32 = 0
+result = x unsigned right shift y
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -782,7 +785,8 @@ fn test_semantic_power_with_float_base_and_int_exponent() {
   let code = r#"
 var x as f64 = 5.0
 var y as i32 = 3
-var result as f64 = x ^ y
+var result as f64 = 0.0
+result = x ^ y
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -796,7 +800,8 @@ fn test_semantic_power_with_float_base_and_u64_exponent() {
   let code = r#"
 var base as f64 = 2.0
 var exp as u64 = 10
-var result as f64 = base ^ exp
+var result as f64 = 0.0
+result = base ^ exp
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Should allow float ^ any integer type");
@@ -807,7 +812,8 @@ fn test_semantic_power_with_int_base_and_int_exponent() {
   let code = r#"
 var x as i32 = 5
 var y as i32 = 3
-var result as i32 = x ^ y
+var result as i32 = 0
+result = x ^ y
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Should allow int ^ int (same types)");
@@ -995,7 +1001,8 @@ fn myFunc(x as i32) returns i32
     return x * (2 as i32)
 end fn
 
-var result as i32 = myFunc(5)
+var result as i32 = 0
+result = myFunc(5)
 "#;
   let analyzer = analyze_code(code);
   assert!(

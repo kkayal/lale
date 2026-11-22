@@ -50,17 +50,17 @@ const RESET: &str = "\x1b[0m";
 #[test]
 fn bounds_check_always_colors() {
   let code =
-    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
+    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = 0\n_ = arr[idx]\n";
   let expected =
-    format!("{RED}ERROR at -:3:19: array index out of bounds (index=5, elements=3){RESET}\n");
+    format!("{RED}ERROR at -:4:8: array index out of bounds (index=5, elements=3){RESET}\n");
   assert_abort_stderr(code, &["--color", "always"], &expected);
 }
 
 #[test]
 fn bounds_check_never_is_plain() {
   let code =
-    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
-  let expected = "ERROR at -:3:19: array index out of bounds (index=5, elements=3)\n";
+    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = 0\n_ = arr[idx]\n";
+  let expected = "ERROR at -:4:8: array index out of bounds (index=5, elements=3)\n";
   assert_abort_stderr(code, &["--color", "never"], expected);
 }
 
@@ -68,8 +68,8 @@ fn bounds_check_never_is_plain() {
 fn bounds_check_auto_is_plain_when_piped() {
   // The child's stderr is a pipe (not a TTY), so `auto` resolves to no color.
   let code =
-    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
-  let expected = "ERROR at -:3:19: array index out of bounds (index=5, elements=3)\n";
+    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = 0\n_ = arr[idx]\n";
+  let expected = "ERROR at -:4:8: array index out of bounds (index=5, elements=3)\n";
   assert_abort_stderr(code, &["--color", "auto"], expected);
 }
 
@@ -77,19 +77,19 @@ fn bounds_check_auto_is_plain_when_piped() {
 
 #[test]
 fn checked_overflow_always_colors_with_call_stack() {
-  let code = "fn inc(x as i8) returns i8\n  return x + 1\nend fn\n\nvar a as i8 = 127\nvar _ as i8 = inc(a)\n";
+  let code = "fn inc(x as i8) returns i8\n  return x + 1\nend fn\n\nvar a as i8 = 127\nvar _ as i8 = 0\n_ = inc(a)\n";
   let expected = format!(
     "{RED}ERROR at -:2:12: integer overflow in signed addition (i8){RESET}\n\n\
-     Call stack (most recent first):\n  1. inc_i8  at -:6\n"
+     Call stack (most recent first):\n  1. inc_i8  at -:7\n"
   );
   assert_abort_stderr(code, &["--color", "always"], &expected);
 }
 
 #[test]
 fn checked_overflow_never_is_plain() {
-  let code = "fn inc(x as i8) returns i8\n  return x + 1\nend fn\n\nvar a as i8 = 127\nvar _ as i8 = inc(a)\n";
+  let code = "fn inc(x as i8) returns i8\n  return x + 1\nend fn\n\nvar a as i8 = 127\nvar _ as i8 = 0\n_ = inc(a)\n";
   let expected = "ERROR at -:2:12: integer overflow in signed addition (i8)\n\n\
-     Call stack (most recent first):\n  1. inc_i8  at -:6\n";
+     Call stack (most recent first):\n  1. inc_i8  at -:7\n";
   assert_abort_stderr(code, &["--color", "never"], expected);
 }
 
@@ -97,7 +97,7 @@ fn checked_overflow_never_is_plain() {
 
 #[test]
 fn nan_always_colors() {
-  let code = "var a as f64 = (-1.0) ^ 0.5\nwrite a\n";
+  let code = "var a as f64 = 0\na = (-1.0) ^ 0.5\nwrite a\n";
   let expected =
     format!("{RED}ERROR: float power produced NaN — Lale treats NaN as an error{RESET}\n");
   assert_abort_stderr(code, &["--color", "always"], &expected);
@@ -105,7 +105,7 @@ fn nan_always_colors() {
 
 #[test]
 fn nan_never_is_plain() {
-  let code = "var a as f64 = (-1.0) ^ 0.5\nwrite a\n";
+  let code = "var a as f64 = 0\na = (-1.0) ^ 0.5\nwrite a\n";
   let expected = "ERROR: float power produced NaN — Lale treats NaN as an error\n";
   assert_abort_stderr(code, &["--color", "never"], expected);
 }

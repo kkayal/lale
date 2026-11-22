@@ -124,8 +124,10 @@ fn test_ir_gen_logical_operators() {
   let source = r#"
         var a as bool = true
         var b as bool = false
-        var result1 as bool = a and b
-        var result2 as bool = a or b
+        var result1 as bool = false
+        result1 = a and b
+        var result2 as bool = false
+        result2 = a or b
     "#;
   let result = generate_ir_for_source(source);
   assert!(result.is_ok(), "Logical operators should generate IR");
@@ -663,7 +665,8 @@ fn test_function_parameter_passing_simple_addition() {
             return x + y
         end fn
 
-        var result as i32 = add(5, 3)
+        var result as i32 = 0
+        result = add(5, 3)
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -680,7 +683,8 @@ fn test_function_parameter_passing_with_floats() {
             return a * b
         end fn
 
-        var product as f64 = multiply(2.5, 4.0)
+        var product as f64 = 0
+        product = multiply(2.5, 4.0)
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -697,9 +701,12 @@ fn test_function_parameter_passing_multiple_calls() {
             return x + x
         end fn
 
-        var first as i32 = double(10)
-        var second as i32 = double(20)
-        var third as i32 = double(30)
+        var first as i32 = 0
+        first = double(10)
+        var second as i32 = 0
+        second = double(20)
+        var third as i32 = 0
+        third = double(30)
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -721,7 +728,8 @@ fn test_function_parameter_passing_nested_calls() {
             return add(sum, sum)
         end fn
 
-        var result as i32 = double_add(5, 3)
+        var result as i32 = 0
+        result = double_add(5, 3)
     "#;
   let result = generate_ir_for_source(source);
   assert!(
@@ -740,7 +748,8 @@ fn test_function_parameter_passing_with_expressions() {
 
         var a as i32 = 100
         var b as i32 = 25
-        var result as i32 = subtract(a + b, a - b)
+        var result as i32 = 0
+        result = subtract(a + b, a - b)
     "#;
   let result = generate_ir_for_source(source);
   assert!(

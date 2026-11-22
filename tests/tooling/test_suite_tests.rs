@@ -694,7 +694,8 @@ fn maybe_int(flag as bool) returns i32?
     end if
 end fn
 
-var v as i32? = maybe_int(true)
+var v as i32? = nothing
+v = maybe_int(true)
 if v has value
     write value of v
 else

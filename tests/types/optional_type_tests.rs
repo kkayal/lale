@@ -44,7 +44,8 @@ fn maybe_value(flag as bool) returns i64?
     end if
 end fn
 
-var result as bool = maybe_value(true) has value
+var result as bool = false
+result = maybe_value(true) has value
 if result
     write "ok"
 else
@@ -67,7 +68,8 @@ fn maybe_value(flag as bool) returns i64?
     end if
 end fn
 
-var result as bool = maybe_value(false) has no value
+var result as bool = false
+result = maybe_value(false) has no value
 if result
     write "ok"
 else
@@ -90,7 +92,8 @@ fn maybe_value(flag as bool) returns i64?
     end if
 end fn
 
-var val as i64 = value of maybe_value(true)
+var val as i64 = 0
+val = value of maybe_value(true)
 write "{val}"
 "#;
   let (success, output) = run_lale(code);
@@ -109,7 +112,8 @@ fn maybe_value(flag as bool) returns i64?
     end if
 end fn
 
-var val as i64 = value of maybe_value(false)
+var val as i64 = 0
+val = value of maybe_value(false)
 write "{val}"
 "#;
   let (success, output) = run_lale(code);
@@ -177,7 +181,8 @@ fn test_optional_f64() {
 	    return a / b
 	end fn
 
-var result as f64? = safe_divide(10.0, 2.0)
+var result as f64? = nothing
+result = safe_divide(10.0, 2.0)
 if result has value
     write "ok"
 else
@@ -200,7 +205,8 @@ fn maybe_flag(flag as bool) returns bool?
     end if
 end fn
 
-var result as bool? = maybe_flag(true)
+var result as bool? = nothing
+result = maybe_flag(true)
 if result has value
     write "present"
 else
@@ -250,8 +256,10 @@ fn get_value(x as i64) returns i64?
     end if
 end fn
 
-var a as i64? = get_value(10)
-var b as i64? = get_value(0)
+var a as i64? = nothing
+a = get_value(10)
+var b as i64? = nothing
+b = get_value(0)
 
 if a has value
     if b has no value
@@ -295,7 +303,8 @@ write "ok"
 fn test_parse_float_valid() {
   let code = r#"
 use all from std.full
-var val as f64? = parse_float("3.14")
+var val as f64? = nothing
+val = parse_float("3.14")
 if val has value
     write "ok"
 else
@@ -311,7 +320,8 @@ end if
 fn test_parse_float_invalid_abc() {
   let code = r#"
 use all from std.full
-var val as f64? = parse_float("abc")
+var val as f64? = nothing
+val = parse_float("abc")
 if val has no value
     write "ok"
 else
@@ -331,7 +341,8 @@ end if
 fn test_parse_float_empty() {
   let code = r#"
 use all from std.full
-var val as f64? = parse_float("")
+var val as f64? = nothing
+val = parse_float("")
 if val has no value
     write "ok"
 else
@@ -351,7 +362,8 @@ end if
 fn test_parse_float_trailing_garbage() {
   let code = r#"
 use all from std.full
-var val as f64? = parse_float("123abc")
+var val as f64? = nothing
+val = parse_float("123abc")
 if val has no value
     write "ok"
 else
@@ -371,7 +383,8 @@ end if
 fn test_parse_int_valid() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int("42")
+var val as i64? = nothing
+val = parse_int("42")
 if val has value
     write "ok"
 else
@@ -387,7 +400,8 @@ end if
 fn test_parse_int_rejects_float() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int("3.14")
+var val as i64? = nothing
+val = parse_int("3.14")
 if val has no value
     write "ok"
 else
@@ -407,7 +421,8 @@ end if
 fn test_parse_int_rejects_abc() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int("abc")
+var val as i64? = nothing
+val = parse_int("abc")
 if val has no value
     write "ok"
 else
@@ -427,7 +442,8 @@ end if
 fn test_parse_int_negative() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int("-5")
+var val as i64? = nothing
+val = parse_int("-5")
 if val has value
     write "ok"
 else
@@ -443,7 +459,8 @@ end if
 fn test_parse_uint_valid() {
   let code = r#"
 use all from std.full
-var val as u64? = parse_uint("99")
+var val as u64? = nothing
+val = parse_uint("99")
 if val has value
     write "ok"
 else
@@ -459,7 +476,8 @@ end if
 fn test_parse_uint_rejects_negative() {
   let code = r#"
 use all from std.full
-var val as u64? = parse_uint("-1")
+var val as u64? = nothing
+val = parse_uint("-1")
 if val has no value
     write "ok"
 else
@@ -479,7 +497,8 @@ end if
 fn test_parse_uint_rejects_float() {
   let code = r#"
 use all from std.full
-var val as u64? = parse_uint("1.5")
+var val as u64? = nothing
+val = parse_uint("1.5")
 if val has no value
     write "ok"
 else
@@ -499,7 +518,8 @@ end if
 fn test_parse_uint_rejects_abc() {
   let code = r#"
 use all from std.full
-var val as u64? = parse_uint("abc")
+var val as u64? = nothing
+val = parse_uint("abc")
 if val has no value
     write "ok"
 else
@@ -526,7 +546,8 @@ end if
 fn test_parse_int_rejects_leading_whitespace() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int(" 42")
+var val as i64? = nothing
+val = parse_int(" 42")
 if val has no value
     write "ok"
 else
@@ -546,7 +567,8 @@ end if
 fn test_parse_int_rejects_trailing_whitespace() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int("42 ")
+var val as i64? = nothing
+val = parse_int("42 ")
 if val has no value
     write "ok"
 else
@@ -566,7 +588,8 @@ end if
 fn test_parse_float_rejects_leading_whitespace() {
   let code = r#"
 use all from std.full
-var val as f64? = parse_float(" 3.14")
+var val as f64? = nothing
+val = parse_float(" 3.14")
 if val has no value
     write "ok"
 else
@@ -586,7 +609,8 @@ end if
 fn test_parse_uint_rejects_trailing_whitespace() {
   let code = r#"
 use all from std.full
-var val as u64? = parse_uint("99 ")
+var val as u64? = nothing
+val = parse_uint("99 ")
 if val has no value
     write "ok"
 else
@@ -608,7 +632,8 @@ fn test_strtol_honors_base() {
 import fn signature strtol(nptr as pointer, endptr as pointer, base as i32) returns i64
 var s as text = "ff"
 var endptr as pointer = 0 as pointer
-var val as i64 = strtol(s.ptr, pointer to endptr, 16 as i32)
+var val as i64 = 0
+val = strtol(s.ptr, pointer to endptr, 16 as i32)
 if val == 255 as i64
     write "ok"
 else
@@ -626,7 +651,8 @@ fn test_strtoul_honors_base() {
 import fn signature strtoul(nptr as pointer, endptr as pointer, base as i32) returns u64
 var s as text = "ff"
 var endptr as pointer = 0 as pointer
-var val as u64 = strtoul(s.ptr, pointer to endptr, 16 as i32)
+var val as u64 = 0
+val = strtoul(s.ptr, pointer to endptr, 16 as i32)
 if val == 255 as u64
     write "ok"
 else
@@ -647,7 +673,8 @@ fn test_add_error_and_last_error() {
   let code = r#"
 use all from std.full
 add error "something broke"
-var msg as text = last error
+var msg as text = ""
+msg = last error
 write msg
 "#;
   let (success, output) = run_lale(code);
@@ -696,10 +723,12 @@ fn test_last_error_consumes() {
 use all from std.full
 add error "alpha"
 add error "beta"
-var first as text = last error
+var first as text = ""
+first = last error
 // first should be "beta" (LIFO) — just write it to verify
 write first
-var second as text = last error
+var second as text = ""
+second = last error
 // second should be "alpha"
 write second
 	if not (errors has messages)
@@ -721,7 +750,8 @@ write second
 fn test_last_error_empty_stack_returns_nothing() {
   let code = r#"
 use all from std.full
-var msg as text = last error
+var msg as text = ""
+msg = last error
 write msg
 "#;
   let (success, output) = run_lale(code);
@@ -814,8 +844,10 @@ fn maybe() returns i64?
     return 42
 end fn
 
-var opt as i64? = maybe()
-var val as i64 = value of opt
+var opt as i64? = nothing
+opt = maybe()
+var val as i64 = 0
+val = value of opt
 "#;
   let (success, output) = run_lale(code);
   assert!(success, "Code should compile successfully");
@@ -834,9 +866,11 @@ fn maybe() returns i64?
     return 42
 end fn
 
-	var result as i64? = maybe()
+	var result as i64? = nothing
+	result = maybe()
 	if result has value
-	    var val as i64 = value of result
+	    var val as i64 = 0
+	    val = value of result
 	    write "{val}"
 	else
 	    move on
@@ -883,7 +917,8 @@ fn maybe() returns i64?
     return nothing
 end fn
 
-var val as i64? = maybe()
+var val as i64? = nothing
+val = maybe()
 if val has value
     write "present"
 else
@@ -934,7 +969,8 @@ fn maybe() returns i64?
     return nothing
 end fn
 
-	var val as i64? = maybe()
+	var val as i64? = nothing
+	val = maybe()
 	if val has no value
 	    write "absent"
 	else
@@ -1018,7 +1054,8 @@ fn process(val as f64) returns f64?
     return x
 end fn
 
-var r as f64? = process(1.0)
+var r as f64? = nothing
+r = process(1.0)
 if r has value
     write "ok"
 else
@@ -1046,7 +1083,8 @@ fn process(val as f64) returns f64?
     return x
 end fn
 
-var r as f64? = process(-1.0)
+var r as f64? = nothing
+r = process(-1.0)
 if r has no value
     write "absent"
 else
@@ -1083,7 +1121,8 @@ fn process(val as f64) returns f64?
     return x + 1.0
 end fn
 
-var r as f64? = process(5.0)
+var r as f64? = nothing
+r = process(5.0)
 if r has value
     write "ok"
 else
@@ -1106,7 +1145,8 @@ fn maybe(val as f64) returns f64?
     end if
 end fn
 
-var x as f64 = maybe(-1.0)?
+var x as f64 = 0
+x = maybe(-1.0)?
 write "should not reach"
 "#;
   let (success, output) = run_lale(code);

@@ -322,6 +322,60 @@ var grid as 2D array of i32 = [[1, 2], [make(), 4]]
   );
 }
 
+/// §2.1.6 applies to the scalar family too: a call-producing initialiser is
+/// rejected for a scalar and for `text`, and each diagnostic names its subject.
+#[test]
+fn non_constant_scalar_globals_are_rejected() {
+  let code = r#"
+fn make() returns i32
+    return 5
+end fn
+
+fn make_text() returns text
+    return "x"
+end fn
+
+var x as i32 = make()
+var t as text = make_text()
+"#;
+  let (stdout, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
+  assert!(
+    !success,
+    "non-constant scalar globals must be rejected; stdout: {stdout}"
+  );
+  assert!(
+    stderr.contains("'make()'") && stderr.contains("'make_text()'"),
+    "each rejected initialiser must be named, got: {stderr}"
+  );
+}
+
+/// Foldable scalar, `text`, and optional-scalar initialisers stay accepted.
+#[test]
+fn constant_scalar_globals_are_accepted() {
+  let code = r#"
+var a as i32 = 2 + 3
+var b as bool = true
+var c as bool = true and not false
+var t as text = "x"
+var o as i32? = nothing
+
+fn check() returns nothing
+    write a
+    write b
+    write c
+    write t
+    when o has no value
+        write "none"
+    end when
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "5\ntrue\ntrue\nx\nnone", "stderr: {stderr}");
+}
+
 /// Zero-product declarations are compile-time constants too: an empty literal
 /// folds, and a shape-only declaration emits a null-`ptr` descriptor with no
 /// payload (§2.1.6, §2.1.11).

@@ -3752,12 +3752,19 @@ impl<'a> SemanticAnalyzer<'a> {
   }
 
   /// A declared type whose module-level initialiser must be a compile-time
-  /// constant: a scalar family, `text` / `binary`, or an array of one
-  /// (LDP-0003 §2.1.6). An aggregate keeps its constructor path until aggregate
-  /// constants are folded into static data.
+  /// constant: a scalar family member, `text` / `binary`, or an array of one
+  /// (LDP-0003 §2.1.6). An aggregate or a pointer keeps its constructor path
+  /// until those constants are folded into static data.
   fn needs_constant_global_initializer(type_str: &str) -> bool {
     let base = TypeInference::optional_inner_type(type_str).trim();
-    is_array_type_str(base)
+    if is_array_type_str(base) {
+      return true;
+    }
+    // `binary` is `Other` in the category table, so it is named explicitly.
+    matches!(
+      TypeValidator::get_type_category(base),
+      TypeCategory::Numeric(_) | TypeCategory::Bool | TypeCategory::String | TypeCategory::Char
+    ) || base == "binary"
   }
 
   /// Whether `expr` is foldable to a module-level constant (ARCHITECTURE §5.29,
@@ -3801,6 +3808,15 @@ impl<'a> SemanticAnalyzer<'a> {
         }
       }
       Expr::NothingExpr => true,
+      // The IR folder evaluates logical operators and `not` on constants, so
+      // the gate admits the same forms (§2.1.6).
+      Expr::Binary(bin) if matches!(bin.operator, BinaryOp::And | BinaryOp::Or | BinaryOp::Xor) => {
+        self.is_constant_initializer(&bin.left, Some("bool"))
+          && self.is_constant_initializer(&bin.right, Some("bool"))
+      }
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::Not) => {
+        self.is_constant_initializer(&un.operand, Some("bool"))
+      }
       // A character (or boolean) literal is a constant by construction; the
       // numeric evaluator does not model the `char` type.
       Expr::CharLiteral(_) | Expr::BoolLiteral(_) => true,

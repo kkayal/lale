@@ -31,9 +31,13 @@ fn has_error_containing(analyzer: &lale::semantic_analysis::OwnedAnalyzer, text:
 #[test]
 fn test_value_at_infers_f64_type() {
   let code = r#"
-var mass as f64 = 42.0
-var p as pointer = pointer to mass
-var result as f64 = unsafe value at p
+fn check() returns nothing
+    var mass as f64 = 42.0
+    var p as pointer = pointer to mass
+    var result as f64 = unsafe value at p
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -46,9 +50,13 @@ var result as f64 = unsafe value at p
 #[test]
 fn test_value_at_infers_i32_type() {
   let code = r#"
-var count as i32 = 100
-var p as pointer = pointer to count
-var result as i32 = unsafe value at p
+fn check() returns nothing
+    var count as i32 = 100
+    var p as pointer = pointer to count
+    var result as i32 = unsafe value at p
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -61,9 +69,13 @@ var result as i32 = unsafe value at p
 #[test]
 fn test_value_at_infers_u8_type() {
   let code = r#"
-var byte as u8 = 255
-var p as pointer = pointer to byte
-var result as u8 = unsafe value at p
+fn check() returns nothing
+    var byte as u8 = 255
+    var p as pointer = pointer to byte
+    var result as u8 = unsafe value at p
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -76,9 +88,13 @@ var result as u8 = unsafe value at p
 #[test]
 fn test_value_at_infers_u32_type() {
   let code = r#"
-var value as u32 = 12345
-var p as pointer = pointer to value
-var result as u32 = unsafe value at p
+fn check() returns nothing
+    var value as u32 = 12345
+    var p as pointer = pointer to value
+    var result as u32 = unsafe value at p
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -91,9 +107,13 @@ var result as u32 = unsafe value at p
 #[test]
 fn test_value_at_infers_i64_type() {
   let code = r#"
-var big as i64 = 9999999999
-var p as pointer = pointer to big
-var result as i64 = unsafe value at p
+fn check() returns nothing
+    var big as i64 = 9999999999
+    var p as pointer = pointer to big
+    var result as i64 = unsafe value at p
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -186,15 +206,19 @@ var wrong as u32 = unsafe value at p
 #[test]
 fn test_multiple_pointer_dereferences() {
   let code = r#"
-var x as f64 = 10.0
-var y as i32 = 20
-var z as u8 = 30
-var px as pointer = pointer to x
-var py as pointer = pointer to y
-var pz as pointer = pointer to z
-var vx as f64 = unsafe value at px
-var vy as i32 = unsafe value at py
-var vz as u8 = unsafe value at pz
+fn check() returns nothing
+    var x as f64 = 10.0
+    var y as i32 = 20
+    var z as u8 = 30
+    var px as pointer = pointer to x
+    var py as pointer = pointer to y
+    var pz as pointer = pointer to z
+    var vx as f64 = unsafe value at px
+    var vy as i32 = unsafe value at py
+    var vz as u8 = unsafe value at pz
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -252,9 +276,13 @@ end fn
 #[test]
 fn test_value_at_preserves_declared_unit() {
   let code = r#"
-var distance as f64 in <m> = 100.0
-var p as pointer = pointer to distance
-var result as f64 in <m> = unsafe value at p
+fn check() returns nothing
+    var distance as f64 in <m> = 100.0
+    var p as pointer = pointer to distance
+    var result as f64 in <m> = unsafe value at p
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -282,9 +310,13 @@ var q as pointer = pointer to p
 fn test_chained_pointer_dereference() {
   // After dereferencing, the result cannot be a pointer (unless the original was pointer-to-pointer)
   let code = r#"
-var x as f64 = 42.0
-var p as pointer = pointer to x
-var q as f64 = unsafe value at p
+fn check() returns nothing
+    var x as f64 = 42.0
+    var p as pointer = pointer to x
+    var q as f64 = unsafe value at p
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -301,9 +333,13 @@ fn test_regression_value_at_type_not_unknown() {
   // This is the regression test for the bug fix.
   // Before the fix, `unsafe value at p` would return type "unknown", causing a type mismatch error.
   let code = r#"
-var m as f64 = 10.0
-var p as pointer = pointer to m
-var baz as f64 = unsafe value at p
+fn check() returns nothing
+    var m as f64 = 10.0
+    var p as pointer = pointer to m
+    var baz as f64 = unsafe value at p
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(

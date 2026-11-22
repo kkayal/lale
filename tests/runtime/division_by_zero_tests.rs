@@ -38,7 +38,8 @@ fn test_warn_unguarded_division() {
   let code = r#"
 var x as i32 = 42
 var y as i32 = 0
-var z as i32 = x / y
+var z as i32 = 0
+z = x / y
 "#;
   let (success, output) = run_lale(code);
   assert!(
@@ -58,7 +59,8 @@ fn test_warn_unguarded_modulo() {
   let code = r#"
 var x as i32 = 42
 var y as i32 = 0
-var z as i32 = x % y
+var z as i32 = 0
+z = x % y
 "#;
   let (success, output) = run_lale(code);
   assert!(
@@ -201,7 +203,8 @@ fn test_warn_inside_then_branch_of_eq_zero() {
 var x as i32 = 42
 var y as i32 = 0
 		if y == 0
-		    var z as i32 = x / y   // Definitely dangerous
+		    var z as i32 = 0
+		    z = x / y   // Definitely dangerous
 		else move on
 		end if
 "#;
@@ -262,7 +265,8 @@ fn test_warn_non_zero_initializer_then_reassigned() {
 var x as i32 = 42
 var y as i32 = 10
 y = 0
-var z as i32 = x / y
+var z as i32 = 0
+z = x / y
 write z
 "#;
   let (_success, output) = run_lale(code);
@@ -337,7 +341,8 @@ var y as i32 = 0
 		    var dummy as i32 = 1
 		else move on
 		end if
-var z as i32 = x / y   // Division outside guard
+var z as i32 = 0
+z = x / y   // Division outside guard
 "#;
   let (success, output) = run_lale(code);
   assert!(
@@ -402,7 +407,8 @@ end fn
 var x as f64 = 1.0
 var n as f64 = 42.0
 		if foo(x) != 0 as f64
-		    var z as f64 = n / foo(x)
+		    var z as f64 = 0
+		    z = n / foo(x)
 		else move on
 		end if
 		"#;
@@ -430,7 +436,8 @@ end fn
 var x as f64 = 1.0
 var n as f64 = 42.0
 		if foo(x) != 0 as f64
-		    var z as f64 = n / (2 as f64 * foo(x))
+		    var z as f64 = 0
+		    z = n / (2 as f64 * foo(x))
 		else move on
 		end if
 "#;
@@ -480,7 +487,8 @@ var x as i32 = 42
 var y as i32 = 0
 match
     when true:
-        var z as i32 = x / y
+        var z as i32 = 0
+        z = x / y
 end match
 "#;
   let (success, output) = run_lale(code);
@@ -580,7 +588,8 @@ fn test_warn_pointer_to_invalidates_constant() {
 var x as f64 = 5.0
 var p as pointer = pointer to x
 var n as f64 = 42.0
-var z as f64 = n / x
+var z as f64 = 0
+z = n / x
 write z
 "#;
   let (_success, output) = run_lale(code);
@@ -603,7 +612,8 @@ end fn
 var x as f64 = 5.0
 f(x)
 var n as f64 = 42.0
-var z as f64 = n / x
+var z as f64 = 0
+z = n / x
 write z
 "#;
   let (_success, output) = run_lale(code);
@@ -621,7 +631,8 @@ fn test_warn_export_variable_not_constant() {
   let code = r#"
 export var x as f64 = 5.0
 var n as f64 = 42.0
-var z as f64 = n / x
+var z as f64 = 0
+z = n / x
 write z
 "#;
   let (_success, output) = run_lale(code);
@@ -639,7 +650,8 @@ fn test_warn_import_variable_not_constant() {
   let code = r#"
 import var x as f64 = 5.0
 var n as f64 = 42.0
-var z as f64 = n / x
+var z as f64 = 0
+z = n / x
 write z
 "#;
   let (_success, output) = run_lale(code);
@@ -689,7 +701,8 @@ if true
 else
     var x as f64 = 0.0
 end if
-var z as f64 = n / x
+var z as f64 = 0
+z = n / x
 write z
 "#;
   let (success, output) = run_lale(code);
@@ -713,7 +726,8 @@ if true
 else
     x = 3.0
 end if
-var z as f64 = n / x
+var z as f64 = 0
+z = n / x
 write z
 "#;
   let (success, output) = run_lale(code);

@@ -163,7 +163,8 @@ fn subtract(a as i32, b as i32) returns i32
     return a - b
 end fn
 
-var result = add(5, 3)
+var result as i32 = 0
+result = add(5, 3)
 "#;
 
   let result = parse_and_analyze(code);

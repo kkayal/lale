@@ -462,7 +462,8 @@ fn test_variable_used_in_power_operation() {
   let code = r#"
 var base as i32 = 2
 var exponent as i32 = 3
-var result as i32 = base ^ exponent
+var result as i32 = 0
+result = base ^ exponent
 write result
 "#;
 
