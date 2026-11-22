@@ -3057,21 +3057,29 @@ in `tests/runtime/ldp0003_zero_extent_tests.rs`, Z1.06 in
 `tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
 `tests/runtime/array_operator_tests.rs`. The suite is 3935 tests.
 
-### Second-pass findings (open)
+### Second-pass findings (2026-11-22)
 
 A fresh pass over all 89 rows found one further MEDIUM item and four
-wording/status issues. None is fixed; the row-format decisions belong to the
-proposal owner.
+wording/status issues. **M-1 is fixed**; the row-format decisions (L-2…L-5) and
+the stale plan text (D-1) remain open for the proposal owner.
 
-- **M-1 (MEDIUM) — Array source properties are not validated in every context.**
-  `write m.capacity` on a rectangular array and `f(m.capacity)` reach IR
-  generation and abort with an internal compiler error; `.rank`/`.ptr`/`.capacity`
-  on a non-array are a runtime `ExtractField` failure in those positions and a
-  misleading “initializer has type 'unknown'” in a typed binding. `.elements` and
-  `.dimensions` already produce the correct compile error. The rank/kind check
-  lives in member typing rather than in `visit_expr`, so contexts that never ask
-  for the type skip it. The existing rank-2 `.capacity` test covers only the
-  typed-binding context.
+- ✅ **M-1 (MEDIUM) — Array source properties were not validated in every
+  context.** `write m.capacity` on a rectangular array and `f(m.capacity)`
+  reached IR generation and aborted with an internal compiler error;
+  `.rank`/`.ptr`/`.capacity` on a non-array were a runtime `ExtractField` failure
+  in those positions and a misleading “initializer has type 'unknown'” in a typed
+  binding. The rank/kind check lived in member typing rather than in the member
+  visitor, so contexts that never asked for the type skipped it. The rules now
+  live in `visit_member_access`: the rank rule and unknown array members are
+  reported there once, a scalar operand is a semantic error for all five
+  properties, and `rank`/`capacity`/`ptr` stay usable as declared field names.
+  `elements` and `dimensions` are reserved because their result types are built
+  by dedicated code paths; a colliding field gets a rename diagnostic. Covered by
+  `test_array_capacity_on_rectangular_rejected_in_every_context`,
+  `test_array_properties_on_a_scalar_rejected`,
+  `test_unknown_array_member_reported_in_a_write_operand`,
+  `test_struct_fields_named_rank_and_capacity_are_allowed`, and
+  `test_elements_and_dimensions_fields_are_reserved`.
 - **L-2 — Z3.05's row is not a mismatch.** “Same as Z3.04 but the value is shaped
   3×3” is consistent, because the value supplies the added extent. A genuine
   mismatch fails correctly but at run time although both extents are static.

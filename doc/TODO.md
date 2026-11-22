@@ -3072,7 +3072,10 @@ clear semantic error instead of an internal compiler error.
 
 V-8 (non-constant globals) and V-9 (stale bounds/status docs) remain open as
 [T-050] and [T-051]. V-12 is open: `debug` still rejects array rvalues and stored
-field arrays that `write` renders, with a stale “Phase 3” message.
+field arrays that `write` renders, with a stale “Phase 3” message. A second pass
+found and fixed **M-1** (array source properties are now validated in every
+member-access position); its four row-wording/plan-text items remain open in the
+implementation plan.
 
 #### Design
 

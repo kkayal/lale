@@ -2922,29 +2922,19 @@ impl<'a> SemanticAnalyzer<'a> {
             "capacity" => {
               // A rectangular array is always compact, so it has no spare
               // capacity and the property is rank-1 only (LDP-0003 §2.1.3).
+              // `visit_member_access` reports the violation once; a type query
+              // must not report it again, and a `write` operand never asks for
+              // this type at all.
               if TypeInference::dynamic_array_rank(&object_type) == Some(1) {
                 "u64".to_string()
               } else {
-                self.add_error(
-                  format!(
-                    "'.capacity' is only defined on a rank-1 array; '{object_type}' is \
-                     rectangular and has no spare capacity (LDP-0003 §2.1.3)"
-                  ),
-                  &acc.location,
-                );
                 "unknown".to_string()
               }
             }
-            other => {
-              self.add_error(
-                format!(
-                  "Array type '{object_type}' has no member '{other}'; arrays expose \
-                   '.elements', '.dimensions', '.rank', '.ptr', and (rank 1) '.capacity'"
-                ),
-                &acc.location,
-              );
-              "unknown".to_string()
-            }
+            // An unknown array member is reported by `visit_member_access`,
+            // which every member access passes through, whatever the
+            // surrounding statement asks for.
+            _ => "unknown".to_string(),
           }
         } else if let Some(type_def) = self.symbols.lookup_type(&object_type) {
           // Look up the field type in the type definition.
@@ -8904,28 +8894,83 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Check private field access for reads
     let object_type = self.expr_type(&acc.object);
+    // A reference reads through for its target's members (`r.bytes` on a
+    // `ref of text`, `r.capacity` on a `ref of array of T`; LDP-0003 §3.1.4).
+    let effective_type = match TypeInference::strip_reference_prefix(&object_type) {
+      Some((_readonly, inner)) => inner,
+      None => object_type.as_str(),
+    };
 
-    // Array introspection (LDP-0003 §4.2.14). A dynamic array's descriptor is
-    // runtime storage, so reading its shape follows the same rule as indexing:
-    // the operand must name a variable today (rvalue array ownership is Phase 3).
-    if matches!(acc.member.node.as_str(), "elements" | "dimensions")
-      && !is_array_type_str(&object_type)
-      && object_type != "unknown"
-    {
-      self.add_error(
-        format!(
-          "'.{}' requires an array, got '{object_type}'",
-          acc.member.node
+    // Array introspection (LDP-0003 §2.1.3, §4.2.14). The rules live here, not
+    // only in `expr_type_with_context`, because a `write` operand or a call
+    // argument never asks for the member's type during analysis: without this
+    // check the mistake reached code generation as an internal compiler error
+    // or a runtime `ExtractField` failure. Both introspection members accept an
+    // rvalue array: its descriptor is materialised and released at the end of
+    // the statement (LDP-0003 §3.1.2).
+    if is_array_type_str(effective_type) {
+      match acc.member.node.as_str() {
+        "elements" | "dimensions" | "rank" | "ptr" => {}
+        "capacity" if TypeInference::dynamic_array_rank(effective_type) == Some(1) => {}
+        "capacity" => self.add_error(
+          format!(
+            "'.capacity' is only defined on a rank-1 array; '{effective_type}' is \
+             rectangular and has no spare capacity (LDP-0003 §2.1.3)"
+          ),
+          &acc.location,
         ),
-        &acc.location,
-      );
+        other => self.add_error(
+          format!(
+            "Array type '{effective_type}' has no member '{other}'; arrays expose \
+             '.elements', '.dimensions', '.rank', '.ptr', and (rank 1) '.capacity'"
+          ),
+          &acc.location,
+        ),
+      }
       return;
     }
-    if is_array_type_str(&object_type) {
-      // Unknown array members are reported by `expr_type`. Both introspection
-      // members accept an rvalue array: its descriptor is materialised and
-      // released at the end of the statement (LDP-0003 §3.1.2).
-      return;
+
+    // The property names split in two. `elements` and `dimensions` are
+    // introspection *results* with dedicated result types, and code generation
+    // routes those names before ordinary field access, so they are reserved and
+    // a user type may not shadow them. `rank`, `capacity`, and `ptr` are ordinary
+    // field names too (`ptr` is a `text` / `binary` field), so a declared field
+    // of that name is ordinary access and only an undeclared one is a property
+    // misuse.
+    if effective_type != "unknown" {
+      let member = acc.member.node.as_str();
+      let declared = match effective_type {
+        "text" => matches!(member, "ptr" | "bytes" | "chars"),
+        "binary" => matches!(member, "ptr" | "bytes"),
+        other => self
+          .symbols
+          .lookup_type(other)
+          .is_some_and(|type_info| type_info.fields.iter().any(|(field, ..)| field == member)),
+      };
+      if declared && matches!(member, "elements" | "dimensions") {
+        self.add_error(
+          format!(
+            "'.{member}' is reserved for array introspection; rename the \
+             '{effective_type}' field (LDP-0003 §2.1.3)"
+          ),
+          &acc.location,
+        );
+      } else if !declared {
+        match member {
+          "ptr" => self.add_error(
+            format!(
+              "'.ptr' requires an array, `text`, `binary`, or a type with a 'ptr' field, \
+               got '{object_type}'"
+            ),
+            &acc.location,
+          ),
+          "elements" | "dimensions" | "rank" | "capacity" => self.add_error(
+            format!("'.{member}' requires an array, got '{object_type}'"),
+            &acc.location,
+          ),
+          _ => {}
+        }
+      }
     }
 
     if object_type != "text"

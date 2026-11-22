@@ -728,6 +728,110 @@ var c as u64 = m.capacity
   );
 }
 
+/// The rank rule is enforced wherever the member access appears, not only where
+/// the member's type is demanded. A `write` operand and a call argument used to
+/// reach code generation and abort with an internal compiler error there.
+#[test]
+fn test_array_capacity_on_rectangular_rejected_in_every_context() {
+  for code in [
+    r#"
+fn f() returns nothing
+    var m as 2D array of i32 = [[1, 2], [3, 4]]
+    write m.capacity
+end fn
+"#,
+    r#"
+fn takes(n as u64) returns nothing
+    write n
+end fn
+
+fn f() returns nothing
+    var m as 2D array of i32 = [[1, 2], [3, 4]]
+    takes(m.capacity)
+end fn
+"#,
+    r#"
+fn f() returns nothing
+    var m as 2D array of i32 = [[1, 2], [3, 4]]
+    if m.capacity > 0 as u64
+        write "yes"
+    end if
+end fn
+"#,
+  ] {
+    assert_error(code, "only defined on a rank-1 array");
+  }
+}
+
+/// `.rank`, `.capacity`, and `.ptr` name an array, so a scalar operand is a
+/// semantic error in any position. Before this check, a `write` operand or a
+/// call argument reached the interpreter and failed with an `ExtractField`
+/// runtime error.
+#[test]
+fn test_array_properties_on_a_scalar_rejected() {
+  for member in ["rank", "capacity"] {
+    let code =
+      format!("fn f() returns nothing\n    var x as i32 = 1\n    write x.{member}\nend fn\n");
+    assert_error(&code, &format!("'.{member}' requires an array"));
+  }
+  assert_error(
+    "fn f() returns nothing\n    var x as i32 = 1\n    write x.ptr\nend fn\n",
+    "'.ptr' requires an array",
+  );
+}
+
+/// An unknown member of an array is reported during analysis, not left to code
+/// generation (a `write` operand used to abort at run time).
+#[test]
+fn test_unknown_array_member_reported_in_a_write_operand() {
+  assert_error(
+    r#"
+fn f() returns nothing
+    var m as 2D array of i32 = [[1, 2], [3, 4]]
+    write m.foo
+end fn
+"#,
+    "has no member 'foo'",
+  );
+}
+
+/// `rank` and `capacity` are not reserved: a user type may declare them as
+/// fields, and reading those fields is ordinary access.
+#[test]
+fn test_struct_fields_named_rank_and_capacity_are_allowed() {
+  let code = r#"
+type Bag
+    rank as u64
+    capacity as u64
+end type
+
+fn f() returns nothing
+    var b as Bag = Bag(1 as u64, 2 as u64)
+    write b.rank
+    write b.capacity
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  let errors = analyzer.get_errors();
+  assert!(
+    !errors.iter().any(|e| e.contains("requires an array")),
+    "a declared field must not be read as an array property, got: {errors:?}"
+  );
+}
+
+/// `elements` and `dimensions` are introspection results with dedicated result
+/// types, so they are reserved; a colliding field is named in the diagnostic.
+#[test]
+fn test_elements_and_dimensions_fields_are_reserved() {
+  for member in ["elements", "dimensions"] {
+    let code = format!(
+      "type Bag\n    {member} as u64\nend type\n\
+       fn f() returns nothing\n    var b as Bag = Bag(7 as u64)\n    write b.{member}\nend fn\n"
+    );
+    assert_error(&code, "is reserved for array introspection");
+  }
+}
+
 /// Array properties stay readable: `.ptr` is the FFI idiom.
 #[test]
 fn test_array_descriptor_fields_remain_readable() {
