@@ -616,8 +616,9 @@ _Progress and handover._
 - **Done (fill-seed release):** a fresh temporary used as a fill seed is now
   released once after the non-zero-count fill loop, so a seed that owns heap
   data no longer leaks; a zero-count fill still does not evaluate the seed.
-- **Still open in 3a:** the text replaced by `s = xs[1]` when `s` already held a
-  value is overwritten without releasing the old buffer — recorded as `[T-040]`.
+- **Resolved (2026-11-22):** the text replaced by `s = xs[1]` when `s` already
+  held a value is now released before the new value is stored — `[T-040]`
+  closed, pinned by `text_reassignment_releases_the_previous_buffer`.
   `ref` / `copy` parameter modes and `grow` / `shrink` remain Phase 4.
 - **Pre-existing, unrelated to this phase:** `write` of a struct value as an
   rvalue (e.g. `write f()` where `f` returns a struct, and therefore
@@ -2450,10 +2451,10 @@ f64 = [1.5, 2.0] dot [2.0, 4.0]` types both literals as `array of f64` from
    symbol table alone. Passing the map keeps one source of truth; a shape the
    map does not know yields `Unknown`, which is exactly the case M2.05 already
    rejects for unit-bearing operands.
-5. **`#unit of determinant(m)` is not expressible.** `UnitOf` resolves
-   identifiers and member fields only (pre-existing). P1.10's compile-time check
-   is therefore written as the equivalent declaration (`var d as f64 in <K*K*K>
-= determinant(k3)`), and the negative case is a semantic-error test.
+5. **`#unit of determinant(m)` is now expressible.** `UnitOf` resolves an
+   expression operand, so P1.10's compile-time check is written directly
+   (`write #unit of determinant(m)` → `<K³>`) and the negative case is a
+   semantic-error test. `p1_10_determinant_unit_is_static_for_a_fill` pins it.
 
 **Known limits of 6d.**
 
@@ -2461,9 +2462,10 @@ f64 = [1.5, 2.0] dot [2.0, 4.0]` types both literals as `array of f64` from
   [Open points (array design)](#open-points-array-design). A-1 (shape table) and
   A-3 (`ref` parameter fed a struct field) were fixed in the follow-up work; A-5
   (`--dump-pivots`) is now implemented (2026-11-22).
-- General language limits found in this phase are tracked in `TODO.md`: [T-046]
-  (`#unit of` over expressions, which blocks P1.10 / M1.01) and [T-047]
-  (reciprocal unit spellings).
+- General language limits found in this phase are tracked in `TODO.md`: [T-047]
+  (reciprocal unit spellings). [T-046] (`#unit of` over expressions, which
+  blocked P1.10 / M1.01) is closed: the expression form works and P1.10 has a
+  direct test.
 - ~~A function returning an element-wise array as an optional leaks one
   payload.~~ **Fixed with the 6e follow-up**: an owned rvalue now transfers
   through the optional result, so `return a + b` in an `array of f64?` function
@@ -2578,8 +2580,8 @@ that returns an array literal through the optional form.
 - The array-design limits are consolidated in
   [Open points (array design)](#open-points-array-design) — A-3 covers the `ref`
   parameter fed a struct field.
-- General limits carried from 6d are tracked in `TODO.md`: [T-046] (`#unit of`)
-  and [T-047] (reciprocal units).
+- General limits carried from 6d are tracked in `TODO.md`: [T-047] (reciprocal
+  units); [T-046] (`#unit of`) is closed.
 
 **Verification.** `cargo clippy --workspace --all-targets -- -D warnings` is
 clean; `cargo build --workspace` then `cargo nextest run --workspace` pass
@@ -2870,12 +2872,14 @@ Effort: Small.
 - **[T-045]** a dependency module's semantic diagnostics are dropped, so the
   array rules (escape, freeze, units, element types) are unenforced in `use`d
   modules. IR generation repeats only the C-ABI checks.
-- **[T-046]** `#unit of` ICEs on anything but a global or a member field. This
-  blocks the proposal's own **P1.10** and **M1.01** spellings; the unit
-  semantics are tested through declared types instead.
+- **[T-046]** ✅ `#unit of` now resolves an expression operand, so the proposal's
+  **P1.10** (`#unit of determinant(m)`) and **M1.01** (`#unit of (a dot b)`)
+  spellings work. P1.10 is pinned by
+  `p1_10_determinant_unit_is_static_for_a_fill`.
 - **[T-047]** reciprocal unit spellings cannot be written (`<1/K>`).
-- **[T-048]** nested field assignment targets are rejected with a misleading
-  diagnostic.
+- **[T-048]** ✅ nested field assignment targets are supported: an owning
+  array element, a whole field, a nested `inline` field, a nested `text` field,
+  and `grow`/`shrink` all rebuild the root value.
 - **[T-049]** the module API is not enforced at call sites, which is why the
   C/Lale split is enforced through `use` only.
 
@@ -2968,8 +2972,9 @@ correct, but the diagnostic loses the rectangular shape. _Fix:_ carry the
 dimension list into the bounds check for rectangular partial indices.
 
 _Status:_ **fixed.** The partial-index path loads every extent once and reports
-`index=[…], dimensions=[…]`; the full-index path keeps Z2.03's
-`index=1, elements=0`.
+`index=[…], dimensions=[…]`; rank 1 keeps Z2.03's `index=1, elements=0`, and a
+rank-N full index reports the list form required by §2.1.4 (C2-1 restates
+Z2.03's quoted text).
 
 ### V-6 — `grow xs by 3` reports an internal IR error
 
@@ -3086,7 +3091,8 @@ properties), Z1.05, Z1.08, Z2.01, Z2.02, Z2.05, Z2.11, M1.07, M1.13, M1.14,
 P1.03, and P1.04, plus Z1.06's capacity-preservation half. The Z-group tests live
 in `tests/runtime/ldp0003_zero_extent_tests.rs`, Z1.06 in
 `tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
-`tests/runtime/array_operator_tests.rs`. The suite is 3977 tests.
+`tests/runtime/array_operator_tests.rs`. The suite is 3,988 tests in the `lale`
+package (3,989 with `lale-lsp`).
 
 ### Constant-initialiser folder extension (2026-11-22)
 
@@ -3165,7 +3171,8 @@ by restating the rows and the plan text.
   `test_array_properties_on_a_scalar_rejected`,
   `test_unknown_array_member_reported_in_a_write_operand`,
   `test_struct_fields_named_rank_and_capacity_are_allowed`, and
-  `test_elements_and_dimensions_fields_are_reserved`.
+  `test_elements_and_dimensions_fields_are_reserved` — **the reservation was
+  later removed; see H-1 and C2-5.**
 - ✅ **L-2 — Z3.05's row is not a mismatch.** The row now states a 2×2 value
   for a dimension that is 2, and the genuinely mismatched `3 by 0` case is its
   own compile-time check (`z3_05_static_value_form_mismatch_is_a_compile_error`).
@@ -3424,3 +3431,231 @@ must be moved and destructed correctly even when the transfer is partial
 - **Migration audit completeness** (Phase 6) — silently dropping a
   `vec2`/`vec3`/`vec4`/matrix operation is the failure the audit exists to
   prevent; the inventory must run before any removal.
+
+## Annex — proposal/plan divergences awaiting a decision (2026-11-22)
+
+This annex is the record of the verification pass that compared the
+implementation and this plan against the normative proposal
+([LDP-0003](LDP-0003-dynamic-arrays-and-views.md)). **Category 1** (the code
+deviated from an explicit proposal rule) was fixed directly; its items are
+summarised first so the record is complete. **Categories 2–4** are recorded,
+not fixed, and each needs a decision. Nothing here has been applied to the
+proposal: it stays normative until a decision says otherwise.
+
+### Category 1 — fixed in this increment
+
+| #   | Proposal rule                                                                      | Correction                                                                                                                                          | Regression test                                                                                                    |
+| --- | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| H-1 | §2.1.9/§2.1.13: the array properties are type-directed; Lale has no reserved words | A user field named `elements` or `dimensions` is ordinary storage again; only an array operand reads the property.                                  | `test_elements_and_dimensions_fields_are_allowed` (semantics)                                                      |
+| H-2 | §2.1.6: a module-level initialiser is a compile-time constant, with no size limit  | The hidden 1,048,576-element folding cap is gone; a larger fill still folds to static data.                                                         | `a_global_fill_above_the_former_fold_cap_is_static`                                                                |
+| H-3 | §2.1.6: module load performs no allocation                                         | An owning global initialiser is folded **before** its constructor is generated, so a struct-with-array global emits no constructor call at load.    | `a_global_struct_with_an_array_field_folds_before_construction`                                                    |
+| H-4 | §2.1.5, §3.7: a fill has a statically known shape and unit                         | A rank-N fill keeps its extents for the static shape table (`fill_dims`), so a unit-bearing `determinant` is checked at compile time.               | `p1_10_determinant_unit_is_static_for_a_fill`                                                                      |
+| H-5 | §2.1.7: a zero-product shape needs no initialisation                               | A function-local declaration may mix a static zero extent with runtime extents; the descriptor is built at run time.                                | `z2_07_runtime_extent_beside_a_static_zero_is_accepted`                                                            |
+| H-6 | §3.1.2: reassignment releases the value it replaces                                | Reassigning a `text` variable frees its previous buffer (T-040), including a value read out of an array.                                            | `text_reassignment_releases_the_previous_buffer`                                                                   |
+| H-7 | §2.1.8: a nested field path is a valid assignment target                           | `o.inner.items[i] = v`, `o.inner.items = v`, a nested `inline` field, a nested `text` field, and nested `grow`/`shrink` all rebuild the root value. | `nested_struct_field_array_writes`, `inline_array_field_at_depth_three_writes`, `nested_struct_field_array_resize` |
+| H-8 | §2.1.4: a rectangular full index lists every index and extent                      | A rank-N full index reports `index=[…], dimensions=[…]`; rank 1 keeps `index=N, elements=M`.                                                        | `z2_03_…` (updated) and the three matrix bounds tests                                                              |
+| H-9 | `lale.md` § Variables Inside Loops: a body declaration runs on every pass          | A module-scope `var` or `unsafe decl` inside a loop body is frame-local, not a one-time IR global, so its initialiser runs each pass.               | `a_top_level_loop_body_declaration_reinitialises_each_pass`                                                        |
+
+H-9 also removed a trap hidden by the earlier code: folding a loop-body
+declaration made it initialise once while the body still relied on a reset.
+Scalar globals keep their runtime computation, so a float overflow still traps
+instead of folding to `Infinity`.
+
+### Category 2 — the proposal is internally inconsistent or an example is invalid
+
+The code is not at fault in this category; the text must be restated or the
+example replaced.
+
+#### C2-1 — The Z2.03 row contradicts §2.1.4's rectangular diagnostic
+
+§2.1.4 requires a rectangular access to list every index against every extent:
+
+```text
+ERROR at program.lale:4:12: array index out of bounds (index=[2,5], dimensions=[3,4])
+```
+
+The Z2.03 row of §7.3, for `no_columns[1][1]` on a `3 by 0` matrix, quotes
+`index=1, elements=0` — the rank-1 form. One access cannot produce both. The
+implementation follows §2.1.4 for every rank above 1 and keeps the rank-1 form
+for rank 1; the test now expects `index=[1, 1], dimensions=[3, 0]`.
+
+_Decision:_ restate Z2.03 (title and expected text) in the list form, or amend
+§2.1.4 so a zero failing extent keeps the rank-1 form. The first is simpler and
+matches every other rectangular row.
+
+#### C2-2 — Unit placement in an extent clause is not the accepted spelling
+
+§2.1.5 and `lale.md` (Arrays with Physical Units) write the unit **before** the
+extent:
+
+```lale
+var positions as array of f64 in <m> of 10 elements filled with 0   // ❌ does not parse
+```
+
+The parser accepts the unit **after** the element-creation clause:
+
+```lale
+var positions as array of f64 of 10 elements filled with 0 in <m>   // ✅
+```
+
+The plan's Phase 6c records the accepted order, but the proposal and the user
+guide still show the rejected one; a reader copying the guide gets a grammar
+error.
+
+_Decision:_ move the unit to the end in both documents (the grammar and code
+stay as they are), or extend the grammar to accept the proposal's order.
+
+#### C2-3 — `#unit of` over an expression works, although the plan and T-046 say it does not
+
+Phase 6d, decision 5 says “`#unit of determinant(m)` is not expressible”, and
+`TODO.md` [T-046] says it “ICEs on anything but a global or a member field”.
+Both probe forms work today:
+
+```lale
+write #unit of determinant(m)   // <K³>
+write #unit of (a dot b)        // <m⋅s>
+```
+
+P1.10 now has a test (`p1_10_determinant_unit_is_static_for_a_fill`), and M1.01's
+spelling is the same expression form.
+
+_Decision:_ close [T-046] and restate 6d decision 5. A residual limitation may
+remain for an operand whose type comes only from the analyzer; if so, it should
+be restated with a reproduction rather than kept as a blanket block.
+
+#### C2-4 — Stale claims in this plan
+
+These paragraphs describe an earlier state and now disagree with the code. The
+annex records them so they are not mistaken for current rules; restating them is
+a documentation edit, not a code change.
+
+| #   | Where                   | Claim                                                                          | Current fact                                                                                                   |
+| --- | ----------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| a   | Phase 2b, reminders     | Tag `v0.2.0` once Phase 3d lands                                               | Phase 4a-i says `v0.2.0` still waits for the whole reference model; the two gates disagree.                    |
+| b   | Phase 3b, gaps          | A non-constant global initialiser “is accepted and constructed at module load” | V-8 made it a compile error; the `static_folding_tests` rejection tests pin it.                                |
+| c   | Phase 3b, not folded    | An initialiser above 1,048,576 elements and a jagged element are “not folded”  | Both fold; the cap is gone and jagged globals are static data.                                                 |
+| d   | Phase 3c, still open    | “the jagged static fold belong to later phases”                                | The bullet directly above it says jagged globals fold; the sentence is a leftover.                             |
+| e   | Phase 3d                | “Rewrite `examples/complex.lale:73` to the new fill form”                      | The declaration is at line 78 and already uses `of 41 elements filled with …`.                                 |
+| f   | Phase 4a-i, root freeze | The freeze covers “`shrink`, and whole-array reassignment”                     | `grow` is frozen too (probe: “cannot resize 'xs' while a reference to it is live”); the sentence omits it.     |
+| g   | Phase 4b-2              | “A rectangular partial index (`m[2]`) is a borrowed view”                      | §2.1.7 says it is an **lvalue**, not a view; §3.5's view is the deferred ranged form.                          |
+| h   | Phase 4c                | The behaviour list still includes “a `fill` whose count must agree”            | Phase 8 removed the explicit-count form; a fill carries its extent in the clause, so there is no second count. |
+| i   | Phase verifications     | Test counts such as “the suite is 3977 tests”                                  | They are historical snapshots; the current suite count is recorded under Coverage below.                       |
+
+#### C2-5 — The plan's M-1 record still reserves `elements` and `dimensions`
+
+The Second-pass findings entry says the two names “are reserved because their
+result types are built by dedicated code paths” and cites
+`test_elements_and_dimensions_fields_are_reserved`. That rule was removed in
+this increment: the property is type-directed, a user field of either name is
+ordinary storage, and the test is now
+`test_elements_and_dimensions_fields_are_allowed`. The M-1 entry is kept for
+history; its last two sentences describe the superseded rule (see H-1).
+
+### Category 3 — the proposal is silent and the plan added a rule
+
+Each rule below is implemented and tested, but the proposal does not state it.
+Each needs either ratification in the proposal or removal from the plan.
+
+1. **C3-1 — A module-level `unsafe decl` must have a zero-product shape.**
+   `unsafe decl xs as array of i32 of 5 elements` at module scope is rejected:
+   “module-level storage is static data … Declare it inside a function instead.”
+   The rule follows from §2.1.6 (no allocation at load), but the proposal's
+   §2.1.2/§2.1.11 never says that `unsafe decl` is restricted this way.
+   _Decision:_ add the sentence to §2.1.2 (recommended; the rule is a direct
+   consequence of §2.1.6), or admit a static descriptor with a null payload.
+
+2. **C3-2 — Optional arrays (`array of T?`).** Construction from a literal, a
+   stored value, an owned rvalue, and `nothing`, plus the copy/move rules on
+   reassignment, are specified only in Phase 4b-0. The proposal mentions `T?`
+   only as an excluded element type.
+   _Decision:_ add a subsection to §2.1.2 (construction) and §3.1.2
+   (copy/move/`nothing`), or declare optional arrays a general language
+   feature outside this proposal.
+
+3. **C3-3 — `/` and `%` are element-wise for arrays.** Phase 6a implements
+   `+`, `-`, `*`, `/`, `%` element-wise where §3.7 lists only “existing
+   component-wise `+` / `-`” as an example and explicitly says `*` between two
+   arrays is _not_ element-wise (`*` is matrix multiplication or rejected).
+   _Decision:_ enumerate the element-wise set in §3.7 (and keep `*`'s matrix
+   exception explicit), or remove `/` and `%`.
+
+4. **C3-4 — Enum-variant array fields.** After [T-044] a variant payload can
+   hold an array, and a fill accepts a variant without `as`. The proposal
+   discusses neither enums nor variant payloads.
+   _Decision:_ add a sentence to §3.1.2/§3.2 that array-valued payload fields
+   follow the ordinary ownership rules, or keep it as a general (non-array)
+   language rule.
+
+5. **C3-5 — The C-ABI type enumeration.** Phase 7 fixes the allowed set
+   (`i8`–`i64`, `u8`–`u64`, `f32`, `f64`, `byte`, `bool`, `pointer`, and
+   C-compatible structs) and the rejected set. §3.3 defines ownership and
+   marshalling at the boundary but does not enumerate types.
+   _Decision:_ publish the enumeration in §3.3 (or in `ABI_SPECIFICATION.md`
+   alone) and point the proposal at it.
+
+### Category 4 — known limitations recorded by this plan
+
+These are accepted for now, each with a tracked entry where one exists. The
+question for each is whether 1.0.0 accepts it or schedules it.
+
+1. **C4-1 — Reciprocal units cannot be written** (`<1/K>`), so
+   `#unit of inverse(m)` has no readable spelling to compare against
+   `[T-047]`.
+2. **C4-2 — A dependency module's semantic diagnostics are dropped**
+   `[T-045]`: the array escape, freeze, unit, and element-type rules are
+   unenforced in a `use`d module; IR generation repeats only the C-ABI checks.
+3. **C4-3 — An `Optional(text)` element copy bypasses the checked leaf** under
+   `--alloc-fail-at` (A-2's known limit): a failing allocation inside the
+   interpreter's `DeepCopy` for that one shape is not a compiled check.
+4. **C4-4 — An integer `^` stays on the runtime path** `[T-005]`: the
+   interpreter computes it in floating point while keeping the integer result
+   type, so folding would disagree with the program.
+5. **C4-5 — A member read of a constant struct/enum global does not fold**
+   `[T-052]`; an element of a constant array does.
+6. **C4-6 — Tier C is unverified until a second backend exists** (A-6), and a
+   C-ABI export's C-side linkage is structural only (A-7).
+7. **C4-7 — Folding has no size cap, so a huge global costs compiler memory.**
+   The cap was a plan-only limit that contradicted §2.1.6; removing it makes
+   the rule exact. A 1,048,577-element `array of i32` is a ~3 MB initialiser in
+   the printed IR and folds in well under a second. _Decision:_ accept the
+   cost for 1.0.0, or introduce a diagnostic backed by the proposal (not a
+   silent cap).
+8. **C4-8 — A write through a `ref` to a _nested_ `inline` field is lost.**
+   A top-level inline field's bytes are addressable, so `r[i] = v` writes the
+   struct's bytes (§3.2.3). A struct-typed field is one aggregate entry in the
+   interpreter's memory model, so its inline field has no address: the view is
+   built over a frame copy, and a write through it changes the copy only.
+   Direct assignment (`o.inner.values[i] = v`) works, and reads work. The
+   silent loss is the problem; it needs a decision:
+   - **reject** binding a `ref` to a nested inline field (loud, smallest code
+     change; plain reads and `copy of` keep working),
+   - **copy-on-read**: type a nested inline read as an owned `array of T`
+     instead of a reference (a semantic change, no silent write, but a gap for
+     a `ref` parameter that expects the origin), or
+   - **flatten nested structs in the memory model** so every field has an
+     address (the sound long-term fix; touches `store_value`, `load_complex_mem`,
+     optional payloads, and every aggregate test).
+
+   Recommendation: reject for 1.0.0 and schedule the flattening for 2.0.0. The
+   proposal's §3.2.3 assumes addressability of every inline field; that
+   assumption should be restated for a nested field either way.
+
+### Documentation coverage
+
+- `lale.md` covers “array, not list” and the static-initialiser rules, but not
+  the explicit statement that module load performs **no allocation** and why
+  (§4.2.7), nor why the reference modifier is `readonly` rather than `const`.
+  The second is a terminology decision recorded only in this plan.
+- §4.2.1 (declared capabilities) and §4.2.2 (the read-only-reference note) are
+  not mapped to a phase in “Verification and traceability”.
+- §6.1.3's “count never changes” stack lowering is an optimisation in the
+  proposal but appears nowhere in the phase plan. _Decision:_ declare it
+  post-1.0.0 (it is best-effort by §6.1.3's own wording), or add it as a phase.
+- The phase verification paragraphs keep their original test counts. They are
+  snapshots, not current claims; this annex records the current count instead.
+
+### Current counts
+
+After the category-1 fixes and their tests: **3,988 tests** in the `lale`
+package (**3,989** in the workspace), clippy-clean, and the acceptance matrix is
+green for every row the tests exercise.

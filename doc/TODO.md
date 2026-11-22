@@ -18,11 +18,11 @@ convenience only and may change.
 6. Multiple trailing comments — Small (~0.5–1 d) — _after #2_
 7. Compile-time `allocate`/`release` pairing lint — Small (~1 d)
 8. LSP code actions — Small (~1–2 d)
-9. Nested field-assignment target diagnostics — Small (~0.5–1 d) — [T-048]
+9. ✅ ~~Nested field-assignment target diagnostics~~ — Small (~0.5–1 d) — [T-048]
 10. `pointer to` behind `unsafe` — Small–Medium (~1–2 d)
 11. Integer `^` stores a float under an integer result type — Small–Medium (~1–2 d) — [T-005]
 12. Dependency-module semantic diagnostics are dropped — Small–Medium (~0.5–1 d) — [T-045]
-13. `#unit of` over any expression — Medium (~1–2 d) — [T-046]
+13. ✅ ~~`#unit of` over any expression~~ — Medium (~1–2 d) — [T-046]
 14. Reciprocal unit spellings — Medium (~1–2 d) — [T-047] — _after #13_
 15. ✅ ~~Enum payload tagged-union layout~~ — Medium (~2–4 d) — [T-044] — _unblocked enum-variant array fields_
 16. User-specified numeric formatting — Medium (~2–4 d)
@@ -50,7 +50,8 @@ Notes on the non-obvious placements:
 - **#6 after #2** — the trailing-comments change should follow the comment-representation decision to avoid rework.
 - **#9 is the diagnostic only** — extending assignment targets to the full postfix chain is [T-032] row 4, which this fix does not wait for.
 - **#12 does not wait for #30** — a dependency module's dropped diagnostics are a local pipeline defect; the wider error-reporting refactor is not a prerequisite.
-- **#14 after #13** — a reciprocal unit's observable `#unit of` check needs `#unit of` on an expression; the grammar addition itself can land any time.
+- **#14 after #13** — satisfied: [T-046] is closed, so a reciprocal unit's
+  observable `#unit of` check exists; the grammar addition can land on its own.
 - **#15 unblocks the enum-variant half of LDP-0003 Phase 4b-1** — array-typed variant fields stay gated until the payload slot can hold a descriptor; the same layout fixes the existing `text` variant payload failure.
 - **#21 after #20** — rename is built on go-to-references (hard dependency).
 - **#23 after [T-007] and [T-031] item 5** — enforcing the module API where a call is resolved needs the signature-keyed lookup and the `use` vs `import fn` decision.
@@ -1041,11 +1042,22 @@ Not registered — basic indentation and spacing rules
     conformance items [T-014] / [T-036]; it completes the LDP-0003 §4.2.16
     descriptor-field typing story.
 
-11. **[T-040] Reassigning a `text` variable leaks its previous buffer**
+11. **[T-040] Reassigning a `text` variable leaks its previous buffer** ✅ Resolved
 
     #### Status
 
-    🟢 Not started — pre-existing; surfaced by `s = xs[1]` on an `array of text`
+    ✅ Resolved (2026-11-22). The replaced buffer is released before the new
+    value is stored, for a literal, another variable, and an element read
+    (`s = xs[1]`).
+
+    #### Resolution
+
+    `try_generate_assign` releases the old `text` payload before the store; the
+    same path covers a `text` held by a struct field. A dynamic-array element's
+    `text` is still copied before the release when the value borrows the array.
+    Regression test: `text_reassignment_releases_the_previous_buffer`
+    (`tests/runtime/dynamic_array_tests.rs`). The leak detector reports no
+    `HEAP LEAK`.
 
     #### Source
 
@@ -1308,12 +1320,12 @@ Not registered — basic indentation and spacing rules
 
     Related to [T-015] (error-reporting pipeline).
 
-17. **[T-046] `#unit of` ICEs on anything but a global or a member field**
+17. **[T-046] `#unit of` ICEs on anything but a global or a member field** ✅ Resolved
 
     #### Status
 
-    🟢 Not started — pre-existing; blocks LDP-0003 acceptance rows P1.10 and
-    M1.01
+    ✅ Resolved (2026-11-22) — an expression operand works, so LDP-0003 P1.10
+    and M1.01 are unblocked.
 
     #### Source
 
@@ -1390,11 +1402,13 @@ operator on non-identifier expression`. The proposal's acceptance matrix
     The grammar is independent; the observable `#unit of` check follows
     [T-046].
 
-19. **[T-048] Nested field assignment targets are rejected with a misleading diagnostic**
+19. **[T-048] Nested field assignment targets are rejected with a misleading diagnostic** ✅ Resolved
 
     #### Status
 
-    🟢 Not started — pre-existing; surfaced by LDP-0003 Phase 4b-1
+    ✅ Resolved (2026-11-22). A nested field path is rebuilt from the root value:
+    an owning element, a whole field, a nested `inline` field, a nested `text`
+    field, and `grow`/`shrink` all reach the origin.
 
     #### Source
 

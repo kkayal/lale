@@ -256,6 +256,74 @@ check()
   );
 }
 
+/// A global whose initialiser constructs an owning struct folds before the
+/// constructor is generated, so module load neither calls the constructor nor
+/// allocates (LDP-0003 §2.1.6).
+#[test]
+fn a_global_struct_with_an_array_field_folds_before_construction() {
+  let code = r#"
+type Bag
+    items as array of i32
+end type
+
+var bag as Bag = Bag([1, 2, 3])
+
+fn check() returns nothing
+    write bag.items.elements
+    write bag.items[2]
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "3\n2");
+  let global = global_line(&ir, "bag").unwrap_or_default();
+  assert!(
+    global.contains("items: [1, 2, 3]"),
+    "the global must carry its folded field, got: {global}"
+  );
+  assert!(
+    !ir.contains("call @Bag"),
+    "a folded global must not construct at module load"
+  );
+  let main = function_ir(&ir, "main");
+  assert!(
+    !main.contains("__lale_malloc_u64"),
+    "module load must not allocate; entry point was:\n{main}"
+  );
+}
+
+/// A global fill has no element-count cap: a declaration above the former
+/// 1,048,576-element folding limit is still a compile-time constant and folds to
+/// static data (LDP-0003 §2.1.6).
+#[test]
+fn a_global_fill_above_the_former_fold_cap_is_static() {
+  let code = r#"
+var big as array of i32 of 1048577 elements filled with 0
+
+fn check() returns nothing
+    write big.elements
+end fn
+
+check()
+"#;
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "1048577");
+  let global = global_line(&ir, "big").unwrap_or_default();
+  assert!(
+    global.starts_with("@big: array<i32> = ["),
+    "the declaration must fold to static data; the global line has {} characters",
+    global.len()
+  );
+  assert_eq!(
+    global.matches('0').count(),
+    1_048_577,
+    "every element of the fill must be part of the constant"
+  );
+}
+
 /// A module-level array must initialise to a compile-time constant, so a call
 /// in the initialiser is rejected (LDP-0003 §2.1.6).
 #[test]
@@ -960,6 +1028,35 @@ check()
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
   assert_eq!(stdout.trim(), "12", "stderr: {stderr}");
+}
+
+/// A declaration inside a loop body is re-executed on every pass, so it is a
+/// frame local even at module scope: a nested loop's inner counter must reset
+/// (§2.1.6; the declaration is not module-level storage).
+#[test]
+fn a_top_level_loop_body_declaration_reinitialises_each_pass() {
+  let code = r#"
+var total as i64 = 0
+var i as i64 = 1
+
+loop when i <= 2
+    var j as i64 = 1
+    loop when j <= 2
+        total = total * (10 as i64) + 1
+        j = j + 1
+    end loop when not (j <= 2)
+    i = i + 1
+end loop when not (i <= 2)
+
+fn check() returns nothing
+    write total
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "1111", "stderr: {stderr}");
 }
 
 /// An optional array literal folds as a present optional whose payload is the

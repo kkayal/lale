@@ -111,15 +111,25 @@ struct ResizeTarget {
   descriptor: ValueId,
   /// The target array's declared IR type.
   array_type: IrType,
-  /// Set for a direct struct field: the containing value must be rebuilt after
-  /// the descriptor changes (4b-1's aggregate-field rule).
+  /// Set for a struct field: the containing value must be rebuilt after the
+  /// descriptor changes (4b-1's aggregate-field rule).
   field: Option<ResizeFieldCommit>,
 }
 
 /// The containing struct of a field resize target.
+///
+/// A struct-typed field is one aggregate entry, so it has no addressable
+/// descriptor words; the field is replaced in the parent *value* and every
+/// ancestor is rebuilt before the root is stored back (LDP-0003 §2.1.8).
 struct ResizeFieldCommit {
-  obj_ptr: ValueId,
-  object_type: IrType,
+  /// Where the rebuilt root value is stored (a variable slot or a reference
+  /// target).
+  store_ptr: ValueId,
+  /// The value that contains the resized field.
+  parent_value: ValueId,
+  /// `(parent value, struct name, field index)`, root first, above
+  /// `parent_value`. Empty for a direct field of `store_ptr`.
+  ancestors: Vec<(ValueId, String, u32)>,
   struct_name: String,
   field_index: u32,
 }
@@ -777,6 +787,45 @@ impl<'a> IrGenerator<'a> {
         }
       }
       _ => {}
+    }
+  }
+
+  /// Free the `text` / `binary` bytes owned by the storage at `addr` whose type
+  /// is `ty`, recursively through a struct, optional, or enum value. This is the
+  /// reassignment counterpart of `emit_text_data_auto_free`: the scope-exit
+  /// pass frees only the value that is live then, so an overwritten value must
+  /// be released before the new one is stored (LDP-0003 §3.1.2, T-040).
+  ///
+  /// Dynamic-array payloads are deliberately not walked here: their destructor
+  /// frees each element, and a second walk would double-free the same bytes.
+  fn emit_owned_text_destroy(&mut self, addr: ValueId, ty: &IrType) {
+    let value = if Self::collects_text_by_value(ty) {
+      self.builder.load(addr, ty.clone())
+    } else {
+      addr
+    };
+    let mut ptrs = Vec::new();
+    self.collect_text_allocas(value, ty, &mut ptrs);
+    for ptr in &ptrs {
+      self
+        .builder
+        .call_void_named("__lale_free_pointer", vec![*ptr]);
+    }
+  }
+
+  /// Free the `text` / `binary` bytes owned by an in-register value, the
+  /// counterpart of `emit_owned_text_destroy` for a value that has already been
+  /// loaded (LDP-0003 §3.1.2, T-040).
+  fn emit_register_text_destroy(&mut self, value: ValueId, ty: &IrType) {
+    if !Self::collects_text_by_value(ty) {
+      return;
+    }
+    let mut ptrs = Vec::new();
+    self.collect_text_allocas(value, ty, &mut ptrs);
+    for ptr in &ptrs {
+      self
+        .builder
+        .call_void_named("__lale_free_pointer", vec![*ptr]);
     }
   }
 
@@ -1923,8 +1972,7 @@ impl<'a> IrGenerator<'a> {
           let offset = position.checked_sub(1)?;
           let index = match usize::try_from(offset) {
             Ok(index) => index,
-            // An offset this large cannot index a folded payload: the folder
-            // bounds every constant to `MAX_FOLDED_ELEMENTS`.
+            // An offset this large cannot index a folded payload.
             Err(_) => return None,
           };
           current = match current {
@@ -2217,7 +2265,10 @@ impl<'a> IrGenerator<'a> {
         // index yields an element, not a descriptor.
         Ok(matches!(value_type, IrType::DynamicArray { .. }).then_some((address, value_type)))
       }
-      Expr::MemberAccess(access) if access.member.node == "dimensions" => {
+      Expr::MemberAccess(access)
+        if access.member.node == "dimensions"
+          && is_array_type_str(&self.lookup_expr_type(&access.object)) =>
+      {
         // `.dimensions` builds a fresh owning rank-1 `array of u64` in a frame
         // slot. Resolving it as storage lets the introspection result be
         // indexed, measured, or passed on like any other array value; the
@@ -2280,7 +2331,7 @@ impl<'a> IrGenerator<'a> {
             }
           }
         }
-        if Self::is_dynamic_array_lvalue(expr) {
+        if self.is_dynamic_array_lvalue(expr) {
           return Ok(None);
         }
         // An rvalue array (a call result, say) has no storage: materialise its
@@ -2542,11 +2593,15 @@ impl<'a> IrGenerator<'a> {
   }
 
   /// True when `expr` produces a fresh owning dynamic array whose consumer must
-  /// release it. Today only `.dimensions` does.
-  fn is_dimensions_expr(expr: &Expr) -> bool {
+  /// release it. Today only `.dimensions` on an array does; a user field of the
+  /// same name is ordinary storage (LDP-0003 §2.1.11).
+  fn is_dimensions_expr(&self, expr: &Expr) -> bool {
     match expr {
-      Expr::MemberAccess(access) => access.member.node == "dimensions",
-      Expr::Grouped(inner) => Self::is_dimensions_expr(inner),
+      Expr::MemberAccess(access) => {
+        access.member.node == "dimensions"
+          && is_array_type_str(&self.lookup_expr_type(&access.object))
+      }
+      Expr::Grouped(inner) => self.is_dimensions_expr(inner),
       _ => false,
     }
   }
@@ -4222,8 +4277,9 @@ impl<'a> IrGenerator<'a> {
   /// 3. Allocate stack space (for locals) or a global (for globals) and store
   ///    the value.
   ///
-  /// Global vs local detection: if `in_user_function` is false, the variable
-  /// becomes an IR global; otherwise it's a stack alloca.
+  /// Global vs local detection: a definition at module scope (outside any user
+  /// function) becomes an IR global; otherwise it is a stack slot in the
+  /// synthetic main or the function's frame.
   fn try_generate_var_def(&mut self, var_def: &VarDefStmt) -> CompileResult<()> {
     let var_name = var_def.name.node.clone();
 
@@ -4234,6 +4290,41 @@ impl<'a> IrGenerator<'a> {
     let Some(value_expr) = var_def.value.as_ref() else {
       return self.generate_shape_only_var_def(var_def);
     };
+
+    // A declaration inside a loop body is re-executed on every pass, so it is a
+    // frame local even at the top level (mirrors the analyzer's per-iteration
+    // rule). The synthetic `loop var` counter is likewise frame-local.
+    let is_global = self.is_module_level_definition(var_def.is_loop_var);
+
+    // A module-level initialiser is a compile-time constant (LDP-0003 §2.1.6),
+    // so fold it **before** generating the value. Generating the constructor
+    // first would emit its allocation instructions and run them at module load
+    // even when the static initialiser later supersedes the result. Only a type
+    // that owns heap data needs this: a scalar keeps its runtime computation, so
+    // a float overflow still traps instead of folding to `Infinity`.
+    if is_global
+      && !self.is_sibling_join(&var_name)
+      && let Some(type_annotation) = &var_def.type_annotation
+    {
+      let ir_type = self.type_name_to_ir_type(type_annotation);
+      if self.type_owns_heap_data(&ir_type)
+        && let Some(constant) = self.element_constant(value_expr, &ir_type)
+      {
+        let linkage = if var_def.is_export {
+          Linkage::Export
+        } else {
+          Linkage::Internal
+        };
+        let storage_name = self.global_storage_name(&var_name);
+        let gid = self
+          .builder
+          .add_global(&storage_name, ir_type.clone(), linkage);
+        let ptr = self.builder.global_addr(gid);
+        self.builder.set_global_init(gid, constant);
+        self.define_var(var_name, ptr, ir_type, Some(gid));
+        return Ok(());
+      }
+    }
 
     // Determine type: use annotation if present, else infer from expression value.
     // When no annotation exists, we generate the expression first to extract its IR type,
@@ -4251,8 +4342,7 @@ impl<'a> IrGenerator<'a> {
         (ty, None)
       } else if matches!(ty, IrType::DynamicArray { .. })
         && let Expr::Identifier(id) = value_expr
-        && !self.in_user_function
-        && !var_def.is_loop_var
+        && is_global
         && self.array_global_constant(id.name(), &ty).is_some()
       {
         // A module-level seed copy folds into the destination global below;
@@ -4268,7 +4358,7 @@ impl<'a> IrGenerator<'a> {
       // This works for self-typing expressions (string literals, type constructors,
       // function calls). Unannotated numeric literals are rejected by semantic analysis.
       let val = self.try_generate_expr(value_expr)?;
-      let ty = if Self::is_dimensions_expr(value_expr) {
+      let ty = if self.is_dimensions_expr(value_expr) {
         // `.dimensions` yields an owning rank-1 `array of u64` whose IR value is
         // a descriptor address, so the type is known even without an annotation.
         IrType::dynamic_array(IrType::U64, 1)
@@ -4291,7 +4381,6 @@ impl<'a> IrGenerator<'a> {
     // Global-scope definitions create IR globals (accessible from any function).
     // Function-local definitions use stack allocas. Synthetic loop variables are
     // function-local even at the top level (they live in the synthetic main).
-    let is_global = !self.in_user_function && !var_def.is_loop_var;
 
     let (allocation, global_id) = if self.is_sibling_join(&var_name) {
       // Sibling join: reuse the slot allocated in a previous branch of the same
@@ -4323,11 +4412,7 @@ impl<'a> IrGenerator<'a> {
       // Suite globals get a `suite::` prefix to avoid colliding with module globals;
       // user-module globals get a `module.` prefix so same-named exports across
       // modules stay distinct.
-      let storage_name = match (&self.suite_scope_name, &self.module_qualifier) {
-        (Some(prefix), _) => format!("{}{}", prefix, var_name),
-        (None, Some(qualifier)) => format!("{}.{}", qualifier, var_name),
-        (None, None) => var_name.clone(),
-      };
+      let storage_name = self.global_storage_name(&var_name);
       let gid = self
         .builder
         .add_global(&storage_name, ir_type.clone(), linkage);
@@ -4426,7 +4511,7 @@ impl<'a> IrGenerator<'a> {
         let copied = self.emit_dynamic_array_deep_copy(loaded, &ir_type);
         // `.dimensions` produced an owning temporary; the variable now has its
         // own deep copy, so release the temporary's payload immediately.
-        if Self::is_dimensions_expr(value_expr) {
+        if self.is_dimensions_expr(value_expr) {
           self.emit_dynamic_array_destroy(value, ir_type.clone());
         }
         Some(copied)
@@ -4539,7 +4624,14 @@ impl<'a> IrGenerator<'a> {
     // the previous value's payloads; release them first, exactly as the array
     // literal path does (LDP-0003 §2.1.8). A first execution sees zeroed
     // storage, which the destructors treat as "nothing to release".
-    if global_id.is_none() && self.type_owns_dynamic_array(&ir_type) {
+    if global_id.is_none() && self.type_owns_heap_data(&ir_type) {
+      // A `var` inside a loop reuses one slot, so a later iteration overwrites
+      // the previous value's payloads; release them first, exactly as the array
+      // literal path does (LDP-0003 §2.1.8). A first execution sees zeroed
+      // storage, which the destructors treat as "nothing to release".
+      if !self.type_owns_dynamic_array(&ir_type) {
+        self.emit_owned_text_destroy(allocation, &ir_type);
+      }
       self.emit_owned_value_destroy(allocation, &ir_type);
     }
 
@@ -4570,6 +4662,24 @@ impl<'a> IrGenerator<'a> {
     Ok(())
   }
 
+  /// The IR global name for a module- or suite-scope variable.
+  fn global_storage_name(&self, var_name: &str) -> String {
+    match (&self.suite_scope_name, &self.module_qualifier) {
+      (Some(prefix), _) => format!("{}{}", prefix, var_name),
+      (None, Some(qualifier)) => format!("{}.{}", qualifier, var_name),
+      (None, None) => var_name.to_string(),
+    }
+  }
+
+  /// Whether a definition is module-level storage (an IR global).
+  ///
+  /// A definition inside a loop body runs again on every pass, so it is a frame
+  /// local even at the top level; a module-level initialiser is a compile-time
+  /// constant (LDP-0003 §2.1.6).
+  fn is_module_level_definition(&self, is_loop_var: bool) -> bool {
+    !self.in_user_function && !is_loop_var && self.loop_stack.is_empty()
+  }
+
   /// Generate a declaration whose value is its stated shape (LDP-0003 §2.1.11).
   ///
   /// Only a zero-product array with constant extents reaches here: there are no
@@ -4596,7 +4706,7 @@ impl<'a> IrGenerator<'a> {
       ),
     };
 
-    if !self.in_user_function && !var_def.is_loop_var {
+    if self.is_module_level_definition(var_def.is_loop_var) {
       let extents = self.constant_extents(&type_annotation.array_dimensions, &var_def.location)?;
       let constant = Self::descriptor_constant(rank, &extents)?;
       let storage_name = match (&self.suite_scope_name, &self.module_qualifier) {
@@ -4706,7 +4816,18 @@ impl<'a> IrGenerator<'a> {
           } else {
             value
           };
-          // The variable owns the stored value now (LDP-0003 §3.1.2).
+          // The variable owns the stored value now (LDP-0003 §3.1.2). The
+          // previous `text` / `binary` bytes are released first; the scope-exit
+          // pass frees only the value that is live then (T-040). A parameter's
+          // old value belongs to the caller's argument temporary, and a switch
+          // payload binding is a shallow view, so neither is freed here.
+          if !self.param_names.contains(var_name.as_str())
+            && !self.borrowed_bindings.contains(&var_info.allocation)
+            && self.type_owns_heap_data(&var_info.var_type)
+            && !self.type_owns_dynamic_array(&var_info.var_type)
+          {
+            self.emit_owned_text_destroy(ptr, &var_info.var_type);
+          }
           self.take_statement_temp(value);
           self.builder.store(value, ptr);
         } else {
@@ -5020,7 +5141,258 @@ impl<'a> IrGenerator<'a> {
         return Ok(());
       }
     }
+
+    // A nested field path (`o.inner.items = v`, `o.inner.items[i] = v`) is
+    // rebuilt from the root **value**: a struct-typed field is stored as one
+    // aggregate entry, so only a top-level struct's fields are addressable.
+    // Each level is extracted, the final field is replaced, and every ancestor
+    // is rebuilt with `insertfield` and stored back once (LDP-0003 §2.1.8).
+    // The two-segment forms above keep their existing address-based fast path.
+    if assign.target.node.len() >= 3 {
+      let obj_name = &assign.target.node[0];
+      if let Some(var_info) = self.lookup_var(obj_name) {
+        let root_ptr = self.var_ptr(&var_info);
+        // A reference-valued root or intermediate field is dereferenced: its
+        // struct lives outside this root, so it is rebuilt on its own and
+        // stored through the reference (LDP-0003 §3.1.4).
+        let mut store_ptr = root_ptr;
+        let mut current = self.builder.load(root_ptr, var_info.var_type.clone());
+        let mut current_type = var_info.var_type.clone();
+        if let Some((deref, target_type)) = self.deref_struct_reference(current, &current_type) {
+          store_ptr = current;
+          current = deref;
+          current_type = target_type;
+        }
+        // `(parent value, struct name, field index)`, root first.
+        let mut ancestors: Vec<(ValueId, String, u32)> = Vec::new();
+        for segment in &assign.target.node[1..assign.target.node.len() - 1] {
+          let (index, field_type, struct_name) =
+            self.struct_field_layout(&current_type, segment)?;
+          ancestors.push((current, struct_name.clone(), index));
+          current = self
+            .builder
+            .extract_field(current, &struct_name, index, field_type.clone());
+          current_type = field_type;
+          if let Some((deref, target_type)) = self.deref_struct_reference(current, &current_type) {
+            store_ptr = current;
+            ancestors.clear();
+            current = deref;
+            current_type = target_type;
+          }
+        }
+        let parent_value = current;
+        let field_name = &assign.target.node[assign.target.node.len() - 1];
+        let (field_index, field_type, struct_name) =
+          self.struct_field_layout(&current_type, field_name)?;
+
+        if !assign.indices.is_empty() {
+          // An `inline` field's elements live in a slot the enclosing value was
+          // loaded from, so the write goes through a materialised copy that is
+          // rebuilt into the ancestry (LDP-0003 §3.2.1).
+          if matches!(field_type, IrType::Array { .. }) {
+            let field_value = self.builder.extract_field(
+              parent_value,
+              &struct_name,
+              field_index,
+              field_type.clone(),
+            );
+            let slot = self.builder.alloca(field_type.clone());
+            self.builder.store(field_value, slot);
+            let (linear_index, element_type) =
+              self.fixed_array_linear_index(&field_type, &assign.indices, &assign.location)?;
+            let element_size = self.ir_type_size(&element_type);
+            let size_const = self.builder.const_int(IrType::I64, element_size);
+            let offset = self.builder.mul(linear_index, size_const, IrType::I64);
+            let target_addr = self.builder.add(slot, offset, IrType::raw_ptr());
+            let value =
+              self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
+            self.take_statement_temp(value);
+            self.builder.store(value, target_addr);
+            let new_value = self.builder.load(slot, field_type.clone());
+            let rebuilt = self.rebuild_field_value(
+              parent_value,
+              &struct_name,
+              field_index,
+              &field_type,
+              new_value,
+              &mut ancestors,
+            );
+            self.builder.store(rebuilt, store_ptr);
+            return Ok(());
+          }
+          let (array_type, descriptor) = match &field_type {
+            IrType::DynamicArray { .. } => {
+              // The field is stored as one aggregate entry; materialise its
+              // descriptor words in a slot. Element writes reach the field's
+              // payload, so no ancestor rebuild is needed (LDP-0003 §2.1.8).
+              let field_value = self.builder.extract_field(
+                parent_value,
+                &struct_name,
+                field_index,
+                field_type.clone(),
+              );
+              let slot = self.builder.alloca(field_type.clone());
+              self.builder.store(field_value, slot);
+              (field_type.clone(), slot)
+            }
+            IrType::Reference { target }
+              if matches!(target.as_ref(), IrType::DynamicArray { .. }) =>
+            {
+              let descriptor = self.builder.extract_field(
+                parent_value,
+                &struct_name,
+                field_index,
+                field_type.clone(),
+              );
+              (target.as_ref().clone(), descriptor)
+            }
+            other => {
+              return Err(CompileError::Generic(format!(
+                "indexed assignment requires an array-valued field, but '{field_name}' has \
+                 type '{other}'"
+              )));
+            }
+          };
+          return self.assign_dynamic_array_element(
+            descriptor,
+            array_type,
+            &assign.indices,
+            &assign.value,
+            &assign.location,
+          );
+        }
+
+        let is_owning_array_field = matches!(field_type, IrType::DynamicArray { .. })
+          || matches!(&field_type, IrType::Optional(inner) if matches!(inner.as_ref(), IrType::DynamicArray { .. }));
+        let new_value = if is_owning_array_field {
+          match &field_type {
+            IrType::DynamicArray { .. } => {
+              self.generate_owned_dynamic_array_value(&assign.value, &field_type)?
+            }
+            IrType::Optional(inner) => {
+              self.build_optional_dynamic_array_value(&field_type, inner, &assign.value)?
+            }
+            other => ice!("an owning array field cannot have type '{other}'"),
+          }
+        } else if let Some(inline_field) = self.inline_field_ir_type(&struct_name, field_name) {
+          let field_value = self.builder.extract_field(
+            parent_value,
+            &struct_name,
+            field_index,
+            inline_field.clone(),
+          );
+          let slot = self.builder.alloca(inline_field.clone());
+          self.builder.store(field_value, slot);
+          let element = Self::innermost_array_element(&inline_field);
+          let rank = Self::array_dimensions_from_ir_type(&inline_field).len() as u64;
+          let dynamic_type = IrType::dynamic_array(element, rank);
+          self.emit_inline_field_whole_assignment(
+            slot,
+            &inline_field,
+            &dynamic_type,
+            field_name,
+            &assign.value,
+            &assign.location,
+          )?;
+          self.builder.load(slot, inline_field.clone())
+        } else {
+          let value =
+            self.try_generate_expr_with_resolved_type(&assign.value, Some(&field_type))?;
+          let value = if Self::needs_deep_copy(&field_type)
+            && self.expr_borrows_dynamic_array_element(&assign.value)
+          {
+            self.builder.deep_copy(value, field_type.clone())
+          } else {
+            value
+          };
+          self.take_statement_temp(value);
+          value
+        };
+        let rebuilt = self.rebuild_field_value(
+          parent_value,
+          &struct_name,
+          field_index,
+          &field_type,
+          new_value,
+          &mut ancestors,
+        );
+        self.builder.store(rebuilt, store_ptr);
+        return Ok(());
+      }
+    }
     Ok(())
+  }
+
+  /// Replace one field of a struct *value* and rebuild every ancestor, returning
+  /// the new root value (LDP-0003 §2.1.8).
+  ///
+  /// The replaced field's old payload is released before the new value is
+  /// inserted, so `o.inner.items = o.inner.items` stays safe.
+  fn rebuild_field_value(
+    &mut self,
+    parent_value: ValueId,
+    struct_name: &str,
+    field_index: u32,
+    field_type: &IrType,
+    new_value: ValueId,
+    ancestors: &mut Vec<(ValueId, String, u32)>,
+  ) -> ValueId {
+    let previous =
+      self
+        .builder
+        .extract_field(parent_value, struct_name, field_index, field_type.clone());
+    self.emit_register_value_destroy(previous, field_type);
+    self.emit_register_text_destroy(previous, field_type);
+    let mut rebuilt = self
+      .builder
+      .insert_field(parent_value, struct_name, field_index, new_value);
+    while let Some((parent, name, index)) = ancestors.pop() {
+      rebuilt = self.builder.insert_field(parent, &name, index, rebuilt);
+    }
+    rebuilt
+  }
+
+  /// Resolve a field of a struct *value* to its index, IR type, and defining
+  /// struct name (LDP-0003 §2.1.8).
+  fn struct_field_layout(
+    &self,
+    struct_type: &IrType,
+    field_name: &str,
+  ) -> CompileResult<(u32, IrType, String)> {
+    let IrType::Struct { name } = struct_type else {
+      return Err(CompileError::Generic(format!(
+        "a field path requires a struct value, got '{struct_type}'"
+      )));
+    };
+    match self.builder.module().struct_def(name).and_then(|def| {
+      def
+        .fields
+        .iter()
+        .position(|(field, _)| field == field_name)
+        .map(|index| (index as u32, def.fields[index].1.clone()))
+    }) {
+      Some((index, field_type)) => Ok((index, field_type, name.clone())),
+      None => Err(CompileError::Generic(format!(
+        "'{name}' has no field '{field_name}'"
+      ))),
+    }
+  }
+
+  /// Dereference a `ref of struct` value so a field path can walk it
+  /// (LDP-0003 §3.1.4). Returns the loaded struct and its type.
+  fn deref_struct_reference(
+    &mut self,
+    value: ValueId,
+    value_type: &IrType,
+  ) -> Option<(ValueId, IrType)> {
+    let IrType::Reference { target } = value_type else {
+      return None;
+    };
+    if !matches!(target.as_ref(), IrType::Struct { .. }) {
+      return None;
+    }
+    let loaded = self.load_reference_target(value, target.as_ref());
+    Some((loaded, target.as_ref().clone()))
   }
 
   /// Produce an owned dynamic-array value for a whole-array consumer (a `var`
@@ -5053,7 +5425,7 @@ impl<'a> IrGenerator<'a> {
     } else {
       value
     };
-    if Self::is_dynamic_array_lvalue(expr) {
+    if self.is_dynamic_array_lvalue(expr) {
       // A named place (or a stored inner row): the owner keeps its payload, so
       // the consumer takes an independent copy.
       Ok(self.emit_dynamic_array_deep_copy(value, array_type))
@@ -5225,6 +5597,52 @@ impl<'a> IrGenerator<'a> {
     self.builder.store(updated, obj_ptr);
   }
 
+  /// Assign one element of an owning dynamic-array field, reached through a
+  /// descriptor the caller materialised (LDP-0003 §2.1.8).
+  fn assign_dynamic_array_element(
+    &mut self,
+    descriptor: ValueId,
+    array_type: IrType,
+    indices: &[Expr],
+    value_expr: &Expr,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let (target_addr, element_type) =
+      self.dynamic_array_index_walk(descriptor, &array_type, indices, location)?;
+    if matches!(element_type, IrType::DynamicArray { .. }) {
+      let outer_rank = match &array_type {
+        IrType::DynamicArray { rank, .. } => *rank,
+        other => ice!("an indexed array field must be a dynamic array, got '{other}'"),
+      };
+      if (indices.len() as u64) < outer_rank {
+        return Err(CompileError::Generic(
+          "assigning to a rectangular sub-array view is not supported (LDP-0003 §2.1.8)"
+            .to_string(),
+        ));
+      }
+      let value = self.generate_owned_dynamic_array_value(value_expr, &element_type)?;
+      self.emit_dynamic_array_destroy(target_addr, element_type.clone());
+      self.builder.store(value, target_addr);
+      return Ok(());
+    }
+    let value = self.try_generate_expr_with_resolved_type(value_expr, Some(&element_type))?;
+    let value = if self.type_owns_heap_data(&element_type) {
+      let value = if self.expr_borrows_dynamic_array_element(value_expr) {
+        self.emit_owned_value_copy(value, &element_type)
+      } else {
+        value
+      };
+      let previous = self.builder.load(target_addr, element_type.clone());
+      self.builder.destroy(previous, element_type.clone());
+      value
+    } else {
+      value
+    };
+    self.take_statement_temp(value);
+    self.builder.store(value, target_addr);
+    Ok(())
+  }
+
   /// Generate a `grow` statement (LDP-0003 §2.1.8).
   ///
   /// Evaluation order is normative: the amount is evaluated once; `0` is a
@@ -5326,21 +5744,22 @@ impl<'a> IrGenerator<'a> {
 
   /// Resolve a resize target to its descriptor address and declared type.
   ///
-  /// A direct struct field is read as a descriptor *value* (an aggregate-typed
-  /// field is one memory entry) and rebuilt after the resize; every other target
-  /// designates stored descriptor words, so it is updated in place.
+  /// A struct field is read as a descriptor *value* (an aggregate-typed field is
+  /// one memory entry) and its container is rebuilt after the resize; every
+  /// other target designates stored descriptor words, so it is updated in place.
+  /// A nested field path (`o.inner.items`) rebuilds every ancestor (LDP-0003
+  /// §2.1.8).
   fn resolve_resize_target(
     &mut self,
     target: &Spanned<Vec<String>>,
     indices: &[Expr],
     location: &SourceLocation,
   ) -> CompileResult<ResizeTarget> {
-    if target.node.len() == 2 && indices.is_empty() {
+    if target.node.len() >= 2 && indices.is_empty() {
       let object_name = &target.node[0];
-      let field_name = &target.node[1];
       // The object may be a local, a module global, or an imported global
       // (shared storage in the exporter's module, LDP-0003 §2.1.6).
-      let (obj_ptr, object_type) = match self.lookup_var(object_name) {
+      let (root_ptr, root_type) = match self.lookup_var(object_name) {
         Some(info) => (self.var_ptr(&info), info.var_type),
         None => match self.lookup_imported_global(object_name) {
           Some((gid, ir_type)) => (self.builder.global_addr(gid), ir_type),
@@ -5351,46 +5770,50 @@ impl<'a> IrGenerator<'a> {
           }
         },
       };
-      let struct_name = match &object_type {
-        IrType::Struct { name } => name.clone(),
-        other => {
-          return Err(CompileError::Generic(format!(
-            "resize target '{object_name}' is not a struct ('{other}')"
-          )));
-        }
-      };
-      let (field_index, field_type) =
-        match self
+
+      // Walk the struct values, exactly as a nested assignment target does: a
+      // struct-typed field is one aggregate entry, so only a value walk sees its
+      // fields.
+      let mut store_ptr = root_ptr;
+      let mut current = self.builder.load(root_ptr, root_type.clone());
+      let mut current_type = root_type;
+      if let Some((deref, target_type)) = self.deref_struct_reference(current, &current_type) {
+        store_ptr = current;
+        current = deref;
+        current_type = target_type;
+      }
+      let mut ancestors: Vec<(ValueId, String, u32)> = Vec::new();
+      for segment in &target.node[1..target.node.len() - 1] {
+        let (index, field_type, struct_name) = self.struct_field_layout(&current_type, segment)?;
+        ancestors.push((current, struct_name.clone(), index));
+        current = self
           .builder
-          .module()
-          .struct_def(&struct_name)
-          .and_then(|def| {
-            def
-              .fields
-              .iter()
-              .position(|(name, _)| name == field_name)
-              .map(|index| (index as u32, def.fields[index].1.clone()))
-          }) {
-          Some(found) => found,
-          None => {
-            return Err(CompileError::Generic(format!(
-              "'{struct_name}' has no field '{field_name}'"
-            )));
-          }
-        };
-      let object = self.builder.load(obj_ptr, object_type.clone());
+          .extract_field(current, &struct_name, index, field_type.clone());
+        current_type = field_type;
+        if let Some((deref, target_type)) = self.deref_struct_reference(current, &current_type) {
+          store_ptr = current;
+          ancestors.clear();
+          current = deref;
+          current_type = target_type;
+        }
+      }
+
+      let field_name = &target.node[target.node.len() - 1];
+      let (field_index, field_type, struct_name) =
+        self.struct_field_layout(&current_type, field_name)?;
       let descriptor_value =
         self
           .builder
-          .extract_field(object, &struct_name, field_index, field_type.clone());
+          .extract_field(current, &struct_name, field_index, field_type.clone());
       let slot = self.builder.alloca(field_type.clone());
       self.builder.store(descriptor_value, slot);
       return Ok(ResizeTarget {
         descriptor: slot,
         array_type: field_type.clone(),
         field: Some(ResizeFieldCommit {
-          obj_ptr,
-          object_type,
+          store_ptr,
+          parent_value: current,
+          ancestors,
           struct_name,
           field_index,
         }),
@@ -5413,6 +5836,9 @@ impl<'a> IrGenerator<'a> {
 
   /// Rebuild a containing struct after a field resize (4b-1's aggregate-field
   /// rule: the field is one memory entry, so it cannot be updated in place).
+  ///
+  /// The old descriptor is not destroyed: the resize already released or reused
+  /// its payload, and the commit only replaces the descriptor value.
   fn commit_resize_target(&mut self, target: &ResizeTarget) {
     let Some(field) = &target.field else {
       return;
@@ -5420,14 +5846,17 @@ impl<'a> IrGenerator<'a> {
     let descriptor_value = self
       .builder
       .load(target.descriptor, target.array_type.clone());
-    let object = self.builder.load(field.obj_ptr, field.object_type.clone());
-    let updated = self.builder.insert_field(
-      object,
+    let mut rebuilt = self.builder.insert_field(
+      field.parent_value,
       &field.struct_name,
       field.field_index,
       descriptor_value,
     );
-    self.builder.store(updated, field.obj_ptr);
+    let mut ancestors = field.ancestors.clone();
+    while let Some((parent, name, index)) = ancestors.pop() {
+      rebuilt = self.builder.insert_field(parent, &name, index, rebuilt);
+    }
+    self.builder.store(rebuilt, field.store_ptr);
   }
 
   /// Build the expression a resize target denotes, so the existing storage and
@@ -7376,7 +7805,7 @@ impl<'a> IrGenerator<'a> {
       )));
     }
 
-    if !self.in_user_function {
+    if self.is_module_level_definition(false) {
       let extents = self.constant_extents(&type_annotation.array_dimensions, &decl.location)?;
       let constant = Self::descriptor_constant(rank, &extents)?;
       let storage_name = match (&self.suite_scope_name, &self.module_qualifier) {
@@ -9041,7 +9470,7 @@ impl<'a> IrGenerator<'a> {
   fn generate_output(&mut self, expr: &Expr, inline: bool, dest: OutputDest) {
     // `.dimensions` owns a fresh descriptor and payload; render it and release
     // the temporary, because nothing else will.
-    if Self::is_dimensions_expr(expr) {
+    if self.is_dimensions_expr(expr) {
       let value = self.generate_expr(expr);
       let dimensions_type = IrType::dynamic_array(IrType::U64, 1);
       let text = self.format_dynamic_array_value(value, &IrType::U64, 1);
@@ -9656,15 +10085,6 @@ impl<'a> IrGenerator<'a> {
               _ => unreachable!("array introspection member checked above"),
             };
           }
-          if matches!(
-            member_access.member.node.as_str(),
-            "elements" | "dimensions"
-          ) {
-            return Err(CompileError::Generic(format!(
-              "'.{}' requires an array, got '{object_type}'",
-              member_access.member.node
-            )));
-          }
         }
 
         // Generate code for the object expression
@@ -9772,7 +10192,7 @@ impl<'a> IrGenerator<'a> {
           // An rvalue operand (a call result) dies at the end of the statement,
           // so a read of an owning element would dangle past it: the read takes
           // an independent value (LDP-0003 §3.1.2).
-          let operand_is_temporary = !Self::is_dynamic_array_lvalue(&arr_idx.array);
+          let operand_is_temporary = !self.is_dynamic_array_lvalue(&arr_idx.array);
           let (address, value_type) = self.dynamic_array_index_walk(
             descriptor,
             &array_type,
@@ -11978,9 +12398,9 @@ impl<'a> IrGenerator<'a> {
   fn load_reference_target(&mut self, value: ValueId, target: &IrType) -> ValueId {
     match target {
       IrType::DynamicArray { .. } => value,
-      IrType::Struct { name } if name == "text" || name == "binary" => {
-        self.builder.load(value, target.clone())
-      }
+      // A `ref of struct` points at the struct's storage, so the value is
+      // loaded from it; `text` / `binary` are the common case (LDP-0003 §3.1.4).
+      IrType::Struct { .. } => self.builder.load(value, target.clone()),
       other => ice!(
         "load_reference_target: unsupported reference target '{other}' — semantic analysis \
          should have rejected this"
@@ -12745,16 +13165,18 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
-  /// True when an expression designates storage that outlives the statement:
-  /// a variable, a field of a stored aggregate, or an element of a stored
-  /// array. An `inline` array field read from such a place can be addressed;
-  /// one read from an rvalue (`make().values`) cannot (LDP-0003 §3.2.1).
-  fn expr_designates_stored_storage(expr: &Expr) -> bool {
+  /// True when an expression designates a struct value whose fields are
+  /// **individually addressable**: a variable, or an element of a stored array.
+  ///
+  /// A struct-typed field is itself one aggregate entry in the interpreter's
+  /// memory model, so its own fields have no address; `o.inner.values` must be
+  /// read as a value (LDP-0003 §2.1.8, §3.2.1). An rvalue (`make().values`) has
+  /// no address either.
+  fn is_addressable_struct_object(expr: &Expr) -> bool {
     match expr {
       Expr::Identifier(_) => true,
-      Expr::MemberAccess(member) => Self::expr_designates_stored_storage(&member.object),
-      Expr::ArrayIndex(index) => Self::expr_designates_stored_storage(&index.array),
-      Expr::Grouped(inner) => Self::expr_designates_stored_storage(inner),
+      Expr::ArrayIndex(index) => Self::is_addressable_struct_object(&index.array),
+      Expr::Grouped(inner) => Self::is_addressable_struct_object(inner),
       _ => false,
     }
   }
@@ -13113,7 +13535,7 @@ impl<'a> IrGenerator<'a> {
         } else {
           arg_value
         };
-        let arg_value = if Self::is_dynamic_array_lvalue(arg) {
+        let arg_value = if self.is_dynamic_array_lvalue(arg) {
           self.emit_dynamic_array_deep_copy(arg_value, dynamic_type)
         } else {
           // The callee owns the argument now; do not release it here.
@@ -13603,12 +14025,16 @@ impl<'a> IrGenerator<'a> {
   /// Whether an expression denotes existing array storage (an lvalue) rather than
   /// a temporary. A by-value parameter deep-copies an lvalue argument and moves
   /// an rvalue one (LDP-0003 §3.1.2).
-  fn is_dynamic_array_lvalue(expr: &Expr) -> bool {
+  fn is_dynamic_array_lvalue(&self, expr: &Expr) -> bool {
     match expr {
       Expr::Identifier(_) | Expr::ArrayIndex(_) => true,
-      // `.dimensions` is a freshly owned temporary, not storage.
-      Expr::MemberAccess(access) => access.member.node != "dimensions",
-      Expr::Grouped(inner) => Self::is_dynamic_array_lvalue(inner),
+      // `.dimensions` on an array is a freshly owned temporary, not storage;
+      // a user field of that name is ordinary storage.
+      Expr::MemberAccess(access) => {
+        !(access.member.node == "dimensions"
+          && is_array_type_str(&self.lookup_expr_type(&access.object)))
+      }
+      Expr::Grouped(inner) => self.is_dynamic_array_lvalue(inner),
       _ => false,
     }
   }
@@ -14054,7 +14480,7 @@ impl<'a> IrGenerator<'a> {
       )));
     };
 
-    let field_address = if Self::expr_designates_stored_storage(object) {
+    let field_address = if Self::is_addressable_struct_object(object) {
       let base = self.generate_pointer_to(object);
       let typed_ptr =
         self
@@ -16283,24 +16709,18 @@ impl<'a> IrGenerator<'a> {
     Ok((extents, level))
   }
 
-  /// The largest number of elements a folded global initialiser may have.
-  ///
-  /// The fold embeds the whole payload in the program's static data, so the
-  /// element count is also the compiler's memory cost for the constant. Beyond
-  /// this bound the initialiser stays on the runtime construction path — a
-  /// documented implementation limit, not a semantic restriction
-  /// (LDP-0003 §2.1.6).
-  const MAX_FOLDED_ELEMENTS: u64 = 1_048_576;
-
   /// The compile-time constant of a dynamic-array initialiser, for a global's
   /// static initialiser (LDP-0003 §2.1.6).
   ///
   /// The constant keeps the literal's nesting (`[[1, 2], [3, 4]]` for rank 2), so
   /// the printed IR renders a folded global exactly like the source literal that
   /// produced it. `None` means some part is not a compile-time constant — a
-  /// runtime element, a runtime fill count, an element type with no constant
-  /// spelling, or more than [`Self::MAX_FOLDED_ELEMENTS`] elements — and module
-  /// load keeps the runtime construction path.
+  /// runtime element, a runtime fill count, or an element type with no constant
+  /// spelling — and module load keeps the runtime construction path.
+  ///
+  /// There is no size cap: §2.1.6 requires every constant global to be static,
+  /// so a large literal is folded like any other (the compiler's memory cost is
+  /// the program author's choice).
   fn dynamic_array_constant(
     &self,
     element: &IrType,
@@ -16317,9 +16737,6 @@ impl<'a> IrGenerator<'a> {
         EvalResult::Value(ConstValue::Int(count)) if count >= 0 => count as u64,
         _ => return None,
       };
-      if count > Self::MAX_FOLDED_ELEMENTS {
-        return None;
-      }
       // A zero-count fill does not evaluate its element expression, so it folds
       // without needing that expression to be constant.
       if count == 0 {
@@ -16345,7 +16762,7 @@ impl<'a> IrGenerator<'a> {
         .iter()
         .try_fold(1u64, |product, extent| product.checked_mul(*extent))?
     };
-    if count > Self::MAX_FOLDED_ELEMENTS || flat.len() as u64 != count {
+    if flat.len() as u64 != count {
       return None;
     }
     self.nested_literal_constant(element, rank, arr_lit)
@@ -17277,7 +17694,10 @@ impl<'a> IrGenerator<'a> {
       // payload. Every other member access and every index reaches a value owned
       // by its container, so the return copies rather than moving the container's
       // payload (LDP-0003 §3.1.2).
-      Expr::MemberAccess(access) if access.member.node == "dimensions" => {
+      Expr::MemberAccess(access)
+        if access.member.node == "dimensions"
+          && is_array_type_str(&self.lookup_expr_type(&access.object)) =>
+      {
         DynamicArrayReturnSource::OwnedRvalue
       }
       Expr::ArrayIndex(_) | Expr::MemberAccess(_) => DynamicArrayReturnSource::Borrowed,
@@ -17432,13 +17852,13 @@ impl<'a> IrGenerator<'a> {
     Ok((current, current_type))
   }
 
-  /// Check one consumed index of a rectangular partial index.
+  /// Check one index of a rectangular access, naming the whole shape.
   ///
-  /// The failure names the whole shape — the consumed indices as a list and
-  /// every dimension of the origin — so `m[1]` on a `0 by 5` matrix reports
-  /// `index=[1], dimensions=[0,5]` rather than the bare extent it compared
-  /// against (LDP-0003 Z2.04).
-  fn emit_partial_index_bounds_check(
+  /// The failure prints the consumed indices as a list and every dimension of
+  /// the origin, so `m[2][5]` on a `3 by 4` matrix reports
+  /// `index=[2,5], dimensions=[3,4]` rather than the bare extent it compared
+  /// against (LDP-0003 §2.1.4, Z2.04).
+  fn emit_index_list_bounds_check(
     &mut self,
     index: ValueId,
     extent: ValueId,
@@ -17528,7 +17948,7 @@ impl<'a> IrGenerator<'a> {
     let mut offset: Option<ValueId> = None;
     for (dimension, index_val) in index_values.iter().enumerate() {
       let count = counts[dimension];
-      self.emit_partial_index_bounds_check(*index_val, count, index_values, &counts, location);
+      self.emit_index_list_bounds_check(*index_val, count, index_values, &counts, location);
       let index_i64 = self.index_value_as_i64(*index_val)?;
       let one = self.builder.const_int(IrType::I64, 1);
       let zero_based = self.builder.sub(index_i64, one, IrType::I64);
@@ -17687,28 +18107,39 @@ impl<'a> IrGenerator<'a> {
       )));
     }
 
+    // Load every extent once: a rectangular failure names the whole shape, and
+    // the offset arithmetic below reuses the same words (LDP-0003 §2.1.4).
+    let mut counts: Vec<ValueId> = Vec::with_capacity(rank as usize);
+    for dimension in 1..=rank {
+      let count_field = if rank == 1 {
+        "count".to_string()
+      } else {
+        format!("count_{dimension}")
+      };
+      let count_offset = field_offset(&count_field)?;
+      let count_addr = self.add_descriptor_offset(descriptor, count_offset);
+      counts.push(self.builder.load(count_addr, IrType::U64));
+    }
+
     // Row-major accumulation: offset = offset * count_i + (index_i - 1). The
     // count multiplied in at dimension i is that dimension's own extent, which
     // is exactly the stride of the dimension before it.
     let mut offset: Option<ValueId> = None;
     for (dimension, index_val) in index_values.iter().enumerate() {
-      let count_field = if rank == 1 {
-        "count".to_string()
+      let count = counts[dimension];
+      if rank == 1 {
+        // Rank 1 keeps the pre-rectangular single-value diagnostic (§2.1.4).
+        self.builder.bounds_check(
+          *index_val,
+          count,
+          "array index out of bounds",
+          location.source_file.clone(),
+          location.line as i64,
+          location.col as i64,
+        );
       } else {
-        format!("count_{}", dimension + 1)
-      };
-      let count_offset = field_offset(&count_field)?;
-      let count_addr = self.add_descriptor_offset(descriptor, count_offset);
-      let count = self.builder.load(count_addr, IrType::U64);
-
-      self.builder.bounds_check(
-        *index_val,
-        count,
-        "array index out of bounds",
-        location.source_file.clone(),
-        location.line as i64,
-        location.col as i64,
-      );
+        self.emit_index_list_bounds_check(*index_val, count, index_values, &counts, location);
+      }
 
       // Lale indexes from 1; memory is 0-based.
       let index_i64 = self.index_value_as_i64(*index_val)?;

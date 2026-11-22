@@ -2157,6 +2157,36 @@ check()
   );
 }
 
+/// Reassigning a `text` variable releases its old buffer, whether the new value
+/// comes from an array element, a literal, or another text variable (T-040,
+/// LDP-0003 §3.1.2).
+#[test]
+fn text_reassignment_releases_the_previous_buffer() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of text = ["a", "b"]
+    var s as text = "start"
+    s = xs[1]
+    write s
+    s = "new"
+    write s
+    var a as text = "left"
+    var b as text = "right"
+    b = a
+    write b
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "a\nnew\nleft", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "a reassigned text buffer must be released, got: {stderr}"
+  );
+}
+
 /// An rvalue argument is moved into a by-value parameter: the callee's body has
 /// no copy, so the whole call chain allocates only in `make`.
 #[test]

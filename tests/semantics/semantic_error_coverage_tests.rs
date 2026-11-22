@@ -820,16 +820,24 @@ end fn
   );
 }
 
-/// `elements` and `dimensions` are introspection results with dedicated result
-/// types, so they are reserved; a colliding field is named in the diagnostic.
+/// `elements` and `dimensions` are array properties, not reserved words: a user
+/// type may declare them as fields, and reading those fields is ordinary access
+/// (LDP-0003 §2.1.11).
 #[test]
-fn test_elements_and_dimensions_fields_are_reserved() {
+fn test_elements_and_dimensions_fields_are_allowed() {
   for member in ["elements", "dimensions"] {
     let code = format!(
       "type Bag\n    {member} as u64\nend type\n\
        fn f() returns nothing\n    var b as Bag = Bag(7 as u64)\n    write b.{member}\nend fn\n"
     );
-    assert_error(&code, "is reserved for array introspection");
+    let analyzer = analyze_code(&code);
+    let errors = analyzer.get_errors();
+    assert!(
+      !errors
+        .iter()
+        .any(|e| e.contains("reserved") || e.contains("requires an array")),
+      "a declared '{member}' field must be ordinary access, got: {errors:?}"
+    );
   }
 }
 

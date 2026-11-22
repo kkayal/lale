@@ -75,9 +75,9 @@ fn run_lale(code: &str) -> (String, String, bool) {
   )
 }
 
-/// Assert that a program aborts at run time with a bounds message naming the
-/// live element count, and that the abort is not an internal compiler error.
-fn assert_bounds_abort(code: &str, elements: u64) {
+/// Assert that a program aborts at run time with a bounds message containing
+/// `needle`, and that the abort is not an internal compiler error.
+fn assert_bounds_abort_mentioning(code: &str, needle: &str) {
   let (stdout, stderr, success) = run_lale(code);
   assert!(!success, "out-of-range index must abort; stdout: {stdout}");
   assert!(
@@ -85,13 +85,19 @@ fn assert_bounds_abort(code: &str, elements: u64) {
     "expected a bounds message, got: {stderr}"
   );
   assert!(
-    stderr.contains(&format!("elements={elements}")),
-    "expected the live count {elements} in the message, got: {stderr}"
+    stderr.contains(needle),
+    "expected {needle:?} in the message, got: {stderr}"
   );
   assert!(
     !stderr.contains("internal compiler error"),
     "the abort must not be an ICE, got: {stderr}"
   );
+}
+
+/// Assert that a program aborts at run time with a bounds message naming the
+/// live element count, and that the abort is not an internal compiler error.
+fn assert_bounds_abort(code: &str, elements: u64) {
+  assert_bounds_abort_mentioning(code, &format!("elements={elements}"));
 }
 
 // ==================== LOWER BOUNDS TESTS (>= 1) ====================
@@ -223,7 +229,8 @@ var matrix as 2D array of i32 = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
 var x as i32 = 0
 x = matrix[4][1]
 "#;
-  assert_bounds_abort(code, 3);
+  // A rectangular array lists every index against every extent (§2.1.4).
+  assert_bounds_abort_mentioning(code, "index=[4, 1], dimensions=[3, 3]");
 }
 
 #[test]
@@ -233,7 +240,7 @@ var matrix as 2D array of f64 = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
 var x as f64 = 0
 x = matrix[1][5]
 "#;
-  assert_bounds_abort(code, 4);
+  assert_bounds_abort_mentioning(code, "index=[1, 5], dimensions=[2, 4]");
 }
 
 #[test]
@@ -243,7 +250,7 @@ var matrix as 2D array of u32 = [[1, 2], [3, 4]]
 var x as u32 = 0
 x = matrix[3][3]
 "#;
-  assert_bounds_abort(code, 2);
+  assert_bounds_abort_mentioning(code, "index=[3, 3], dimensions=[2, 2]");
 }
 
 #[test]

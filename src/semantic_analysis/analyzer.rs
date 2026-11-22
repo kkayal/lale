@@ -3833,12 +3833,24 @@ impl<'a> SemanticAnalyzer<'a> {
   /// is a runtime value, a ragged literal, or a non-literal expression.
   fn literal_array_shape(&mut self, literal: &ArrayLiteral) -> Option<Vec<u64>> {
     if literal.fill.is_some() {
-      let count = literal.fill_count.as_deref()?;
-      return match self.expr_const_value_typed(count, Some("u64")) {
-        EvalResult::Value(ConstValue::Int(value)) if value >= 0 => Some(vec![value as u64]),
-        EvalResult::Value(ConstValue::Uint(value)) => Some(vec![value]),
-        _ => None,
+      // A rank-N fill carries its extents in `fill_dims`; a rank-1 fill uses
+      // `fill_count`. Both must fold to compile-time constants for the shape to
+      // be statically known (LDP-0003 §2.1.8, §3.7).
+      let extents: Vec<&Expr> = if literal.fill_dims.is_empty() {
+        vec![literal.fill_count.as_deref()?]
+      } else {
+        literal.fill_dims.iter().collect()
       };
+      let mut shape = Vec::with_capacity(extents.len());
+      for extent in extents {
+        let value = match self.expr_const_value_typed(extent, Some("u64")) {
+          EvalResult::Value(ConstValue::Int(value)) if value >= 0 => value as u64,
+          EvalResult::Value(ConstValue::Uint(value)) => value,
+          _ => return None,
+        };
+        shape.push(value);
+      }
+      return Some(shape);
     }
     let extent = literal.elements.len() as u64;
     // The first element decides the nesting level; every sibling must agree,
@@ -4544,6 +4556,27 @@ impl<'a> SemanticAnalyzer<'a> {
       // Function-local storage may allocate its payload at run time, so a
       // runtime extent and a nonzero product are both fine here.
       return None;
+    }
+    // A function-local declaration without an initialiser may state a
+    // zero-product shape whose other extents are runtime values: a statically
+    // zero extent makes the product zero whatever they are, so nothing is left
+    // uninitialised (LDP-0003 §2.1.11). The shape is then not a compile-time
+    // fact, but the descriptor can still be built at run time.
+    if !module_level && zero_product_required {
+      let mut any_zero = false;
+      let mut all_constant = true;
+      for extent in &declared_type.array_dimensions {
+        match self.expr_const_value_typed(extent, Some("u64")) {
+          EvalResult::Value(ConstValue::Int(0)) | EvalResult::Value(ConstValue::Uint(0)) => {
+            any_zero = true
+          }
+          EvalResult::Value(_) => {}
+          _ => all_constant = false,
+        }
+      }
+      if any_zero && !all_constant {
+        return None;
+      }
     }
     let reason = if module_level {
       "module-level storage is static data, so its shape must be known when the program is compiled"
@@ -7016,14 +7049,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         self.validate_rectangular_literal_shape(&var_type, rank, &jagged, arr, &assign.location);
     }
 
-    // If there are indices, extract the element type instead of the whole array type
-    // The indexed storage is the field for `obj.field[...]`, and the variable
-    // itself otherwise. A reference-typed field reads as its target array.
-    let assignment_base_type = if assign.target.node.len() == 2 {
-      match self.field_type_of(&var_type, &assign.target.node[1]) {
-        Some(field_type) => field_type,
-        None => var_type.clone(),
-      }
+    // The indexed storage is the field for `obj.field[...]` (or a nested field
+    // path such as `o.inner.items[...]`), and the variable itself otherwise. A
+    // reference-typed field reads as its target array.
+    let assignment_base_type = if assign.target.node.len() >= 2 {
+      self
+        .field_path_type(&assign.target.node)
+        .unwrap_or_else(|| var_type.clone())
     } else {
       var_type.clone()
     };
@@ -9818,12 +9850,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       return;
     }
 
-    // The property names split in two. `elements` and `dimensions` are
-    // introspection *results* with dedicated result types, and code generation
-    // routes those names before ordinary field access, so they are reserved and
-    // a user type may not shadow them. `rank`, `capacity`, and `ptr` are ordinary
-    // field names too (`ptr` is a `text` / `binary` field), so a declared field
-    // of that name is ordinary access and only an undeclared one is a property
+    // The array properties are type-directed: `.elements` and `.dimensions`
+    // are properties of an array, not reserved words. A user type may declare
+    // a field of either name, and ordinary member access resolves it
+    // (LDP-0003 §2.1.11, "no reserved words"). `rank`, `capacity`, and `ptr`
+    // are likewise ordinary field names; only an undeclared one is a property
     // misuse.
     if effective_type != "unknown" {
       let member = acc.member.node.as_str();
@@ -9835,15 +9866,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           .lookup_type(other)
           .is_some_and(|type_info| type_info.fields.iter().any(|(field, ..)| field == member)),
       };
-      if declared && matches!(member, "elements" | "dimensions") {
-        self.add_error(
-          format!(
-            "'.{member}' is reserved for array introspection; rename the \
-             '{effective_type}' field (LDP-0003 §2.1.3)"
-          ),
-          &acc.location,
-        );
-      } else if !declared {
+      if !declared {
         match member {
           "ptr" => self.add_error(
             format!(

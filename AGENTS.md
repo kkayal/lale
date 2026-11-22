@@ -142,14 +142,14 @@ Do **not** run `cargo clean` after every change — it forces a full rebuild
 (~30 s for dependencies plus the compiler, ~1 min including the test binaries).
 Clean on events, not on edits:
 
-| Trigger                                                  | Action                            |
-| -------------------------------------------------------- | --------------------------------- |
-| Ordinary edit → build → test loop                        | Do nothing                        |
-| Finished a profile, rustflags, or toolchain change       | `cargo clean` once                |
+| Trigger                                                   | Action                            |
+| --------------------------------------------------------- | --------------------------------- |
+| Ordinary edit → build → test loop                         | Do nothing                        |
+| Finished a profile, rustflags, or toolchain change        | `cargo clean` once                |
 | Finished a dependency upgrade (`Cargo.toml`/`Cargo.lock`) | `cargo clean` once                |
-| Interrupted a build (Ctrl-C during codegen or linking)   | `cargo clean`                     |
-| Stale fingerprints or linker errors naming missing files | `cargo clean -p lale` first       |
-| Only want disk space back, not a full rebuild            | `rm -rf target/debug/incremental` |
+| Interrupted a build (Ctrl-C during codegen or linking)    | `cargo clean`                     |
+| Stale fingerprints or linker errors naming missing files  | `cargo clean -p lale` first       |
+| Only want disk space back, not a full rebuild             | `rm -rf target/debug/incremental` |
 
 Cargo keeps a separate compiled copy of a crate for every distinct build
 configuration — a combination of profile, compiler flags, and dependency set —
@@ -691,6 +691,8 @@ Global-scope variable definitions (which become IR globals) are detected via the
 
 - `in_user_function = false` → variable is global-scope → creates IR global
 - `in_user_function = true` → variable is function-local → creates stack alloca
+
+**Per-iteration exception.** A declaration inside a loop body re-executes on every pass, so it is frame-local even at the top level (and the synthetic `loop var` counter is frame-local by construction). `try_generate_var_def`, `generate_shape_only_var_def`, and `try_generate_unsafe_decl` therefore ask `is_module_level_definition`, which combines `in_user_function`, `is_loop_var`, and `loop_stack.is_empty()`. This is not scope-stack counting: the loop stack records the _code-generation context_, and the rule mirrors semantic analysis's `loop_depth > 0` per-iteration treatment.
 
 Set `in_user_function = true` at the start of `try_generate_fn_def`, restore at the end.
 

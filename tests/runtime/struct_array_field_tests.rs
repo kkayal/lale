@@ -254,6 +254,107 @@ check()
   assert_no_leak(&stderr);
 }
 
+/// A nested field path is rebuilt from the root value: element writes reach the
+/// field's payload, and whole-field writes rebuild every ancestor (LDP-0003
+/// §2.1.8). A nested `inline` field and a nested `text` field are covered too.
+#[test]
+fn nested_struct_field_array_writes() {
+  let code = r#"
+type Inner
+    items as array of i32
+    values as inline array of i32 of 2 elements
+    label as text
+end type
+
+type Outer
+    inner as Inner
+end type
+
+fn check() returns nothing
+    var o as Outer = Outer(Inner([1, 2], [7, 8], "a"))
+    o.inner.items[1] = 9 as i32
+    write o.inner.items[1]
+    o.inner.items = [4, 5, 6]
+    write "{o.inner.items[3]} {o.inner.items.elements}"
+    o.inner.values[2] = 42 as i32
+    write "{o.inner.values[1]} {o.inner.values[2]}"
+    o.inner.label = "b"
+    write o.inner.label
+    o.inner.items = o.inner.items
+    write o.inner.items[1]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "9\n6 3\n7 42\nb\n4", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// An `inline` array at depth three is written through the same value rebuild:
+/// the element write must not clobber the containing aggregate entry.
+#[test]
+fn inline_array_field_at_depth_three_writes() {
+  let code = r#"
+type Leaf
+    values as inline array of i32 of 3 elements
+end type
+
+type Middle
+    leaf as Leaf
+end type
+
+type Root
+    middle as Middle
+end type
+
+fn check() returns nothing
+    var r as Root = Root(Middle(Leaf([1, 2, 3])))
+    write r.middle.leaf.values[2]
+    r.middle.leaf.values[2] = 20 as i32
+    write "{r.middle.leaf.values[2]} {r.middle.leaf.values[3]}"
+    write r.middle.leaf.values.elements
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "2\n20 3\n3", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// `grow` and `shrink` on a nested field must commit the new descriptor into
+/// the container; a slot copy would leave the struct holding the old one
+/// (LDP-0003 §2.1.8).
+#[test]
+fn nested_struct_field_array_resize() {
+  let code = r#"
+type Inner
+    items as array of i32
+end type
+
+type Outer
+    inner as Inner
+end type
+
+fn check() returns nothing
+    var o as Outer = Outer(Inner([1, 2]))
+    grow o.inner.items by 2 elements filled with 5
+    write "{o.inner.items.elements} {o.inner.items[4]}"
+    shrink o.inner.items by 1
+    write "{o.inner.items.elements} {o.inner.items[3]}"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "4 5\n3 5", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
 /// An optional array field is absent or owns one descriptor; `value of` reads a
 /// present payload and `nothing` clears it.
 #[test]

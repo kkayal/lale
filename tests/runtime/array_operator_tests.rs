@@ -1340,6 +1340,24 @@ check()
   assert_no_leak(&stderr);
 }
 
+/// P1.10: a fill declaration has a statically known shape and unit, so
+/// `#unit of determinant(m)` is a compile-time check of the unit rule.
+#[test]
+fn p1_10_determinant_unit_is_static_for_a_fill() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of f64 of 3 by 3 elements filled with 0 in <K>
+    write #unit of determinant(m)
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "<K³>", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
 /// Every shape a matrix value takes reaches the operation: a reference, a copy,
 /// a partial index of a stored 3D array field, and a function returning the
 /// optional inverse.

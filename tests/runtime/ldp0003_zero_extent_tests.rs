@@ -341,8 +341,31 @@ check()
   assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
 }
 
-/// Z2.03: the inner access to a rank-1 row with zero elements reports the index
-/// and the row's element count.
+/// A function-local declaration whose zero extent makes the product zero is
+/// built at run time, so a runtime extent alongside the static zero is accepted
+/// and the shape survives (§2.1.7; a module-level declaration must fold).
+#[test]
+fn z2_07_runtime_extent_beside_a_static_zero_is_accepted() {
+  let code = r#"
+fn shape(n as u64) returns nothing
+    var m as 2D array of i32 of n by 0 elements
+    write m.elements
+    write m.dimensions
+    write m.rank
+end fn
+
+shape(5 as u64)
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "0\n[5, 0]\n2", "stderr: {stderr}");
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
+
+/// Z2.03: a full index of a rectangular array with a zero-extent row aborts.
+/// §2.1.4 lists every index against every extent for a rectangular array; the
+/// matrix row's `index=1, elements=0` is the rank-1 form (the plan's annex
+/// records the inconsistency).
 #[test]
 fn z2_03_inner_access_to_a_zero_row_reports_index_and_elements() {
   assert_failure_mentions(
@@ -354,7 +377,7 @@ end fn
 
 check()
 "#,
-    "array index out of bounds (index=1, elements=0)",
+    "array index out of bounds (index=[1, 1], dimensions=[3, 0])",
   );
 }
 
