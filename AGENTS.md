@@ -720,6 +720,10 @@ No other non-C handler may be added without a record.
 - **No per-function boilerplate.** All extern handlers are dispatched through a single `call_extern` function with thin match arms (3–10 lines each). Four helper functions (`get_int_arg`, `get_ptr_arg`, `mem_read_bytes`, `mem_write_bytes`) handle the repetitive work of extracting typed arguments and translating between simulated and real memory.
 - **The memory model is the constraint.** The interpreter's `Value::Pointer { base, offset }` is an index into `MemoryManager`, not a real host address. This is documented in `doc/ARCHITECTURE.md` §4.8. Every FFI call requires translation: read bytes from `MemoryManager` into a real buffer, then pass to the OS. This translation is unavoidable — but it belongs in centralized helpers, not scattered across handlers.
 
+### Aggregate Layout in `MemoryManager`
+
+`MemoryManager::store_value` and `load_value_at` are the single layout authority; change them together. An ordinary struct-typed field is **flattened recursively at its ABI offset**, so `outer + inner + field` is a real address and a nested `inline` field can be written through a reference (LDP-0003 §2.1.8, §3.2.3). An **enum slot is the exception**: its payload fields are stored whole in the word representation the `switch` binding and the destructor read (T-044), so do not flatten them. `GetFieldPtr` materialises an in-register field with the same typed layout, and `load_complex_mem` only inserts the value `load_value_at` returns.
+
 ### Adding a New Extern
 
 1. Declare it in the stdlib as `import fn` (not hardcoded in `add_stdlib_externs()` — that is the deprecated pattern)

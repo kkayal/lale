@@ -1554,15 +1554,18 @@ supported)”. Only the descriptorless `[N x T]` form existed.
   through `initialize_dynamic_array_from_literal`; the generic
   `generate_array_literal` never receives a dynamic hint. The stale “an array
   literal cannot be passed directly to a parameter” gate was removed.
-- **Field access is value-based.** The interpreter stores an aggregate-typed
-  field as one memory entry, so a field read yields the descriptor value and
+- **Field access is value-based.** A field read yields the descriptor value and
   `dynamic_array_operand_storage` materialises it in a slot that owns nothing
   (its `ptr` still addresses the field's payload). Element reads and writes,
   `.elements` / `.dimensions`, `size of`, `write`, and `ref to` therefore reach
-  the origin. A field of a _nested_ struct is read the same way.
+  the origin. A field of a _nested_ struct is read the same way. (The interpreter
+  originally stored an aggregate-typed field as one memory entry; ordinary struct
+  fields are now flattened at their ABI offsets, so the read is a value as a
+  matter of form, not of layout. See annex C4-8.)
 - **Whole-field assignment** (`s.items = [...]`, `s.items = nothing`) rebuilds
   the containing struct with `InsertField` and stores it back, releasing the old
-  payload first. An address-based store would replace the single field entry.
+  payload first. The rebuild is layout-independent, so it stays correct now that
+  an ordinary struct-typed field is addressable.
 - **Copies, parameters, returns, destruction.** A struct copy uses
   `emit_owned_value_copy`, which recurses through descriptor fields with the
   existing per-element copy (a word-level `DeepCopy` would alias an owning
@@ -3091,8 +3094,8 @@ properties), Z1.05, Z1.08, Z2.01, Z2.02, Z2.05, Z2.11, M1.07, M1.13, M1.14,
 P1.03, and P1.04, plus Z1.06's capacity-preservation half. The Z-group tests live
 in `tests/runtime/ldp0003_zero_extent_tests.rs`, Z1.06 in
 `tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
-`tests/runtime/array_operator_tests.rs`. The suite is 3,988 tests in the `lale`
-package (3,989 with `lale-lsp`).
+`tests/runtime/array_operator_tests.rs`. The suite is 3,989 tests in the `lale`
+package (3,990 with `lale-lsp`).
 
 ### Constant-initialiser folder extension (2026-11-22)
 
@@ -3596,7 +3599,8 @@ Each needs either ratification in the proposal or removal from the plan.
 ### Category 4 — known limitations recorded by this plan
 
 These are accepted for now, each with a tracked entry where one exists. The
-question for each is whether 1.0.0 accepts it or schedules it.
+question for each is whether 1.0.0 accepts it or schedules it. Item 8 was a
+silent-error decision; it is now resolved by flattening the memory model.
 
 1. **C4-1 — Reciprocal units cannot be written** (`<1/K>`), so
    `#unit of inverse(m)` has no readable spelling to compare against
@@ -3621,24 +3625,22 @@ question for each is whether 1.0.0 accepts it or schedules it.
    cost for 1.0.0, or introduce a diagnostic backed by the proposal (not a
    silent cap).
 8. **C4-8 — A write through a `ref` to a _nested_ `inline` field is lost.**
-   A top-level inline field's bytes are addressable, so `r[i] = v` writes the
-   struct's bytes (§3.2.3). A struct-typed field is one aggregate entry in the
-   interpreter's memory model, so its inline field has no address: the view is
-   built over a frame copy, and a write through it changes the copy only.
-   Direct assignment (`o.inner.values[i] = v`) works, and reads work. The
-   silent loss is the problem; it needs a decision:
-   - **reject** binding a `ref` to a nested inline field (loud, smallest code
-     change; plain reads and `copy of` keep working),
-   - **copy-on-read**: type a nested inline read as an owned `array of T`
-     instead of a reference (a semantic change, no silent write, but a gap for
-     a `ref` parameter that expects the origin), or
-   - **flatten nested structs in the memory model** so every field has an
-     address (the sound long-term fix; touches `store_value`, `load_complex_mem`,
-     optional payloads, and every aggregate test).
-
-   Recommendation: reject for 1.0.0 and schedule the flattening for 2.0.0. The
-   proposal's §3.2.3 assumes addressability of every inline field; that
-   assumption should be restated for a nested field either way.
+   **✅ Resolved (2026-11-22) by flattening the memory model.** A top-level inline
+   field's bytes are addressable, so `r[i] = v` writes the struct's bytes
+   (§3.2.3). A struct-typed field used to be one aggregate entry in the
+   interpreter's memory model, so its inline field had no address: the view was
+   built over a frame copy, and a write through it changed the copy only. The
+   interpreter now lays an ordinary struct-typed field out at its ABI offset with
+   its own fields flattened recursively (`store_value`), and reconstructs the
+   value on load (`load_value_at`). Enum slots keep their payload fields whole in
+   the word representation the `switch` binding and destructor read (T-044), and
+   `GetFieldPtr` materialises an in-register field with the same typed layout.
+   A nested inline view therefore addresses the origin, and both `ref to
+o.inner.values` and the implicit reference an inline read produces write
+   through. Test: `ref_to_a_nested_inline_field_writes_the_origin`
+   (`tests/runtime/struct_array_field_tests.rs`). The layout now matches the ABI
+   at every level, which also makes byte-level FFI access agree with the value
+   model.
 
 ### Documentation coverage
 
@@ -3656,6 +3658,6 @@ question for each is whether 1.0.0 accepts it or schedules it.
 
 ### Current counts
 
-After the category-1 fixes and their tests: **3,988 tests** in the `lale`
-package (**3,989** in the workspace), clippy-clean, and the acceptance matrix is
+After the category-1 fixes and their tests: **3,989 tests** in the `lale`
+package (**3,990** in the workspace), clippy-clean, and the acceptance matrix is
 green for every row the tests exercise.

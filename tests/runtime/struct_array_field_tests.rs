@@ -4,10 +4,11 @@
 //! struct's own lifecycle constructs, reads, writes, copies, and destroys it;
 //! `inline array of T of N elements` stays the separate fixed `[N x T]` form.
 //!
-//! The interpreter stores an aggregate-typed field as one memory entry, so a
-//! field read yields the descriptor *value* and address-based operations go
-//! through the payload's `ptr` word. These tests therefore check the observable
-//! behaviour (element reads/writes, copies, the leak detector) rather than a
+//! A struct's fields are laid out at their ABI offsets and an ordinary
+//! struct-typed field is flattened recursively, so a nested field path is also a
+//! real address. Enum slots keep their payload fields whole (T-044). These tests
+//! check the observable behaviour (element reads/writes, references, copies, the
+//! leak detector).
 //! particular instruction sequence.
 
 use std::io::Write;
@@ -352,6 +353,43 @@ check()
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
   assert_eq!(stdout.trim(), "4 5\n3 5", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// A `ref` to an `inline` field nested in a struct-typed field addresses the
+/// field's own bytes, so writes through it reach the origin (§3.2.3). Both the
+/// explicit `ref to` form and the implicit reference an inline read produces are
+/// covered.
+#[test]
+fn ref_to_a_nested_inline_field_writes_the_origin() {
+  let code = r#"
+type Inner
+    values as inline array of i32 of 2 elements
+end type
+
+type Outer
+    inner as Inner
+end type
+
+fn check() returns nothing
+    var o as Outer = Outer(Inner([7, 8]))
+    var r as ref of array of i32 = ref to o.inner.values
+    write r[1]
+    r[2] = 42 as i32
+    write o.inner.values[2]
+    r[1] = 99 as i32
+    write o.inner.values[1]
+
+    var implicit as ref of array of i32 = o.inner.values
+    implicit[2] = 55 as i32
+    write o.inner.values[2]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "7\n42\n99\n55", "stderr: {stderr}");
   assert_no_leak(&stderr);
 }
 

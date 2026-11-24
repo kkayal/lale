@@ -118,9 +118,9 @@ struct ResizeTarget {
 
 /// The containing struct of a field resize target.
 ///
-/// A struct-typed field is one aggregate entry, so it has no addressable
-/// descriptor words; the field is replaced in the parent *value* and every
-/// ancestor is rebuilt before the root is stored back (LDP-0003 §2.1.8).
+/// The field is replaced in the parent *value* and every ancestor is rebuilt
+/// before the root is stored back, so a resize commits through the same value
+/// path an assignment uses (LDP-0003 §2.1.8).
 struct ResizeFieldCommit {
   /// Where the rebuilt root value is stored (a variable slot or a reference
   /// target).
@@ -654,10 +654,10 @@ impl<'a> IrGenerator<'a> {
   /// payloads (LDP-0003 §2.1.8, §3.1.2).
   ///
   /// A bare descriptor or an optional one is destroyed at its own address: a
-  /// struct's own storage lays a descriptor field out as four words at its ABI
-  /// offset. An aggregate-typed field (a nested struct, an optional payload) is
-  /// stored as one entry, so it is loaded and its owned fields are destroyed in
-  /// registers instead — see `emit_register_value_destroy`.
+  /// struct's descriptor field is laid out as words at its ABI offset. A struct
+  /// with owning fields is loaded and its fields destroyed in registers instead
+  /// — see `emit_register_value_destroy` — which does not depend on how the
+  /// interpreter materialises a field.
   ///
   /// `text` / `binary` data is freed by the separate text pass, and a reference
   /// owns nothing, so neither is visited here.
@@ -2297,16 +2297,13 @@ impl<'a> IrGenerator<'a> {
           let type_str = self.lookup_expr_type(expr);
           if !type_str.is_empty() && type_str != "unknown" {
             let declared = self.type_string_to_ir_type(&type_str);
-            // An owning array field's own bytes are the descriptor, so the
-            // field's address *is* the descriptor address (LDP-0003 §2.1.8).
-            // Only a stored object has such an address; an rvalue struct falls
-            // through to the materialisation below.
+            // An owning array field's bytes are descriptor words at its ABI
+            // offset. Read the field as a by-value descriptor anyway: the slot
+            // owns nothing and its `ptr` word still addresses the container's
+            // payload, so element reads, writes, `ref to`, and introspection all
+            // see the origin (LDP-0003 §2.1.8). An rvalue struct falls through
+            // to the materialisation below.
             if matches!(declared, IrType::DynamicArray { .. }) {
-              // A struct field is stored as one aggregate entry, so it has no
-              // addressable descriptor words. Read the descriptor as a value and
-              // materialise it in a slot that owns nothing: its `ptr` word still
-              // addresses the container's payload, so element reads, writes,
-              // `ref to`, and introspection all see the origin (LDP-0003 §2.1.8).
               let value = self.try_generate_expr_with_resolved_type(expr, Some(&declared))?;
               let descriptor = match self.get_value_type(value) {
                 IrType::DynamicArray { .. } => value,
@@ -4960,11 +4957,10 @@ impl<'a> IrGenerator<'a> {
                 return Ok(());
               }
               let (array_type, descriptor) = match &field_type {
-                // An owning array field is stored as one aggregate entry, so it
-                // is read as a descriptor value and materialised in a slot that
-                // owns nothing. Its `ptr` word still addresses the field's
-                // payload, so an element write lands in the struct's buffer
-                // (LDP-0003 §2.1.8).
+                // An owning array field is read as a descriptor value and
+                // materialised in a slot that owns nothing. Its `ptr` word still
+                // addresses the field's payload, so an element write lands in the
+                // struct's buffer (LDP-0003 §2.1.8).
                 IrType::DynamicArray { .. } => {
                   let (descriptor, array_type) =
                     self.owning_array_field_descriptor(obj_ptr, &var_info.var_type, field_name)?;
@@ -5031,10 +5027,10 @@ impl<'a> IrGenerator<'a> {
               return Ok(());
             }
 
-            // A whole owning array field assignment (`s.items = other`) cannot
-            // be written through the field address: an aggregate-typed field is
-            // stored as one memory entry, so the containing value is rebuilt
-            // with the new field and stored back. The old payload is released
+            // A whole owning array field assignment (`s.items = other`) is
+            // committed by rebuilding the containing value with the new field
+            // and storing it back. The rebuild is independent of how the
+            // interpreter materialises a field, and the old payload is released
             // first, after the new value is ready (LDP-0003 §2.1.8, §3.1.1).
             let is_owning_array_field = matches!(field_type, IrType::DynamicArray { .. })
               || matches!(&field_type, IrType::Optional(inner) if matches!(inner.as_ref(), IrType::DynamicArray { .. }));
@@ -5222,8 +5218,8 @@ impl<'a> IrGenerator<'a> {
           }
           let (array_type, descriptor) = match &field_type {
             IrType::DynamicArray { .. } => {
-              // The field is stored as one aggregate entry; materialise its
-              // descriptor words in a slot. Element writes reach the field's
+              // Read the field as a descriptor value and materialise it in a
+              // slot that owns nothing. Element writes reach the field's
               // payload, so no ancestor rebuild is needed (LDP-0003 §2.1.8).
               let field_value = self.builder.extract_field(
                 parent_value,
@@ -5525,11 +5521,10 @@ impl<'a> IrGenerator<'a> {
   /// Read an owning array field as a descriptor value in a slot that owns
   /// nothing.
   ///
-  /// The interpreter stores an aggregate-typed field as one memory entry, so the
-  /// field has no addressable descriptor words. The returned slot is a descriptor
-  /// *copy*: element addresses computed from it point into the container's
-  /// payload, which is what makes reads, writes, and `ref to` reach the origin
-  /// (LDP-0003 §2.1.8).
+  /// The returned slot is a descriptor *copy*: element addresses computed from
+  /// it point into the container's payload, which is what makes reads, writes,
+  /// and `ref to` reach the origin whatever layout the interpreter gives the
+  /// field (LDP-0003 §2.1.8).
   fn owning_array_field_descriptor(
     &mut self,
     obj_ptr: ValueId,
@@ -5573,10 +5568,9 @@ impl<'a> IrGenerator<'a> {
 
   /// Replace one field of a stored struct value and write the struct back.
   ///
-  /// The interpreter stores an aggregate-typed field as one memory entry, so a
-  /// field cannot be updated through its address. Rebuilding the containing
-  /// value keeps every other field intact, and releasing the old field payload
-  /// first makes `s.items = s.items` safe (LDP-0003 §2.1.8, §3.1.1).
+  /// Rebuilding the containing value keeps every other field intact, and
+  /// releasing the old field payload first makes `s.items = s.items` safe
+  /// (LDP-0003 §2.1.8, §3.1.1).
   fn assign_stored_struct_field(
     &mut self,
     obj_ptr: ValueId,
@@ -5744,11 +5738,10 @@ impl<'a> IrGenerator<'a> {
 
   /// Resolve a resize target to its descriptor address and declared type.
   ///
-  /// A struct field is read as a descriptor *value* (an aggregate-typed field is
-  /// one memory entry) and its container is rebuilt after the resize; every
-  /// other target designates stored descriptor words, so it is updated in place.
-  /// A nested field path (`o.inner.items`) rebuilds every ancestor (LDP-0003
-  /// §2.1.8).
+  /// A struct field is read as a descriptor *value* and its container is rebuilt
+  /// after the resize; every other target designates stored descriptor words, so
+  /// it is updated in place. A nested field path (`o.inner.items`) rebuilds every
+  /// ancestor (LDP-0003 §2.1.8).
   fn resolve_resize_target(
     &mut self,
     target: &Spanned<Vec<String>>,
@@ -5771,9 +5764,9 @@ impl<'a> IrGenerator<'a> {
         },
       };
 
-      // Walk the struct values, exactly as a nested assignment target does: a
-      // struct-typed field is one aggregate entry, so only a value walk sees its
-      // fields.
+      // Walk the struct values, exactly as a nested assignment target does: the
+      // path is rebuilt from the root value, so the resize commits through one
+      // store and does not depend on a field's addressability.
       let mut store_ptr = root_ptr;
       let mut current = self.builder.load(root_ptr, root_type.clone());
       let mut current_type = root_type;
@@ -5835,7 +5828,7 @@ impl<'a> IrGenerator<'a> {
   }
 
   /// Rebuild a containing struct after a field resize (4b-1's aggregate-field
-  /// rule: the field is one memory entry, so it cannot be updated in place).
+  /// rule: the field is replaced in the value and the value is stored back).
   ///
   /// The old descriptor is not destroyed: the resize already released or reused
   /// its payload, and the commit only replaces the descriptor value.
@@ -13165,16 +13158,17 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
-  /// True when an expression designates a struct value whose fields are
-  /// **individually addressable**: a variable, or an element of a stored array.
+  /// True when an expression designates a struct value whose fields are stored
+  /// **at real addresses**: a variable, a field of such a value, or an element
+  /// of a stored array.
   ///
-  /// A struct-typed field is itself one aggregate entry in the interpreter's
-  /// memory model, so its own fields have no address; `o.inner.values` must be
-  /// read as a value (LDP-0003 §2.1.8, §3.2.1). An rvalue (`make().values`) has
-  /// no address either.
+  /// A struct-typed field is flattened at its ABI offset (its own fields follow
+  /// the same rule), so `o.inner.values` addresses the inline bytes. An rvalue
+  /// (`make().values`) has no address.
   fn is_addressable_struct_object(expr: &Expr) -> bool {
     match expr {
       Expr::Identifier(_) => true,
+      Expr::MemberAccess(member) => Self::is_addressable_struct_object(&member.object),
       Expr::ArrayIndex(index) => Self::is_addressable_struct_object(&index.array),
       Expr::Grouped(inner) => Self::is_addressable_struct_object(inner),
       _ => false,

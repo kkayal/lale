@@ -661,15 +661,17 @@ impl MemoryManager {
     }
   }
 
-  /// Flatten a (possibly nested) array constant to its per-dimension extents and
-  /// Place a value of `ty` at `address`, expanding one level the way the memory
-  /// model stores it: a descriptor as one 8-byte word per field, a struct as one
-  /// entry per field at its ABI offset, an optional as its tag and payload, and a
+  /// Place a value of `ty` at `address`, laying it out the way the ABI does: a
+  /// descriptor as one 8-byte word per field; an ordinary struct's fields at
+  /// their ABI offsets, with a struct-typed field flattened recursively; an enum
+  /// slot's words whole (a variant's payload is an in-register value, T-044); an
+  /// optional as its tag and payload; a fixed array as its elements; and a
   /// scalar as a single entry.
   ///
-  /// Both `Instruction::Store` and the constant materialiser use this, so a
-  /// folded value is laid out exactly as the same value written at run time
-  /// (LDP-0003 §2.1.6).
+  /// This is the single layout authority for `Instruction::Store`, the constant
+  /// materialiser, and `GetFieldPtr`'s in-register materialisation, so a folded
+  /// value is laid out exactly as the same value written at run time (LDP-0003
+  /// §2.1.6, §2.1.8).
   fn store_value(
     &mut self,
     address: i64,
@@ -677,132 +679,153 @@ impl MemoryManager {
     ty: &IrType,
     ir_module: &Module,
   ) -> Result<(), Box<dyn Error>> {
+    // A descriptor value is a sequence of 8-byte words regardless of how its
+    // slot's type is spelled (LDP-0003 §4.2.4).
     if let Value::Struct(name, fields) = value
       && Value::is_descriptor_struct(name)
     {
-      // Every descriptor field is one 8-byte word, in ABI order (§4.2.4).
       for (index, field) in fields.iter().enumerate() {
         self.store(address + 8 * index as i64, field.clone())?;
       }
       return Ok(());
     }
-    if let Value::Struct(name, fields) = value {
-      let is_static = address >= STATIC_ADDR_BASE;
-      // Field offsets come from the shared ABI layout, not an 8-byte slot
-      // convention: a struct such as `{ u32, u32 }` is 8 bytes in total and
-      // writing slot 1 at +8 would leave its own region.
-      let offsets = match ir_module.struct_layout(name) {
-        Some(layout) => layout.offsets,
-        None => ice!("Store: no ABI layout for struct '{name}'; cannot place its fields"),
-      };
-      if offsets.len() != fields.len() {
-        return Err(
-          format!(
-            "Store: struct '{name}' has {} fields but {} layout offsets",
-            fields.len(),
-            offsets.len()
-          )
-          .into(),
-        );
-      }
-      let field_types = struct_field_types(ir_module, name);
-      for (index, (field, field_offset)) in fields.iter().zip(offsets).enumerate() {
-        // An `inline` array field occupies its own bytes inside the struct, so
-        // its elements are written one after another instead of a single slot
-        // (LDP-0003 §3.2.1).
-        if let Some(field_ty @ IrType::Array { .. }) =
-          field_types.as_ref().and_then(|types| types.get(index))
-        {
-          let elements = match field {
-            Value::Array(elements) => elements.clone(),
-            Value::Pointer(source) => {
-              match load_fixed_array_value(self, *source as i64, field_ty, ir_module)? {
-                Value::Array(elements) => elements,
-                other => {
-                  return Err(
-                    format!(
-                      "Store: inline array field '{}' of '{name}' did not load as an array value, \
-                       got {other:?}",
-                      index
-                    )
-                    .into(),
-                  );
-                }
+
+    match ty {
+      // A fixed `[N x T]` value is a sequence of element entries — the same
+      // representation an `inline` field occupies inside its struct — so a slot
+      // holding one stays addressable through a synthesised array descriptor
+      // (LDP-0003 §3.2.1).
+      IrType::Array { .. } => {
+        let elements = match value {
+          Value::Array(elements) => elements.clone(),
+          Value::Pointer(source) => {
+            match load_fixed_array_value(self, *source as i64, ty, ir_module, &HashMap::new())? {
+              Value::Array(elements) => elements,
+              other => {
+                return Err(
+                  format!(
+                    "Store: fixed array type '{ty}' did not load as an array value, got {other:?}"
+                  )
+                  .into(),
+                );
               }
             }
-            other => {
-              return Err(
-                format!(
-                  "Store: inline array field '{}' of '{name}' needs an array value, got {other:?}",
-                  index
-                )
-                .into(),
-              );
-            }
-          };
-          store_fixed_array_value(
-            self,
-            address + field_offset as i64,
-            &elements,
-            field_ty,
-            ir_module,
-          )?;
-          continue;
-        }
-        let field_val = if name == "text" && field_offset == 0 {
-          match field {
-            Value::String(s) => {
-              let ptr = if is_static {
-                self.alloc_static_string(s)
-              } else {
-                self.alloc_null_terminated_string(s)?
-              };
-              Value::Pointer(ptr as u64)
-            }
-            other => other.clone(),
           }
-        } else {
-          field.clone()
+          other => {
+            return Err(
+              format!("Store: fixed array type '{ty}' needs an array value, got {other:?}").into(),
+            );
+          }
         };
-        self.store(address + field_offset as i64, field_val)?;
+        store_fixed_array_value(self, address, &elements, ty, ir_module)
       }
-      return Ok(());
-    }
-    if let Value::Optional {
-      is_some,
-      value: inner,
-    } = value
-    {
-      // The payload sits wherever this module's optional representation puts it;
-      // see `optional_payload_offset`.
-      let payload = match ty {
-        IrType::Optional(inner_ty) => optional_payload_offset(ir_module, inner_ty),
-        other => ice!(
-          "Store: optional value stored through non-optional type '{}'",
-          other
-        ),
-      };
-      self.store(address, Value::Bool(*is_some))?;
-      self.store(address + payload, inner.as_ref().clone())?;
-      return Ok(());
-    }
-    // A fixed `[N x T]` value is a sequence of element entries — the same
-    // representation an `inline` field occupies inside its struct — so a slot
-    // holding one stays addressable through a synthesised array descriptor
-    // (LDP-0003 §3.2.1).
-    if matches!(ty, IrType::Array { .. }) {
-      let elements = match value {
-        Value::Array(elements) => elements,
-        other => {
+      IrType::Optional(inner) => {
+        // The payload sits wherever this module's optional representation puts
+        // it; see `optional_payload_offset`. Two in-register shapes denote the
+        // same slot: the interpreter's `Value::Optional` and the named
+        // `{is_present, value}` struct a constructor or `Inverse` produces.
+        let payload_offset = optional_payload_offset(ir_module, inner);
+        match value {
+          Value::Optional {
+            is_some,
+            value: payload,
+          } => {
+            self.store(address, Value::Bool(*is_some))?;
+            self.store_value(address + payload_offset, payload, inner, ir_module)
+          }
+          Value::Struct(_, fields) if fields.len() == 2 => {
+            self.store(address, fields[0].clone())?;
+            self.store_value(address + payload_offset, &fields[1], inner, ir_module)
+          }
+          // A non-optional value in an optional slot has always been a raw
+          // single word; keep that behaviour.
+          other => {
+            self.store(address, other.clone())?;
+            Ok(())
+          }
+        }
+      }
+      IrType::Struct { .. } => {
+        let Value::Struct(name, fields) = value else {
+          // `text` / `binary` literals arrive as `Value::String`; any other
+          // non-struct value is a single word.
+          self.store(address, value.clone())?;
+          return Ok(());
+        };
+        // The value's own struct name is the layout authority: an enum slot can
+        // receive a variant value (`Thing__Named` into `Thing`), and the
+        // variant's fields are the first words of the slot. The old value-driven
+        // store used the same rule (T-044).
+        let is_static = address >= STATIC_ADDR_BASE;
+        // Field offsets come from the shared ABI layout, not an 8-byte slot
+        // convention: a struct such as `{ u32, u32 }` is 8 bytes in total and
+        // writing slot 1 at +8 would leave its own region.
+        let offsets = match ir_module.struct_layout(name) {
+          Some(layout) => layout.offsets,
+          None => ice!("Store: no ABI layout for struct '{name}'; cannot place its fields"),
+        };
+        if offsets.len() != fields.len() {
           return Err(
-            format!("Store: fixed array type '{ty}' needs an array value, got {other:?}").into(),
+            format!(
+              "Store: struct '{name}' has {} fields but {} layout offsets",
+              fields.len(),
+              offsets.len()
+            )
+            .into(),
           );
         }
-      };
-      store_fixed_array_value(self, address, elements, ty, ir_module)?;
-      return Ok(());
+        // An enum's slot is an in-register word representation: a variant's
+        // payload field is stored whole at its word offset, and an enum value's
+        // fields are those words. Flattening them would lose the nested payload
+        // value the destructor and `switch` binding read (T-044).
+        let whole_fields = ir_module
+          .struct_def(name)
+          .is_some_and(|def| def.word_aligned)
+          || is_enum_type(ir_module, name);
+        let field_types = struct_field_types(ir_module, name);
+        for (index, (field, field_offset)) in fields.iter().zip(offsets).enumerate() {
+          let at = address + field_offset as i64;
+          if whole_fields {
+            self.store(at, field.clone())?;
+            continue;
+          }
+          // A `text` / `binary` value's first word holds its bytes; a String is
+          // materialised there instead of being kept as an aggregate entry.
+          let field_val = if (name == "text" || name == "binary") && field_offset == 0 {
+            match field {
+              Value::String(s) => {
+                let ptr = if is_static {
+                  self.alloc_static_string(s)
+                } else {
+                  self.alloc_null_terminated_string(s)?
+                };
+                Value::Pointer(ptr as u64)
+              }
+              other => other.clone(),
+            }
+          } else {
+            field.clone()
+          };
+          // An ordinary struct's field is laid out at its ABI offset with its
+          // own fields recursively flattened, so `outer + inner + field` is a
+          // real address (LDP-0003 §2.1.8). Scalars end at a single word either
+          // way.
+          match field_types
+            .as_ref()
+            .and_then(|types| types.get(index))
+            .cloned()
+          {
+            Some(field_ty) => self.store_value(at, &field_val, &field_ty, ir_module)?,
+            None => self.store(at, field_val)?,
+          }
+        }
+        Ok(())
+      }
+      _ => {
+        self.store(address, value.clone())?;
+        Ok(())
+      }
     }
-    self.store(address, value.clone())
   }
 
   /// Release the bookkeeping for an owning buffer, honouring provenance.
@@ -3555,11 +3578,16 @@ fn fixed_array_flat_layout(ty: &IrType) -> Option<(&IrType, u64)> {
 }
 
 /// Read a fixed array's inline bytes as a flat `Value::Array` (row-major).
+///
+/// The element type may be an aggregate (an inline array of C-compatible
+/// structs), so each element is loaded through the same typed loader a struct
+/// field uses (LDP-0003 §2.1.8).
 fn load_fixed_array_value(
   mem: &MemoryManager,
   address: i64,
   ty: &IrType,
   ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
 ) -> Result<Value, Box<dyn Error>> {
   let (element, count) = fixed_array_flat_layout(ty).ok_or_else(|| {
     format!("fixed array type '{ty}' has an extent product that overflows u64").to_string()
@@ -3568,7 +3596,13 @@ fn load_fixed_array_value(
   let mut elements = Vec::with_capacity(count as usize);
   for position in 0..count {
     let at = address + (position as i64) * stride;
-    elements.push(coerce_load_value(mem.load(at), element));
+    elements.push(load_value_at(
+      at,
+      element,
+      mem,
+      struct_field_counts,
+      ir_module,
+    )?);
   }
   Ok(Value::Array(elements))
 }
@@ -3611,7 +3645,12 @@ fn store_fixed_array_value(
   }
   let stride = MemoryManager::compute_type_size(element, ir_module);
   for (position, value) in flat.iter().enumerate() {
-    mem.store(address + (position as i64) * stride, value.clone())?;
+    mem.store_value(
+      address + (position as i64) * stride,
+      value,
+      element,
+      ir_module,
+    )?;
   }
   Ok(())
 }
@@ -3622,6 +3661,19 @@ fn struct_field_types(ir_module: &Module, name: &str) -> Option<Vec<IrType>> {
   ir_module
     .struct_def(name)
     .map(|def| def.fields.iter().map(|(_, ty)| ty.clone()).collect())
+}
+
+/// True when `name` is an enum type.
+///
+/// The module carries a variant struct `{name}__{variant}` for every variant,
+/// and only a variant struct is word-aligned (T-044), so the prefix plus that
+/// flag identifies the enum without extra metadata.
+fn is_enum_type(ir_module: &Module, name: &str) -> bool {
+  let prefix = format!("{name}__");
+  ir_module
+    .structs
+    .iter()
+    .any(|def| def.word_aligned && def.name.starts_with(&prefix) && def.name.len() > prefix.len())
 }
 
 /// Materialise a dynamic array's descriptor at `address` as an aggregate value:
@@ -3651,6 +3703,135 @@ fn load_descriptor_value(
   Ok(Value::Struct(Value::descriptor_name(ty), field_values))
 }
 
+/// Load a value of `ty` from `address`, expanding aggregates recursively.
+///
+/// A struct field is stored at its ABI offset with its own fields flattened, so
+/// `outer + inner + field` is a real address and a nested `inline` field can be
+/// written through a reference (LDP-0003 §2.1.8). A raw aggregate entry — a
+/// scalar `text` kept as a `String`, or an aggregate a legacy path stored as one
+/// value — is returned as it stands.
+fn load_value_at(
+  address: i64,
+  ty: &IrType,
+  mem_manager: &MemoryManager,
+  struct_field_counts: &HashMap<String, usize>,
+  ir_module: &Module,
+) -> Result<Value, Box<dyn Error>> {
+  // Optionals are first-class values with a fixed two-slot layout
+  // `{ is_some: bool, value: T }`. Load them directly instead of going through
+  // the struct-definition table, so `T?` works for aggregate inners like `str`
+  // without requiring a synthetic `optional_*` struct in the module.
+  if let IrType::Optional(inner) = ty {
+    // A raw optional value is still a valid representation (a field written by
+    // an in-register materialisation before the flattening change).
+    if let Value::Optional { .. } = mem_manager.load(address) {
+      return Ok(mem_manager.load(address));
+    }
+    let is_some = matches!(mem_manager.load(address), Value::Bool(true));
+    let value = load_value_at(
+      address + optional_payload_offset(ir_module, inner),
+      inner,
+      mem_manager,
+      struct_field_counts,
+      ir_module,
+    )?;
+    return Ok(Value::Optional {
+      is_some,
+      value: Box::new(value),
+    });
+  }
+
+  // A dynamic array's value is its descriptor: one 8-byte word per ABI field
+  // (LDP-0003 §4.2.4). Materialise the words as a struct value so a by-value
+  // pass or return can copy the descriptor without aliasing its storage.
+  if matches!(ty, IrType::DynamicArray { .. }) {
+    let raw = mem_manager.load(address);
+    if let Value::Struct(name, _) = &raw
+      && Value::is_descriptor_struct(name)
+    {
+      return Ok(raw);
+    }
+    return load_descriptor_value(mem_manager, address, ty);
+  }
+
+  // A fixed `[N x T]` value loads element-wise from its own bytes, mirroring
+  // the way an `inline` field is placed inside its struct (LDP-0003 §3.2.1).
+  if matches!(ty, IrType::Array { .. }) {
+    return load_fixed_array_value(mem_manager, address, ty, ir_module, struct_field_counts);
+  }
+
+  let IrType::Struct { name } = ty else {
+    let value = mem_manager.load(address);
+    return Ok(coerce_load_value(value, ty));
+  };
+
+  // A raw aggregate entry (an in-register struct materialised in an array slot,
+  // or a `text` kept as a `String`) is already the value.
+  let raw = mem_manager.load(address);
+  if let Value::Struct(stored_name, _) = &raw
+    && stored_name == name
+  {
+    return Ok(raw);
+  }
+  if (name == "text" || name == "binary")
+    && let Value::String(_) = &raw
+  {
+    return Ok(raw);
+  }
+
+  let field_count = struct_field_counts
+    .get(name)
+    .copied()
+    .or_else(|| ir_module.struct_def(name).map(|def| def.fields.len()))
+    .unwrap_or_else(|| ice!("Load: struct '{}' not found in field_counts", name));
+  // Read each field at its ABI offset. The 8-byte slot convention this
+  // replaced read past the end of structs whose fields are narrower than
+  // eight bytes (e.g. `{ u32, u32 }`).
+  let offsets = match ir_module.struct_layout(name) {
+    Some(layout) => layout.offsets,
+    None => ice!(
+      "Load: no ABI layout for struct '{}'; cannot locate its fields",
+      name
+    ),
+  };
+  if offsets.len() != field_count {
+    ice!(
+      "Load: struct '{}' reports {} fields but {} layout offsets",
+      name,
+      field_count,
+      offsets.len()
+    );
+  }
+  let field_types = struct_field_types(ir_module, name);
+  // An enum's slot is an in-register word representation: a variant's payload
+  // field is one whole value at its word offset, and an enum value's fields are
+  // those words, so reading them through the field's IR type would look for
+  // sub-words that are not there (T-044).
+  let whole_fields = ir_module
+    .struct_def(name)
+    .is_some_and(|def| def.word_aligned)
+    || is_enum_type(ir_module, name);
+  let mut fields = Vec::with_capacity(offsets.len());
+  for (index, offset) in offsets.iter().enumerate() {
+    let at = address + *offset as i64;
+    let value = if whole_fields {
+      mem_manager.load(at)
+    } else {
+      match field_types.as_ref().and_then(|types| types.get(index)) {
+        Some(field_ty) => load_value_at(at, field_ty, mem_manager, struct_field_counts, ir_module)?,
+        // A field without a declared type has no layout to follow; its raw
+        // entry is the only representation available.
+        None => mem_manager.load(at),
+      }
+    };
+    fields.push(value);
+  }
+  if fields.is_empty() {
+    fields.push(Value::Int(0));
+  }
+  Ok(Value::Struct(name.clone(), fields))
+}
+
 fn load_complex_mem(
   dst: &ValueId,
   address: i64,
@@ -3660,98 +3841,8 @@ fn load_complex_mem(
   struct_field_counts: &HashMap<String, usize>,
   ir_module: &Module,
 ) -> Result<(), Box<dyn Error>> {
-  // Optionals are first-class values with a fixed two-slot layout
-  // `{ is_some: bool, value: T }`. Load them directly instead of going through
-  // the struct-definition table, so `T?` works for aggregate inners like `str`
-  // without requiring a synthetic `optional_*` struct in the module.
-  if let IrType::Optional(inner) = ty {
-    let is_some = matches!(mem_manager.load(address), Value::Bool(true));
-    let value = mem_manager.load(address + optional_payload_offset(ir_module, inner));
-    let value = coerce_load_value(value, inner);
-    values.insert(
-      *dst,
-      Value::Optional {
-        is_some,
-        value: Box::new(value),
-      },
-    );
-    return Ok(());
-  }
-
-  // A dynamic array's value is its descriptor: one 8-byte word per ABI field
-  // (LDP-0003 §4.2.4). Materialise the words as a struct value so a by-value
-  // pass or return can copy the descriptor without aliasing its storage.
-  if matches!(ty, IrType::DynamicArray { .. }) {
-    let value = load_descriptor_value(mem_manager, address, ty)?;
-    values.insert(*dst, value);
-    return Ok(());
-  }
-
-  // A fixed `[N x T]` value loads element-wise from its own bytes, mirroring
-  // the way an `inline` field is placed inside its struct (LDP-0003 §3.2.1).
-  if matches!(ty, IrType::Array { .. }) {
-    let value = load_fixed_array_value(mem_manager, address, ty, ir_module)?;
-    values.insert(*dst, value);
-    return Ok(());
-  }
-
-  let struct_name = match ty {
-    IrType::Struct { name } => Some(name.clone()),
-    _ => None,
-  };
-
-  if let Some(name) = struct_name {
-    let field_count = struct_field_counts.get(&name).copied().unwrap_or_else(|| {
-      ice!("Load: struct '{}' not found in field_counts", name);
-    });
-    // Read each field at its ABI offset. The 8-byte slot convention this
-    // replaced read past the end of structs whose fields are narrower than
-    // eight bytes (e.g. `{ u32, u32 }`).
-    let offsets = match ir_module.struct_layout(&name) {
-      Some(layout) => layout.offsets,
-      None => ice!(
-        "Load: no ABI layout for struct '{}'; cannot locate its fields",
-        name
-      ),
-    };
-    if offsets.len() != field_count {
-      ice!(
-        "Load: struct '{}' reports {} fields but {} layout offsets",
-        name,
-        field_count,
-        offsets.len()
-      );
-    }
-    let mut fields: Vec<Value> = {
-      // An `inline` array field's bytes are part of the struct; read them as a
-      // fixed-array value rather than a single 8-byte slot (LDP-0003 §3.2.1).
-      let field_types = struct_field_types(ir_module, &name);
-      let mut loaded = Vec::with_capacity(offsets.len());
-      for (index, offset) in offsets.iter().enumerate() {
-        let at = address + *offset as i64;
-        match field_types.as_ref().and_then(|types| types.get(index)) {
-          Some(field_ty @ IrType::Array { .. }) => {
-            loaded.push(load_fixed_array_value(
-              mem_manager,
-              at,
-              field_ty,
-              ir_module,
-            )?);
-          }
-          _ => loaded.push(mem_manager.load(at)),
-        }
-      }
-      loaded
-    };
-    if fields.is_empty() {
-      fields.push(Value::Int(0));
-    }
-    values.insert(*dst, Value::Struct(name, fields));
-  } else {
-    let mut value = mem_manager.load(address);
-    value = coerce_load_value(value, ty);
-    values.insert(*dst, value);
-  }
+  let value = load_value_at(address, ty, mem_manager, struct_field_counts, ir_module)?;
+  values.insert(*dst, value);
   Ok(())
 }
 
@@ -4362,8 +4453,9 @@ fn execute_instruction_with_memory(
         }
         Some(Value::Struct(..)) => {
           // In-register struct: find the field whose ABI layout offset equals
-          // the pre-computed `byte_offset`, then materialise it in its own slot.
-          let field_value_and_size: Option<(Value, i64)> =
+          // the pre-computed `byte_offset`, then materialise it in its own slot
+          // with the same typed layout a stored field uses (LDP-0003 §2.1.8).
+          let field_value_and_size: Option<(Value, i64, IrType)> =
             ir_module.struct_layout(struct_name).and_then(|layout| {
               let idx = layout.offsets.iter().position(|&o| o == *byte_offset)?;
               let field_type = &ir_module.struct_def(struct_name)?.fields.get(idx)?.1;
@@ -4372,10 +4464,10 @@ fn execute_instruction_with_memory(
                 return None;
               };
               let fv = fields.get(idx)?.clone();
-              Some((fv, size))
+              Some((fv, size, field_type.clone()))
             });
           match field_value_and_size {
-            Some((fv, size)) => {
+            Some((fv, size, field_type)) => {
               let field_addr = ALLOC_LOG.with(|log| {
                 #[allow(clippy::unwrap_used, clippy::expect_used)]
                 log.lock().expect("mutex poisoned").alloc_log(
@@ -4385,7 +4477,7 @@ fn execute_instruction_with_memory(
                   None,
                 )
               }) as i64;
-              mem_manager.store(field_addr, fv)?;
+              mem_manager.store_value(field_addr, &fv, &field_type, ir_module)?;
               values.insert(*dst, Value::Pointer(field_addr as u64));
             }
             None => {
@@ -5659,9 +5751,13 @@ fn execute_instruction_with_memory(
         let current = std::mem::replace(field_value, Value::Null);
         *field_value = match current {
           Value::Array(elements) => Value::Array(elements),
-          Value::Pointer(source) => {
-            load_fixed_array_value(mem_manager, source as i64, field_ty, ir_module)?
-          }
+          Value::Pointer(source) => load_fixed_array_value(
+            mem_manager,
+            source as i64,
+            field_ty,
+            ir_module,
+            struct_field_counts,
+          )?,
           other => {
             return Err(
               format!(
