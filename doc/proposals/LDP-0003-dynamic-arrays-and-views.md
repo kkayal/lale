@@ -323,7 +323,7 @@ For a rectangular array the diagnostic lists every index against every
 extent, for example a `3 × 4` matrix indexed out of bounds at `m[2][5]`:
 
 ```text
-ERROR at program.lale:4:12: array index out of bounds (index=[2,5], dimensions=[3,4])
+ERROR at program.lale:4:12: array index out of bounds (index=[2, 5], dimensions=[3, 4])
 ```
 
 Multidimensional indexing (`m[2][3]`) checks each index against its
@@ -3704,7 +3704,7 @@ ignored).
    white-box; the black-box test is the clean message.
 2. **Diagnostic matching is substring, not full text.** Line/column
    numbers differ between backends. Assert the invariant fragments, e.g.
-   `index=[2,5]`, `dimensions=[3,4]`, `elements=5`, and the fix-naming
+   `index=[2, 5]`, `dimensions=[3, 4]`, `elements=5`, and the fix-naming
    lines of §4.2.12 / §3.7.
 3. **Compile-error tests assert rejection and the named fix.** E.g. the
    jagged-operand diagnostic must contain both `array of array of i32`
@@ -3782,8 +3782,8 @@ var no_both    as 2D array of i32 of 0 by 0 elements
 | ----- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ---- |
 | Z2.01 | `no_columns.elements`, `no_columns.dimensions`, `no_columns.rank` | `0`; `[3, 0]`; `2` — **shape survives** although the payload is empty                                                               | A    |
 | Z2.02 | `no_columns[1]` — selecting one index of a 3×0 matrix             | valid: a rank-1 value with `.elements == 0`, `.dimensions == [0]`                                                                   | A    |
-| Z2.03 | `no_columns[1][1]`                                                | abort: the inner access is to a rank-1 row with zero elements — `index=1, elements=0`                                               | A    |
-| Z2.04 | `no_rows[1]`                                                      | abort: `index=[1], dimensions=[0,5]` — the matrix has no first row                                                                  | A    |
+| Z2.03 | `no_columns[1][1]`                                                | abort: a full index of a 3×0 matrix lists the whole shape — `index=[1, 1], dimensions=[3, 0]`                                       | A    |
+| Z2.04 | `no_rows[1]`                                                      | abort: `index=[1], dimensions=[0, 5]` — the matrix has no first row                                                                 | A    |
 | Z2.05 | `no_both.dimensions`, `no_both.elements`                          | `[0, 0]`; `0`                                                                                                                       | A    |
 | Z2.06 | `debug no_columns`                                                | `{"type": "i32", "unit": "", "dimensions": [3, 0], "values": []}` — dimensions distinguish it from `0 by 5`                         | A    |
 | Z2.07 | `2D array of i32 of 5 elements` (rank 2, one extent)              | compile error                                                                                                                       | A    |

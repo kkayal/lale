@@ -2970,14 +2970,14 @@ V-11).
 ### V-5 — A zero-row rectangular partial-index diagnostic loses the shape (Z2.04)
 
 `var m as 2D array of i32 of 0 by 5 elements; m[1]` aborts with
-`index=1, elements=0`; Z2.04 requires `index=[1], dimensions=[0,5]`. The abort is
+`index=1, elements=0`; Z2.04 requires `index=[1], dimensions=[0, 5]`. The abort is
 correct, but the diagnostic loses the rectangular shape. _Fix:_ carry the
 dimension list into the bounds check for rectangular partial indices.
 
 _Status:_ **fixed.** The partial-index path loads every extent once and reports
-`index=[…], dimensions=[…]`; rank 1 keeps Z2.03's `index=1, elements=0`, and a
-rank-N full index reports the list form required by §2.1.4 (C2-1 restates
-Z2.03's quoted text).
+`index=[…], dimensions=[…]`; rank 1 keeps `index=N, elements=M`, and a
+rank-N full index reports the list form required by §2.1.4 (C2-1 restated
+Z2.03 in that form).
 
 ### V-6 — `grow xs by 3` reports an internal IR error
 
@@ -3474,17 +3474,20 @@ example replaced.
 §2.1.4 requires a rectangular access to list every index against every extent:
 
 ```text
-ERROR at program.lale:4:12: array index out of bounds (index=[2,5], dimensions=[3,4])
+ERROR at program.lale:4:12: array index out of bounds (index=[2, 5], dimensions=[3, 4])
 ```
 
-The Z2.03 row of §7.3, for `no_columns[1][1]` on a `3 by 0` matrix, quotes
+The Z2.03 row of §7.3, for `no_columns[1][1]` on a `3 by 0` matrix, quoted
 `index=1, elements=0` — the rank-1 form. One access cannot produce both. The
 implementation follows §2.1.4 for every rank above 1 and keeps the rank-1 form
 for rank 1; the test now expects `index=[1, 1], dimensions=[3, 0]`.
 
-_Decision:_ restate Z2.03 (title and expected text) in the list form, or amend
-§2.1.4 so a zero failing extent keeps the rank-1 form. The first is simpler and
-matches every other rectangular row.
+**✅ Decided (2026-11-24):** Z2.03 is restated in the list form, and every quoted
+diagnostic uses the implementation's `", "` separator (§2.1.4's examples and
+§7.1.2's harness fragments are updated to `[2, 5]` / `[3, 4]`). The alternative —
+amending §2.1.4 so a zero failing extent keeps the rank-1 form — is rejected: it
+would make the message depend on the extent's value and diverge from Z2.04 and
+the matrix rows.
 
 #### C2-2 — Unit placement in an extent clause is not the accepted spelling
 
@@ -3625,7 +3628,7 @@ silent-error decision; it is now resolved by flattening the memory model.
    cost for 1.0.0, or introduce a diagnostic backed by the proposal (not a
    silent cap).
 8. **C4-8 — A write through a `ref` to a _nested_ `inline` field is lost.**
-   **✅ Resolved (2026-11-22) by flattening the memory model.** A top-level inline
+   **✅ Resolved (2026-11-24) by flattening the memory model.** A top-level inline
    field's bytes are addressable, so `r[i] = v` writes the struct's bytes
    (§3.2.3). A struct-typed field used to be one aggregate entry in the
    interpreter's memory model, so its inline field had no address: the view was

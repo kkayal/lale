@@ -362,12 +362,10 @@ shape(5 as u64)
   assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
 }
 
-/// Z2.03: a full index of a rectangular array with a zero-extent row aborts.
-/// §2.1.4 lists every index against every extent for a rectangular array; the
-/// matrix row's `index=1, elements=0` is the rank-1 form (the plan's annex
-/// records the inconsistency).
+/// Z2.03: a full index of a rectangular array with a zero-extent row aborts,
+/// and §2.1.4 makes the diagnostic list every index against every extent.
 #[test]
-fn z2_03_inner_access_to_a_zero_row_reports_index_and_elements() {
+fn z2_03_full_index_of_a_zero_column_matrix_reports_the_shape() {
   assert_failure_mentions(
     r#"
 fn check() returns nothing

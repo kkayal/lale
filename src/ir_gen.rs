@@ -17850,7 +17850,7 @@ impl<'a> IrGenerator<'a> {
   ///
   /// The failure prints the consumed indices as a list and every dimension of
   /// the origin, so `m[2][5]` on a `3 by 4` matrix reports
-  /// `index=[2,5], dimensions=[3,4]` rather than the bare extent it compared
+  /// `index=[2, 5], dimensions=[3, 4]` rather than the bare extent it compared
   /// against (LDP-0003 §2.1.4, Z2.04).
   fn emit_index_list_bounds_check(
     &mut self,
