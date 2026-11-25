@@ -746,7 +746,7 @@ Add `in <unit>` to the type annotation to give every element a physical dimensio
 
 ```lale
 var temps as array of f64 in <K> = [273.15, 300.0, 310.5]
-var positions as array of f64 in <m> of 10 elements filled with 0
+var positions as array of f64 of 10 elements filled with 0 in <m>
 ```
 
 Individual elements carry the array's unit through reads and writes — `temps[1]` has type `f64` in `<K>`.

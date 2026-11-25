@@ -340,7 +340,7 @@ as scalars (`ARCHITECTURE.md §5.13`):
 
 ```lale
 var temps as array of f64 in <K> = [273.15, 300.0, 310.5]
-var positions as array of f64 in <m> of 10 elements filled with 0
+var positions as array of f64 of 10 elements filled with 0 in <m>
 ```
 
 Every element carries the array's unit through reads and writes ---

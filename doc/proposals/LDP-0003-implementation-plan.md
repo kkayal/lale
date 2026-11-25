@@ -3211,7 +3211,7 @@ and a fill can never appear in expression position.
 | list, declaration               | `var ys as array of i32 = [1, 2, 3]`                        |
 | uniform fill, declaration       | `var xs as array of i32 of 10 elements filled with 0`       |
 | uniform fill, rank N            | `var g as 2D array of f64 of 3 by 4 elements filled with 0` |
-| with a unit                     | `var p as array of f64 in <m> of 10 elements filled with 0` |
+| with a unit                     | `var p as array of f64 of 10 elements filled with 0 in <m>` |
 | growth, value carries the count | `grow xs by [7, 8]`                                         |
 | growth, uniform fill            | `grow xs by 3 elements filled with 0`                       |
 | growth, rectangular extent      | `grow dimension 1 of m by 2 elements filled with 1`         |
@@ -3441,9 +3441,9 @@ This annex is the record of the verification pass that compared the
 implementation and this plan against the normative proposal
 ([LDP-0003](LDP-0003-dynamic-arrays-and-views.md)). **Category 1** (the code
 deviated from an explicit proposal rule) was fixed directly; its items are
-summarised first so the record is complete. **Categories 2–4** are recorded,
-not fixed, and each needs a decision. Nothing here has been applied to the
-proposal: it stays normative until a decision says otherwise.
+summarised first so the record is complete. **Categories 2–4** are recorded and
+each needs a decision; a `✅` entry states what was applied and where. Until a
+decision is taken, the proposal stays normative.
 
 ### Category 1 — fixed in this increment
 
@@ -3508,8 +3508,17 @@ The plan's Phase 6c records the accepted order, but the proposal and the user
 guide still show the rejected one; a reader copying the guide gets a grammar
 error.
 
-_Decision:_ move the unit to the end in both documents (the grammar and code
-stay as they are), or extend the grammar to accept the proposal's order.
+**✅ Decided (2026-11-24):** the unit moves to the end in all three places —
+proposal §2.1.5, `lale.md`'s _Arrays with Physical Units_, and §8.0's surface
+table — so every example reads `… of 10 elements filled with 0 in <m>`. The
+grammar and the implementation are unchanged. Extending the grammar to accept
+the leading position is rejected: the unit is a declaration suffix, not part of
+the type (`var_symbol`, `decl_symbol`, `type_field`, `fn_parameter`, and
+`signature_return` each parse their own trailing `in <unit>`), so a unit inside
+`array_type_core` would have to be carried back out of the type through the AST
+and every consumer, and both orders would then parse, leaving no single
+canonical spelling. The proposal's own §7.6 fixtures already use the trailing
+order, and Phase 6c records the same correction.
 
 #### C2-3 — `#unit of` over an expression works, although the plan and T-046 say it does not
 
