@@ -1325,7 +1325,11 @@ Not registered — basic indentation and spacing rules
     #### Status
 
     ✅ Resolved (2026-11-22) — an expression operand works, so LDP-0003 P1.10
-    and M1.01 are unblocked.
+    and M1.01 are unblocked. The original restriction was structural: the
+    `UnitComputer` runs in semantic analysis, while the `#unit of` lowering
+    lived in IR generation, which resolved only identifiers and member fields;
+    a local had no unit at that layer and any other expression had no lowering
+    at all.
 
     #### Source
 

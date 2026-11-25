@@ -3534,9 +3534,17 @@ write #unit of (a dot b)        // <m⋅s>
 P1.10 now has a test (`p1_10_determinant_unit_is_static_for_a_fill`), and M1.01's
 spelling is the same expression form.
 
-_Decision:_ close [T-046] and restate 6d decision 5. A residual limitation may
-remain for an operand whose type comes only from the analyzer; if so, it should
-be restated with a reproduction rather than kept as a blanket block.
+**✅ Resolved (2026-11-24):** the entry quoted pre-fix wording that commit
+`c207591` had already replaced in the same increment. Phase 6d decision 5 now
+reads “`#unit of determinant(m)` is now expressible”, [T-046] is marked
+resolved, and `p1_10_determinant_unit_is_static_for_a_fill` pins the expression
+form. Re-probing found no residual limitation: a local scalar (declared or
+inferred unit), a local array element, a parameter, a call returning a
+unit-bearing array, `determinant(m)`, and `a dot b` all resolve. The only
+nearby rejection is not a `#unit of` limit — `determinant` of a unit-bearing
+matrix with a runtime extent is rejected because its result unit would not be
+static (§3.7). One observation, not a defect: a dimensionless operand prints an
+empty string, since there is no unit to show.
 
 #### C2-4 — Stale claims in this plan
 
