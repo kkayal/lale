@@ -206,7 +206,9 @@ that explicitly --- and since there is no value to read a count from,
 the count is written after the type (§2.1.11):
 
 ```lale
-unsafe decl buffer as array of i32 of 1000 elements   // the programmer must fill it before reading
+fn reserve() returns nothing
+    unsafe decl buffer as array of i32 of 1000 elements   // the programmer must fill it before reading
+end fn
 ```
 
 That declaration creates an array whose `.elements` is **1000 immediately**
@@ -216,6 +218,13 @@ not track which elements have been written, so initialising every
 element before use is the programmer's obligation, not a compiler
 guarantee. A systems language must allow this, and it is explicitly
 marked `unsafe`.
+
+At **module scope**, `unsafe decl` is restricted to a **zero-product shape**:
+module-level storage is static data, so a nonzero payload would have to be
+allocated when the program loads (§2.1.6). The declaration above is therefore a
+compile error at module scope and must stay inside a function;
+`unsafe decl m as 2D array of i32 of 3 by 0 elements` is accepted there because
+it has no element slots.
 
 Because `unsafe decl` requests uninitialised storage, it cannot also
 supply a fill: `unsafe decl b as array of i32 of 1000 elements filled

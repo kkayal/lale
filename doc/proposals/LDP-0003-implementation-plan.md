@@ -3615,9 +3615,14 @@ Each needs either ratification in the proposal or removal from the plan.
    `unsafe decl xs as array of i32 of 5 elements` at module scope is rejected:
    “module-level storage is static data … Declare it inside a function instead.”
    The rule follows from §2.1.6 (no allocation at load), but the proposal's
-   §2.1.2/§2.1.11 never says that `unsafe decl` is restricted this way.
-   _Decision:_ add the sentence to §2.1.2 (recommended; the rule is a direct
-   consequence of §2.1.6), or admit a static descriptor with a null payload.
+   §2.1.2/§2.1.11 never said that `unsafe decl` is restricted this way.
+   **✅ Resolved (2026-11-24):** §2.1.2 now states the rule at the `unsafe decl`
+   discussion, with both examples (a 1000-element declaration rejected at module
+   scope and a zero-product shape accepted), and `lale.md`'s stale
+   `unsafe decl buffer as array of u8` example — which lacked its extent clause —
+   now shows a valid scalar declaration plus the array extent and placement rule.
+   The alternative, a static descriptor with a null payload, is rejected: the
+   descriptor would report an element count it cannot address.
 
 2. **C3-2 — Optional arrays (`array of T?`).** Construction from a literal, a
    stored value, an owned rvalue, and `nothing`, plus the copy/move rules on

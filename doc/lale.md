@@ -556,8 +556,14 @@ type is implied by the statement. These work like `var` but with no declaration 
 Use `unsafe decl` to declare a variable without initialization (unsafe):
 
 ```lale
-unsafe decl buffer as array of u8
+unsafe decl x as i32
 ```
+
+An array `unsafe decl` states its count in an extent clause
+(`unsafe decl buffer as array of u8 of 1024 elements`). It is function-local:
+at module scope an array `unsafe decl` must have a zero-product shape, because
+module-level storage is static data and a nonzero payload would need allocation
+when the program loads.
 
 ### Data Types
 
