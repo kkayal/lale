@@ -19,44 +19,45 @@ convenience only and may change.
 7. Compile-time `allocate`/`release` pairing lint — Small (~1 d)
 8. LSP code actions — Small (~1–2 d)
 9. ✅ ~~Nested field-assignment target diagnostics~~ — Small (~0.5–1 d) — [T-048]
-10. `pointer to` behind `unsafe` — Small–Medium (~1–2 d)
-11. Integer `^` stores a float under an integer result type — Small–Medium (~1–2 d) — [T-005]
-12. Dependency-module semantic diagnostics are dropped — Small–Medium (~0.5–1 d) — [T-045]
-13. ✅ ~~`#unit of` over any expression~~ — Medium (~1–2 d) — [T-046]
-14. Reciprocal unit spellings — Medium (~1–2 d) — [T-047] — _after #13_
-15. ✅ ~~Enum payload tagged-union layout~~ — Medium (~2–4 d) — [T-044] — _unblocked enum-variant array fields_
-16. User-specified numeric formatting — Medium (~2–4 d)
-17. Compile-time `#when` / `#match` / `#switch` — Medium (~2–4 d)
-18. Named arguments for type constructors — Medium (~2–4 d)
-19. LSP go-to-definition (cross-file) — Medium (~2–4 d)
-20. LSP go-to-references — Medium (~2–4 d)
-21. LSP rename symbol — Medium (~2–3 d) — _after #20_
-22. LSP formatting — Medium (~2–4 d)
-23. Enforce the module API at call sites — Medium (~2–4 d) — [T-049] — _after [T-007] and [T-031] item 5_
-24. Additional stdlib functions — Medium (~3–5 d)
-25. Arena/region-based allocation — Medium–Large (~3–7 d)
-26. ✅ ~~Runtime-error formatting in the IR (AOT/self-hosting consistency)~~ — Medium–Large (~3–7 d)
-27. Remaining constant-propagation extensions — Medium–Large (~3–7 d) — _after #11, #17_
-28. Narrow integer widths — Large (~1–2 w)
-29. AOT materialises values in canonical little-endian — Small (~0.5–1 d) — _once AOT exists_
-30. Review error reporting pipeline — Large (~1–2 w)
-31. Resource types with destructors — Large (~1–2 w)
-32. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #30 (soft)_
-33. ✅ ~~Module-level constants: both array forms fold~~ — [T-050]
-34. ✅ ~~Stale bounds-check and implementation-status documentation~~ — Small (~0.5 d) — [T-051]
+10. A failing `assert` aborts with an interpreter error instead of its message — Small (~0.5 d) — [T-053]
+11. `pointer to` behind `unsafe` — Small–Medium (~1–2 d)
+12. Integer `^` stores a float under an integer result type — Small–Medium (~1–2 d) — [T-005]
+13. Dependency-module semantic diagnostics are dropped — Small–Medium (~0.5–1 d) — [T-045]
+14. ✅ ~~`#unit of` over any expression~~ — Medium (~1–2 d) — [T-046]
+15. Reciprocal unit spellings — Medium (~1–2 d) — [T-047] — _after #14_
+16. ✅ ~~Enum payload tagged-union layout~~ — Medium (~2–4 d) — [T-044] — _unblocked enum-variant array fields_
+17. User-specified numeric formatting — Medium (~2–4 d)
+18. Compile-time `#when` / `#match` / `#switch` — Medium (~2–4 d)
+19. Named arguments for type constructors — Medium (~2–4 d)
+20. LSP go-to-definition (cross-file) — Medium (~2–4 d)
+21. LSP go-to-references — Medium (~2–4 d)
+22. LSP rename symbol — Medium (~2–3 d) — _after #21_
+23. LSP formatting — Medium (~2–4 d)
+24. Enforce the module API at call sites — Medium (~2–4 d) — [T-049] — _after [T-007] and [T-031] item 5_
+25. Additional stdlib functions — Medium (~3–5 d)
+26. Arena/region-based allocation — Medium–Large (~3–7 d)
+27. ✅ ~~Runtime-error formatting in the IR (AOT/self-hosting consistency)~~ — Medium–Large (~3–7 d)
+28. Remaining constant-propagation extensions — Medium–Large (~3–7 d) — _after #12, #18_
+29. Narrow integer widths — Large (~1–2 w)
+30. AOT materialises values in canonical little-endian — Small (~0.5–1 d) — _once AOT exists_
+31. Review error reporting pipeline — Large (~1–2 w)
+32. Resource types with destructors — Large (~1–2 w)
+33. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #31 (soft)_
+34. ✅ ~~Module-level constants: both array forms fold~~ — [T-050]
+35. ✅ ~~Stale bounds-check and implementation-status documentation~~ — Small (~0.5 d) — [T-051]
 
 Notes on the non-obvious placements:
 
 - **#6 after #2** — the trailing-comments change should follow the comment-representation decision to avoid rework.
 - **#9 is the diagnostic only** — extending assignment targets to the full postfix chain is [T-032] row 4, which this fix does not wait for.
-- **#12 does not wait for #30** — a dependency module's dropped diagnostics are a local pipeline defect; the wider error-reporting refactor is not a prerequisite.
-- **#14 after #13** — satisfied: [T-046] is closed, so a reciprocal unit's
+- **#13 does not wait for #31** — a dependency module's dropped diagnostics are a local pipeline defect; the wider error-reporting refactor is not a prerequisite.
+- **#15 after #14** — satisfied: [T-046] is closed, so a reciprocal unit's
   observable `#unit of` check exists; the grammar addition can land on its own.
-- **#15 unblocks the enum-variant half of LDP-0003 Phase 4b-1** — array-typed variant fields stay gated until the payload slot can hold a descriptor; the same layout fixes the existing `text` variant payload failure.
-- **#21 after #20** — rename is built on go-to-references (hard dependency).
-- **#23 after [T-007] and [T-031] item 5** — enforcing the module API where a call is resolved needs the signature-keyed lookup and the `use` vs `import fn` decision.
-- **#27 after #11 and #17** — `pow` folding must match integer-power semantics, and `eval_const_value` consolidation assumes `#switch` exists.
-- **#32 after #30** — the audit is a _soft_ "ideally after" the error-pipeline refactor; if you'd rather run it at the next release boundary regardless, it can move up to the Medium tier.
+- **#16 unblocks the enum-variant half of LDP-0003 Phase 4b-1** — array-typed variant fields stay gated until the payload slot can hold a descriptor; the same layout fixes the existing `text` variant payload failure.
+- **#22 after #21** — rename is built on go-to-references (hard dependency).
+- **#24 after [T-007] and [T-031] item 5** — enforcing the module API where a call is resolved needs the signature-keyed lookup and the `use` vs `import fn` decision.
+- **#28 after #12 and #18** — `pow` folding must match integer-power semantics, and `eval_const_value` consolidation assumes `#switch` exists.
+- **#33 after #31** — the audit is a _soft_ "ideally after" the error-pipeline refactor; if you'd rather run it at the next release boundary regardless, it can move up to the Medium tier.
 
 ## Next Priority Features (ranked by impact)
 
@@ -1685,6 +1686,79 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     #### Depends on
 
     Nothing. Reuses the deferred constant-read machinery from [T-050].
+
+24. **[T-053] A failing `assert` aborts with an interpreter operand error instead of its message**
+
+    #### Status
+
+    🟢 Not started — pre-existing; found while adding optional equality with
+    `nothing`, and independent of it
+
+    #### Source
+
+    `src/ir_gen.rs` `generate_assert` (the non-test failure branch) and
+    `src/interpreter.rs` `get_ptr_arg` / the `write` extern handler.
+
+    #### Problem
+
+    In a normal program (outside a `test case`), a false assertion takes the
+    branch that is meant to write
+
+    `Assertion failed: assert <condition> at <file>:<line>`
+
+    to stderr and exit with status 1. That branch builds the message with
+    `IrBuilder::const_string`, which returns a **`text` value** (a three-word
+    struct), and passes it straight to `write` as the `buf` argument, whose
+    parameter type is `pointer`. The interpreter's `write` handler reads that
+    argument with `get_ptr_arg`, which accepts a pointer, a string literal, an
+    integer, or a `uint` — not a text struct — so the failure path aborts with
+
+    `compiler error: Execution failed: expected pointer or string, got Some(Struct("text", …))`
+
+    instead of printing the assertion message. The exit status then comes from
+    the interpreter's error path, not the intended `1`.
+
+    `assert` inside a `test case` is unaffected: it lowers to `TestFail`, whose
+    handler formats the message itself. Successful assertions are unaffected.
+
+    Reproduction (any failing assertion works; the optional array is only an
+    example):
+
+    ```lale
+    fn check() returns nothing
+        var p as array of i32? = [1, 2]
+        assert p has no value
+    end fn
+
+    check()
+    ```
+
+    `assert x == 2 as i32` after `var x as i32 = 1` fails the same way.
+
+    #### Fix
+
+    Pass the message's **data pointer** and byte length to `write`, not the text
+    value: `IrBuilder::const_string_ptr(msg)` emits the pointer word, and
+    `msg.len()` is the byte count. Alternatively extract the text's `ptr` word
+    and byte counter from the struct, as the ordinary `write` path does. Add a
+    runtime test that runs a failing assertion in a normal program and expects
+    the exact `Assertion failed:` line on stderr and exit status 1, with no
+    `expected pointer or string`.
+
+    #### Tests
+    - A failing `assert cond` prints `Assertion failed: assert <cond> at
+<file>:<line>` and exits 1.
+    - A failing `assert a == b` prints the same form (the expected/found detail
+      is a test-mode feature).
+    - A successful `assert` still exits normally.
+
+    #### Effort
+
+    Small (~0.5 d), including the regression test.
+
+    #### Depends on
+
+    Nothing.
 
 ---
 
