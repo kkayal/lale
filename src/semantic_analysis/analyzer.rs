@@ -8978,6 +8978,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.visit_expr(&bin.right);
     self.check_binary_operand_types(bin);
 
+    // `o == nothing` / `o != nothing` is a presence check, so it satisfies the
+    // unchecked-optional warning just like `has value` / `has no value`.
+    if matches!(bin.operator, BinaryOp::Eq | BinaryOp::NotEq) {
+      if is_nothing_expression(&bin.left) {
+        self.record_optional_check(&bin.right);
+      } else if is_nothing_expression(&bin.right) {
+        self.record_optional_check(&bin.left);
+      }
+    }
+
     // Division-by-zero guard check. An array divisor is checked element by
     // element at run time (each element's scalar operation carries its own zero
     // check, LDP-0003 §3.7), so the scalar "is the whole divisor provably
@@ -10260,6 +10270,15 @@ fn check_binary_operand_types_impl(analyzer: &mut SemanticAnalyzer, bin: &Binary
   check_binary_type_compatibility(analyzer, bin, &left_type, &right_type);
 }
 
+/// Whether `expr` is `nothing`, possibly parenthesised.
+fn is_nothing_expression(expr: &Expr) -> bool {
+  match expr {
+    Expr::NothingExpr => true,
+    Expr::Grouped(inner) => is_nothing_expression(inner),
+    _ => false,
+  }
+}
+
 /// Helper: Check binary operation type compatibility and report errors
 fn check_binary_type_compatibility(
   analyzer: &mut SemanticAnalyzer,
@@ -10267,6 +10286,40 @@ fn check_binary_type_compatibility(
   left_type: &str,
   right_type: &str,
 ) {
+  // `optional == nothing` / `optional != nothing` tests presence (LDP-0003
+  // §3.1.2). It is not an array operation even when the optional's payload is
+  // an array, and `nothing` has no meaning against a non-optional operand.
+  if matches!(bin.operator, BinaryOp::Eq | BinaryOp::NotEq) {
+    let left_nothing = is_nothing_expression(&bin.left);
+    let right_nothing = is_nothing_expression(&bin.right);
+    if left_nothing || right_nothing {
+      if left_nothing && right_nothing {
+        analyzer.add_error(
+          "`nothing` can only be compared with an optional value; both operands are `nothing`",
+          &bin.location,
+        );
+        return;
+      }
+      let (other_expr, other_type) = if left_nothing {
+        (&bin.right, right_type)
+      } else {
+        (&bin.left, left_type)
+      };
+      if TypeInference::is_optional_type(other_type) {
+        return;
+      }
+      analyzer.add_error(
+        format!(
+          "`nothing` can only be compared with an optional value (T?); '{}' has type '{}'",
+          ExpressionAnalyzer::expr_to_string(other_expr),
+          other_type
+        ),
+        &bin.location,
+      );
+      return;
+    }
+  }
+
   // An array operand selects the array rules of LDP-0003 §3.7: element-wise
   // arithmetic, scalar × array, and deep equality. Every other operator keeps a
   // named rejection instead of reaching the runtime, where descriptor operands

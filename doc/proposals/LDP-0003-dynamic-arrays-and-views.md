@@ -244,8 +244,10 @@ elements are optional has no spelling in 1.0.0.
 An optional array is built from `nothing` or from an array value, which is
 wrapped automatically: `var o as array of i32? = nothing` and
 `var o as array of i32? = [1, 2, 3]` are complete initialisations. `has value` /
-`has no value` test presence, and `value of` unwraps a present optional. An
-optional array type is accepted wherever an owning array type is accepted:
+`has no value` test presence, `value of` unwraps a present optional, and
+`o == nothing` / `o != nothing` are the expression forms of the same test
+(either operand order). An optional array type is accepted wherever an owning
+array type is accepted:
 local and global declarations, by-value parameters, returns, and struct fields.
 A module-level optional array follows §2.1.6 --- its initialiser must be a
 compile-time constant. §3.1.2 states the copy, move, reassignment, and

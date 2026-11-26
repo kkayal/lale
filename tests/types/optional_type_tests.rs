@@ -987,6 +987,35 @@ end fn
 }
 
 #[test]
+fn test_no_warn_optional_compared_with_nothing() {
+  // `val == nothing` / `val != nothing` is a presence check, so it counts like
+  // `has value` / `has no value` (LDP-0003 §3.1.2).
+  let code = r#"
+fn maybe() returns i64?
+    return nothing
+end fn
+
+fn check() returns nothing
+    var val as i64? = maybe()
+    if val == nothing
+        write "absent"
+    else
+        write "present"
+    end if
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "Code should compile successfully: {output}");
+  assert!(
+    !output.contains("never checked with"),
+    "Should NOT warn when compared with `nothing`, got: {}",
+    output
+  );
+}
+
+#[test]
 fn test_warn_unchecked_optional_param() {
   // T? function parameter never checked should emit a warning
   let code = r#"

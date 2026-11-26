@@ -1447,7 +1447,8 @@ and ownership cleanup already recurses through optional payloads.
   `has no value`; `value of` on a present optional yields the array (§5.17).
 - Copy / move / destroy: a deep copy of a present payload, a move that transfers
   the descriptor, and destruction that frees only the payload.
-- `==` / `!=` with `nothing` for optional arrays.
+- `==` / `!=` with `nothing` for optional arrays. Landed 2026-11-24 with the
+  C3-2 ratification; it applies to every `T?`, not only arrays.
 - IR serialisation: `optional<array<T>>` values survive `--roundtrip`.
 - Global initialisers: `nothing` folds; a present literal folds when the static
   folder already supports it, otherwise it stays on the runtime path. Test and
@@ -3637,9 +3638,13 @@ Each needs either ratification in the proposal or removal from the plan.
    array, `has value` / `value of`, the accepted positions, and the §2.1.6 rule
    for globals); §3.1.2 states the ownership rules (lvalue copy vs rvalue move,
    reassignment releasing the previous payload, `nothing` clearing it,
-   destruction, and the `ref of array of T?` rejection). Declaring optional
-   arrays a general language feature outside this proposal is rejected: §3.7's
-   contract and Annex B already depend on the type.
+   destruction, and the `ref of array of T?` rejection). The Phase 4b-0
+   `==` / `!=` with `nothing` item is implemented at the same time: it lowers to
+   the optional tag's presence test for any `T?` (arrays and scalars), both
+   operand orders work, and `nothing` against a non-optional operand is a
+   semantic error. Declaring optional arrays a general language feature outside
+   this proposal is rejected: §3.7's contract and Annex B already depend on the
+   type.
 
 3. **C3-3 — `/` and `%` are element-wise for arrays.** Phase 6a implements
    `+`, `-`, `*`, `/`, `%` element-wise where §3.7 lists only “existing
@@ -3724,6 +3729,7 @@ o.inner.values` and the implicit reference an inline read produces write
 
 ### Current counts
 
-After the category-1 fixes and their tests: **3,989 tests** in the `lale`
-package (**3,990** in the workspace), clippy-clean, and the acceptance matrix is
-green for every row the tests exercise.
+After the category-1 fixes, the C3-2 equality tests, and the resize-diagnostic
+alignment: **3,993 tests** in the `lale` package (**3,994** in the workspace),
+clippy-clean, and the acceptance matrix is green for every row the tests
+exercise.

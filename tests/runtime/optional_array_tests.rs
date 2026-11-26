@@ -395,3 +395,107 @@ check()
   assert_no_leak(&plain.1);
   assert_no_leak(&roundtrip.1);
 }
+
+/// `== nothing` / `!= nothing` is the expression form of the presence test
+/// (LDP-0003 §3.1.2). Both operand orders, a parenthesised `nothing`, the
+/// scalar optional form, and a later `value of` are covered.
+#[test]
+fn optional_equality_with_nothing_tests_presence() {
+  let code = r#"
+fn maybe(flag as bool) returns array of i32?
+    if flag
+        return [1, 2]
+    else
+        return nothing
+    end if
+end fn
+
+fn check() returns nothing
+    var present as array of i32? = maybe(true)
+    var absent as array of i32? = maybe(false)
+    write (present == nothing)
+    write (present != nothing)
+    write (nothing == present)
+    write (nothing != absent)
+    write (absent == nothing)
+    write (absent != nothing)
+    write (absent == (nothing))
+
+    var n as i32? = nothing
+    var m as i32? = 5 as i32?
+    write (n == nothing)
+    write (n != nothing)
+    write (m == nothing)
+    write (m != nothing)
+
+    when present has value
+        var xs as array of i32 = value of present
+        write xs.elements
+    end when
+end fn
+
+check()
+"#;
+  let plain = run_lale(code);
+  let roundtrip = run_lale_roundtrip(code);
+  assert!(plain.2, "plain run failed: {}", plain.1);
+  assert!(roundtrip.2, "roundtrip run failed: {}", roundtrip.1);
+  assert_eq!(
+    plain.0.trim(),
+    "false\ntrue\nfalse\nfalse\ntrue\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue\n2",
+    "stderr: {}",
+    plain.1
+  );
+  assert_eq!(
+    plain.0, roundtrip.0,
+    "round-trip output must match the plain run"
+  );
+  assert_no_leak(&plain.1);
+  assert_no_leak(&roundtrip.1);
+}
+
+/// The presence comparison takes any optional operand: a struct field and a
+/// call result (an owned rvalue) as well as a variable.
+#[test]
+fn optional_equality_with_nothing_reads_a_field_and_an_rvalue() {
+  let code = r#"
+type Holder
+    maybe as array of i32?
+end type
+
+fn maybe(flag as bool) returns array of i32?
+    if flag
+        return [3, 4]
+    else
+        return nothing
+    end if
+end fn
+
+fn check() returns nothing
+    var h as Holder = Holder([3, 4])
+    write (h.maybe != nothing)
+    h.maybe = nothing
+    write (h.maybe == nothing)
+    write (maybe(true) == nothing)
+    write (maybe(false) != nothing)
+end fn
+
+check()
+"#;
+  let plain = run_lale(code);
+  let roundtrip = run_lale_roundtrip(code);
+  assert!(plain.2, "plain run failed: {}", plain.1);
+  assert!(roundtrip.2, "roundtrip run failed: {}", roundtrip.1);
+  assert_eq!(
+    plain.0.trim(),
+    "true\ntrue\nfalse\nfalse",
+    "stderr: {}",
+    plain.1
+  );
+  assert_eq!(
+    plain.0, roundtrip.0,
+    "round-trip output must match the plain run"
+  );
+  assert_no_leak(&plain.1);
+  assert_no_leak(&roundtrip.1);
+}

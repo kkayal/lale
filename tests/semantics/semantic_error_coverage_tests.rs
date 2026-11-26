@@ -2312,6 +2312,41 @@ end fn
   );
 }
 
+/// `nothing` is only meaningful against an optional operand (LDP-0003 §3.1.2).
+#[test]
+fn test_nothing_comparison_requires_an_optional_operand() {
+  for (code, expected) in [
+    (
+      r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2]
+  write (xs == nothing)
+end fn
+"#,
+      "`nothing` can only be compared with an optional value",
+    ),
+    (
+      r#"
+fn f() returns nothing
+  var x as i32 = 1
+  write (x != nothing)
+end fn
+"#,
+      "`nothing` can only be compared with an optional value",
+    ),
+    (
+      r#"
+fn f() returns nothing
+  write (nothing == nothing)
+end fn
+"#,
+      "both operands are `nothing`",
+    ),
+  ] {
+    assert_error(code, expected);
+  }
+}
+
 #[test]
 fn test_local_struct_with_reference_field_is_accepted() {
   let analyzer = analyze_code(

@@ -2022,7 +2022,7 @@ end if
 - `T?` is a type modifier: `f64?`, `i64?`, `u64?`, `text?`
 - `return nothing` in a `T?` function produces an absent optional
 - `return expr` in a `T?` function produces a present optional
-- `has value` / `has no value` test presence (return `bool`)
+- `has value` / `has no value` test presence (return `bool`); `expr == nothing` and `expr != nothing` are the expression forms (either operand order)
 - `value of expr` unwraps — runtime abort if absent. Like Rust's `unwrap()` on `None`, skipping the `has value` check is a programmer error that aborts the program.
 - The compiler warns when `value of` is used on a variable that has no visible `has value` / `has no value` check in the same scope, catching unguarded unwraps at compile time.
 - **The `?` operator**: Propagates `nothing` upward. If the expression is absent, the enclosing function returns `nothing` immediately. At the top level, it prints an error and exits with code 1. Only valid in functions returning `T?` or at the top level.
@@ -2055,7 +2055,8 @@ end if
 
 **Optional arrays.** A dynamic array can itself be optional: `array of T?` holds
 either `nothing` or one owned array. Assigning an array literal wraps it,
-`value of` unwraps, and `has value` tests presence:
+`value of` unwraps, and `has value` tests presence; `xs == nothing` and
+`xs != nothing` are the expression forms of the same test:
 
 ```lale
 var xs as array of i32? = [1, 2, 3]
@@ -2069,6 +2070,7 @@ xs = nothing
 when xs has no value
     write "no array"
 end when
+write (xs == nothing)   // true
 ```
 
 This is how an operation reports "no array" without a separate flag. The main

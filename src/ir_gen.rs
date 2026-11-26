@@ -8628,7 +8628,9 @@ impl<'a> IrGenerator<'a> {
     // the failure message can report "expected b, found a". Other conditions
     // keep the location-only message.
     let (cond, expected, found) = match &assert.condition {
-      Expr::Binary(bin) if bin.operator == BinaryOp::Eq => {
+      Expr::Binary(bin)
+        if bin.operator == BinaryOp::Eq && self.optional_nothing_operand(bin).is_none() =>
+      {
         let lhs = self.generate_expr(&bin.left);
         let lhs_type = self.get_value_type(lhs);
         let rhs = self.generate_expr_with_resolved_type(&bin.right, Some(&lhs_type));
@@ -9861,6 +9863,11 @@ impl<'a> IrGenerator<'a> {
   ) -> CompileResult<ValueId> {
     Ok(match expr {
       Expr::Binary(binary) => {
+        // `optional == nothing` / `!=` tests presence. Lower it before the
+        // array rules see an optional array operand (LDP-0003 §3.1.2).
+        if let Some(value) = self.try_generate_optional_nothing_comparison(binary)? {
+          return Ok(value);
+        }
         // An array operand selects the array rules of LDP-0003 §3.7. The
         // operands are resolved through their *storage*, so an array value is
         // never handed to the scalar binary path (where a descriptor would be
@@ -10674,6 +10681,65 @@ impl<'a> IrGenerator<'a> {
       Expr::Grouped(inner) => Self::is_array_literal(inner),
       _ => false,
     }
+  }
+
+  /// Whether `expr` is `nothing`, possibly parenthesised.
+  fn is_nothing_expression(expr: &Expr) -> bool {
+    match expr {
+      Expr::NothingExpr => true,
+      Expr::Grouped(inner) => Self::is_nothing_expression(inner),
+      _ => false,
+    }
+  }
+
+  /// The optional operand of `optional == nothing` / `optional != nothing`,
+  /// with `true` when the comparison means "is absent" (`==`).
+  fn optional_nothing_operand<'b>(&self, bin: &'b BinaryExpr) -> Option<(&'b Expr, bool)> {
+    if !matches!(bin.operator, BinaryOp::Eq | BinaryOp::NotEq) {
+      return None;
+    }
+    let (other, absent_is_true) = match (
+      Self::is_nothing_expression(&bin.left),
+      Self::is_nothing_expression(&bin.right),
+    ) {
+      (true, false) => (&*bin.right, bin.operator == BinaryOp::Eq),
+      (false, true) => (&*bin.left, bin.operator == BinaryOp::Eq),
+      _ => return None,
+    };
+    let other_type = self.lookup_expr_type(other);
+    // `lookup_expr_type` renders `nothing` itself as "?"; that is not an
+    // optional operand to test.
+    if other_type == "?" || !TypeInference::is_optional_type(&other_type) {
+      return None;
+    }
+    Some((other, absent_is_true))
+  }
+
+  /// Lower `optional == nothing` / `optional != nothing` to a presence test on
+  /// the optional tag (LDP-0003 §3.1.2). It is the expression form of
+  /// `has no value` / `has value`, and it reads the tag through `ExtractField`,
+  /// which handles both runtime optional representations.
+  fn try_generate_optional_nothing_comparison(
+    &mut self,
+    bin: &BinaryExpr,
+  ) -> CompileResult<Option<ValueId>> {
+    let Some((other, absent_is_true)) = self.optional_nothing_operand(bin) else {
+      return Ok(None);
+    };
+    let value = self.try_generate_expr(other)?;
+    let IrType::Optional(inner) = self.get_value_type(value) else {
+      return Err(CompileError::Generic(format!(
+        "'{}' compared with `nothing` must have an optional type (LDP-0003 §3.1.2)",
+        ExpressionAnalyzer::expr_to_string(other)
+      )));
+    };
+    let tag = self.extract_optional_tag(value, &inner);
+    let false_value = self.builder.const_bool(false);
+    Ok(Some(if absent_is_true {
+      self.builder.eq(tag, false_value)
+    } else {
+      self.builder.ne(tag, false_value)
+    }))
   }
 
   /// The rank an array literal builds by itself: one level per literal layer,
