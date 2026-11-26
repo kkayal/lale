@@ -2326,10 +2326,10 @@ end fn
 marshalling layer — so every parameter and the return must have a C layout on its
 own:
 
-| Allowed                                                                            | Rejected                                                                                                           |
-| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `i8`…`i64`, `u8`…`u64`, `f32`, `f64`, `byte`, `bool`, `pointer`                    | `array of T` (pass `ptr` + count), `text` / `binary` (pass `ptr` + length), `T?`, enums, references, `f16`, `char` |
-| a `type` whose fields are all allowed, including `inline array of T of n elements` | a `type` with an owning field (`array of T`, `text`, `binary`, …)                                                  |
+| Allowed                                                                                                       | Rejected                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `i8`…`i64`, `u8`…`u64`, `f32`, `f64`, `byte`, `bool`, `pointer`                                               | `array of T` (pass `ptr` + count), `text` / `binary` (pass `ptr` + length), `T?`, enums, references, `f16`, `char` |
+| a `type` whose fields are all allowed and which is not recursive, including `inline array of T of n elements` | a `type` with an owning field (`array of T`, `text`, `binary`, …)                                                  |
 
 A `type` with `inline` fields has a byte-for-byte C-compatible layout, but only
 when its field types and the C declaration agree — the compiler checks the Lale

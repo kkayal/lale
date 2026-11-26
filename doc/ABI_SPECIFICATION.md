@@ -202,10 +202,11 @@ its parameters).
 - `T?` and other Lale-only types are marshaled to C-compatible forms.
 
 **An `export C fn` has no marshalling layer**: the declaration is the C
-signature, so only types with a C layout may appear in it. `array of T`,
-`text`, `binary`, `T?`, enums, references, `f16`, and `char` are rejected, and
-a `type` is accepted only when every field is (an `inline array` field is a
-contiguous block). Passing an array to C takes two explicit parameters, a
+signature, so only types with a C layout may appear in it. The permitted set
+and the rejected forms are enumerated in LDP-0003 §3.3; this section fixes
+their layout. `array of T`, `text`, `binary`, `T?`, enums, references, `f16`,
+and `char` are rejected, and a `type` is accepted only when every field is (an
+`inline array` field is a contiguous block). Passing an array to C takes two explicit parameters, a
 `pointer` and an element count; every such call uses the ordinary argument
 rules.
 

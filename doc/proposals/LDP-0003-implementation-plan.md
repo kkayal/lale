@@ -3457,9 +3457,10 @@ This annex is the record of the verification pass that compared the
 implementation and this plan against the normative proposal
 ([LDP-0003](LDP-0003-dynamic-arrays-and-views.md)). **Category 1** (the code
 deviated from an explicit proposal rule) was fixed directly; its items are
-summarised first so the record is complete. **Categories 2–4** are recorded and
-each needs a decision; a `✅` entry states what was applied and where. Until a
-decision is taken, the proposal stays normative.
+summarised first so the record is complete. **Categories 2–4** are recorded;
+a resolved item carries a `✅` entry stating what was applied and where, and
+the remainder still need a decision. Until a decision is taken, the proposal
+stays normative.
 
 ### Category 1 — fixed in this increment
 
@@ -3482,8 +3483,8 @@ instead of folding to `Infinity`.
 
 ### Category 2 — the proposal is internally inconsistent or an example is invalid
 
-The code is not at fault in this category; the text must be restated or the
-example replaced.
+The code is not at fault in this category; the text was restated or the
+example replaced. All five are resolved.
 
 #### C2-1 — The Z2.03 row contradicts §2.1.4's rectangular diagnostic
 
@@ -3613,8 +3614,8 @@ the record.
 
 ### Category 3 — the proposal is silent and the plan added a rule
 
-Each rule below is implemented and tested, but the proposal does not state it.
-Each needs either ratification in the proposal or removal from the plan.
+Each rule below is implemented and tested; each needed either ratification in
+the proposal or removal from the plan. All five are resolved.
 
 1. **C3-1 — A module-level `unsafe decl` must have a zero-product shape.**
    `unsafe decl xs as array of i32 of 5 elements` at module scope is rejected:
@@ -3669,16 +3670,60 @@ Each needs either ratification in the proposal or removal from the plan.
 4. **C3-4 — Enum-variant array fields.** After [T-044] a variant payload can
    hold an array, and a fill accepts a variant without `as`. The proposal
    discusses neither enums nor variant payloads.
-   _Decision:_ add a sentence to §3.1.2/§3.2 that array-valued payload fields
-   follow the ordinary ownership rules, or keep it as a general (non-array)
-   language rule.
+   **✅ Resolved (2026-11-24):** §3.1.2 now states that a variant payload
+   follows the ordinary copy, move, and destruction rules. The `filled with`
+   variant without `as Enum` is the fill's ordinary typed-context rule — the
+   element position supplies the enum type — not an array-specific surface; it
+   is recorded with the fill semantics in V-8.
 
 5. **C3-5 — The C-ABI type enumeration.** Phase 7 fixes the allowed set
    (`i8`–`i64`, `u8`–`u64`, `f32`, `f64`, `byte`, `bool`, `pointer`, and
    C-compatible structs) and the rejected set. §3.3 defines ownership and
    marshalling at the boundary but does not enumerate types.
-   _Decision:_ publish the enumeration in §3.3 (or in `ABI_SPECIFICATION.md`
-   alone) and point the proposal at it.
+
+   **What the implementation enforces.** `src/semantic_analysis/c_abi.rs`
+   (called by semantic analysis and repeated by IR generation for dependency
+   modules) allows the fixed-width integers and floats, `byte`, `bool`,
+   `pointer`, and a user `type` whose every field is allowed; an
+   `inline array of T of n elements` field is checked through `T`, because its
+   elements are contiguous bytes. It rejects `array of T`, `text`, `binary`, `T?`, enums,
+   references (`ref of` / `view of`), `f16`, `char`, a `type` with an owning
+   field, an empty `type`, and a recursive `type`. Units do not affect layout;
+   field visibility does not either.
+
+   **Why.** An `export C fn` has **no marshalling layer** — the declaration is
+   the C signature — so every parameter and the return must have a C layout.
+   A dynamic array, `text`, and `binary` are descriptors; `T?` is the packed
+   `{is_present, value}` struct; an enum is a tag plus a variant payload; a
+   reference is a Lale handle; `f16` has no portable C type; Lale `char` is a
+   4-byte Unicode scalar value, not C `char`; and an owning field's buffer may
+   only be freed by Lale's allocator. The import direction is different:
+   `import fn` maps C types in, marshals `text` / `binary`, and returns arrays,
+   `text`, and `binary` through the `ref` / `copy` descriptor contracts.
+
+   **Where the rule is stated today.** `lale.md` has the user-facing
+   allowed/rejected table (Export Symbols) and the scalar-to-C mapping (Type
+   Mapping); `ABI_SPECIFICATION.md §4` has the rejected list, the struct rule,
+   and the import return contracts; Phase 7 above records the implementation
+   and its tests. The proposal's §3.3 says only “only C-compatible types are
+   allowed” and shows an array rejection; §4.2.5 covers the import baseline but
+   not the export set.
+
+   **Sub-gaps even in the existing statements.** `ABI_SPECIFICATION.md §4` does
+   not list the allowed scalar set (`i8`–`i64`, `u8`–`u64`, `f32`, `f64`,
+   `byte`, `bool`, `pointer`) or the empty/recursive-type rejections that the
+   compiler enforces; `lale.md`'s “a `type` whose fields are all allowed” does
+   not mention them either. The import/export asymmetry (marshalling on import,
+   none on export) is stated in the ABI spec but not in the proposal.
+
+   **✅ Resolved (2026-11-24):** §3.3 publishes the enumeration — the permitted
+   scalars, `byte`, `bool`, `pointer`, and non-recursive all-allowed structs
+   (including `inline` array fields), the rejected descriptors, `text` /
+   `binary`, `T?`, enums, references, `f16`, `char`, and owning fields, with
+   the reason for each — and points at `ABI_SPECIFICATION.md §4` for byte
+   layout. `ABI_SPECIFICATION.md §4` points back at §3.3 as the single
+   enumeration home; `lale.md` keeps the user-facing summary (now stating the
+   non-recursive rule). §4.2.5 records the placement.
 
 ### Category 4 — known limitations recorded by this plan
 

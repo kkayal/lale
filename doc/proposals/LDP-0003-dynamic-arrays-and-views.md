@@ -1190,6 +1190,10 @@ Notes:
   optional is unwrapped by move. A `ref` cannot target an optional array
   (`ref of array of T?` is rejected, §3.1.4): an absent optional has no
   descriptor to point at.
+- **Enum variant payloads.** A variant payload is an ordinary field for these
+  rules: an array-typed payload --- or a struct payload that contains an array
+  --- is deep-copied when a variant value is bound or assigned, moves with the
+  variant on transfer, and is destroyed exactly once with it.
 
 #### 3.1.3 Local vs global lifetime
 
@@ -1711,6 +1715,36 @@ export C fn bad(xs as array of i32) returns i32
     ...
 end fn
 ```
+
+**Which types may cross a C-ABI export.** The declaration _is_ the C
+signature, so every parameter and the return must have a C layout of its own.
+The permitted set is:
+
+- `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64` --- the
+  fixed-width integers and floats, whose C equivalents are the `stdint.h`
+  types and `float` / `double`;
+- `byte` --- an octet (`uint8_t`);
+- `bool` --- a one-byte `_Bool`-compatible value;
+- `pointer` --- a C `void *` (Lale has only raw pointers);
+- a user-defined `type` whose every field is permitted and which is not
+  recursive. An `inline array of T of n elements` field is permitted when `T`
+  is: its elements are contiguous, so it is a C array member. The field
+  types, layout, and calling convention must match the foreign declaration;
+  the compiler checks the Lale side only.
+
+A declared physical unit on a permitted scalar does not change its C type; the
+unit remains a Lale-side check. Everything else is rejected: `array of T` (a
+descriptor), `text` / `binary` (fat pointers; the import direction has its own
+`ref` / `copy` rules, §3.3.2), `T?` (a packed `{ is_present, value }` struct),
+enums (a tag plus a variant payload), references (`ref of T`, a Lale handle),
+`f16` (no portable C type), `char` (a 4-byte Unicode scalar value, not C
+`char`), and a `type` with an owning field (its buffer may be freed only by
+Lale's allocator). Passing an array to C takes two explicit parameters, a
+`pointer` and an element count.
+
+The **byte-level layout** of these types --- sizes, alignments, padding, and
+the parameter/return registers --- is fixed by `ABI_SPECIFICATION.md §4`; this
+section fixes which types may cross, not their representation.
 
 ```lale
 // ✅ Lale → C: the caller passes the data pointer and the count explicitly (§4.2.5).
@@ -2964,6 +2998,11 @@ The boundary is specified in two layers, not as an automatic conversion:
 2. **The declared foreign signature** --- the actual C parameters and
    return type, as written in the `import fn signature` / `export C fn`
    declaration.
+
+The **export-C type set** is stated normatively in §3.3, not repeated here;
+`ABI_SPECIFICATION.md §4` fixes the layout of those types and points back at
+§3.3. The import direction keeps its own mapping and the `ref` / `copy` return
+contracts below.
 
 There is no third "marshalling" layer --- no automatic machinery that
 converts a Lale value into a different foreign form --- that expands one
