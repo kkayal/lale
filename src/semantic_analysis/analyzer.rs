@@ -10735,7 +10735,8 @@ impl<'a> SemanticAnalyzer<'a> {
   /// parameter) cannot resize the caller's array, a moved-from variable owns
   /// nothing, and a live reference freezes the path. An indexed target walks
   /// whole array layers, so a jagged row (`rows[1]`) is a target while a
-  /// rectangular sub-object (`m[2]`) is a borrowed view and is rejected.
+  /// rectangular partial index (`m[2]`) is a stored sub-array, not an owning
+  /// binding, and is rejected.
   fn check_resize_target(
     &mut self,
     target: &Spanned<Vec<String>>,
@@ -10826,8 +10827,8 @@ impl<'a> SemanticAnalyzer<'a> {
     };
 
     // Walk whole array layers with the index chain. Consuming fewer indices
-    // than a layer's rank is a rectangular partial index, which is a borrowed
-    // view, not an owning array.
+    // than a layer's rank is a rectangular partial index, which is a stored
+    // sub-array, not an owning binding (LDP-0003 §2.1.7).
     let mut current = base_type;
     let mut remaining = indices.len();
     while remaining > 0 {
@@ -10844,8 +10845,8 @@ impl<'a> SemanticAnalyzer<'a> {
       if remaining < rank as usize {
         self.add_error(
           format!(
-            "'{}' is a rectangular sub-object (a view), not an owning array; resize the \
-             whole array with `… dimension d of …` (LDP-0003 §2.1.8)",
+            "'{}' is a stored sub-array of the rectangular block, not an owning binding; \
+             resize the whole array with `… dimension d of …` (LDP-0003 §2.1.7, §2.1.8)",
             target.node.join(".")
           ),
           location,

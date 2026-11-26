@@ -3283,7 +3283,7 @@ fn f() returns nothing
   grow m[1] by [5]
 end fn
 "#,
-    "is a rectangular sub-object (a view), not an owning array",
+    "is a stored sub-array of the rectangular block, not an owning binding",
   );
 }
 

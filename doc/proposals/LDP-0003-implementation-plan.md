@@ -8,6 +8,11 @@ jagged forms, resizing, the narrow whole-range reference, the FFI boundary, and
 the replacement of the specialised vector/matrix types. The deferred layers are
 listed at the end but not sequenced here.
 
+Each phase records the state at the moment it landed. A _Verification_
+paragraph's test count and `lale-validate` totals are snapshots of that
+increment, not current claims; the current counts are recorded under
+_Coverage (2026-11-22)_ and the annex's _Current counts_.
+
 ## Codebase map
 
 The concrete work touches these locations. They are referenced throughout.
@@ -466,8 +471,10 @@ Phase 4 feature. Phase 2 completes with the rename. The steps are:
 
 **Standing reminders for this workstream.**
 
-- Tag the concluding commit `v0.2.0` once Phase 3d lands and the suite is green;
-  that tag marks the array implementation.
+- Tag the concluding commit `v0.2.0` once the whole proposal is implemented
+  (through Phase 7) and the suite is green; that tag marks the array
+  implementation. Phase 4a-i records the same gate, which supersedes this
+  reminder's original Phase-3d wording.
 - Refresh `doc/silent_errors_audit.md` at this release boundary (`doc/TODO.md`
   [T-018]); it still records compiler version 0.1.0.
 - `[T-036]` optional packing: **resolved** — `T?` now uses the AAPCS64 packing
@@ -683,15 +690,16 @@ _Progress and handover._
   by-value argument, a `return`) is a fresh heap copy, so nothing static ever
   reaches the deallocator, and folding a mutable global stays safe because the
   storage is merely _not freed_, not read-only.
-- **Not folded (module load keeps the runtime construction path):** an element
-  that is not a compile-time constant, a non-constant fill count, an interpolated
-  string (folding it would need the runtime's number formatting), an optional
-  element, an inline fixed-array element (no single-value constant form), a
-  jagged element (Phase 3c), and an initialiser above 1,048,576 elements (the
-  fold is also the compiler's memory cost).
+- **Superseded: the "not folded" list.** The 1,048,576-element cap was removed
+  (H-2), jagged globals fold (Phase 3c and the 6e follow-up), and V-8 rejects a
+  non-constant initialiser instead of constructing it at load. Every admitted
+  initialiser now folds; the only remaining constant-in-principle exclusions
+  are general rather than array-specific (an integer `^` [T-005] and a member
+  read rooted at a struct/enum global [T-052]). See _Constant-initialiser folder
+  extension (2026-11-22)_.
 - **Known gaps.** §2.1.6 requires a _non-constant_ global initialiser to be a
-  compile error (`var b as array of i32 = [x, y]`); today it is accepted and
-  constructed at module load, which is pre-existing leniency unchanged here.
+  compile error (`var b as array of i32 = [x, y]`); V-8, later in this plan,
+  made it one, and the `static_folding_tests` rejection tests pin the rule.
   Dynamic arrays in a non-root user module were initially unsupported because
   that module's IR did not declare `__lale_malloc_u64`; Phase 4b-2 fixed this by
   generating non-root modules against the merged module and seeding the stdlib
@@ -704,7 +712,7 @@ _Progress and handover._
   no allocation" — plus that a moved/returned folded global keeps its value with
   no `HEAP LEAK`, that scalars, floats, `bool`, `char`, rectangular blocks, and
   struct-with-`text` elements all read back, that a fill folds, that a
-  non-constant initialiser keeps the runtime path, and that the folded value
+  non-constant initialiser is rejected (V-8), and that the folded value
   survives `--roundtrip`.
 
 **Work items.**
@@ -773,8 +781,9 @@ _Progress and handover._
   module load performs no allocation — §2.1.6 holds for rank-1, rectangular, and
   jagged globals alike.
 - **Still open after 3c:** whole-sub-array assignment, growth (`grow` /
-  `shrink`), `ref` / `copy` parameter modes, and the jagged static fold belong to
-  later phases. The rectangular rank limits and the fill grammar are unchanged.
+  `shrink`), and `ref` / `copy` parameter modes belong to later phases. (The
+  jagged static fold is done — see the bullet above.) The rectangular rank
+  limits and the fill grammar are unchanged.
 - **Tests:** `tests/runtime/jagged_array_tests.rs` covers the ragged literal,
   reads and writes, deep-copy isolation through a binding and a by-value
   parameter, an outer move, empty and mixed-empty shapes, three-level nesting,
@@ -823,9 +832,10 @@ _Progress and handover._
 - **Done: every in-repo declaration migrated.** The ~110 bracketed declarations
   in the test suites, `examples/complex.lale`, and the user documentation now use
   `array of T` / `ND array of T`; struct fields use `inline array of T of N`
-  where a fixed C layout is wanted. `examples/complex.lale` uses
-  `[fill 41 elements with Sample(0, 0, 0)]` (count 41, unchanged), and its stdout
-  is byte-identical plain and with `--roundtrip`.
+  where a fixed C layout is wanted. `examples/complex.lale` (line 78) uses
+  `of 41 elements filled with Sample(0, 0, 0)` (count 41, unchanged); Phase 8
+  replaced the bracketed fill literal, and its stdout is byte-identical plain
+  and with `--roundtrip`.
 - **Done: the bounds suite follows §2.1.4.** A literal index below 1 is still a
   semantic error (it violates the 1-based rule); a limit against a live extent is
   a runtime abort naming the live count (`index=N, elements=M`), for rank 1 and
@@ -865,7 +875,6 @@ Phase 2b lists the four constructs that force this ordering.
 - Migrate the ~110 bracketed declarations in 17 test files, plus `examples/` and
   the documentation. `i32[10]` becomes `array of i32`, or `array of i32 of 10
 elements` where the declared count is load-bearing.
-- Rewrite `examples/complex.lale:73` to the new fill form (count 41, unchanged).
 - Rework the bounds suite (`tests/runtime/array_bounds_checking_tests.rs`, 25
   declarations). Compile-time rejections that relied on a bracketed extent become
   runtime aborts, which is what §2.1.4 requires; keep a static check only where a
@@ -946,7 +955,7 @@ reference, with root freeze, for dynamic arrays of every rank.
   aliases the caller's descriptor (element mutation only, no rebinding or
   resizing); `copy` stays an explicit by-value deep copy.
 - Land **root freeze**: while a reference to an array is bound in the function,
-  `shrink`, and whole-array reassignment of that array (or of its root
+  `grow`, `shrink`, and whole-array reassignment of that array (or of its root
   through a subobject) are compile errors. 4b-2 consumes the same mark.
 
 **Exit criteria.**
@@ -1615,8 +1624,9 @@ elements filled with <value>`, `shrink <target> by <n>`, and the
   other statement.
 - **Target forms.** A variable, a jagged row (`rows[1]`), a struct field
   (`s.items`, `bag.rows[1]`), and nested chains. A rectangular partial index
-  (`m[2]`) is a borrowed view, not an owning array, so resizing it is rejected;
-  resize the whole array with `grow dimension d of m`. An indexed target
+  (`m[2]`) is an lvalue designating the stored row, not an owning binding
+  (§2.1.7), so resizing it is rejected; resize the whole array with
+  `grow dimension d of m`. An indexed target
   designates the **stored** element, never a temporary read (§8.1.2).
   `rows[1] = other` (whole-sub-array assignment) lands here too, on the same
   target machinery.
@@ -1847,8 +1857,9 @@ dynamic arrays (`array of T?`), and dynamic-array struct fields.
 - The documentation matches the implemented diagnostics.
 
 **Done (4c).** `doc/lale.md` gained four sections: **Resizing with `grow` and
-`shrink`** (the rank-1 and `dimension d` forms, the `u64 in <elements>` amount, a
-`fill` whose count must agree, `by 0` as a no-op, `nothing` skipping the grow, a
+`shrink`** (the rank-1 and `dimension d` forms, the `u64 in <elements>` amount,
+the fill clause's own count — there is no separate amount to disagree with,
+`by 0` as a no-op, `nothing` skipping the grow, a
 failed resize leaving the target untouched, and the owning-binding rule),
 **References to Arrays** (`ref of T` / `readonly ref of T`, `ref to` a stored
 value only, `copy of`, reads and writes through a reference, rebinding, one-way
@@ -3563,6 +3574,22 @@ a documentation edit, not a code change.
 | g   | Phase 4b-2              | “A rectangular partial index (`m[2]`) is a borrowed view”                      | §2.1.7 says it is an **lvalue**, not a view; §3.5's view is the deferred ranged form.                          |
 | h   | Phase 4c                | The behaviour list still includes “a `fill` whose count must agree”            | Phase 8 removed the explicit-count form; a fill carries its extent in the clause, so there is no second count. |
 | i   | Phase verifications     | Test counts such as “the suite is 3977 tests”                                  | They are historical snapshots; the current suite count is recorded under Coverage below.                       |
+
+**✅ Resolved (2026-11-24):** every claim was restated in place; (g) also
+aligned the one implementation message that repeated the wrong term:
+(a) the tag gate now matches Phase 4a-i (whole proposal, through Phase 7);
+(b) the non-constant initialiser is recorded as rejected by V-8, in both the
+gap note and the test description; (c) the "not folded" list is marked
+superseded and points at the folder extension; (d) the jagged static fold is
+removed from 3c's deferred list; (e) the Phase 3d record cites line 78 and the
+clause spelling, and the completed rewrite leaves the work-item list; (f) `grow`
+joins `shrink` and whole-array reassignment in the root-freeze rule; (g) the
+partial index is described as an lvalue, not a view (§2.1.7), and the resize
+diagnostic now says “a stored sub-array of the rectangular block, not an owning
+binding” instead of “(a view)” (`test_grow_rectangular_sub_object_is_rejected`
+asserts the new text); (h) the fill carries its own count; (i) the plan's header
+now states that every phase-verification count is a snapshot, with the current
+counts recorded under _Coverage (2026-11-22)_ and the annex's _Current counts_.
 
 #### C2-5 — The plan's M-1 record still reserves `elements` and `dimensions`
 
