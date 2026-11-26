@@ -236,6 +236,21 @@ If the element type itself needs destruction --- a nested array, `text`,
 uninitialised element's garbage bytes could be followed by the
 destructor, so such a declaration is rejected (§8.1.2).
 
+**Optional arrays.** The marker binds to the **outermost** array: `array of
+i32?` is an optional array of `i32`, and `array of array of i32?` an optional
+outer jagged array. An element type cannot carry the marker, so an array whose
+elements are optional has no spelling in 1.0.0.
+
+An optional array is built from `nothing` or from an array value, which is
+wrapped automatically: `var o as array of i32? = nothing` and
+`var o as array of i32? = [1, 2, 3]` are complete initialisations. `has value` /
+`has no value` test presence, and `value of` unwraps a present optional. An
+optional array type is accepted wherever an owning array type is accepted:
+local and global declarations, by-value parameters, returns, and struct fields.
+A module-level optional array follows §2.1.6 --- its initialiser must be a
+compile-time constant. §3.1.2 states the copy, move, reassignment, and
+destruction rules.
+
 #### 2.1.3 Element count, dimensions, and capacity
 
 `xs.elements` is the read-only **total number of elements** covered by an
@@ -1160,6 +1175,19 @@ Notes:
   **transitions to owned heap storage** and is an ordinary owned array
   from then on. Where the bytes live stays an implementation detail;
   these ownership consequences are the observable part.
+- **Optional arrays.** An optional array is `nothing` or one owned
+  descriptor. A present payload follows the ordinary rules above: binding
+  or assigning from an **lvalue** deep-copies (the copy is independent),
+  an **rvalue** --- a literal, a call result, or an owning array returned
+  through an optional result --- is moved, and by-value parameter passing
+  follows the same lvalue-copies / rvalue-moves rule. Reassignment releases
+  the previous payload after the new value is ready, so `a = b` is safe
+  when `a` is present; `a = nothing` releases the payload and leaves the
+  optional absent. Destruction frees only a present payload. `value of`
+  follows the same rule: a stored optional is deep-copied, an rvalue
+  optional is unwrapped by move. A `ref` cannot target an optional array
+  (`ref of array of T?` is rejected, §3.1.4): an absent optional has no
+  descriptor to point at.
 
 #### 3.1.3 Local vs global lifetime
 

@@ -3626,11 +3626,20 @@ Each needs either ratification in the proposal or removal from the plan.
 
 2. **C3-2 — Optional arrays (`array of T?`).** Construction from a literal, a
    stored value, an owned rvalue, and `nothing`, plus the copy/move rules on
-   reassignment, are specified only in Phase 4b-0. The proposal mentions `T?`
-   only as an excluded element type.
-   _Decision:_ add a subsection to §2.1.2 (construction) and §3.1.2
-   (copy/move/`nothing`), or declare optional arrays a general language
-   feature outside this proposal.
+   reassignment, were specified only in Phase 4b-0. The proposal used optional
+   arrays as `inverse`'s result type (§3.7, §4.2.8, M1.11, P1.02) and as the
+   conditional-`grow` operand (Annex B); its other `T?` mentions only excluded
+   it as an `inline` element type or as a cleanup-needing `unsafe decl` element
+   (§3.2.1, §2.1.2). The declaration, construction, copy, move, and clearing
+   rules were nowhere.
+   **✅ Resolved (2026-11-24):** §2.1.2 now states the construction surface
+   (`nothing`, an auto-wrapped owning array, the `?` binding to the outermost
+   array, `has value` / `value of`, the accepted positions, and the §2.1.6 rule
+   for globals); §3.1.2 states the ownership rules (lvalue copy vs rvalue move,
+   reassignment releasing the previous payload, `nothing` clearing it,
+   destruction, and the `ref of array of T?` rejection). Declaring optional
+   arrays a general language feature outside this proposal is rejected: §3.7's
+   contract and Annex B already depend on the type.
 
 3. **C3-3 — `/` and `%` are element-wise for arrays.** Phase 6a implements
    `+`, `-`, `*`, `/`, `%` element-wise where §3.7 lists only “existing
