@@ -1730,6 +1730,9 @@ pub enum BinaryOp {
   Sub,
   Mul,
   Div,
+  /// Element-wise (Hadamard) array division: `a ⊘ b` (LDP-0003 §3.7).
+  /// Scalars use `/`; `⊘` is defined only between two arrays of equal shape.
+  HadamardDiv,
   Mod,
   Pow,
   // Bitwise shifts

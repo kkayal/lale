@@ -241,7 +241,7 @@ impl<'a> UnitComputer<'a> {
 
       BinaryOp::Mul => ExprUnit::combine_mul(lu, ru),
 
-      BinaryOp::Div => ExprUnit::combine_div(lu, ru),
+      BinaryOp::Div | BinaryOp::HadamardDiv => ExprUnit::combine_div(lu, ru),
 
       BinaryOp::Mod => {
         if lu.is_unknown() || ru.is_unknown() {

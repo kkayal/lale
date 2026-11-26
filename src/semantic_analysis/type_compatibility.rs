@@ -431,6 +431,7 @@ impl TypeChecker {
       BinaryOp::Sub => "subtraction",
       BinaryOp::Mul => "multiplication",
       BinaryOp::Div => "division",
+      BinaryOp::HadamardDiv => "Hadamard division",
       BinaryOp::Mod => "modulo",
       BinaryOp::Pow => "power",
       BinaryOp::Eq => "equality",

@@ -151,6 +151,7 @@ pub fn build_expression(pair: Pair<Rule>) -> Result<Expr, String> {
         Rule::multiplication => match op.as_str() {
           "*" => BinaryOp::Mul,
           "/" | "÷" => BinaryOp::Div,
+          "⊘" => BinaryOp::HadamardDiv,
           "%" => BinaryOp::Mod,
           "⋅" | "dot" => BinaryOp::Dot,
           "⨯" | "cross" => BinaryOp::Cross,

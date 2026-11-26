@@ -353,7 +353,7 @@ signed_right_shift = { "signed" ~ ms_ln ~ "right" ~ ms_ln ~ "shift" }
 equality = { "==" | "!=" | "≠" }
 comparison = { ">=" | "<=" | "≥" | "≤" | ">" | "<" }
 addition = { "+" | "-" }
-multiplication = { "*" | "/" | "%" | "÷" | "⨯" | "cross" | "⋅" | "dot" }
+multiplication = { "*" | "/" | "⊘" | "%" | "÷" | "⨯" | "cross" | "⋅" | "dot" }
 power = { "^" }
 append = { "~" }
 

@@ -1786,9 +1786,10 @@ and `--roundtrip` (`76dfd17c…a30b`); `lale-validate` is **161**
   `a += b` on a whole array report a semantic error naming the alternative (a
   loop, `grow`, `copy of`), while element-level compound assignment still works.
   Whole-array binary operators are **not** rejected: Phase 6a implemented the
-  element-wise operations of §3.7 (`+`, `-`, `*`, `/`, `%`), so the earlier
-  “all operators are rejected” note is superseded. `~` (append) remains
-  rejected. Covered by `test_array_append_rejected`,
+  element-wise operations of §3.7, and a follow-up (C3-3, 2026-11-24) withdrew
+  `/` between arrays in favour of `⊘`. The current set is `+`, `-`, `%`, and
+  `⊘`, with scalar `*` and the matrix product kept separate. `~` (append)
+  remains rejected. Covered by `test_array_append_rejected`,
   `test_array_compound_assignment_rejected`,
   `test_subarray_compound_assignment_rejected`, and
   `test_element_compound_assignment_remains_valid`.
@@ -2198,6 +2199,9 @@ layouts disappear.
    `/` and `%` are the same arithmetic family and are defined here so the set is
    closed and documented. `*` is deliberately **not** in it: §3.7 reserves `*`
    between two arrays for matrix multiplication.
+   **Superseded (2026-11-24, C3-3):** `/` between two arrays is now rejected;
+   the element-wise quotient is `⊘` (Hadamard division). The set is `+ - %`
+   plus `⊘`.
 2. **Matrix multiplication is not available yet.** Two rank-2 operands of `*`
    are rejected with "matrix multiplication of two rank-2 arrays is not
    implemented yet". This is a temporary diagnostic: 6c replaces it with the real
@@ -3650,8 +3654,17 @@ Each needs either ratification in the proposal or removal from the plan.
    `+`, `-`, `*`, `/`, `%` element-wise where §3.7 lists only “existing
    component-wise `+` / `-`” as an example and explicitly says `*` between two
    arrays is _not_ element-wise (`*` is matrix multiplication or rejected).
-   _Decision:_ enumerate the element-wise set in §3.7 (and keep `*`'s matrix
-   exception explicit), or remove `/` and `%`.
+   **✅ Resolved (2026-11-24):** §3.7 now enumerates the element-wise set as
+   `+`, `-`, `%`, and `⊘` (Hadamard division), keeps scalar `*` and the matrix
+   rules explicit, and states that `/` is scalar-only. The implementation
+   withdrew `/` between arrays: `a / b` is a semantic error directing to `⊘`
+   (Lale has no matrix division), and `⊘` is the sole element-wise quotient
+   spelling. `%` stays element-wise; it has no matrix counterpart. The “remove
+   `/` and `%`” alternative is rejected: `%` is unambiguous, and the ambiguity
+   of `/` is removed structurally by giving the pointwise quotient its own
+   operator. Documented in `lale.md` (Hadamard division, the MATLAB/Julia
+   contrast, the scalar reciprocal) and `ARCHITECTURE.md §5.20`; tested by
+   parser, semantic, runtime, unit, and zero-divisor fixtures.
 
 4. **C3-4 — Enum-variant array fields.** After [T-044] a variant payload can
    hold an array, and a fill accepts a variant without `as`. The proposal
@@ -3729,7 +3742,7 @@ o.inner.values` and the implicit reference an inline read produces write
 
 ### Current counts
 
-After the category-1 fixes, the C3-2 equality tests, and the resize-diagnostic
-alignment: **3,993 tests** in the `lale` package (**3,994** in the workspace),
-clippy-clean, and the acceptance matrix is green for every row the tests
-exercise.
+After the category-1 fixes, the C3-2 equality tests, the C3-3 Hadamard-division
+work, and the resize-diagnostic alignment: **3,999 tests** in the `lale` package
+(**4,000** in the workspace), clippy-clean, and the acceptance matrix is green
+for every row the tests exercise.

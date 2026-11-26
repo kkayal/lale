@@ -3705,9 +3705,9 @@ handles disambiguation with the error-stack operation `alert error messages`.
 
 Lale has **no dedicated vector or matrix types**. A rank-1 array is the vector
 representation and a rank-2 rectangular array is the matrix representation; the
-dot product (`·`, `dot`), the cross product (`⨯`, `cross`), matrix
-multiplication, `transpose`, `determinant`, and `inverse` are defined on array
-operands (LDP-0003 §3.7). The former `vec2 of T` / `vec3 of T` / `vec4 of T`
+dot product (`·`, `dot`), the cross product (`⨯`, `cross`), Hadamard division
+(`⊘`), matrix multiplication, `transpose`, `determinant`, and `inverse` are
+defined on array operands (LDP-0003 §3.7). The former `vec2 of T` / `vec3 of T` / `vec4 of T`
 types, their `vecN(...)` constructors, and the matching IR type/instruction set
 were removed once the array operators were complete (LDP-0003 Phase 6e).
 
@@ -3735,13 +3735,14 @@ belongs to the 2.0.0 view layer and is only parsed today; see
    type, and (where known) shape at compile time, and the same rules at run time
    otherwise:
 
-| Operation   | Signature                                       | Compile / run-time check                                           |
-| ----------- | ----------------------------------------------- | ------------------------------------------------------------------ |
-| `u dot v`   | Two rank-1 numeric arrays, equal element counts | Same element type; equal lengths (static when known, else runtime) |
-| `u ⋅ v`     | The same operation, Unicode spelling            | Identical                                                          |
-| `u cross v` | Two rank-1 numeric arrays, exactly 3 elements   | Same element type; length 3 (static when known, else runtime)      |
-| `m * n`     | Rank-2 × rank-2, or rank-2 × rank-1             | Inner extents agree; `vector * matrix` is rejected                 |
-| `s * a`     | A scalar and an array of any rank               | The scalar must have the element type                              |
+| Operation   | Signature                                       | Compile / run-time check                                                 |
+| ----------- | ----------------------------------------------- | ------------------------------------------------------------------------ |
+| `u dot v`   | Two rank-1 numeric arrays, equal element counts | Same element type; equal lengths (static when known, else runtime)       |
+| `u ⋅ v`     | The same operation, Unicode spelling            | Identical                                                                |
+| `u cross v` | Two rank-1 numeric arrays, exactly 3 elements   | Same element type; length 3 (static when known, else runtime)            |
+| `m * n`     | Rank-2 × rank-2, or rank-2 × rank-1             | Inner extents agree; `vector * matrix` is rejected                       |
+| `s * a`     | A scalar and an array of any rank               | The scalar must have the element type                                    |
+| `a ⊘ b`     | Two arrays of the same rank and shape           | Element-wise (Hadamard) division; zero divisor traps; `/` is scalar-only |
 
 #### Important Distinction
 
@@ -3754,6 +3755,10 @@ excluded from the Lale grammar**; units multiply with `⋅` (U+22C5 DOT OPERATOR
 Plain `*` between two rank-1 arrays is rejected: there is no component-wise
 product spelling and no implicit row-vector operation. Use `dot` or `cross`, or
 `transpose(m) * v` for a row-vector product.
+
+Plain `/` between two arrays is rejected as well. Lale has no matrix division,
+and the element-wise quotient has its own spelling, `⊘` (Hadamard division).
+Dividing an array by a scalar is written as `a * (1 / s)`.
 
 #### Dot Glyph Clarification
 

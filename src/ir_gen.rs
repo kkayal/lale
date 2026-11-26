@@ -2736,6 +2736,7 @@ impl<'a> IrGenerator<'a> {
           | BinaryOp::Add
           | BinaryOp::Sub
           | BinaryOp::Div
+          | BinaryOp::HadamardDiv
           | BinaryOp::Mod
           | BinaryOp::BitAnd
           | BinaryOp::BitOr
@@ -10582,6 +10583,9 @@ impl<'a> IrGenerator<'a> {
       BinaryOp::Pow => self.builder.pow(left, right, result_type),
       BinaryOp::Eq => self.builder.eq(left, right),
       BinaryOp::NotEq => self.builder.ne(left, right),
+      BinaryOp::HadamardDiv => {
+        unreachable!("`⊘` is array-only; semantic analysis gates scalar operands")
+      }
       BinaryOp::Lt => self.builder.lt(left, right),
       BinaryOp::LtEq => self.builder.le(left, right),
       BinaryOp::Gt => self.builder.gt(left, right),
@@ -10635,7 +10639,7 @@ impl<'a> IrGenerator<'a> {
       BinaryOp::Add
         | BinaryOp::Sub
         | BinaryOp::Mul
-        | BinaryOp::Div
+        | BinaryOp::HadamardDiv
         | BinaryOp::Mod
         | BinaryOp::Eq
         | BinaryOp::NotEq
@@ -11117,7 +11121,7 @@ impl<'a> IrGenerator<'a> {
       BinaryOp::Add => self.emit_int_add(left, right, element.clone(), location),
       BinaryOp::Sub => self.emit_int_sub(left, right, element.clone(), location),
       BinaryOp::Mul => self.emit_int_mul(left, right, element.clone(), location),
-      BinaryOp::Div => {
+      BinaryOp::HadamardDiv => {
         self.emit_element_zero_check(right, "division by zero", location);
         self.builder.div(left, right, element.clone())
       }

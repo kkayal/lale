@@ -796,7 +796,7 @@ A rank-1 array is Lale's **vector** and a rank-2 rectangular array is its
 **matrix**; there are no separate vector or matrix types. The arithmetic below
 applies to the array itself, **element by element**.
 
-`+`, `-`, `/`, and `%` combine two arrays of the same shape:
+`+`, `-`, `⊘`, and `%` combine two arrays of the same shape:
 
 ```lale
 var a as array of i32 = [10, 20, 30]
@@ -804,9 +804,20 @@ var b as array of i32 = [1, 2, 3]
 
 write a + b           // [11, 22, 33]
 write a - b           // [9, 18, 27]
-write a / [2, 2, 2]   // [5, 10, 15]
+write a ⊘ [2, 2, 2]   // [5, 10, 15]
 write a % [7, 7, 7]   // [3, 6, 2]
 ```
+
+`⊘` is **Hadamard division**: each element of the left array divided by the
+matching element of the right array. The glyph is U+2298 CIRCLED DIVISION
+SLASH; `÷` (U+00F7) remains a scalar division spelling. It is a separate
+operator on purpose. `/` keeps its scalar meaning, and Lale has **no matrix
+division**: `a / b` between two arrays is rejected, because a reader of MATLAB
+or Julia would take it for a matrix solve, and there is no such operation to
+perform. For a square, invertible matrix, compute `inverse` explicitly and
+multiply; `*` remains the matrix product. To divide an array by a scalar,
+multiply by the reciprocal — `a * (1.0 / 2.0)` — because `/` never pairs an
+array with a scalar.
 
 `*` with a **scalar** scales every element; the scalar may be written on either
 side:
@@ -1764,7 +1775,8 @@ result, exact singularity test, and unit rule are described.
 | `+`                  | Addition                                          |
 | `-`                  | Subtraction                                       |
 | `*`                  | Multiplication                                    |
-| `/`, `÷`             | Division                                          |
+| `/`, `÷`             | Division (scalars)                                |
+| `⊘`                  | Hadamard division (two arrays, element-wise)      |
 | `%`                  | Modulo                                            |
 | `^`                  | Power (right-associative)                         |
 | `²`, `³`, `⁻¹`, etc. | Power via superscript digits (`v²` means `v ^ 2`) |
@@ -1841,7 +1853,7 @@ The `.` operator is the single separator for every kind of member access:
 7. `==`, `!=`, `≠`
 8. `<`, `>`, `<=`, `≥`, `≤`, `>=`
 9. `+`, `-`
-10. `*`, `/`, `%`, `÷`, `dot`, `⋅`, `cross`, `⨯`
+10. `*`, `/`, `%`, `÷`, `⊘`, `dot`, `⋅`, `cross`, `⨯`
 11. `unsigned left shift`, `unsigned right shift`, `signed left shift`, `signed right shift`
 12. `^` (right-associative), `²`, `³`, `⁻¹` (superscript powers)
 13. `~` (append)

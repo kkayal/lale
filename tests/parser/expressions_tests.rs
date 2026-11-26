@@ -526,6 +526,24 @@ fn test_expression_vector_cross_product_unicode() {
   assert!(result.is_ok(), "unicode cross operator should parse");
 }
 
+// ==================== HADAMARD DIVISION ====================
+
+#[test]
+fn test_expression_hadamard_division() {
+  let result = LaleParser::parse(Rule::expression, "a ⊘ b");
+  assert!(
+    result.is_ok(),
+    "unicode Hadamard division operator should parse"
+  );
+}
+
+#[test]
+fn test_expression_hadamard_division_precedence() {
+  // ⊘ has the same precedence as multiplication
+  let result = LaleParser::parse(Rule::expression, "a ⊘ b + c");
+  assert!(result.is_ok(), "⊘ before addition should parse");
+}
+
 // ==================== MIXED VECTOR EXPRESSIONS ====================
 
 #[test]

@@ -119,7 +119,7 @@ pub fn numeric_fold_op(op: BinaryOp) -> Option<NumericFoldOp> {
     BinaryOp::Add => Some(NumericFoldOp::Arith(ArithOp::Add)),
     BinaryOp::Sub => Some(NumericFoldOp::Arith(ArithOp::Sub)),
     BinaryOp::Mul => Some(NumericFoldOp::Arith(ArithOp::Mul)),
-    BinaryOp::Div => Some(NumericFoldOp::Arith(ArithOp::Div)),
+    BinaryOp::Div | BinaryOp::HadamardDiv => Some(NumericFoldOp::Arith(ArithOp::Div)),
     BinaryOp::Mod => Some(NumericFoldOp::Arith(ArithOp::Rem)),
     BinaryOp::Dot => Some(NumericFoldOp::Arith(ArithOp::Mul)),
     BinaryOp::Eq => Some(NumericFoldOp::Cmp(CmpOp::Eq)),

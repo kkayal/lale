@@ -61,7 +61,7 @@ fn assert_no_leak(stderr: &str) {
 
 // ==================== ELEMENT-WISE BINARY OPERATORS ====================
 
-/// `+`, `-`, `/`, `%` apply the scalar rule to each element, in order.
+/// `+`, `-`, `⊘`, `%` apply the scalar rule to each element, in order.
 #[test]
 fn elementwise_arithmetic_on_rank_one_arrays() {
   let code = r#"
@@ -72,7 +72,7 @@ fn check() returns nothing
     write sum
     var difference as array of i32 = a - b
     write difference
-    var quotient as array of i32 = a / b
+    var quotient as array of i32 = a ⊘ b
     write quotient
     var remainder as array of i32 = a % b
     write remainder
@@ -88,6 +88,12 @@ check()
     "stderr: {stderr}"
   );
   assert_no_leak(&stderr);
+  let roundtrip = run_lale_roundtrip(code);
+  assert!(roundtrip.2, "roundtrip run failed: {}", roundtrip.1);
+  assert_eq!(
+    stdout, roundtrip.0,
+    "round-trip output must match the plain run"
+  );
 }
 
 /// A rank-2 rectangular operand combines element-wise and keeps its shape.
@@ -269,7 +275,7 @@ check()
 // ==================== UNITS ====================
 
 /// The scalar operator's unit rules apply per element: `+` keeps the common
-/// unit, `/` divides them, and scalar `*` multiplies.
+/// unit, `⊘` divides them, and scalar `*` multiplies.
 #[test]
 fn units_follow_the_scalar_rules() {
   let code = r#"
@@ -279,7 +285,7 @@ fn check() returns nothing
     var sum as array of f64 in <m> = a + b
     write sum
     write #unit of sum
-    var ratio as array of f64 = a / b
+    var ratio as array of f64 = a ⊘ b
     write #unit of ratio
     var scaled as array of f64 in <m> = 2.0 * a
     write #unit of scaled
@@ -426,7 +432,7 @@ fn elementwise_division_by_zero_traps() {
 fn check() returns nothing
     var numerator as array of i32 = [4, 5]
     var denominator as array of i32 = [2, 0]
-    var quotient as array of i32 = numerator / denominator
+    var quotient as array of i32 = numerator ⊘ denominator
     write quotient
 end fn
 

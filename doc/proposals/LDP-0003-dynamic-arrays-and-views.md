@@ -2444,22 +2444,36 @@ individual operation explicitly defines it.
 The following are the core contracts for the existing vector operations
 and the rectangular matrix operations in this proposal:
 
-| Operation                                                                                                    | Array operands and required shape                                                                                              | Result and checks                                                                                                                                                                                         |
-| ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Component-wise unary operation                                                                               | Any rank supported by the corresponding scalar operator                                                                        | Same rank and dimensions; element operation determines result type and unit                                                                                                                               |
-| Element-wise binary operation explicitly defined for arrays (for example, existing component-wise `+` / `-`) | Same rank and identical dimensions; element types must satisfy the corresponding scalar operator                               | Same shape; scalar type and unit rules apply; mismatched shapes are rejected                                                                                                                              |
-| Scalar-array multiplication, `s * a` or `a * s`                                                              | Scalar plus an array of any supported rank; element types must satisfy scalar multiplication rules                             | Same array shape; scalar multiplication rules determine element type and unit                                                                                                                             |
-| Dot product, `u ⋅ v` or `dot(u, v)`                                                                          | Two rank-1 arrays with equal `.elements` and the same supported numeric element type                                           | Scalar carrying the product of the operands' units; two equal empty arrays give `0` in the product unit (for two `<m>` arrays, `<m²>`), since the unit comes from the operand types, not any element      |
-| Cross product, `u ⨯ v` or `cross(u, v)`                                                                      | Two rank-1 numeric arrays, each with exactly 3 elements and the same supported numeric element type                            | Rank-1 result with 3 elements; units multiply. Length other than 3 is rejected statically when known, otherwise at runtime                                                                                |
-| Matrix multiplication                                                                                        | Two rank-2 numeric rectangular arrays with left column extent equal to right row extent                                        | Rank-2 result with shape `(left rows, right columns)`; scalar multiplication and addition rules determine element type and units                                                                          |
-| Matrix × vector                                                                                              | One rank-2 numeric rectangular array and one rank-1 numeric array with the matrix's column extent equal to the vector's length | Rank-1 result whose length is the matrix's row extent; scalar multiplication and addition rules determine element type and units                                                                          |
-| `transpose`                                                                                                  | One rank-2 rectangular array                                                                                                   | Rank-2 result with the two extents swapped; element type and unit unchanged                                                                                                                               |
-| `determinant`                                                                                                | One square rank-2 floating-point rectangular array (equal extents)                                                             | Scalar; the result unit is the element unit raised to the square extent `n` (dimensionless elements give a unitless result); see prose for the runtime-extent rule                                        |
-| `inverse`                                                                                                    | One square rank-2 floating-point rectangular array (equal extents)                                                             | Rank-2 result with the same shape; a singular matrix returns `nothing`, so the result type is the optional form of the rank-2 floating-point array; the result unit is the reciprocal of the element unit |
+| Operation                                                                   | Array operands and required shape                                                                                              | Result and checks                                                                                                                                                                                         |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Component-wise unary operation                                              | Any rank supported by the corresponding scalar operator                                                                        | Same rank and dimensions; element operation determines result type and unit                                                                                                                               |
+| Element-wise binary operation explicitly defined for arrays (`+`, `-`, `%`) | Same rank and identical dimensions; element types must satisfy the corresponding scalar operator                               | Same shape; scalar type and unit rules apply; mismatched shapes are rejected                                                                                                                              |
+| Hadamard division, `a ⊘ b`                                                  | Two arrays of the same rank and identical dimensions with the same numeric element type                                        | Same shape; scalar division rules determine element type and unit; a zero divisor traps. `/` is scalar-only, so this is the only array-quotient spelling                                                  |
+| Scalar-array multiplication, `s * a` or `a * s`                             | Scalar plus an array of any supported rank; element types must satisfy scalar multiplication rules                             | Same array shape; scalar multiplication rules determine element type and unit                                                                                                                             |
+| Dot product, `u ⋅ v` or `dot(u, v)`                                         | Two rank-1 arrays with equal `.elements` and the same supported numeric element type                                           | Scalar carrying the product of the operands' units; two equal empty arrays give `0` in the product unit (for two `<m>` arrays, `<m²>`), since the unit comes from the operand types, not any element      |
+| Cross product, `u ⨯ v` or `cross(u, v)`                                     | Two rank-1 numeric arrays, each with exactly 3 elements and the same supported numeric element type                            | Rank-1 result with 3 elements; units multiply. Length other than 3 is rejected statically when known, otherwise at runtime                                                                                |
+| Matrix multiplication                                                       | Two rank-2 numeric rectangular arrays with left column extent equal to right row extent                                        | Rank-2 result with shape `(left rows, right columns)`; scalar multiplication and addition rules determine element type and units                                                                          |
+| Matrix × vector                                                             | One rank-2 numeric rectangular array and one rank-1 numeric array with the matrix's column extent equal to the vector's length | Rank-1 result whose length is the matrix's row extent; scalar multiplication and addition rules determine element type and units                                                                          |
+| `transpose`                                                                 | One rank-2 rectangular array                                                                                                   | Rank-2 result with the two extents swapped; element type and unit unchanged                                                                                                                               |
+| `determinant`                                                               | One square rank-2 floating-point rectangular array (equal extents)                                                             | Scalar; the result unit is the element unit raised to the square extent `n` (dimensionless elements give a unitless result); see prose for the runtime-extent rule                                        |
+| `inverse`                                                                   | One square rank-2 floating-point rectangular array (equal extents)                                                             | Rank-2 result with the same shape; a singular matrix returns `nothing`, so the result type is the optional form of the rank-2 floating-point array; the result unit is the reciprocal of the element unit |
 
 The scalar operation `s ⋅ t` remains the existing scalar multiplication
 operation and follows ordinary scalar type and unit rules; the array dot
 product is the rank-1 operation in the table above.
+
+Division follows the same explicit split. Scalars divide with `/` (or `÷`).
+Two arrays divide **element-wise** only with `⊘` (U+2298 CIRCLED DIVISION
+SLASH), the Hadamard division: each element of the left array is divided by the
+matching element of the right one.
+Plain `/` between two arrays is rejected, because matrix division is not a
+standard operation and readers of MATLAB or Julia would take `a / b` for a
+matrix solve; Lale exposes the inverse explicitly (`inverse(m)`) and keeps `*`
+as the matrix product. There is no implicit broadcasting: both operands need
+the same shape, checked at compile time when it is statically known and at run
+time otherwise. Dividing an array by a scalar is written as multiplication by
+the reciprocal, `a * (1 / s)`, because only `*` pairs a scalar with an array
+and `⊘` requires two arrays.
 
 These are array operations, not operations on a hidden vector/matrix
 wrapper: the semantic analyser selects the rule from the operands' ranks,
@@ -2688,7 +2702,9 @@ a length-`m` vector of zeros (the additive identity) in the product of
 the operand units, and a `0 × 0` matrix multiplied by an empty vector
 produces a length-0 vector. `*` therefore never means an element-wise
 product between two array operands; it denotes matrix multiplication for
-these rank combinations only.
+these rank combinations only. For the same reason, `/` between two arrays is
+rejected: the element-wise quotient has its own spelling, `⊘`, and a matrix
+solve is written with `inverse`.
 
 These matrix and component-wise contracts apply to **rectangular** arrays
 only. A jagged `array of array of T` is a rank-1 array whose elements are
@@ -3101,6 +3117,10 @@ rule before it is supported.
 - Document the array type: 1-based indexing, complete initialisation,
   `.elements`, `.dimensions`, units, `grow` / `shrink`, and the
   value-semantics rules.
+- Document array division: `⊘` is the element-wise (Hadamard) quotient of two
+  identically shaped arrays; `/` is scalar-only, because Lale has no matrix
+  division, and dividing an array by a scalar is written as multiplication by
+  the reciprocal (§3.7).
 - Document the read-only source properties --- `ptr`, `rank`, `.elements`,
   `.dimensions`, and `.capacity` for a rank-1 array (`ptr`, `rank`,
   `.elements`, and `.dimensions` for a rectangular array, with no

@@ -890,6 +890,85 @@ var c as array of i32 = a + b
   );
 }
 
+/// `/` is scalar division only: two arrays use `⊘` (Hadamard division), and
+/// Lale has no matrix division.
+#[test]
+fn test_array_division_operator_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var a as array of i32 = [1, 2]
+  var b as array of i32 = [3, 4]
+  write a / b
+end fn
+"#,
+    "`/` is not defined between two arrays",
+  );
+  assert_error(
+    r#"
+fn f() returns nothing
+  var a as array of i32 = [1, 2]
+  write a / 2
+end fn
+"#,
+    "`/` is not defined between an array",
+  );
+}
+
+/// `⊘` is the array element-wise division, not a scalar operator.
+#[test]
+fn test_hadamard_division_of_scalars_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var a as i32 = 4
+  var b as i32 = 2
+  write a ⊘ b
+end fn
+"#,
+    "`⊘` is the array element-wise (Hadamard) division",
+  );
+}
+
+/// `⊘` needs two arrays: an array and a scalar is rejected with the alternative.
+#[test]
+fn test_hadamard_division_with_a_scalar_is_rejected() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var a as array of i32 = [1, 2]
+  write a ⊘ 2
+end fn
+"#,
+    "not of an array and a scalar",
+  );
+}
+
+/// `⊘` keeps the element-wise shape and element-type contracts.
+#[test]
+fn test_hadamard_division_shape_and_element_type_checks() {
+  assert_error(
+    r#"
+fn f() returns nothing
+  var a as 2D array of i32 = [[1, 2, 3]]
+  var b as 2D array of i32 = [[1, 2]]
+  var c as 2D array of i32 = a ⊘ b
+end fn
+"#,
+    "element-wise Hadamard division requires identical dimensions",
+  );
+  assert_error(
+    r#"
+fn f() returns nothing
+  var a as array of i32 = [1, 2]
+  var b as array of i64 = [1, 2]
+  var c as array of i32 = a ⊘ b
+end fn
+"#,
+    "element-wise Hadamard division requires the same element type",
+  );
+}
+
 /// The scalar operator decides applicability per element, so a `bool` element
 /// has no `+` even though the scalar compatibility check would let it through.
 #[test]

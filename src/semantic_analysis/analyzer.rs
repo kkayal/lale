@@ -10320,6 +10320,19 @@ fn check_binary_type_compatibility(
     }
   }
 
+  // `⊘` is the array element-wise division. Two scalars use `/`.
+  if bin.operator == BinaryOp::HadamardDiv
+    && TypeInference::dynamic_array_rank(left_type).is_none()
+    && TypeInference::dynamic_array_rank(right_type).is_none()
+  {
+    analyzer.add_error(
+      "`⊘` is the array element-wise (Hadamard) division; use `/` to divide two scalars \
+       (LDP-0003 §3.7)",
+      &bin.location,
+    );
+    return;
+  }
+
   // An array operand selects the array rules of LDP-0003 §3.7: element-wise
   // arithmetic, scalar × array, and deep equality. Every other operator keeps a
   // named rejection instead of reaching the runtime, where descriptor operands
@@ -10442,11 +10455,28 @@ fn check_array_binary_operation(
          (LDP-0003 §3.7)"
       ));
     }
-    if bin.operator != BinaryOp::Mul {
-      return Err(format!(
-        "{operator} is not defined between an array ('{array_type}') and a scalar \
-         ('{scalar_type}'); only `*` combines a scalar with an array (LDP-0003 §3.7)"
-      ));
+    match bin.operator {
+      BinaryOp::Mul => {}
+      BinaryOp::HadamardDiv => {
+        return Err(format!(
+          "`⊘` is the element-wise (Hadamard) division of two arrays, not of an array and a \
+           scalar; got '{array_type}' and '{scalar_type}'. To scale every element, multiply by \
+           the reciprocal with `*` (LDP-0003 §3.7)"
+        ));
+      }
+      BinaryOp::Div => {
+        return Err(format!(
+          "`/` is not defined between an array ('{array_type}') and a scalar ('{scalar_type}'): \
+           use `*` with the reciprocal to scale every element, or `⊘` to divide two arrays \
+           (LDP-0003 §3.7)"
+        ));
+      }
+      _ => {
+        return Err(format!(
+          "{operator} is not defined between an array ('{array_type}') and a scalar \
+           ('{scalar_type}'); only `*` combines a scalar with an array (LDP-0003 §3.7)"
+        ));
+      }
     }
     let Some(element) = TypeInference::dynamic_array_element_type(array_type) else {
       return Err(format!(
@@ -10536,6 +10566,17 @@ fn check_array_binary_operation(
     return Ok(());
   }
 
+  // `/` between two arrays has no matrix meaning and no element-wise meaning:
+  // Lale has no matrix division, and the element-wise division is `⊘`.
+  if bin.operator == BinaryOp::Div {
+    return Err(
+      "`/` is not defined between two arrays: Lale has no matrix division. Use `⊘` for \
+       element-wise (Hadamard) division; for a square, invertible matrix compute `inverse` and \
+       multiply explicitly (LDP-0003 §3.7)"
+        .to_string(),
+    );
+  }
+
   // `*` between two arrays is matrix multiplication, never an element-wise
   // product; the rank combinations decide whether it is defined at all. The
   // inner extents must agree: matrix `m × n` times matrix `n × p`, and matrix
@@ -10616,11 +10657,11 @@ fn check_array_binary_operation(
   // and the scalar operator must be defined on that element type.
   if !matches!(
     bin.operator,
-    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Div | BinaryOp::Mod
+    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mod | BinaryOp::HadamardDiv
   ) {
     return Err(format!(
       "{operator} is not defined on a dynamic array ('{left_type}'); the array operators \
-       are element-wise `+`, `-`, `/`, `%`, scalar `*`, and `==` / `!=` (LDP-0003 §3.7)"
+       are element-wise `+`, `-`, `%`, `⊘`, scalar `*`, and `==` / `!=` (LDP-0003 §3.7)"
     ));
   }
   if left_rank != right_rank {
@@ -10706,9 +10747,12 @@ fn render_shape(shape: &[u64]) -> String {
 /// names the supported element types explicitly.
 fn scalar_operator_defined(ty: &str, op: BinaryOp) -> bool {
   match op {
-    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-      is_numeric_element_type(ty)
-    }
+    BinaryOp::Add
+    | BinaryOp::Sub
+    | BinaryOp::Mul
+    | BinaryOp::Div
+    | BinaryOp::HadamardDiv
+    | BinaryOp::Mod => is_numeric_element_type(ty),
     BinaryOp::Eq | BinaryOp::NotEq => type_supports_equality(ty),
     _ => false,
   }
