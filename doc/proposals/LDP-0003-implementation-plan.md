@@ -3178,15 +3178,15 @@ by restating the rows and the plan text.
   visitor, so contexts that never asked for the type skipped it. The rules now
   live in `visit_member_access`: the rank rule and unknown array members are
   reported there once, a scalar operand is a semantic error for all five
-  properties, and `rank`/`capacity`/`ptr` stay usable as declared field names.
-  `elements` and `dimensions` are reserved because their result types are built
-  by dedicated code paths; a colliding field gets a rename diagnostic. Covered by
+  properties, and all five names stay usable as declared field names — the
+  property is type-directed, so a field called `elements` or `dimensions` is
+  ordinary storage and only an array operand reads the property (the earlier
+  reservation was removed; see H-1). Covered by
   `test_array_capacity_on_rectangular_rejected_in_every_context`,
   `test_array_properties_on_a_scalar_rejected`,
   `test_unknown_array_member_reported_in_a_write_operand`,
   `test_struct_fields_named_rank_and_capacity_are_allowed`, and
-  `test_elements_and_dimensions_fields_are_reserved` — **the reservation was
-  later removed; see H-1 and C2-5.**
+  `test_elements_and_dimensions_fields_are_allowed`.
 - ✅ **L-2 — Z3.05's row is not a mismatch.** The row now states a 2×2 value
   for a dimension that is 2, and the genuinely mismatched `3 by 0` case is its
   own compile-time check (`z3_05_static_value_form_mismatch_is_a_compile_error`).
@@ -3598,8 +3598,13 @@ result types are built by dedicated code paths” and cites
 `test_elements_and_dimensions_fields_are_reserved`. That rule was removed in
 this increment: the property is type-directed, a user field of either name is
 ordinary storage, and the test is now
-`test_elements_and_dimensions_fields_are_allowed`. The M-1 entry is kept for
-history; its last two sentences describe the superseded rule (see H-1).
+`test_elements_and_dimensions_fields_are_allowed`.
+
+**✅ Resolved (2026-11-24):** the M-1 entry now records the current rule — the
+property is type-directed, all five names (including `elements` and
+`dimensions`) are usable as declared field names, and its test list names
+`test_elements_and_dimensions_fields_are_allowed`. The finding above is kept as
+the record.
 
 ### Category 3 — the proposal is silent and the plan added a rule
 
