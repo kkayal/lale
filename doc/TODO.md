@@ -3398,7 +3398,9 @@ acceptance matrix, and per-phase implementation notes are in
 
 #### Status
 
-🟢 Implemented through Phase 8. The whole 1.0.0 array design is in place.
+🟢 Implemented through Phase 8. The functional 1.0.0 array design is in place;
+Phase 9 (the best-effort §6.1.3 stack lowering) remains planned, and the heap
+form is the current representation.
 
 #### Open verification
 
@@ -3415,7 +3417,8 @@ A-7).
 1.0.0 ships owned dynamic arrays (`array of T`) and whole-range references (`ref of T`,
 `ref to x`, `readonly`, `copy of x`), plus `inline` fields and the FFI ownership modes
 (`ref`/`copy`/`readonly ref`). Ranged views (`view of T`, `xs[a to b]`) and `may fail` are
-deferred to a later version.
+deferred to a later version. The best-effort §6.1.3 stack lowering is an optimisation,
+never a semantic promise (Phase 9).
 
 #### Progress
 
@@ -3434,6 +3437,8 @@ deferred to a later version.
 - ✅ Phase 7: `export C fn` — the contextual `C` modifier, the C-ABI type rules
   (C-compatible scalars, `pointer`, and structs of those, `inline` arrays included), the
   plain C symbol name, and the C/Lale export split (`use` does not import a C export).
+- ⬜ Phase 9: the best-effort “count never changes” stack lowering (§6.1.3) —
+  planned; the heap form is the current representation.
 - ⬜ Deferred to 2.0.0: ranged views, `readonly view`, view rendering, the view freeze rule,
   `may fail`, zero-copy + own at the FFI boundary.
 

@@ -13,6 +13,10 @@ paragraph's test count and `lale-validate` totals are snapshots of that
 increment, not current claims; the current counts are recorded under
 _Coverage (2026-11-22)_ and the annex's _Current counts_.
 
+**Reviewer guide:** [LDP-0003-reviewer-guide.md](LDP-0003-reviewer-guide.md)
+gives an external reviewer the reading order, the normative/tracking split, the
+annex decision index, and the commands that reproduce the verification.
+
 ## Codebase map
 
 The concrete work touches these locations. They are referenced throughout.
