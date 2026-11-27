@@ -24,10 +24,12 @@ passed, 0 failed; `cargo test --workspace --doc` — 13 passed, 1 ignored;
 `b370a8c7cffb7b3c28045df6d41dc7cbe5641a3e6e2448a2ba8c714f9b765ac7`.
 
 **Status of the findings.** The self-review findings (R1–R12) are recorded only:
-nothing was fixed, and none of them is currently present in the plan's annex or
-in `TODO.md`. The first review's four findings were already tracked; the second
-review adds one new documentation nit (E7) and sharpens the scope of E3 (E6),
-not a new defect.
+nothing was fixed in the review pass. Every R and E finding now has exactly one
+owner — plan Phase 11, `TODO.md`, or the roadmap — and §10 classifies each as
+**direct** (ready to implement) or **decision** (needs a direction from the
+project owner first). The first review's four findings were already tracked;
+the second review adds one new documentation nit (E7) and sharpens the scope of
+E3 (E6), not a new defect.
 
 ## 1. Method of the self-review
 
@@ -544,23 +546,23 @@ No fixes were applied. The order below combines the self-review findings
 
 ## 7. Tracking classification
 
-This table maps all findings to their tracking home. Release gates are
-classified separately in §9.
+This table maps all findings to their single execution home. Release gates are
+classified in §9; decision-vs-direct is classified in §10.
 
-| Finding | Classification                   | Suggested home                            |
-| ------- | -------------------------------- | ----------------------------------------- |
-| R1      | General (array call path)        | `TODO.md` (general call checking)         |
-| R2      | General compiler bug             | `TODO.md` (semantic-analysis scope state) |
-| R3      | Array-scoped (index typing)      | Plan annex + `TODO.md` if deferred        |
-| R4      | General optional bug             | `TODO.md` (optional assignment)           |
-| R5      | Array-scoped (grow static zero)  | Plan annex or proposal amendment          |
-| R6      | Array-scoped (optional `ref`)    | Proposal clarification                    |
-| R7      | General diagnostics              | `TODO.md` (diagnostic locations)          |
-| R8      | Array-scoped (debug rendering)   | Plan annex / test addition                |
-| R9      | Array-scoped (inline diagnostic) | Plan annex                                |
-| R10     | General warning quality          | `TODO.md`                                 |
-| R11     | Documentation                    | `lale.md`, proposal, plan                 |
-| R12     | Process                          | Plan annex / test naming                  |
+| Finding | Classification                   | Home                                         |
+| ------- | -------------------------------- | -------------------------------------------- |
+| R1      | General (array call path)        | Plan Phase 11.1 (decision D1)                |
+| R2      | General compiler bug             | Plan Phase 11.2                              |
+| R3      | Array-scoped (index typing)      | Plan Phase 11.3 (direct), 11.4 (decision D2) |
+| R4      | General optional bug             | `TODO.md` [T-056] (decision D9; 1.0.0 gate)  |
+| R5      | Array-scoped (grow static zero)  | Plan Phase 11.5 (decision D3)                |
+| R6      | Array-scoped (optional `ref`)    | Plan Phase 11.6 (decision D4)                |
+| R7      | Diagnostics (array-builder text) | Plan Phase 11.7                              |
+| R8      | Array-scoped (debug rendering)   | Plan Phase 11.8                              |
+| R9      | Array-scoped (inline diagnostic) | Plan Phase 11.9                              |
+| R10     | General warning quality          | `TODO.md` [T-058]                            |
+| R11     | Documentation                    | Plan Phase 11.10                             |
+| R12     | Process                          | Plan Phase 11.11                             |
 
 ## 8. External review findings (2026-11-27)
 
@@ -711,3 +713,68 @@ reviews is complete. Both reviews support the flip on approval. The second
 review's request to retire standalone rationale notes is already satisfied
 (§1 of the proposal); the earlier decision to leave metadata unchanged stands
 until the user decides. No metadata was changed by this record.
+
+## 10. Decision vs direct implementation
+
+Section 9 says _when_ an item blocks release. This section says _whether it can
+be implemented now_ or needs a direction first, and where each item is tracked.
+Each finding has exactly one execution home, so nothing is tracked twice.
+
+### 10.1 The split
+
+| Item     | Action                                                              | Kind                     | Home                                |
+| -------- | ------------------------------------------------------------------- | ------------------------ | ----------------------------------- |
+| R1       | Reject a temporary argument to a `ref` parameter (or document it)   | **Decision — D1**        | Plan Phase 11.1                     |
+| R2       | Save/restore the per-function analyzer state                        | Direct                   | Plan Phase 11.2                     |
+| R3a      | Reject a non-integer index with a located error                     | Direct                   | Plan Phase 11.3                     |
+| R3b      | Choose and document the index-width rule                            | **Decision — D2**        | Plan Phase 11.4                     |
+| R4       | Wrap, reject, or document a non-optional RHS to an optional scalar  | **Decision — D9**        | `TODO.md` [T-056] — 1.0.0 gate      |
+| R5       | Make a statically zero `grow` fill an error (or document the no-op) | **Decision — D3**        | Plan Phase 11.5                     |
+| R6       | Reject `ref` parameters of optional arrays (or specify them)        | **Decision — D4**        | Plan Phase 11.6                     |
+| R7       | Give the three AST-builder errors a source location                 | Direct                   | Plan Phase 11.7                     |
+| R8       | Render `.elements` / `.dimensions` with their unit                  | Direct                   | Plan Phase 11.8                     |
+| R9       | Print the declared inline extent; state “positive” in §3.2.1        | Direct                   | Plan Phase 11.9                     |
+| R10      | Count a write through a reference as a use                          | Direct                   | `TODO.md` [T-058]                   |
+| R11 + E7 | Documentation pass, including the §6.2 stack-lowering row           | Direct                   | Plan Phase 11.10                    |
+| R12      | Row-ID → test traceability table                                    | Direct                   | Plan Phase 11.11                    |
+| E1/E2    | Fix T-054 and T-055 (or record 1.0.0 deviations)                    | **Decision — D5**        | `TODO.md` #11/#12; plan Phase 11.12 |
+| E3/E6    | Enforce dependency-module diagnostics (or scope §8.1.2)             | **Decision — D6**        | `TODO.md` #15; plan Phase 11.13     |
+| E4       | Cross-backend and C-linkage conformance                             | Deferred — P2            | Roadmap §3.2 deliverables 4, 5, 9   |
+| Process  | Implementation-status table near the top of the plan                | Direct                   | Plan Phase 11.14                    |
+| Process  | Ownership stress suite                                              | Direct                   | Plan Phase 11.15                    |
+| Process  | Module-boundary regression tests                                    | Direct, after T-045      | Plan Phase 11.13                    |
+| Process  | Keep the acceptance matrix as the conformance suite                 | Direct                   | Plan Phase 11.16                    |
+| Process  | ABI layout and stability contract                                   | Direct + **Decision D8** | Plan Phase 11.17; `TODO.md` [T-057] |
+| Metadata | Flip `draft` → `accepted`                                           | **Decision — D7**        | Release record                      |
+
+### 10.2 Decisions requested
+
+Each decision states the recommended option. The plan's decision register
+(Phase 11) adds the rejected alternative's consequence and the files each
+option touches.
+
+| ID  | Question                                                                 | Recommendation                                                                                                                                                                  |
+| --- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | May a `ref` parameter bind a temporary?                                  | **No.** Require an addressable lvalue, reusing the `ref to` origin check; a temporary would silently discard every write (R1).                                                  |
+| D2  | Which integer widths may index an array?                                 | **Any integer type**, with the subscript conversion documented and §2.1.4 amended; a `u64`-only rule forces casts through `examples/complex.lale` and every loop counter (R3b). |
+| D3  | Is a statically zero `grow … filled with` an error?                      | **Yes.** Match the declaration’s “nothing to fill” rule; a runtime zero stays a no-op (R5).                                                                                     |
+| D4  | Is `ref xs as array of T?` legal?                                        | **No.** Reject it for the same reason as `ref of array of T?`: an absent optional has no descriptor (R6).                                                                       |
+| D5  | Fix T-054/T-055, or record 1.0.0 deviations?                             | **Fix.** Both violate the normative ownership table in normal execution (E1/E2).                                                                                                |
+| D6  | Fix T-045, or scope §8.1.2 to single-module programs?                    | **Fix.** The confirmed escape bypass makes the “closed by construction” claim depend on source layout (E3/E6).                                                                  |
+| D7  | When does the proposal leave `draft`?                                    | **After the P0 gate closes.** A design-approval note before then would separate design from release readiness, which §9 already does.                                           |
+| D8  | Does 1.0.0 promise descriptor-layout stability across compiler versions? | **No cross-version promise.** Document the layout invariants for the emitting compiler; a promise needs a second implementation to test against ([T-057]).                      |
+| D9  | Non-optional RHS to an optional scalar: wrap, reject, or document?       | **Wrap**, consistent with initialisation; “document the clear” is not defensible ([T-056]).                                                                                     |
+
+### 10.3 Direct items
+
+These are ready to implement without a decision: R2, R3a, R7, R8, R9, R11
+(including E7), R12, the status table, the ownership stress suite, the
+module-boundary tests (after T-045), the permanent conformance suite, and the
+ABI layout documentation. R10 is direct and lives in `TODO.md` as [T-058].
+
+### 10.4 Routing guarantee
+
+Every finding in §2 and §8 appears in exactly one row of §10.1, and every
+process recommendation in §8.3 appears in Phase 11.14–11.17. The P0 items keep
+their §9 gate; a fix that is implemented does not change the gate until its
+regression passes. No finding is left as prose only.

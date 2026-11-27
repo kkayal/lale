@@ -47,6 +47,9 @@ convenience only and may change.
 35. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #33 (soft)_
 36. ✅ ~~Module-level constants: both array forms fold~~ — [T-050]
 37. ✅ ~~Stale bounds-check and implementation-status documentation~~ — Small (~0.5 d) — [T-051]
+38. Assigning a non-optional value to an optional scalar silently clears it — Small (~0.5–1 d) — [T-056] — **1.0.0 gate**
+39. ABI descriptor stability across compiler versions is not stated — Small (~0.5 d) — [T-057]
+40. A write through a reference or field is reported “unused” — Small (~0.5 d) — [T-058]
 
 Notes on the non-obvious placements:
 
@@ -61,6 +64,10 @@ Notes on the non-obvious placements:
 - **#26 after [T-007] and [T-031] item 5** — enforcing the module API where a call is resolved needs the signature-keyed lookup and the `use` vs `import fn` decision.
 - **#30 after #14 and #20** — `pow` folding must match integer-power semantics, and `eval_const_value` consolidation assumes `#switch` exists.
 - **#35 after #33** — the audit is a _soft_ "ideally after" the error-pipeline refactor; if you'd rather run it at the next release boundary regardless, it can move up to the Medium tier.
+- **#38–#40 come from the LDP-0003 review synthesis (§10)** — #38 is a 1.0.0
+  gate and should be scheduled with #11/#12 despite its position; the three
+  entries are appended rather than inserted so the existing cross-references in
+  these notes stay valid.
 
 ## Next Priority Features (ranked by impact)
 
@@ -1909,6 +1916,165 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     Nothing. Relates to [T-040] (whole-variable reassignment), [T-042] (field
     reads), and [T-048] (nested field targets).
 
+27. **[T-056] Assigning a non-optional value to an optional scalar silently clears it**
+
+    #### Status
+
+    🟢 Not started — pre-existing; found by the LDP-0003 review (R4);
+    **1.0.0 gate**
+
+    #### Source
+
+    `src/semantic_analysis/analyzer.rs` (assignment typing) and the optional
+    assignment lowering in `src/ir_gen.rs`; `lale.md` § Optional Types.
+
+    #### Problem
+
+    An optional scalar accepts a non-optional right-hand side and then reports
+    itself absent:
+
+    ```lale
+    var o as i32? = 1 as i32
+    o = 5 as i32
+    write o has value
+    ```
+
+    prints `false`. The same happens when the RHS is an `i32` variable or a
+    function returning `i32`. `o = nothing` clears correctly, `o = q` with
+    another `i32?` copies correctly, and optional **array** assignment is
+    correct; the defect is specific to a non-optional scalar RHS.
+
+    `lale.md` states that a value is auto-wrapped when it initialises an
+    optional. Assignment is not specified, so silently clearing is neither of
+    the two defensible behaviours (wrap or reject).
+
+    #### Decision
+
+    Choose one before implementing:
+
+    (a) **wrap** — assign a present optional, consistent with initialisation
+    (recommended);
+    (b) **reject** — a located type error requiring an optional RHS;
+    (c) **document** the clear as intended — not recommended; it contradicts
+    the initialisation rule.
+
+    #### Fix (for (a))
+
+    Wrap the RHS before the store for a direct optional scalar target, a struct
+    field, an array element, and a `ref` parameter. `nothing` still clears, an
+    optional RHS still copies, and a wrong-typed RHS is still rejected.
+
+    #### Tests
+    - `o = 5 as i32`, `o = x` (variable), `o = f()` (return) → present with the
+      new value.
+    - `fn set(ref x as i32?)` called on an optional scalar → present after the
+      call.
+    - `o = nothing` → absent; `o = q` (`i32?`) → copy.
+    - Optional-array assignment and the C3-2 equality tests unchanged.
+
+    #### Effort
+
+    Small (~0.5–1 d).
+
+    #### Depends on
+
+    Nothing. Adjacent to LDP-0003 C3-2; not caused by the array work.
+
+28. **[T-057] ABI descriptor stability across compiler versions is not stated**
+
+    #### Status
+
+    🟢 Not started — documentation decision (LDP-0003 review, first external
+    review §8.3); **1.0.0 ABI freeze**
+
+    #### Source
+
+    `doc/ABI_SPECIFICATION.md` §3.2 (the dynamic-array descriptor) and
+    `doc/roadmap.md` §3.2 deliverable 7.
+
+    #### Problem
+
+    The descriptor layout is specified, but the specification does not say
+    whether that layout is a compatibility promise across compiler versions.
+    The first external review asks for one complete contract: target pointer
+    width and alignment, integer representation and endianness, struct padding,
+    descriptor compatibility, and the guarantees for foreign allocators and
+    deallocators.
+
+    #### Decision
+
+    (a) **version-scoped layout** — document the invariants for the compiler
+    that emits them, with no cross-version promise (recommended: a promise
+    cannot be tested until a second backend or an older compiler exists);
+    (b) **promise compatibility** from 1.0.0 onward and add a fixture that pins
+    the offsets.
+
+    #### Fix
+
+    Add the layout invariants (pointer width, alignment, padding, endianness,
+    allocator ownership) to `ABI_SPECIFICATION.md` §3.2 and record the chosen
+    promise next to them; align the wording of roadmap §3.2 deliverable 7.
+
+    #### Tests
+
+    Documentation review. For (b), an offset / `size of` fixture per supported
+    host.
+
+    #### Effort
+
+    Small (~0.5 d).
+
+    #### Depends on
+
+    The 1.0.0 ABI freeze.
+
+29. **[T-058] A write through a reference or field is reported as “unused”**
+
+    #### Status
+
+    🟢 Not started — pre-existing warning-quality issue (LDP-0003 review R10)
+
+    #### Source
+
+    The unused-variable analysis in `src/semantic_analysis/analyzer.rs` (the
+    `used` set populated by identifier reads).
+
+    #### Problem
+
+    ```lale
+    fn f() returns nothing
+        var xs as array of i32 = [1, 2]
+        var r as ref of array of i32 = ref to xs
+        r[1] = 9
+        write xs[1]
+    end fn
+    ```
+
+    reports `Unused variable 'r'`, although the indexed write is a genuine use
+    of the handle. A struct variable mutated only through a field write is
+    reported the same way.
+
+    #### Fix
+
+    Count a write to an indexed or field target rooted at the variable as a
+    use. Keep the warning for a binding that is never read and never written
+    through; the plain scalar case (`var x …; x = 5` with no read) keeps its
+    current warning.
+
+    #### Tests
+    - Reference used only as a write handle → no warning.
+    - Struct field write only → no warning.
+    - A truly unused binding → warning unchanged.
+    - The plain scalar assignment case → warning unchanged.
+
+    #### Effort
+
+    Small (~0.5 d).
+
+    #### Depends on
+
+    Nothing.
+
 ---
 
 ## Design Proposals and Decisions
@@ -3399,8 +3565,9 @@ acceptance matrix, and per-phase implementation notes are in
 #### Status
 
 🟢 Implemented through Phase 8. The functional 1.0.0 array design is in place;
-Phase 9 (the best-effort §6.1.3 stack lowering) and Phase 10 (compiler OOM
-robustness, C4-7) remain planned. The heap form is the current representation.
+Phase 9 (the best-effort §6.1.3 stack lowering), Phase 10 (compiler OOM
+robustness, C4-7), and Phase 11 (review follow-up, R1–R12 / E1–E7) remain
+planned. The heap form is the current representation.
 
 #### Open verification
 
@@ -3442,6 +3609,11 @@ best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
   planned; the heap form is the current representation.
 - ⬜ Phase 10: compiler OOM robustness (C4-7) — planned; a clear out-of-memory
   message and exit, with no language size cap.
+- ⬜ Phase 11: review follow-up — the 2026-11-27 review findings and process
+  recommendations, classified direct vs decision in
+  `doc/proposals/LDP-0003-review-synthesis-2026-11-27.md` §10. General items are
+  [T-056] (optional assignment), [T-057] (ABI descriptor stability), and
+  [T-058] (write-only reference warning).
 - ⬜ Deferred to 1.1: `may fail` and reference-liveness (`drop r`) — roadmap §3.2.1.
 - ⬜ Deferred to 2.0.0: ranged views, `readonly view`, view rendering, the view freeze rule,
   zero-copy + own at the FFI boundary.
@@ -3485,6 +3657,10 @@ enum-variant arrays), so [T-050] is closed. V-9 and V-12 are fixed, so [T-051]
 is closed too. A second pass found and fixed **M-1** (array source properties are
 now validated in every member-access position); every L-/D- item from that pass
 has also been resolved (rows restated, plan text corrected).
+
+A fresh review on 2026-11-27 (self-review R1–R12 plus two external reviews
+E1–E7) is recorded in `doc/proposals/LDP-0003-review-synthesis-2026-11-27.md`;
+its findings are scheduled in plan Phase 11 and are not re-listed here.
 
 #### Design
 
