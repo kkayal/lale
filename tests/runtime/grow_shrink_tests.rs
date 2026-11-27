@@ -52,6 +52,17 @@ fn assert_no_leak(stderr: &str) {
   );
 }
 
+/// The number of heap allocations a run reported as left behind, or zero when it
+/// reported none.
+fn heap_leak_count(stderr: &str) -> usize {
+  stderr
+    .lines()
+    .find_map(|line| line.strip_prefix("HEAP LEAK: "))
+    .and_then(|rest| rest.split_whitespace().next())
+    .and_then(|count| count.parse().ok())
+    .unwrap_or(0)
+}
+
 // ==================== RANK-1 GROW AND SHRINK ====================
 
 #[test]
@@ -628,6 +639,140 @@ check()
     stderr.contains("cannot shrink dimension 1 by 3; the extent is 2"),
     "stderr: {stderr}"
   );
+}
+
+/// A failed rank-1 reallocation leaves the old array intact: the leak report
+/// lists exactly the live source buffers, never a partially built replacement.
+#[test]
+fn rank_one_grow_allocation_failure_leaves_the_old_array_intact() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of text = ["a", "b"]
+    grow xs by ["c"]
+    write xs[3]
+end fn
+
+check()
+"#;
+  let (_stdout, stderr, success) = run_lale(code);
+  assert!(success, "the uncapped run must succeed: {stderr}");
+
+  // 1: the source literal fails (nothing built); 2: the `by` literal fails
+  // (the source is live); 3: the resize fails (the source and the `by` literal
+  // are live, and no replacement buffer exists).
+  for (index, expected) in [(1u32, 0usize), (2, 3), (3, 5)] {
+    let n = index.to_string();
+    let (_stdout, stderr, success) =
+      run_lale_with(code, &["run", "--no-color", "--alloc-fail-at", &n, "-"]);
+    assert!(!success, "allocation {index} must fail: {stderr}");
+    assert_eq!(
+      heap_leak_count(&stderr),
+      expected,
+      "allocation {index} must leave exactly the live sources: {stderr}"
+    );
+    if index == 3 {
+      assert!(
+        stderr.contains("allocation failed while resizing an array"),
+        "the reallocation must be the failing site: {stderr}"
+      );
+    }
+  }
+
+  let (stdout, stderr, success) =
+    run_lale_with(code, &["run", "--no-color", "--alloc-fail-at", "4", "-"]);
+  assert!(success, "the cap past the resize must succeed: {stderr}");
+  assert_eq!(stdout.trim(), "c", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// The same for a rectangular grow: a failed reallocation leaves the old block
+/// and the initialiser intact, and a later failure sees only the grown block.
+#[test]
+fn rectangular_grow_allocation_failure_leaves_the_old_array_intact() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of text = [["a"], ["c"]]
+    grow dimension 2 of m by [["x"], ["y"]]
+    write m.dimensions
+    write m[2][2]
+end fn
+
+check()
+"#;
+  let (_stdout, stderr, success) = run_lale(code);
+  assert!(success, "the uncapped run must succeed: {stderr}");
+
+  // 3: the resize fails — the old 2×1 block and the 2×1 initializer are live;
+  // 4: after a successful grow, the `.dimensions` query fails — the grown 2×2
+  // block is live and the old block and the initializer are gone.
+  for (index, expected) in [(3u32, 6usize), (4, 5)] {
+    let n = index.to_string();
+    let (_stdout, stderr, success) =
+      run_lale_with(code, &["run", "--no-color", "--alloc-fail-at", &n, "-"]);
+    assert!(!success, "allocation {index} must fail: {stderr}");
+    assert_eq!(
+      heap_leak_count(&stderr),
+      expected,
+      "allocation {index} must leave exactly the live values: {stderr}"
+    );
+    if index == 3 {
+      assert!(
+        stderr.contains("allocation failed while resizing an array"),
+        "the reallocation must be the failing site: {stderr}"
+      );
+    }
+  }
+
+  let (stdout, stderr, success) =
+    run_lale_with(code, &["run", "--no-color", "--alloc-fail-at", "5", "-"]);
+  assert!(success, "the cap past the resize must succeed: {stderr}");
+  assert_eq!(stdout.trim(), "[2, 2]\ny", "stderr: {stderr}");
+  assert_no_leak(&stderr);
+}
+
+/// A failed rectangular shrink leaves the old block intact; after a successful
+/// shrink only the surviving elements are live (the removed ones are freed).
+#[test]
+fn rectangular_shrink_allocation_failure_leaves_the_old_array_intact() {
+  let code = r#"
+fn check() returns nothing
+    var m as 2D array of text = [["a", "b"], ["c", "d"]]
+    shrink dimension 2 of m by 1
+    write m.dimensions
+    write m[2][1]
+end fn
+
+check()
+"#;
+  let (_stdout, stderr, success) = run_lale(code);
+  assert!(success, "the uncapped run must succeed: {stderr}");
+
+  // 2: the resize fails — all four source elements are still live;
+  // 3: after a successful shrink, the `.dimensions` query fails — only the two
+  // surviving elements remain (the removed ones were destructed).
+  for (index, expected) in [(2u32, 5usize), (3, 3)] {
+    let n = index.to_string();
+    let (_stdout, stderr, success) =
+      run_lale_with(code, &["run", "--no-color", "--alloc-fail-at", &n, "-"]);
+    assert!(!success, "allocation {index} must fail: {stderr}");
+    assert_eq!(
+      heap_leak_count(&stderr),
+      expected,
+      "allocation {index} must leave exactly the live values: {stderr}"
+    );
+    if index == 2 {
+      assert!(
+        stderr.contains("allocation failed while resizing an array"),
+        "the reallocation must be the failing site: {stderr}"
+      );
+    }
+  }
+
+  let (stdout, stderr, success) =
+    run_lale_with(code, &["run", "--no-color", "--alloc-fail-at", "4", "-"]);
+  assert!(success, "the cap past the resize must succeed: {stderr}");
+  assert_eq!(stdout.trim(), "[2, 1]\nc", "stderr: {stderr}");
+  assert_no_leak(&stderr);
 }
 
 // ==================== IR ROUND-TRIP ====================

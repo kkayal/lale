@@ -1222,6 +1222,11 @@ the reference variable itself can still be rebound to another origin. A writable
 reference may be passed where a readonly one is expected; the reverse is
 rejected.
 
+The modifier is **`readonly`, not `const`**. It limits what the holder can do
+through _this reference_; it does not make the origin immutable, because the
+owner can still write to it. `const` would suggest the data itself never changes,
+which the language does not promise here.
+
 `copy of` turns a reference back into an owned value with its own buffer, and it
 also accepts an owned array as an explicit deep copy:
 
@@ -2366,6 +2371,11 @@ The compiler emits static data for the forms it can fold: scalars, `text`,
 `binary`, arrays (including seed copies and enum-variant arrays), a present or
 absent optional, and a read out of one of those. A struct, enum, or pointer
 initializer is accepted, but it is not yet guaranteed to be static.
+
+A folded initializer performs **no allocation at module load**: the whole value
+— the descriptor and every element payload — is part of the program's static
+data. Module load only makes it visible; it does not build it at run time. That
+is why the initializer must be a constant rather than a runtime expression.
 
 Bitwise operators, shifts, `invert`, floating-point power, and text
 concatenation with `~` fold like arithmetic. A declaration also supplies the
