@@ -37,21 +37,21 @@ This table is the current state, not the historical phase log. It is updated
 at each phase close so a reviewer does not have to reconstruct status from the
 per-phase notes.
 
-| Component                                         | Status                                         | Evidence                                       |
-| ------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------- |
-| Grammar and type recognition                      | Implemented                                    | Phase 1; parse and recognition tests           |
-| Descriptor, ABI layout, ownership provenance      | Implemented                                    | Phase 2; ABI §3.2, layout tests                |
-| Value semantics, static storage, jagged lifecycle | Implemented                                    | Phase 3; copy/move/destroy and leak tests      |
-| References, freeze, `grow` / `shrink`             | Implemented                                    | Phase 4; freeze and resize tests               |
-| FFI import boundary                               | Implemented                                    | Phase 5; F1 conformance rows                   |
-| Vector/matrix operator migration                  | Implemented                                    | Phase 6; M1 and P1 rows                        |
-| C export (`export C fn`)                          | Structurally implemented                       | Phase 7; C-side linkage pending AOT (A-7)      |
-| Fill clause                                       | Implemented                                    | Phase 8; D1 rows                               |
-| Ownership stress suite                            | Implemented                                    | Phase 11.15; `ldp0003_ownership_stress_tests`  |
-| Review follow-up                                  | Direct items implemented; D1–D9 decisions open | Phase 11                                       |
-| “Count never changes” stack lowering              | Planned                                        | Phase 9; best-effort, never a semantic promise |
-| Compiler OOM robustness                           | Planned                                        | Phase 10; no language size cap                 |
-| Cross-backend conformance                         | Pending AOT                                    | C4-6 / A-6; roadmap §3.2 deliverables 5 and 9  |
+| Component                                         | Status                   | Evidence                                       |
+| ------------------------------------------------- | ------------------------ | ---------------------------------------------- |
+| Grammar and type recognition                      | Implemented              | Phase 1; parse and recognition tests           |
+| Descriptor, ABI layout, ownership provenance      | Implemented              | Phase 2; ABI §3.2, layout tests                |
+| Value semantics, static storage, jagged lifecycle | Implemented              | Phase 3; copy/move/destroy and leak tests      |
+| References, freeze, `grow` / `shrink`             | Implemented              | Phase 4; freeze and resize tests               |
+| FFI import boundary                               | Implemented              | Phase 5; F1 conformance rows                   |
+| Vector/matrix operator migration                  | Implemented              | Phase 6; M1 and P1 rows                        |
+| C export (`export C fn`)                          | Structurally implemented | Phase 7; C-side linkage pending AOT (A-7)      |
+| Fill clause                                       | Implemented              | Phase 8; D1 rows                               |
+| Ownership stress suite                            | Implemented              | Phase 11.15; `ldp0003_ownership_stress_tests`  |
+| Review follow-up                                  | Implemented              | Phase 11; D1–D9 decided and implemented        |
+| “Count never changes” stack lowering              | Planned                  | Phase 9; best-effort, never a semantic promise |
+| Compiler OOM robustness                           | Planned                  | Phase 10; no language size cap                 |
+| Cross-backend conformance                         | Pending AOT              | C4-6 / A-6; roadmap §3.2 deliverables 5 and 9  |
 
 ## Guiding order
 
@@ -3554,16 +3554,16 @@ ABI-stability promise ([T-057]).
 | 11.1  | R1 — `ref` parameter binds a temporary | Decision D1          | If (a): require an addressable lvalue in the call check, reusing the `ref to` origin test (`lvalue_root_name`); a `ref` parameter itself is addressable, so forwarding stays legal. Located diagnostic naming the argument. Applies to every type, not only arrays. | Negative: function return, literal, `value of`, `copy of`; positive: local, field, element, forwarded `ref`.                   |
 | 11.2  | R2 — per-function analyzer state       | Direct               | Save and restore around `visit_fn_def`: `ref_params`, `frozen_roots`, `frozen_paths`, `optional_vars_in_scope`, `checked_optional_vars`, `local_owned_vars`, `flow` and its stacks. Follow the `array_var_extents` pattern (`analyzer.rs` ~7976–8066).              | The four R2 reproductions, each with the function before and after the module statement.                                       |
 | 11.3  | R3a — non-integer index                | Direct               | Type-check the index in `visit_array_index` (integer only) and report a located diagnostic; the IR `index_value_as_i64` guard stays as an internal invariant.                                                                                                       | `f64`, `bool`, `text`, `pointer` indices rejected with `file:line:col`; integer fixtures unchanged.                            |
-| 11.4  | R3b — index width                      | Decision D2          | Apply the chosen rule and amend §2.1.4 and `lale.md`. If `u64`-only: migrate `examples/complex.lale` (which loops with `i32`) and its hash.                                                                                                                         | Per rule: `i32`/`u32`/`i64` accepted or rejected; literal `0` and negative; example hash.                                      |
-| 11.5  | R5 — static-zero `grow` fill           | Decision D3          | If (a): reject a statically zero count in `grow xs by k elements filled with v` and `grow dimension d of m by k elements filled with v`, matching the declaration's “nothing to fill” diagnostic. A runtime zero stays a no-op.                                     | Literal 0 rejected in both forms; `0 as u64` and a runtime zero accepted with `eval_count == 0`.                               |
-| 11.6  | R6 — optional-array `ref` parameter    | Decision D4          | If (a): reject `ref xs as array of T?` with a located diagnostic consistent with `ref of array of T?`.                                                                                                                                                              | Reject test; by-value optional-array parameter tests unchanged.                                                                |
+| 11.4  | R3b — index width                      | Decision D2          | **Decided (a) any integer type.** The existing check already accepted every integer width; §2.1.4 and `lale.md` now state the rule and the non-integer diagnostic, with a regression test. No example migration.                                                    | Per rule: `i32`/`u32`/`i64` accepted or rejected; literal `0` and negative; example hash.                                      |
+| 11.5  | R5 — static-zero `grow` fill           | Decision D3          | **Decided (a).** `visit_grow` rejects a statically zero count in both the plain and the `dimension d` forms with a located “nothing to fill” diagnostic; a runtime zero stays a no-op.                                                                              | Literal 0 rejected in both forms; `0 as u64` and a runtime zero accepted with `eval_count == 0`.                               |
+| 11.6  | R6 — optional-array `ref` parameter    | Decision D4          | **Decided (a).** `visit_fn_def` rejects `ref xs as array of T?` with a located diagnostic consistent with `ref of array of T?`.                                                                                                                                     | Reject test; by-value optional-array parameter tests unchanged.                                                                |
 | 11.7  | R7 — three unlocated errors            | Direct               | Give the three `Err(String)` paths (`src/ast/builder.rs` `build_var_def` and `reject_fill_clause`) the declaration's location and the ordinary diagnostic prefix.                                                                                                   | One test per message asserts `file:line:col`; messages unchanged.                                                              |
 | 11.8  | R8 — `debug` unit                      | Direct               | Render `.elements` / `.dimensions` with the member's `<elements>` unit; `.rank` stays unitless.                                                                                                                                                                     | `debug` assertions for both; `.rank` unit empty; `#unit of` unchanged.                                                         |
 | 11.9  | R9 — inline extent `?`                 | Direct               | Print the declared extent in the shape-mismatch message; amend §3.2.1 to “positive compile-time constant”.                                                                                                                                                          | Message contains `0 elements`; positive-extent tests unchanged.                                                                |
 | 11.10 | R11 + E7 — documentation               | Direct               | `lale.md`: static-zero grow rule, runtime-zero no-eval, `.rank` type/unit. Proposal: §2.1.3 `.rank`, §2.1.7 self-reference, §3.2.1 positive, §6.2 stack-lowering row (planned for 1.0.0, best-effort, may slip). Plan: Phase 8f stale text.                         | Prettier and markdownlint; grep checklist.                                                                                     |
 | 11.11 | R12 — row → test table                 | Direct               | Add a row-ID → test table for every §7 row to `TODO.md` [T-038]; optionally add a checker that every ID resolves.                                                                                                                                                   | Every row ID resolves (M2.07 is deferred with views).                                                                          |
-| 11.12 | E1/E2 — T-054, T-055                   | Decision D5          | Fix both ownership defects per their `TODO.md` entries; add the nested cases the reviews ask for.                                                                                                                                                                   | The TODO tests plus array-of-structs with `text` and nested arrays; leak detector; `--alloc-fail-at`.                          |
-| 11.13 | E3/E6 — T-045                          | Decision D6          | Enforce the dependency module's semantic diagnostics (escape, freeze, units, element type) in the per-module analysis loop; then add cross-module fixtures.                                                                                                         | Escape, resize-behind-reference, unit, and element-type rejection in a `use`d module; the C-ABI variant keeps its IR backstop. |
+| 11.12 | E1/E2 — T-054, T-055                   | Decision D5          | **Decided (a) fix.** Struct-field assignment copies a stored owning RHS and releases the overwritten field (two-segment and nested paths). The enum text pass collects one slot per leaf and indexes the payload field by its **slot word**.                        | The TODO tests plus array-of-structs with `text` and nested arrays; leak detector; `--alloc-fail-at`.                          |
+| 11.13 | E3/E6 — T-045                          | Decision D6          | **Decided (a) enforce.** The per-module loop accumulates each module's errors and warnings and prints them against that module's path; compilation fails on any error.                                                                                              | Escape, resize-behind-reference, unit, and element-type rejection in a `use`d module; the C-ABI variant keeps its IR backstop. |
 | 11.14 | Process — status table                 | Direct               | Add a compact component → status → evidence table near the top of this plan; keep it current at phase close.                                                                                                                                                        | Manual review.                                                                                                                 |
 | 11.15 | Process — ownership stress suite       | Direct               | The first review's matrix: array of structs with `text`; array of structs with arrays; optional owning fields; enum → struct → array; nested-field reassignment; repeated grow/shrink; failed nested copy.                                                          | Leak detector; `--alloc-fail-at` sweep; `--roundtrip`.                                                                         |
 | 11.16 | Process — matrix as conformance suite  | Direct               | Make the §7 fixtures the permanent cross-backend suite and say so in the reviewer guide §9.                                                                                                                                                                         | Suite green on the interpreter; the AOT backend runs the same fixtures.                                                        |
@@ -3573,14 +3573,23 @@ ABI-stability promise ([T-057]).
 11.14–11.17, with regression tests. The ownership stress suite (11.15) also
 exposed a real partial-cleanup gap — an owning constructor argument inside an
 array literal did not receive the enclosing literal's cleanup frames — which is
-now fixed and pinned by `a_failed_nested_copy_releases_what_it_built`. Its two
-review-matrix cases that depend on T-054/T-055 remain `#[ignore]` until D5
-lands. Still open: 11.1, 11.4–11.6, 11.12, and 11.13, which wait on decisions
-D1–D6.
+now fixed and pinned by `a_failed_nested_copy_releases_what_it_built`.
+
+All nine decisions are taken and implemented (2026-11-27): 11.1 (D1),
+11.4 (D2), 11.5 (D3), 11.6 (D4), 11.12 (D5), 11.13 (D6), the proposal metadata
+flip (D7), the version-scoped ABI layout (D8), and optional-assignment wrapping
+(D9). The two D5 tests and the ownership cases that waited on them are active.
+Running the completed suite then found two further defects in the same area,
+both fixed and pinned: a field name was resolved by scanning every registered
+layout (so `value` on a user struct could pick the synthetic `optional_i32`),
+and an enum payload field that follows a multiword payload was extracted with
+its variant-relative index instead of its slot word. They are recorded as H-10
+and H-11 in the annex.
 
 **Decision register.** Each decision names the options, the recommendation, and
 what the rejected option would cost. D1–D6 gate code work; D7–D9 gate a release
-record or a `TODO.md` item.
+record or a `TODO.md` item. **All nine were decided on 2026-11-27 and are
+implemented**; the chosen option is shown in the last column.
 
 | ID       | Decision                                         | Options                                                                                                     | Recommendation                                                 |
 | -------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
@@ -3593,6 +3602,31 @@ record or a `TODO.md` item.
 | D7       | Proposal metadata                                | (a) flip `draft` → `accepted` after the P0 gate closes; (b) flip now with an open-implementation note       | (a)                                                            |
 | D8       | Descriptor layout stability                      | (a) version-scoped layout, no cross-version promise ([T-057]); (b) promise compatibility from 1.0.0         | (a) — a promise needs a second implementation to test against  |
 | D9       | Non-optional RHS to an optional scalar ([T-056]) | (a) wrap; (b) reject; (c) document the current clear                                                        | (a) — consistent with initialisation                           |
+
+**Implemented rulings (2026-11-27).**
+
+- **D1** — `is_addressable_storage_expr` accepts an identifier, a field, an
+  element, a forwarded `ref` parameter, a **string literal** (static storage),
+  and `copy of x` (the explicit scratch-copy idiom); a call result, an array
+  literal, and any other temporary are rejected with a located diagnostic. The
+  predicate applies to every parameter type.
+- **D2** — every integer width is a subscript; a non-integer subscript is a
+  located error. §2.1.4 and `lale.md` state both.
+- **D3** — `visit_grow` rejects a statically zero count in both `grow` forms;
+  a runtime zero stays a no-op that does not evaluate the fill.
+- **D4** — a `ref` parameter declared `array of T?` is rejected.
+- **D5** — struct-field assignment copies a stored owning RHS and releases the
+  overwritten field; the enum text pass collects one slot per leaf and extracts a
+  payload field by its slot word (byte offset ÷ 8).
+- **D6** — each module's semantic errors and warnings are collected in the
+  compilation-order loop, printed against that module's own path, and fail
+  compilation.
+- **D7** — the proposal's front matter reads `status: accepted`, with the
+  decided and implemented dates.
+- **D8** — `ABI_SPECIFICATION.md` §3.2's layout invariants are version-scoped.
+- **D9** — `coerce_optional_assignment` wraps a non-optional RHS at every
+  assignment site (variable, imported global, array element, two-segment field,
+  nested field path, `ref` parameter).
 
 **Exit criteria.**
 
@@ -3756,22 +3790,30 @@ scheduled in Phase 11.
 
 ### Category 1 — fixed in this increment
 
-| #   | Proposal rule                                                                      | Correction                                                                                                                                          | Regression test                                                                                                    |
-| --- | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| H-1 | §2.1.9/§2.1.13: the array properties are type-directed; Lale has no reserved words | A user field named `elements` or `dimensions` is ordinary storage again; only an array operand reads the property.                                  | `test_elements_and_dimensions_fields_are_allowed` (semantics)                                                      |
-| H-2 | §2.1.6: a module-level initialiser is a compile-time constant, with no size limit  | The hidden 1,048,576-element folding cap is gone; a larger fill still folds to static data.                                                         | `a_global_fill_above_the_former_fold_cap_is_static`                                                                |
-| H-3 | §2.1.6: module load performs no allocation                                         | An owning global initialiser is folded **before** its constructor is generated, so a struct-with-array global emits no constructor call at load.    | `a_global_struct_with_an_array_field_folds_before_construction`                                                    |
-| H-4 | §2.1.5, §3.7: a fill has a statically known shape and unit                         | A rank-N fill keeps its extents for the static shape table (`fill_dims`), so a unit-bearing `determinant` is checked at compile time.               | `p1_10_determinant_unit_is_static_for_a_fill`                                                                      |
-| H-5 | §2.1.7: a zero-product shape needs no initialisation                               | A function-local declaration may mix a static zero extent with runtime extents; the descriptor is built at run time.                                | `z2_07_runtime_extent_beside_a_static_zero_is_accepted`                                                            |
-| H-6 | §3.1.2: reassignment releases the value it replaces                                | Reassigning a `text` variable frees its previous buffer (T-040), including a value read out of an array.                                            | `text_reassignment_releases_the_previous_buffer`                                                                   |
-| H-7 | §2.1.8: a nested field path is a valid assignment target                           | `o.inner.items[i] = v`, `o.inner.items = v`, a nested `inline` field, a nested `text` field, and nested `grow`/`shrink` all rebuild the root value. | `nested_struct_field_array_writes`, `inline_array_field_at_depth_three_writes`, `nested_struct_field_array_resize` |
-| H-8 | §2.1.4: a rectangular full index lists every index and extent                      | A rank-N full index reports `index=[…], dimensions=[…]`; rank 1 keeps `index=N, elements=M`.                                                        | `z2_03_…` (updated) and the three matrix bounds tests                                                              |
-| H-9 | `lale.md` § Variables Inside Loops: a body declaration runs on every pass          | A module-scope `var` or `unsafe decl` inside a loop body is frame-local, not a one-time IR global, so its initialiser runs each pass.               | `a_top_level_loop_body_declaration_reinitialises_each_pass`                                                        |
+| #    | Proposal rule                                                                         | Correction                                                                                                                                                                                                                                                                                                               | Regression test                                                                                                    |
+| ---- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| H-1  | §2.1.9/§2.1.13: the array properties are type-directed; Lale has no reserved words    | A user field named `elements` or `dimensions` is ordinary storage again; only an array operand reads the property.                                                                                                                                                                                                       | `test_elements_and_dimensions_fields_are_allowed` (semantics)                                                      |
+| H-2  | §2.1.6: a module-level initialiser is a compile-time constant, with no size limit     | The hidden 1,048,576-element folding cap is gone; a larger fill still folds to static data.                                                                                                                                                                                                                              | `a_global_fill_above_the_former_fold_cap_is_static`                                                                |
+| H-3  | §2.1.6: module load performs no allocation                                            | An owning global initialiser is folded **before** its constructor is generated, so a struct-with-array global emits no constructor call at load.                                                                                                                                                                         | `a_global_struct_with_an_array_field_folds_before_construction`                                                    |
+| H-4  | §2.1.5, §3.7: a fill has a statically known shape and unit                            | A rank-N fill keeps its extents for the static shape table (`fill_dims`), so a unit-bearing `determinant` is checked at compile time.                                                                                                                                                                                    | `p1_10_determinant_unit_is_static_for_a_fill`                                                                      |
+| H-5  | §2.1.7: a zero-product shape needs no initialisation                                  | A function-local declaration may mix a static zero extent with runtime extents; the descriptor is built at run time.                                                                                                                                                                                                     | `z2_07_runtime_extent_beside_a_static_zero_is_accepted`                                                            |
+| H-6  | §3.1.2: reassignment releases the value it replaces                                   | Reassigning a `text` variable frees its previous buffer (T-040), including a value read out of an array.                                                                                                                                                                                                                 | `text_reassignment_releases_the_previous_buffer`                                                                   |
+| H-7  | §2.1.8: a nested field path is a valid assignment target                              | `o.inner.items[i] = v`, `o.inner.items = v`, a nested `inline` field, a nested `text` field, and nested `grow`/`shrink` all rebuild the root value.                                                                                                                                                                      | `nested_struct_field_array_writes`, `inline_array_field_at_depth_three_writes`, `nested_struct_field_array_resize` |
+| H-8  | §2.1.4: a rectangular full index lists every index and extent                         | A rank-N full index reports `index=[…], dimensions=[…]`; rank 1 keeps `index=N, elements=M`.                                                                                                                                                                                                                             | `z2_03_…` (updated) and the three matrix bounds tests                                                              |
+| H-9  | `lale.md` § Variables Inside Loops: a body declaration runs on every pass             | A module-scope `var` or `unsafe decl` inside a loop body is frame-local, not a one-time IR global, so its initialiser runs each pass.                                                                                                                                                                                    | `a_top_level_loop_body_declaration_reinitialises_each_pass`                                                        |
+| H-10 | §2.1.8: a member belongs to the type of the object it is read from or written through | A field name is resolved against the object's **own** layout. Scanning every layout could pick an unrelated struct that shares the name — every `optional_T` has a `value` field — so `o.inner.value` on a struct with a `value` field resolved to the optional's payload at offset 4 or 8, depending on hash-map order. | `a_shared_field_name_resolves_against_the_object_type`, `a_nested_field_named_value_uses_the_containing_struct`    |
+| H-11 | §2.1.8/§4.2.16: an enum value's payload fields live in its flat word slot             | A payload field is extracted by its **slot word** (the variant's ABI byte offset ÷ 8), not by its variant-relative index. A `text` is three words, so the field after it starts at a later word; the old index read the middle of the preceding payload, freeing one buffer and leaking the other.                       | `enum_variant_with_two_text_fields_releases_both`, `enum_variant_with_text_after_a_scalar_releases_both_texts`     |
 
 H-9 also removed a trap hidden by the earlier code: folding a loop-body
 declaration made it initialise once while the body still relied on a reset.
 Scalar globals keep their runtime computation, so a float overflow still traps
 instead of folding to `Infinity`.
+
+H-10 and H-11 were found after the Phase 11 decisions landed: the completed
+ownership suite exercised two nested field paths that the earlier tests did not,
+and the deterministic-offset probe (`--print-ir` on the same program, repeated)
+exposed the hash-map dependence behind H-10. Both fixes are local to field and
+payload resolution; no rule changed.
 
 ### Category 2 — the proposal is internally inconsistent or an example is invalid
 
@@ -4163,7 +4205,11 @@ o.inner.values` and the implicit reference an inline read produces write
 ### Current counts
 
 After the category-1 fixes, the C3-2 equality tests, the C3-3 Hadamard-division
-work, the resize-diagnostic alignment, the C4-3 copy-dispatch fix, and the
-resize-failure tests: **4,014 tests** in the `lale` package (**4,015** in the
-workspace), clippy-clean, and the acceptance matrix is green for every row the
-tests exercise.
+work, the resize-diagnostic alignment, the C4-3 copy-dispatch fix, the
+resize-failure tests, and the Phase 11 follow-up (direct items and D1–D9):
+**4,050 tests** in the `lale` package (**4,051** in the workspace), clippy-clean,
+and the acceptance matrix is green for every row the tests exercise.
+`lale-validate` reports **0 HIGH / 1 MEDIUM / 139 LOW** — the pre-Phase-11
+baseline. `examples/complex.lale` hashes to
+`b370a8c7cffb7b3c28045df6d41dc7cbe5641a3e6e2448a2ba8c714f9b765ac7`, plain and
+with `--roundtrip`.

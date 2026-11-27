@@ -693,26 +693,25 @@ external reviews call for. The gates are cumulative: a P0 item blocks release
 sign-off; a P1 item must be resolved or explicitly waived; P2 items activate
 with a future backend; P3 is backlog.
 
-| Gate                  | Meaning                                                   | Items                                                                                                                                                                                                                                                                                                                                          |
-| --------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Design approval       | Prevents approving the design direction                   | **None.** Both reviews approve the direction. R3's integer-width wording and R6's optional-array `ref` surface need a written decision, but neither rejects the design.                                                                                                                                                                        |
-| Release sign-off — P0 | Prevents declaring the 1.0.0 implementation release-ready | T-055, T-054, T-045, R1, R2, R3 (the ICE; the width decision is P1). R4 is P0 for a language release that ships optionals, but it is not array-scoped. Both external reviews treat T-055/T-054/T-045 as P0; the second allows an explicit 1.0.0 deviation entry instead of a fix, which preserves honesty but weakens the ownership guarantee. |
-| Release sign-off — P1 | Resolve before release or waive explicitly                | R3's `u64`-vs-convertible rule; R5 (implement the static-zero check or amend §2.1.8); R6 (reject or specify); C4-7 / Phase 10 (compiler OOM robustness: a clear message and exit, with no language size cap); the first external review's status table, module-boundary tests, and ownership stress suite.                                     |
-| Verification — P2     | Activates with the AOT backend; not a defect              | C4-6 / A-6 (Tier C), A-7 (C-side linkage), native C interoperability, the ABI-stability contract.                                                                                                                                                                                                                                              |
-| Backlog — P3          | Quality, diagnostics, performance; does not block release | R7–R12; Phase 9 stack lowering (planned optimisation, never a semantic promise).                                                                                                                                                                                                                                                               |
+| Gate                  | Meaning                                                   | Items                                                                                                                                                                                                                                                                                                                                               |
+| --------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Design approval       | Prevents approving the design direction                   | **None.** Both reviews approve the direction. R3's integer-width wording and R6's optional-array `ref` surface need a written decision, but neither rejects the design.                                                                                                                                                                             |
+| Release sign-off — P0 | Prevents declaring the 1.0.0 implementation release-ready | **All closed 2026-11-27.** T-055, T-054, T-045, R1, R2, R3 (the ICE; the width decision is resolved as D2). R4 is closed by D9 (wrap). Both external reviews treat T-055/T-054/T-045 as P0; the second allows an explicit 1.0.0 deviation entry instead of a fix, which preserves honesty but weakens the ownership guarantee — the fix was chosen. |
+| Release sign-off — P1 | Resolve before release or waive explicitly                | **All resolved 2026-11-27.** R3's width rule (D2), R5 (D3), R6 (D4), C4-7 / Phase 10 (compiler OOM robustness), the first external review's status table, module-boundary tests, and ownership stress suite.                                                                                                                                        |
+| Verification — P2     | Activates with the AOT backend; not a defect              | C4-6 / A-6 (Tier C), A-7 (C-side linkage), native C interoperability, the ABI-stability contract.                                                                                                                                                                                                                                                   |
+| Backlog — P3          | Quality, diagnostics, performance; does not block release | R7–R12; Phase 9 stack lowering (planned optimisation, never a semantic promise).                                                                                                                                                                                                                                                                    |
 
 **Deferred (tracked elsewhere).** Reference-liveness (`drop r`) and recoverable
 allocation failure (`may fail`) are deferred to **1.1** and tracked in
 `roadmap.md` §3.2.1 and `TODO.md` [T-038]. They are not review gates; the
 conservative `taken` freeze and abort-only allocation are the 1.0.0 rules.
 
-**Metadata implication.** The design gate is clear, so `status: draft` could
-move to `accepted` on design approval; it should not move to `implemented`
-until the P0 items close and the verification pass requested by the external
-reviews is complete. Both reviews support the flip on approval. The second
-review's request to retire standalone rationale notes is already satisfied
-(§1 of the proposal); the earlier decision to leave metadata unchanged stands
-until the user decides. No metadata was changed by this record.
+**Metadata implication.** The design gate is clear and the P0 gate closed on
+2026-11-27, so the proposal's front matter now reads `status: accepted` with
+the decided and implemented dates (decision D7). The earlier decision to leave
+metadata unchanged was reversed by the user's approval of D7. The second
+review's request to retire standalone rationale notes is satisfied (§1 of the
+proposal).
 
 ## 10. Decision vs direct implementation
 
@@ -747,11 +746,11 @@ Each finding has exactly one execution home, so nothing is tracked twice.
 | Process  | ABI layout and stability contract                                   | Direct + **Decision D8** | Plan Phase 11.17; `TODO.md` [T-057] |
 | Metadata | Flip `draft` → `accepted`                                           | **Decision — D7**        | Release record                      |
 
-### 10.2 Decisions requested
+### 10.2 Decisions (taken 2026-11-27)
 
-Each decision states the recommended option. The plan's decision register
-(Phase 11) adds the rejected alternative's consequence and the files each
-option touches.
+Each decision states the recommended option, which the user approved in full.
+The plan's decision register (Phase 11) adds the rejected alternative's
+consequence, the files each option touches, and the implemented ruling.
 
 | ID  | Question                                                                 | Recommendation                                                                                                                                                                  |
 | --- | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -779,8 +778,14 @@ process recommendation in §8.3 appears in Phase 11.14–11.17. The P0 items kee
 their §9 gate; a fix that is implemented does not change the gate until its
 regression passes. No finding is left as prose only.
 
-**Implementation status (2026-11-27).** The direct items are implemented and
-their regressions pass; the plan's Phase 11 records the per-item status. The
-decision-gated items (D1–D9) remain open. The ownership stress suite added by
-11.15 found and fixed one further partial-cleanup defect, pinned by its own
-test.
+**Implementation status (2026-11-27).** All direct items are implemented and
+their regressions pass, and all nine decisions (D1–D9) are implemented; the
+plan's Phase 11 records the per-item status and the chosen rulings. The
+ownership stress suite added by 11.15 found and fixed one further
+partial-cleanup defect, pinned by its own test. Running the completed suite
+then found two more field/payload-resolution defects — a field name resolved
+by scanning every layout (H-10), and an enum payload field extracted by its
+variant-relative index instead of its slot word (H-11) — both fixed and pinned
+in the plan's annex. A string literal and `copy of x` are the two explicit
+exceptions to D1's addressable-argument rule, because a literal is static
+storage and `copy of` is the scratch-copy idiom.

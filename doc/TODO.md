@@ -20,11 +20,11 @@ convenience only and may change.
 8. LSP code actions — Small (~1–2 d)
 9. ✅ ~~Nested field-assignment target diagnostics~~ — Small (~0.5–1 d) — [T-048]
 10. A failing `assert` aborts with an interpreter error instead of its message — Small (~0.5 d) — [T-053]
-11. An enum payload that is a struct with more than one `text` leaks all but the first — Small (~0.5–1 d) — [T-054]
-12. Struct-field assignment aliases a stored value and leaks the old field — Small (~0.5–1 d) — [T-055]
+11. ✅ ~~An enum payload that is a struct with more than one `text` leaks all but the first~~ — Small (~0.5–1 d) — [T-054]
+12. ✅ ~~Struct-field assignment aliases a stored value and leaks the old field~~ — Small (~0.5–1 d) — [T-055]
 13. `pointer to` behind `unsafe` — Small–Medium (~1–2 d)
 14. Integer `^` stores a float under an integer result type — Small–Medium (~1–2 d) — [T-005]
-15. Dependency-module semantic diagnostics are dropped — Small–Medium (~0.5–1 d) — [T-045]
+15. ✅ ~~Dependency-module semantic diagnostics are dropped~~ — Small–Medium (~0.5–1 d) — [T-045]
 16. ✅ ~~`#unit of` over any expression~~ — Medium (~1–2 d) — [T-046]
 17. Reciprocal unit spellings — Medium (~1–2 d) — [T-047] — _after #16_
 18. ✅ ~~Enum payload tagged-union layout~~ — Medium (~2–4 d) — [T-044] — _unblocked enum-variant array fields_
@@ -47,8 +47,8 @@ convenience only and may change.
 35. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #33 (soft)_
 36. ✅ ~~Module-level constants: both array forms fold~~ — [T-050]
 37. ✅ ~~Stale bounds-check and implementation-status documentation~~ — Small (~0.5 d) — [T-051]
-38. Assigning a non-optional value to an optional scalar silently clears it — Small (~0.5–1 d) — [T-056] — **1.0.0 gate**
-39. ABI descriptor stability across compiler versions is not stated — Small (~0.5 d) — [T-057]
+38. ✅ ~~Assigning a non-optional value to an optional scalar silently clears it~~ — Small (~0.5–1 d) — [T-056] — **1.0.0 gate**
+39. ✅ ~~ABI descriptor stability across compiler versions is not stated~~ — Small (~0.5 d) — [T-057]
 40. ✅ ~~A write through a reference or field is reported “unused”~~ — Small (~0.5 d) — [T-058]
 
 Notes on the non-obvious placements:
@@ -1293,8 +1293,11 @@ Not registered — basic indentation and spacing rules
 
     #### Status
 
-    🟢 Not started — pre-existing; surfaced by LDP-0003 Phase 7 (an invalid
-    C-ABI declaration inside an imported module was accepted silently)
+    ✅ Done (2026-11-27) — `main.rs` now accumulates `(module path, error)` and
+    `(module path, warning)` across the compilation-order loop, prints each
+    against the module's own file, and fails compilation on any error. The root
+    analyzer still supplies the results fed to `OwnedAnalyzer`.
+    `test_dependency_module_semantic_error_is_reported` pins the behaviour.
 
     #### Source
 
@@ -1779,11 +1782,20 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Status
 
-    🟢 Not started — pre-existing; found while closing LDP-0003 C4-3
+    ✅ Done (2026-11-27) — the text pass collects **one slot per text leaf**
+    (`collect_text_field_paths`) and extracts each leaf with the payload
+    field's **slot word** (its ABI byte offset ÷ 8). The word index matters
+    because the enum's own struct is a flat run of eight-byte words: a `text`
+    that follows a `text` or a scalar starts at a later word than its
+    variant-relative field index. Verified by
+    `enum_variant_with_two_text_fields_releases_both`,
+    `enum_variant_with_text_after_a_scalar_releases_both_texts`, and
+    `enum_payload_struct_with_two_text_fields_releases_both`.
 
     #### Source
 
-    `src/ir_gen.rs` `collect_text_allocas` (the enum arm) and `enum_word_index`.
+    `src/ir_gen.rs` `collect_text_allocas` (the enum arm) and the enum arms of
+    `emit_register_value_destroy`.
 
     #### Problem
 
@@ -1848,7 +1860,12 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Status
 
-    🟢 Not started — pre-existing; found while closing LDP-0003 C4-3
+    ✅ Done (2026-11-27) — the two-segment field path and `rebuild_field_value`
+    now copy a stored owning RHS (`emit_owned_value_copy`) and release the
+    overwritten field (`emit_owned_text_destroy` + `emit_owned_value_destroy`)
+    before the store. Verified by
+    `struct_field_assignment_from_a_stored_text_is_a_copy` and
+    `nested_struct_field_assignment_copies_and_releases`.
 
     #### Source
 
@@ -1920,8 +1937,15 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Status
 
-    🟢 Not started — pre-existing; found by the LDP-0003 review (R4);
-    **1.0.0 gate**
+    ✅ Done (2026-11-27), decision (a) **wrap** — `coerce_optional_assignment`
+    wraps a non-optional RHS into a present optional at every assignment site:
+    a local or imported variable, an array element, the two-segment field
+    path, a nested field path, and a `ref` parameter. `nothing` still clears
+    and an optional RHS still copies. Verified by
+    `test_optional_scalar_assignment_wraps`,
+    `test_optional_scalar_ref_parameter_assignment_wraps`,
+    `test_optional_scalar_struct_field_assignment_wraps`, and
+    `test_optional_scalar_nested_field_assignment_wraps`.
 
     #### Source
 
@@ -1984,8 +2008,11 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Status
 
-    🟢 Not started — documentation decision (LDP-0003 review, first external
-    review §8.3); **1.0.0 ABI freeze**
+    ✅ Done (2026-11-27), decision (a) **version-scoped layout** —
+    `ABI_SPECIFICATION.md` §3.2 states the layout invariants (pointer width,
+    alignment, padding, endianness, allocator ownership) scoped to the compiler
+    that emits them, with no cross-version promise until a second backend or an
+    older compiler exists.
 
     #### Source
 
@@ -3574,10 +3601,10 @@ acceptance matrix, and per-phase implementation notes are in
 
 #### Status
 
-🟢 Implemented through Phase 8. The functional 1.0.0 array design is in place;
-Phase 9 (the best-effort §6.1.3 stack lowering), Phase 10 (compiler OOM
-robustness, C4-7), and Phase 11 (review follow-up, R1–R12 / E1–E7) remain
-planned. The heap form is the current representation.
+🟢 Implemented through Phase 11. The functional 1.0.0 array design and the
+2026-11-27 review follow-up (direct items and decisions D1–D9) are in place.
+Phase 9 (the best-effort §6.1.3 stack lowering) and Phase 10 (compiler OOM
+robustness, C4-7) remain planned. The heap form is the current representation.
 
 #### Open verification
 
@@ -3621,10 +3648,9 @@ best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
   message and exit, with no language size cap.
 - ⬜ Phase 11: review follow-up — the 2026-11-27 review findings and process
   recommendations, classified direct vs decision in
-  `doc/proposals/LDP-0003-review-synthesis-2026-11-27.md` §10. The direct items
-  are implemented; D1–D9 remain open. General items: [T-056] (optional
-  assignment) and [T-057] (ABI descriptor stability) are open; [T-058]
-  (write-only reference warning) is done.
+  `doc/proposals/LDP-0003-review-synthesis-2026-11-27.md` §10. All direct items are
+  implemented, and decisions D1–D9 are implemented (2026-11-27). General items
+  [T-045], [T-054], [T-055], [T-056], [T-057], and [T-058] are done.
 - ⬜ Deferred to 1.1: `may fail` and reference-liveness (`drop r`) — roadmap §3.2.1.
 - ⬜ Deferred to 2.0.0: ranged views, `readonly view`, view rendering, the view freeze rule,
   zero-copy + own at the FFI boundary.

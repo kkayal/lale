@@ -887,3 +887,20 @@ check_self()
   );
   assert_no_leak(&stderr);
 }
+
+/// §2.1.8: a statically zero fill has no element to fill, so it is a compile
+/// error; a runtime zero remains a no-op (review R5, decided D3).
+#[test]
+fn a_static_zero_fill_grow_is_a_compile_error() {
+  for code in [
+    "var xs as array of i32 = [1, 2]\ngrow xs by 0 elements filled with 0\n",
+    "var m as 2D array of i32 = [[1, 2], [3, 4]]\ngrow dimension 1 of m by 0 elements filled with 0\n",
+  ] {
+    let (_stdout, stderr, success) = run_lale(code);
+    assert!(!success, "expected a compile error for: {code}");
+    assert!(
+      stderr.contains("nothing to fill"),
+      "expected the static-zero diagnostic, got: {stderr}"
+    );
+  }
+}

@@ -787,3 +787,34 @@ fn test_module_ffi_text_hook_declaration_reaches_the_root() {
     "the compiler-emitted text hook must be declared in the merged module; IR:\n{stderr}"
   );
 }
+
+/// A semantic error in a `use`d module fails the build and is reported against
+/// that module's own path (review E3/E6, decided D6).
+#[test]
+fn test_dependency_module_semantic_error_is_reported() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("bad.lale"),
+    "export fn leak() returns ref of array of i32\n    var xs as array of i32 = [1, 2]\n    return ref to xs\nend fn\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use leak from local.bad\nwrite 1 as i32\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, success) = run_main_file_with(dir.path(), &[]);
+  assert!(
+    !success,
+    "a dependency module's escape error must fail the build; stdout: {stdout}, stderr: {stderr}"
+  );
+  assert!(
+    stderr.contains("bad.lale"),
+    "the diagnostic must name the dependency module, got: {stderr}"
+  );
+  assert!(
+    stderr.contains("reference") && stderr.contains("escape"),
+    "the diagnostic must name the escape, got: {stderr}"
+  );
+}

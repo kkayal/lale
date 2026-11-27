@@ -169,6 +169,29 @@ fn numeric_literal_value(expr: &Expr) -> Option<f64> {
   }
 }
 
+/// True when `expr` names storage a `ref` parameter can alias: a variable, a
+/// field or element path, or a parenthesised form of one. A call result,
+/// literal, or conversion is a temporary and has no storage (review D1).
+fn is_addressable_storage_expr(expr: &Expr) -> bool {
+  match expr {
+    Expr::Identifier(_) => true,
+    Expr::Grouped(inner) => is_addressable_storage_expr(inner),
+    Expr::MemberAccess(member) => is_addressable_storage_expr(&member.object),
+    Expr::ArrayIndex(index) => is_addressable_storage_expr(&index.array),
+    // A string literal's bytes live in static storage for the whole program, so
+    // it is an origin a `ref` can alias — unlike a call result or an arithmetic
+    // value, whose storage dies at the end of the statement (LDP-0003 §2.1.6,
+    // §3.1.4). The call site materialises a descriptor copy, so a callee that
+    // writes through the parameter cannot corrupt the literal.
+    Expr::StringLiteral(_) => true,
+    // `copy of x` explicitly asks for an independent value, and the call owns
+    // the materialised copy. Passing it to a `ref` parameter is the documented
+    // scratch-buffer idiom: the callee's writes are meant to be discarded.
+    Expr::Unary(un) if matches!(un.operator, UnaryOp::CopyOf) => true,
+    _ => false,
+  }
+}
+
 /// Return the name of the root variable of an lvalue expression, if any.
 ///
 /// `pointer to arr[i]` / `pointer to p.field` make the whole array/struct
@@ -3321,6 +3344,24 @@ impl<'a> SemanticAnalyzer<'a> {
             &fn_call.location,
           );
         }
+      }
+      // A `ref` parameter aliases the caller's storage, so its argument must be
+      // addressable. A temporary has no storage to alias, and every write the
+      // callee performs through the parameter would be silently discarded
+      // (review R1, decided D1). This applies to every parameter type, not only
+      // arrays; a `ref` parameter is itself addressable, and a string literal is
+      // static storage, so both stay legal.
+      if param.pass_mode.is_ref() && !is_addressable_storage_expr(arg) {
+        self.add_error(
+          format!(
+            "Argument {} for parameter '{}' must be a variable, field, element, or string \
+             literal: a `ref` parameter aliases the caller's storage, and this expression is a \
+             temporary (LDP-0003 §3.1.1, §3.1.4)",
+            i + 1,
+            param.name.node
+          ),
+          &self.expr_location(arg),
+        );
       }
       let arg_unit = self.expr_unit(arg);
       if let Some(ref declared_unit) = param.unit {
@@ -6748,11 +6789,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       return;
     }
 
-    // Writing through an index or a field is a use of the root binding: the
-    // reference or struct is the handle through which the write happens. A
-    // plain whole-variable assignment (`x = …`) is not a read and keeps the
-    // existing unused warning (review R10).
-    if !assign.indices.is_empty() || assign.target.node.len() > 1 {
+    // Writing through an index, a field, or a `ref` parameter is a use of the
+    // root binding: the reference or struct is the handle through which the
+    // write happens. A plain whole-variable assignment (`x = …`) is not a read
+    // and keeps the existing unused warning (review R10).
+    if !assign.indices.is_empty()
+      || assign.target.node.len() > 1
+      || self.ref_params.contains(target_name)
+    {
       self.mark_symbol_used(target_name);
       if let Ok(Some(symbol)) = self.symbols.lookup_var_symbol(target_name) {
         self.mark_symbol_location_used(&symbol.source_location);
@@ -7351,6 +7395,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
     } else {
       self.check_resize_amount(&grow.amount, &grow.location);
+      // A statically zero fill has no element to fill, so `filled with` can
+      // never run. A runtime zero stays a no-op and does not evaluate the fill
+      // (LDP-0003 §2.1.8; review R5, decided D3).
+      if Self::literal_count(&grow.amount) == Some(0) {
+        self.add_error(
+          "nothing to fill: a statically zero `grow` adds no element, so `filled with` can \
+           never run; remove the resize or supply a nonzero count (LDP-0003 §2.1.8)",
+          &grow.location,
+        );
+      }
     }
     // A rectangular grow may supply a rank-(r-1) singleton slice when `k == 1`
     // (LDP-0003 §2.1.8). The runtime check enforces the value of `k`; the type
@@ -7803,6 +7857,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           "`ref` on a reference value is not meaningful (LDP-0003 §4.2.12)",
           &param.location,
         );
+      }
+      // An optional array has no descriptor when it is absent, so there is no
+      // storage for a `ref` parameter to alias. The value form remains available
+      // (review R6, decided D4).
+      if param.pass_mode.is_ref() {
+        let type_str = TypeInference::type_name_to_string(&param.type_annotation);
+        if TypeInference::is_optional_type(&type_str) {
+          let inner = TypeInference::optional_inner_type(&type_str);
+          if TypeInference::dynamic_array_rank(inner).is_some() {
+            self.add_error(
+              "a `ref` parameter cannot take an optional array: an absent optional has no \
+               descriptor to alias; pass the optional by value, or unwrap it first \
+               (LDP-0003 §2.1.2, §3.1.4)",
+              &param.location,
+            );
+          }
+        }
       }
     }
 

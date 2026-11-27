@@ -1265,3 +1265,101 @@ end if
   let (success, output) = run_lale(code);
   assert!(!success, "Expected ?= to be rejected, got: {}", output);
 }
+
+// =============================================================================
+// Assignment to an optional scalar wraps a non-optional RHS (T-056, decided D9)
+// =============================================================================
+
+#[test]
+fn test_optional_scalar_assignment_wraps_a_value() {
+  let code = r#"
+fn check() returns nothing
+    var o as i32? = 1 as i32
+    o = 5 as i32
+    write o has value
+    write value of o
+
+    var q as i32? = 7 as i32
+    o = q
+    write value of o
+
+    o = nothing
+    write o has no value
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "program failed: {output}");
+  assert!(
+    output.contains("true\n5\n7\ntrue"),
+    "expected present optionals after assignment, got: {output}"
+  );
+}
+
+#[test]
+fn test_optional_scalar_ref_parameter_assignment_wraps() {
+  let code = r#"
+fn set(ref x as i32?) returns nothing
+    x = 5 as i32
+end fn
+
+fn check() returns nothing
+    var o as i32? = 1 as i32
+    set(o)
+    write o has value
+    write value of o
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "program failed: {output}");
+  assert!(output.contains("true\n5"), "got: {output}");
+}
+
+#[test]
+fn test_optional_scalar_struct_field_assignment_wraps() {
+  let code = r#"
+type Box
+    value as i32?
+end type
+
+fn check() returns nothing
+    var b as Box = Box(1 as i32)
+    b.value = 5 as i32
+    write b.value has value
+    write value of b.value
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "program failed: {output}");
+  assert!(output.contains("true\n5"), "got: {output}");
+}
+
+#[test]
+fn test_optional_scalar_nested_field_assignment_wraps() {
+  let code = r#"
+type Inner
+    value as i32?
+end type
+
+type Outer
+    inner as Inner
+end type
+
+fn check() returns nothing
+    var o as Outer = Outer(Inner(1 as i32))
+    o.inner.value = 5 as i32
+    write o.inner.value has value
+    write value of o.inner.value
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "program failed: {output}");
+  assert!(output.contains("true\n5"), "got: {output}");
+}

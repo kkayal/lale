@@ -3602,6 +3602,107 @@ end fn
   );
 }
 
+/// §3.1.1/§3.1.4: a `ref` parameter aliases the caller's storage, so its
+/// argument must be an lvalue. A temporary would silently discard the callee's
+/// writes (review R1, decided D1).
+#[test]
+fn test_ref_parameter_requires_an_addressable_argument() {
+  assert_error(
+    r#"
+fn get() returns array of i32
+    return [1, 2]
+end fn
+fn bump(ref xs as array of i32) returns nothing
+    xs[1] = 9
+end fn
+bump(get())
+"#,
+    "must be a variable, field, element, or string literal",
+  );
+  assert_error(
+    r#"
+fn bump(ref x as i32) returns nothing
+    x = 9
+end fn
+bump(5 as i32)
+"#,
+    "must be a variable, field, element, or string literal",
+  );
+}
+
+/// §3.1.4: a variable, a field, an element, and a forwarded `ref` parameter are
+/// all addressable (decided D1).
+#[test]
+fn test_ref_parameter_accepts_variable_field_element_and_forwarded_ref() {
+  let analyzer = analyze_code(
+    r#"
+type Pair
+    a as i32
+    b as i32
+end type
+
+fn bump(ref x as i32) returns nothing
+    x = x + 1
+end fn
+
+fn forward(ref x as i32) returns nothing
+    bump(x)
+end fn
+
+fn check() returns nothing
+    var n as i32 = 1
+    var xs as array of i32 = [1, 2]
+    var p as Pair = Pair(1, 2)
+    bump(n)
+    bump(xs[1])
+    bump(p.a)
+    forward(n)
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "addressable `ref` arguments are accepted: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// A string literal is static storage, so a `ref of text` parameter may alias
+/// it even though a call result or an arithmetic value may not (decided D1).
+#[test]
+fn test_ref_text_parameter_accepts_a_string_literal() {
+  let analyzer = analyze_code(
+    r#"
+fn normalize(ref s as text) returns nothing
+    write s.chars
+end fn
+
+fn check() returns nothing
+    normalize("12")
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "a string literal is static storage: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// §2.1.2/§3.1.4: an optional array has no descriptor when absent, so a `ref`
+/// parameter cannot alias it (review R6, decided D4).
+#[test]
+fn test_ref_optional_array_parameter_is_rejected() {
+  assert_error(
+    r#"
+fn f(ref xs as array of i32?) returns nothing
+    write 1 as i32
+end fn
+"#,
+    "a `ref` parameter cannot take an optional array",
+  );
+}
+
 /// The determinant's unit is the element unit raised to the square extent, so a
 /// 3×3 `<K>` matrix has a `<K³>` determinant, not `<K²>`.
 #[test]

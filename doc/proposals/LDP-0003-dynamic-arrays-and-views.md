@@ -1,14 +1,14 @@
 ---
 number: LDP-0003
 title: Dynamic Arrays and Views
-status: draft
+status: accepted
 scope: language
 milestone: 1.0.0
 author: Kağan Kayal
-decided-by: null
+decided-by: Kağan Kayal
 created: 2026-11-10
-decided: null
-implemented: null
+decided: 2026-11-27
+implemented: 2026-11-27
 supersedes: null
 superseded-by: null
 docs-touched:
@@ -253,6 +253,15 @@ A module-level optional array follows §2.1.6 --- its initialiser must be a
 compile-time constant. §3.1.2 states the copy, move, reassignment, and
 destruction rules.
 
+**Assignment wraps too.** Initialisation and assignment follow the same rule,
+so a non-optional value assigned to an optional target is wrapped rather than
+stored raw: `o = [4, 5]` makes `o` present with that payload, exactly as the
+declaration `var o as array of i32? = [4, 5]` does. The target's presence flag
+is therefore never overwritten by a payload word. Assigning an optional value
+(`o = p`, `o = nothing`) stores it as it stands. The same rule applies to every
+optional target: a local or imported variable, a `ref` parameter, a struct
+field (including a nested field path), and an array element.
+
 #### 2.1.3 Element count, dimensions, and capacity
 
 `xs.elements` is the read-only **total number of elements** covered by an
@@ -326,8 +335,16 @@ write numbers[1]   // 10 — the first element
 write numbers[5]   // 50 — the last element
 ```
 
-An index and a loop counter are **`u64`**, the same width as the
-descriptor's element-count fields. `.elements` and `.capacity` carry the
+Any **integer** type is a valid subscript: `u64` is the canonical count type
+(the descriptor's element-count fields), but `u8`/`u16`/`u32`, `i8`/`i16`/
+`i32`, `i64`, and `byte` are accepted too, and the access widens the value to
+the comparison width. A non-integer subscript is rejected:
+
+```text
+ERROR at program.lale:3:9: array index must have an integer type, not 'f64'
+```
+
+`.elements` and `.capacity` carry the
 `<elements>` unit --- a count of elements --- and a loop counter over an array **infers that same unit
 from its `to` bound** (`loop var i as u64 from 1 to xs.elements` makes `i`
 a count of elements), following the ordinary rule that a binding without
@@ -657,8 +674,19 @@ filled with 0` means `3 as u64 in <elements>` --- the same literal
 
 - `grow xs by []` and `shrink xs by 0` are **no-ops**. A uniform clause
   whose amount is zero only at run time is a no-op as well: the value is
-  not evaluated. A **statically** zero amount is a compile error --- there
-  is no element to fill.
+  not evaluated. A **statically** zero amount in the uniform form
+  (`grow xs by 0 elements filled with v`) is a compile error --- there is
+  no element to fill, so the initialiser can never run:
+
+  ```text
+  ERROR at program.lale:4:5: nothing to fill: a statically zero `grow` adds
+  no element, so `filled with` can never run; remove the resize or supply a
+  nonzero count (LDP-0003 §2.1.8)
+  ```
+
+  The value form stays a no-op because there the amount _is_ the value's
+  element count, and `[]` spells an empty value rather than a fill that
+  cannot run.
 
 - For a rank-1 array or jagged row, `shrink xs by n` with `n` greater
   than `xs.elements` is a **failure** (it never silently underflows the
@@ -1238,6 +1266,12 @@ mirroring `view of view of T` (§3.5.6): the element of `ref of` may not
 itself be a `ref`. The diagnostic names the fix, and allowing it later
 is additive.
 
+A `ref` also cannot target an **optional** array: `ref of array of T?`, and
+a **parameter** declared `ref xs as array of T?`, are both rejected. An
+absent optional has no descriptor to point at, and its presence can change
+under the reference, so aliasing one would break the freeze rule (§2.1.11,
+§3.1.1).
+
 **The value.** A reference to an array, `text`, or `binary` that Lale
 already owns is created with `ref to`, the analogue of `pointer to`:
 
@@ -1275,6 +1309,24 @@ descriptor is copied, element writes still go through the copied `ptr`, and
 rebinding `xs` inside `g` changes only the local copy. A caller supplies
 a reference value explicitly (`g(ref to xs)`); an owning array is not
 implicitly converted to a reference.
+
+**A `ref` parameter requires an addressable argument.** Because the callee
+writes through the parameter, the argument must be storage the caller still
+owns after the call: a variable, a field, an element, a forwarded `ref`
+parameter, or a string literal (whose bytes live in static storage). A call
+result, an array literal, and any other temporary are rejected --- every
+write the callee performed through the parameter would be silently
+discarded:
+
+```text
+ERROR at program.lale:6:6: Argument 1 for parameter 'xs' must be a variable,
+field, element, or string literal: a `ref` parameter aliases the caller's
+storage, and this expression is a temporary (LDP-0003 §3.1.1, §3.1.4)
+```
+
+`copy of x` is the explicit exception. It asks for an independent value,
+and the call owns that copy, so `zero_first(copy of s.values)` is the
+scratch-buffer idiom: the callee's writes are meant to be discarded.
 
 **`copy of x` --- the reverse of `ref to x`.** Neither direction is
 implicit. `ref to x` makes a reference from an owning value; `copy of x`

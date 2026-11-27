@@ -756,13 +756,14 @@ impl<'a> IrGenerator<'a> {
           self.builder.cond_br(is_this, case, next);
           self.builder.position_at(case);
           for (field_index, field_ty) in owning {
-            // The enum's register value has one entry per 8-byte word, and an
-            // array payload starts on a word boundary (T-044).
-            let word_index = self.enum_word_index(&variant_ty, field_index);
-            let field =
-              self
-                .builder
-                .extract_field(value, &variant_ty, word_index, field_ty.clone());
+            // `value` is the enum's flat word slot: a variant-relative field
+            // index must be translated to its slot word, since a multiword
+            // payload shifts the following fields (T-044). A nested struct
+            // payload recurses through `emit_register_value_destroy`.
+            let index = self.enum_slot_word_index(&variant_ty, field_index);
+            let field = self
+              .builder
+              .extract_field(value, &enum_name, index, field_ty.clone());
             self.emit_register_value_destroy(field, &field_ty);
           }
           self.builder.br(done);
@@ -1123,6 +1124,28 @@ impl<'a> IrGenerator<'a> {
       .collect()
   }
 
+  /// The word index of a variant payload field inside the enum's **slot**
+  /// value (LDP-0003 §4.2.16, T-044).
+  ///
+  /// The enum's own struct is a run of eight-byte words sized for the widest
+  /// variant, while a variant struct places its payload fields at word-aligned
+  /// byte offsets. A field that follows a multiword payload (a `text` is three
+  /// words) therefore starts at a later slot word than its variant-relative
+  /// field index suggests: extracting with the field index would read the
+  /// middle of the preceding payload.
+  fn enum_slot_word_index(&self, variant_ty: &str, field_index: u32) -> u32 {
+    let Some(layout) = self.builder.module().struct_layout(variant_ty) else {
+      ice!("no ABI layout for enum variant struct '{variant_ty}'");
+    };
+    let Some(offset) = layout.offsets.get(field_index as usize).copied() else {
+      ice!("enum variant '{variant_ty}' has no field {field_index}");
+    };
+    match u32::try_from(offset / 8) {
+      Ok(index) => index,
+      Err(_) => ice!("enum variant field offset {offset} exceeds a slot word index"),
+    }
+  }
+
   /// True for a by-value parameter that already arrives owning its array
   /// payload — a bare descriptor or an optional descriptor — so the callee
   /// adopts it instead of copying again (LDP-0003 §3.1.2).
@@ -1142,6 +1165,34 @@ impl<'a> IrGenerator<'a> {
     matches!(ty, IrType::Struct { .. } | IrType::Optional(_))
   }
 
+  /// Append the field path of every `text` / `binary` leaf reachable from an
+  /// enum variant field. The path starts at the variant struct and then follows
+  /// nested structs and optionals, so a struct payload with several text fields
+  /// yields one path per buffer (review T-054).
+  fn collect_text_field_paths(&self, ty: &IrType, path: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
+    match ty {
+      IrType::Struct { name } if matches!(name.as_str(), "text" | "binary") => {
+        out.push(path.clone());
+      }
+      IrType::Struct { name } => {
+        if let Some(def) = self.builder.module().struct_def(name) {
+          for (index, (_, field_ty)) in def.fields.iter().enumerate() {
+            path.push(index as u32);
+            self.collect_text_field_paths(field_ty, path, out);
+            path.pop();
+          }
+        }
+      }
+      IrType::Optional(inner) => {
+        // The optional struct's payload is field 1.
+        path.push(1);
+        self.collect_text_field_paths(inner, path, out);
+        path.pop();
+      }
+      _ => {}
+    }
+  }
+
   /// Recursively collect the `.ptr` values of text data owned by an aggregate
   /// value (a struct, enum, optional, or array). For a `str`, extracts
   /// the `.ptr` field directly. Structs and optionals are in-register
@@ -1155,29 +1206,29 @@ impl<'a> IrGenerator<'a> {
         out.push(ptr);
       }
       IrType::Struct { name } if self.enum_variants.contains_key(name) => {
-        // An enum's active variant is known only at run time, so the payload pointer
-        // is selected through a slot: null when the active variant owns no text, the
-        // payload pointer otherwise (T-044). The slot also keeps the collected value
-        // dominating the use after the dispatch.
+        // An enum's active variant is known only at run time, so each text
+        // pointer is selected through its own slot, initialized to null.
+        // A variant may own several text buffers (directly or through a struct
+        // payload), so the slot count is the largest leaf count across variants
+        // (review T-054).
         let variants = self.enum_variants.get(name).cloned().unwrap_or_default();
-        // (variant name, discriminant, owning fields as (field index, type))
-        type Case = (String, usize, Vec<(u32, IrType)>);
+        // (variant name, discriminant, text-field paths from the variant struct)
+        type Case = (String, usize, Vec<Vec<u32>>);
         let mut cases: Vec<Case> = Vec::new();
+        let mut max_leaves = 0;
         for (variant, index) in &variants {
           let variant_ty = format!("{name}__{variant}");
           let Some(def) = self.builder.module().struct_def(&variant_ty) else {
             continue;
           };
-          let owning: Vec<(u32, IrType)> = def
-            .fields
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter(|(_, (_, field_ty))| Self::collects_text_by_value(field_ty))
-            .map(|(i, (_, field_ty))| (i as u32, field_ty.clone()))
-            .collect();
-          if !owning.is_empty() {
-            cases.push((variant.clone(), *index, owning));
+          let mut leaves = Vec::new();
+          for (field_index, (_, field_ty)) in def.fields.iter().enumerate().skip(1) {
+            let mut path = vec![field_index as u32];
+            self.collect_text_field_paths(field_ty, &mut path, &mut leaves);
+          }
+          if !leaves.is_empty() {
+            max_leaves = max_leaves.max(leaves.len());
+            cases.push((variant.clone(), *index, leaves));
           }
         }
         // No variant owns text: nothing to collect, and a null pointer must not
@@ -1185,12 +1236,17 @@ impl<'a> IrGenerator<'a> {
         if cases.is_empty() {
           return;
         }
-        let slot = self.builder.alloca(IrType::raw_ptr());
-        let null = self.builder.const_null();
-        self.builder.store(null, slot);
+        let slots: Vec<ValueId> = (0..max_leaves)
+          .map(|_| {
+            let slot = self.builder.alloca(IrType::raw_ptr());
+            let null = self.builder.const_null();
+            self.builder.store(null, slot);
+            slot
+          })
+          .collect();
         let disc = self.builder.extract_field(value, name, 0, IrType::I64);
         let done = self.builder.create_block("enum.text.done");
-        for (variant, index, owning) in cases {
+        for (variant, index, leaves) in cases {
           let variant_ty = format!("{name}__{variant}");
           let index_value = self.builder.const_int(IrType::I64, index as i64);
           let is_this = self.builder.eq(disc, index_value);
@@ -1200,30 +1256,54 @@ impl<'a> IrGenerator<'a> {
             .create_block(format!("enum.text.{variant}.next"));
           self.builder.cond_br(is_this, case, next);
           self.builder.position_at(case);
-          for (field_index, field_ty) in owning {
-            // The enum's register value has one entry per 8-byte word of its
-            // payload region, and a nested `text` sits in the first of the words
-            // its field occupies. Convert the variant's ABI offset to that word
-            // index: a multi-word payload otherwise shifts every field after it
-            // (T-044).
-            let word_index = self.enum_word_index(&variant_ty, field_index);
-            let field =
-              self
+          for (leaf_index, path) in leaves.iter().enumerate() {
+            let mut field = value;
+            let mut field_ty = IrType::Struct {
+              name: variant_ty.clone(),
+            };
+            for (depth, &step) in path.iter().enumerate() {
+              let struct_name = match &field_ty {
+                IrType::Struct { name } => name.clone(),
+                IrType::Optional(inner) => crate::ir::optional_struct_name(inner),
+                other => ice!("enum text path crosses non-struct type '{other}'"),
+              };
+              let next_ty = self
                 .builder
-                .extract_field(value, &variant_ty, word_index, field_ty.clone());
-            if let IrType::Struct { name: text_name } = &field_ty {
-              let ptr = self
+                .module()
+                .struct_def(&struct_name)
+                .and_then(|def| def.fields.get(step as usize).map(|(_, ty)| ty.clone()))
+                .unwrap_or_else(|| ice!("enum text path leaves '{struct_name}' at field {step}"));
+              // `value` is the enum's flat word slot, so the first step is a
+              // slot word index rather than a variant field index (T-044).
+              let (source_name, index) = if depth == 0 {
+                (
+                  name.to_string(),
+                  self.enum_slot_word_index(&struct_name, step),
+                )
+              } else {
+                (struct_name, step)
+              };
+              field = self
                 .builder
-                .extract_field(field, text_name, 0, IrType::raw_ptr());
-              self.builder.store(ptr, slot);
+                .extract_field(field, &source_name, index, next_ty.clone());
+              field_ty = next_ty;
             }
+            let IrType::Struct { name: text_name } = &field_ty else {
+              ice!("enum text path ends at non-text type '{field_ty}'");
+            };
+            let ptr = self
+              .builder
+              .extract_field(field, text_name, 0, IrType::raw_ptr());
+            self.builder.store(ptr, slots[leaf_index]);
           }
           self.builder.br(done);
           self.builder.position_at(next);
         }
         self.builder.br(done);
         self.builder.position_at(done);
-        out.push(self.builder.load(slot, IrType::raw_ptr()));
+        for slot in &slots {
+          out.push(self.builder.load(*slot, IrType::raw_ptr()));
+        }
       }
       IrType::Struct { name } => {
         // Use the IR module's struct definition (not `type_layouts`) because it
@@ -3069,6 +3149,22 @@ impl<'a> IrGenerator<'a> {
       .build_struct_value(&name, vec![is_present, value])
   }
 
+  /// Wrap a non-optional assignment value when the target is an optional, so
+  /// `o = 5` stores a present optional instead of overwriting the presence
+  /// flag. An existing optional (`o = q`, `o = nothing`) is stored as it is.
+  /// This matches initialisation (review T-056, decided D9).
+  fn coerce_optional_assignment(&mut self, value: ValueId, target: &IrType) -> ValueId {
+    let IrType::Optional(inner) = target else {
+      return value;
+    };
+    let value_type = self.get_value_type(value);
+    if matches!(value_type, IrType::Optional(_)) || Self::is_optional_struct_type(&value_type) {
+      value
+    } else {
+      self.build_optional_wrap(value, inner)
+    }
+  }
+
   /// Build a nothing optional: `{is_present: false, zero_init}` for scalar
   /// payloads, or a first-class `none` value for composite payloads.
   ///
@@ -4826,6 +4922,7 @@ impl<'a> IrGenerator<'a> {
           if self.type_owns_heap_data(&var_info.var_type) {
             let value =
               self.try_generate_expr_with_resolved_type(&assign.value, Some(&var_info.var_type))?;
+            let value = self.coerce_optional_assignment(value, &var_info.var_type);
             let value = if Self::expr_reads_stored_owning_value(&assign.value) {
               self.emit_owned_value_copy(value, &var_info.var_type)
             } else {
@@ -4842,6 +4939,7 @@ impl<'a> IrGenerator<'a> {
           // Simple variable assignment: arr = [1, 2, 3]
           let value =
             self.try_generate_expr_with_resolved_type(&assign.value, Some(&var_info.var_type))?;
+          let value = self.coerce_optional_assignment(value, &var_info.var_type);
           // A value read from a dynamic array's element borrows that array's
           // payload, so the target takes an independent copy (LDP-0003 §3.1.1).
           let value = if Self::needs_deep_copy(&var_info.var_type)
@@ -4914,6 +5012,7 @@ impl<'a> IrGenerator<'a> {
               }
               let value =
                 self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
+              let value = self.coerce_optional_assignment(value, &element_type);
               // An owning element follows value semantics: the stored value is
               // moved in when it is an rvalue this frame owns and copied when
               // it only borrows another array's payload; the element being
@@ -4961,16 +5060,18 @@ impl<'a> IrGenerator<'a> {
       if let Some(var_info) = self.lookup_var(obj_name) {
         let obj_ptr = self.var_ptr(&var_info);
 
-        // Find the field in the type layout
-        for (type_name, layout) in self.type_layouts.iter() {
-          if let Some(field_idx) = layout.field_names.iter().position(|f| f == field_name) {
-            let field_type = layout.field_types[field_idx].clone();
-            let field_offset = self.struct_field_offset(type_name, field_idx);
+        // Resolve the field from the object's **own** type: a blind scan for
+        // the name can pick an unrelated struct that shares it (every
+        // `optional_T` has a `value` field), reading or writing the wrong
+        // offset (LDP-0003 §2.1.8).
+        if let Some((field_idx, field_type, type_name)) =
+          self.layout_field_of(&var_info.var_type, field_name)
+        {
+          {
+            let field_offset = self.struct_field_offset(&type_name, field_idx as usize);
 
             let field_ptr = if field_offset == 0 {
-              self
-                .builder
-                .get_field_ptr(obj_ptr, type_name, field_idx as u32)
+              self.builder.get_field_ptr(obj_ptr, &type_name, field_idx)
             } else {
               let offset_val = self.builder.const_int(IrType::I64, field_offset);
               self.builder.add(obj_ptr, offset_val, IrType::raw_ptr())
@@ -5048,6 +5149,7 @@ impl<'a> IrGenerator<'a> {
               }
               let value =
                 self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
+              let value = self.coerce_optional_assignment(value, &element_type);
               let value = if self.type_owns_heap_data(&element_type) {
                 let value = if self.expr_borrows_dynamic_array_element(&assign.value) {
                   self.emit_owned_value_copy(value, &element_type)
@@ -5119,11 +5221,11 @@ impl<'a> IrGenerator<'a> {
             // (LDP-0003 §3.2.1). The value is evaluated once and its element
             // count is checked against the declared extents before any element
             // is written, so a mismatch never leaves the field half-written.
-            if let Some(inline_field) = self.inline_field_ir_type(type_name, field_name) {
+            if let Some(inline_field) = self.inline_field_ir_type(&type_name, field_name) {
               let typed_field_ptr = self.builder.get_field_ptr_typed(
                 obj_ptr,
                 type_name.clone(),
-                field_idx as u32,
+                field_idx,
                 inline_field.clone(),
               );
               let field_address = self.builder.bitcast(typed_field_ptr, IrType::raw_ptr());
@@ -5143,19 +5245,27 @@ impl<'a> IrGenerator<'a> {
 
             let value =
               self.try_generate_expr_with_resolved_type(&assign.value, Some(&field_type))?;
-            // A value read from a dynamic array's element borrows that array's
-            // payload, so the field takes an independent copy (LDP-0003 §3.1.1).
-            let value = if Self::needs_deep_copy(&field_type)
+            let value = self.coerce_optional_assignment(value, &field_type);
+            // A value read from storage is an lvalue: the field needs its own
+            // copy, and the value it overwrites must be released first
+            // (LDP-0003 §3.1.1, review T-055). A value read from a dynamic
+            // array's element borrows that array's payload for the same reason.
+            let value = if self.type_owns_heap_data(&field_type)
+              && (Self::expr_reads_stored_owning_value(&assign.value)
+                || self.expr_borrows_dynamic_array_element(&assign.value))
+            {
+              self.emit_owned_value_copy(value, &field_type)
+            } else if Self::needs_deep_copy(&field_type)
               && self.expr_borrows_dynamic_array_element(&assign.value)
             {
-              if self.type_owns_heap_data(&field_type) {
-                self.emit_owned_value_copy(value, &field_type)
-              } else {
-                self.builder.deep_copy(value, field_type.clone())
-              }
+              self.builder.deep_copy(value, field_type.clone())
             } else {
               value
             };
+            if !self.type_owns_dynamic_array(&field_type) {
+              self.emit_owned_text_destroy(field_ptr, &field_type);
+            }
+            self.emit_owned_value_destroy(field_ptr, &field_type);
             // The field owns the stored value now (LDP-0003 §3.1.1).
             self.take_statement_temp(value);
             self.builder.store(value, field_ptr);
@@ -5174,6 +5284,7 @@ impl<'a> IrGenerator<'a> {
       if let Some((gid, ir_ty)) = self.module_member_global_by_name(obj_name, field_name) {
         let ptr = self.builder.global_addr(gid);
         let value = self.try_generate_expr_with_resolved_type(&assign.value, Some(&ir_ty))?;
+        let value = self.coerce_optional_assignment(value, &ir_ty);
         self.take_statement_temp(value);
         self.builder.store(value, ptr);
         return Ok(());
@@ -5336,14 +5447,19 @@ impl<'a> IrGenerator<'a> {
         } else {
           let value =
             self.try_generate_expr_with_resolved_type(&assign.value, Some(&field_type))?;
-          let value = if Self::needs_deep_copy(&field_type)
+          let value = self.coerce_optional_assignment(value, &field_type);
+          // The same value-semantics rule as the two-segment path: a stored
+          // value is copied and the overwritten field is released by
+          // `rebuild_field_value` (LDP-0003 §3.1.1, review T-055).
+          let value = if self.type_owns_heap_data(&field_type)
+            && (Self::expr_reads_stored_owning_value(&assign.value)
+              || self.expr_borrows_dynamic_array_element(&assign.value))
+          {
+            self.emit_owned_value_copy(value, &field_type)
+          } else if Self::needs_deep_copy(&field_type)
             && self.expr_borrows_dynamic_array_element(&assign.value)
           {
-            if self.type_owns_heap_data(&field_type) {
-              self.emit_owned_value_copy(value, &field_type)
-            } else {
-              self.builder.deep_copy(value, field_type.clone())
-            }
+            self.builder.deep_copy(value, field_type.clone())
           } else {
             value
           };
@@ -5392,6 +5508,31 @@ impl<'a> IrGenerator<'a> {
       rebuilt = self.builder.insert_field(parent, &name, index, rebuilt);
     }
     rebuilt
+  }
+
+  /// Resolve a field of a struct **type** to its defining struct name, index,
+  /// and IR type (LDP-0003 §2.1.8).
+  ///
+  /// A field name is not unique across the type registry — every synthetic
+  /// `optional_T` struct has a field called `value` — so a name must always be
+  /// resolved against the type of the object it is read from or written
+  /// through. Returns `None` when `struct_type` is not a struct or has no such
+  /// field, letting the caller try its remaining paths.
+  fn layout_field_of(
+    &self,
+    struct_type: &IrType,
+    field_name: &str,
+  ) -> Option<(u32, IrType, String)> {
+    let IrType::Struct { name } = struct_type else {
+      return None;
+    };
+    let layout = self.type_layouts.get(name)?;
+    let index = layout.field_names.iter().position(|f| f == field_name)?;
+    Some((
+      index as u32,
+      layout.field_types[index].clone(),
+      name.clone(),
+    ))
   }
 
   /// Resolve a field of a struct *value* to its index, IR type, and defining
@@ -5669,6 +5810,7 @@ impl<'a> IrGenerator<'a> {
       return Ok(());
     }
     let value = self.try_generate_expr_with_resolved_type(value_expr, Some(&element_type))?;
+    let value = self.coerce_optional_assignment(value, &element_type);
     let value = if self.type_owns_heap_data(&element_type) {
       let value = if self.expr_borrows_dynamic_array_element(value_expr) {
         self.emit_owned_value_copy(value, &element_type)
@@ -7430,15 +7572,14 @@ impl<'a> IrGenerator<'a> {
       if let Some(var_info) = self.lookup_var(obj_name) {
         let obj_ptr = self.var_ptr(&var_info);
 
-        for (type_name, layout) in self.type_layouts.iter() {
-          if let Some(field_idx) = layout.field_names.iter().position(|f| f == field_name) {
-            let field_type = layout.field_types[field_idx].clone();
-            let field_offset = self.struct_field_offset(type_name, field_idx);
+        if let Some((field_idx, field_type, type_name)) =
+          self.layout_field_of(&var_info.var_type, field_name)
+        {
+          {
+            let field_offset = self.struct_field_offset(&type_name, field_idx as usize);
 
             let field_ptr = if field_offset == 0 {
-              self
-                .builder
-                .get_field_ptr(obj_ptr, type_name, field_idx as u32)
+              self.builder.get_field_ptr(obj_ptr, type_name, field_idx)
             } else {
               let offset_val = self.builder.const_int(IrType::I64, field_offset);
               self.builder.add(obj_ptr, offset_val, IrType::raw_ptr())
@@ -10198,20 +10339,44 @@ impl<'a> IrGenerator<'a> {
           );
         }
 
-        // Try to determine the type and field index from type layouts
-        let mut field_index = 0;
-        let mut field_type = IrType::I64;
-        let mut type_name = String::new();
-
-        // Look up the field in all type layouts
-        for (layout_type_name, layout) in self.type_layouts.iter() {
-          if let Some(field_idx) = layout.field_names.iter().position(|f| f == member_name) {
-            field_index = field_idx;
-            field_type = layout.field_types[field_idx].clone();
-            type_name = layout_type_name.clone();
-            break;
+        // Resolve the field from the object's **own** type layout. Scanning
+        // every layout for a matching name can pick an unrelated struct that
+        // happens to share it — the synthetic `optional_T` structs have a
+        // field literally called `value`, so `o.inner.value` on a struct with
+        // a `value` field resolved to the optional's payload word. The object
+        // type decides which struct a member belongs to (LDP-0003 §2.1.8).
+        let resolved = self.type_layouts.get(&object_type).and_then(|layout| {
+          layout
+            .field_names
+            .iter()
+            .position(|field| field == member_name)
+            .map(|index| {
+              (
+                index as u32,
+                layout.field_types[index].clone(),
+                object_type.clone(),
+              )
+            })
+        });
+        // An object type the registry cannot spell (a `text`/`binary` member
+        // reached here, or an unresolved spelling) keeps the name-based scan.
+        let (field_index, field_type, type_name) = match resolved {
+          Some(field) => field,
+          None => {
+            let mut field_index = 0;
+            let mut field_type = IrType::I64;
+            let mut type_name = String::new();
+            for (layout_type_name, layout) in self.type_layouts.iter() {
+              if let Some(field_idx) = layout.field_names.iter().position(|f| f == member_name) {
+                field_index = field_idx;
+                field_type = layout.field_types[field_idx].clone();
+                type_name = layout_type_name.clone();
+                break;
+              }
+            }
+            (field_index as u32, field_type, type_name)
           }
-        }
+        };
 
         let object_val = self.try_generate_expr(&member_access.object)?;
 
@@ -10248,12 +10413,10 @@ impl<'a> IrGenerator<'a> {
 
         // The constructor returns a pointer to the struct
         // Use ExtractField instruction which handles both struct values and pointers
-        let field = self.builder.extract_field(
-          object_val,
-          &type_name,
-          field_index as u32,
-          field_type.clone(),
-        );
+        let field =
+          self
+            .builder
+            .extract_field(object_val, &type_name, field_index, field_type.clone());
         // A field read from an rvalue borrows storage that dies at the end of
         // the statement; handing out an isolated value keeps an escaping read
         // valid (LDP-0003 §3.1.2). The copy is itself a temporary of this
@@ -12772,22 +12935,40 @@ impl<'a> IrGenerator<'a> {
         let obj_ptr = self.generate_pointer_to(&member_access.object);
         let member_name = &member_access.member.node;
 
-        for (type_name, layout) in self.type_layouts.iter() {
-          if let Some(field_idx) = layout.field_names.iter().position(|f| f == member_name) {
-            let field_offset = self.struct_field_offset(type_name, field_idx);
-            if field_offset == 0 {
-              return self
-                .builder
-                .get_field_ptr(obj_ptr, type_name.clone(), field_idx as u32);
+        // The field belongs to the object's own type; a name-based scan over
+        // every layout can pick an unrelated struct that shares the name
+        // (LDP-0003 §2.1.8).
+        let object_type = self.lookup_expr_type(&member_access.object);
+        let resolved = if self.type_layouts.contains_key(&object_type) {
+          self.layout_field_of(&IrType::struct_ref(&object_type), member_name)
+        } else {
+          None
+        };
+        let (field_idx, type_name) = match resolved {
+          Some((index, _, name)) => (index, name),
+          None => {
+            let mut found = None;
+            for (type_name, layout) in self.type_layouts.iter() {
+              if let Some(field_idx) = layout.field_names.iter().position(|f| f == member_name) {
+                found = Some((field_idx as u32, type_name.clone()));
+                break;
+              }
             }
-            let offset_val = self.builder.const_int(IrType::I64, field_offset);
-            return self.builder.add(obj_ptr, offset_val, IrType::raw_ptr());
+            match found {
+              Some(found) => found,
+              None => ice!(
+                "generate_pointer_to: field '{}' not found in any type layout",
+                member_name
+              ),
+            }
           }
+        };
+        let field_offset = self.struct_field_offset(&type_name, field_idx as usize);
+        if field_offset == 0 {
+          return self.builder.get_field_ptr(obj_ptr, type_name, field_idx);
         }
-        ice!(
-          "generate_pointer_to: field '{}' not found in any type layout",
-          member_name
-        );
+        let offset_val = self.builder.const_int(IrType::I64, field_offset);
+        self.builder.add(obj_ptr, offset_val, IrType::raw_ptr())
       }
       _ => {
         // Non-lvalue: semantic analysis should have rejected pointer-to on non-lvalue expressions
@@ -13083,25 +13264,6 @@ impl<'a> IrGenerator<'a> {
         );
       }
     }
-  }
-
-  /// Index into an enum's flat word list that holds a variant field's value.
-  ///
-  /// An enum's register value has one entry per 8-byte word of its payload
-  /// region (`__f0`, `__f1`, …), and the payload region matches the active
-  /// variant's layout from offset 0. A nested aggregate (`text`, a descriptor)
-  /// occupies the first of the words its field spans, so the field's ABI byte
-  /// offset divided by eight names it (T-044).
-  fn enum_word_index(&self, variant_ty: &str, field_index: u32) -> u32 {
-    let offset = self
-      .builder
-      .module()
-      .struct_layout(variant_ty)
-      .and_then(|layout| layout.offsets.get(field_index as usize).copied())
-      .unwrap_or_else(|| {
-        ice!("enum payload field {field_index} has no ABI offset in '{variant_ty}'")
-      });
-    offset as u32 / 8
   }
 
   /// True when `variant` is `<enum_name>__<variant>` for a variant of `enum_name`.

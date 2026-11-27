@@ -669,6 +669,11 @@ fn compile_and_execute(
   let mut root_warnings = Vec::new();
   let mut root_defined_symbols = std::collections::HashMap::new();
   let mut root_used_symbols = std::collections::HashSet::new();
+  // Diagnostics from dependency modules. They are reported with the module's
+  // own path; dropping them let a `use`d module bypass the escape, freeze, unit,
+  // and element-type rules (review E3/E6, decided D6).
+  let mut module_error_messages = Vec::new();
+  let mut module_warning_messages = Vec::new();
 
   let canonical_source = match source_path.canonicalize() {
     Ok(p) => p,
@@ -700,6 +705,26 @@ fn compile_and_execute(
       root_warnings = analyzer.get_warnings().to_vec();
       root_defined_symbols = analyzer.get_defined_symbols().clone();
       root_used_symbols = analyzer.get_used_symbols().clone();
+    } else {
+      let module_display = module_id.path().display().to_string();
+      for error in analyzer.get_errors() {
+        module_error_messages.push(format!(
+          "{}:{}:{}: semantic error: {}",
+          module_display,
+          error.line(),
+          error.col(),
+          error.message
+        ));
+      }
+      for warning in analyzer.get_warnings() {
+        module_warning_messages.push(format!(
+          "{}:{}:{}: Compile-time warning: {}",
+          module_display,
+          warning.line(),
+          warning.col(),
+          warning.message
+        ));
+      }
     }
   }
 
@@ -722,8 +747,13 @@ fn compile_and_execute(
     print_symbol_tables_owned(&owned_analyzer, &display_name, use_color);
   }
 
-  // Print any errors that occurred during analysis
-  if !owned_analyzer.is_valid() {
+  // Print any errors that occurred during analysis. A dependency module's
+  // diagnostics are reported against that module's path, before the root's.
+  let root_valid = owned_analyzer.is_valid();
+  for message in &module_error_messages {
+    eprintln!("{}", message.red());
+  }
+  if !root_valid {
     for error in owned_analyzer.get_errors() {
       eprintln!(
         "{}",
@@ -737,10 +767,15 @@ fn compile_and_execute(
         .red()
       );
     }
+  }
+  if !module_error_messages.is_empty() || !root_valid {
     process::exit(1);
   }
 
   // Print any warnings that occurred during analysis
+  for message in &module_warning_messages {
+    eprintln!("{}", message.yellow());
+  }
   for warning in owned_analyzer.get_warnings() {
     eprintln!(
       "{}",

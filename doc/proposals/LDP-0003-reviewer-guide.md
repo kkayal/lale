@@ -65,9 +65,10 @@ phase records only for the topic under review.
 - **The plan's Codebase map is a starting point, not current architecture.** It
   describes the pre-Phase-1 state; for example, it lists `Vec2`/`Vec3`/`Vec4`
   and a 64-byte struct hardcode, both removed by Phase 6e and Phase 2.
-- **The proposal's metadata is deliberately unchanged.** LDP-0003 stays
-  `status: draft`, with `decided` and `implemented` blank, until the external
-  review closes.
+- **The proposal's metadata is now `accepted`.** LDP-0003 was flipped from
+  `status: draft` on 2026-11-27 (decision D7), with `decided` and `implemented`
+  set to that date, after the P0 gate in synthesis §9 closed. The flip is a
+  release record, not a new design decision.
 
 ## 4. The acceptance matrix
 
@@ -187,11 +188,13 @@ frames through expression-level copies, and dispatches on
 tests pin that a fatal allocation failure leaves the old array intact.
 
 The probe also found two _different_ defects, which is why “resolved” is not
-the same as “no follow-up”: the enum **text destructor** still leaks one buffer
-when a variant payload is a struct with more than one `text` field ([T-054]),
-and a struct-field assignment from a stored value aliases the source instead of
-copying it, leaking the overwritten field ([T-055]). Both are ordinary `TODO.md`
-items, not array-design questions.
+the same as “no follow-up”: the enum **text destructor** leaked one buffer when
+a variant payload is a struct with more than one `text` field ([T-054]), and a
+struct-field assignment from a stored value aliased the source instead of
+copying it, leaking the overwritten field ([T-055]). Both were ordinary
+`TODO.md` items rather than array-design questions, and **both are fixed**
+(2026-11-27, decision D5); the fixes and their regression tests are recorded in
+`TODO.md` and in the plan's Phase 11.12.
 
 The lesson for a reviewer: in this plan, a limitation entry is a hypothesis
 until it is probed. A “✅ Resolved” entry cites the change and the regression
@@ -226,30 +229,32 @@ A second planned 1.0.0 phase, **Phase 10**, is compiler robustness rather than
 an array semantic: a failed compiler allocation must print a clear
 out-of-memory message and exit, with no language size cap. It is listed in §8.
 
-A third planned 1.0.0 phase, **Phase 11**, is the review follow-up. Its items
-are classified **direct** (ready to implement) or **decision** (needs a
+A third planned 1.0.0 phase, **Phase 11**, was the review follow-up. Its items
+were classified **direct** (ready to implement) or **decision** (needed a
 direction first), with a decision register D1–D9. The split and the
-recommendations are in the synthesis §10; the work items are in the plan's
-Phase 11.
+recommendations are in the synthesis §10; the work items and their implemented
+rulings are in the plan's Phase 11. All direct items and all nine decisions are
+implemented (2026-11-27).
 
 ## 8. Open items after this review
 
-| Item               | Nature                                                                                                              | Activation / owner                                          |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| C4-6 / A-6         | Tier C is unverified until a second backend exists                                                                  | roadmap §3.2 deliverables 5 (AOT) and 9 (conformance suite) |
-| C4-6 / A-7         | `export C fn`'s C-side linkage is structural only                                                                   | roadmap §3.2 deliverable 4 (C callback ABI under AOT)       |
-| C4-7 / Phase 10    | A compiler allocation failure prints a clear message and exits; no language size cap                                | Planned for 1.0.0; plan Phase 10                            |
-| R1, R2, R3, R5, R6 | Array-scoped review findings: `ref` temporary, analyzer state, index typing, static-zero grow, optional-array `ref` | Plan Phase 11.1–11.6 (R1/R3b/R5/R6 are decisions D1–D4)     |
-| R7–R9, R11–R12     | Diagnostic, rendering, documentation, and traceability findings                                                     | Plan Phase 11.7–11.11                                       |
-| T-056              | A non-optional RHS assigned to an optional scalar clears it                                                         | `TODO.md`; 1.0.0 gate (R4)                                  |
-| T-057              | Descriptor layout stability across compiler versions                                                                | `TODO.md`; 1.0.0 ABI freeze (D8)                            |
-| T-058              | A write through a reference or field is reported “unused”                                                           | `TODO.md` (R10)                                             |
-| T-054              | The enum text destructor frees only the first `text` of a struct payload                                            | `TODO.md`; independent of the array design                  |
-| T-055              | A struct-field assignment from a stored value aliases it and leaks the old field                                    | `TODO.md`; independent of the array design                  |
-| T-005              | An integer `^` runs in floating point, so it cannot fold                                                            | `TODO.md`; general language issue                           |
-| T-045              | A dependency module's semantic diagnostics are dropped                                                              | `TODO.md`; general module issue                             |
-| T-047              | Reciprocal units cannot be written                                                                                  | `TODO.md`; general unit grammar                             |
-| T-052              | A member read of a constant struct/enum global does not fold                                                        | `TODO.md`; general constant-folding issue                   |
+The table lists what a reviewer could still find **open**. Rows closed on
+2026-11-27 are marked ✅ and kept for the record.
+
+| Item            | Nature                                                                                                                                                                 | Activation / owner                                             |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| C4-6 / A-6      | Tier C is unverified until a second backend exists                                                                                                                     | roadmap §3.2 deliverables 5 (AOT) and 9 (conformance suite)    |
+| C4-6 / A-7      | `export C fn`'s C-side linkage is structural only                                                                                                                      | roadmap §3.2 deliverable 4 (C callback ABI under AOT)          |
+| C4-7 / Phase 10 | A compiler allocation failure prints a clear message and exits; no language size cap                                                                                   | Planned for 1.0.0; plan Phase 10                               |
+| T-005           | An integer `^` runs in floating point, so it cannot fold                                                                                                               | `TODO.md`; general language issue                              |
+| T-047           | Reciprocal units cannot be written                                                                                                                                     | `TODO.md`; general unit grammar                                |
+| T-052           | A member read of a constant struct/enum global does not fold                                                                                                           | `TODO.md`; general constant-folding issue                      |
+| ✅ R1–R12       | Array-scoped review findings, diagnostics, rendering, documentation, traceability                                                                                      | Implemented 2026-11-27; plan Phase 11                          |
+| ✅ D1–D9        | Decisions on the `ref` temporary, index width, static-zero grow, optional-array `ref`, ownership defects, module diagnostics, metadata, ABI scope, optional assignment | Implemented 2026-11-27; plan Phase 11 register                 |
+| ✅ T-045        | A dependency module's semantic diagnostics are dropped                                                                                                                 | Fixed; each module's diagnostics are reported against its path |
+| ✅ T-054, T-055 | Enum text-destructor leak; struct-field aliasing and old-field leak                                                                                                    | Fixed; independent of the array design                         |
+| ✅ T-056, T-057 | Optional-assignment clearing; descriptor layout stability                                                                                                              | Fixed (D9 wrap; D8 version-scoped layout)                      |
+| ✅ T-058        | A write through a reference or field is reported “unused”                                                                                                              | Fixed (R10)                                                    |
 
 Deferred by design (1.1 or later, not review findings): `may fail` and
 reference-liveness (`drop r`). Deferred to 2.0.0: ranged views, `readonly view`,
@@ -275,10 +280,11 @@ Recorded baseline at 2026-11-27:
 
 | Check           | Result                                                           |
 | --------------- | ---------------------------------------------------------------- |
-| `cargo nextest` | 4,034 passed, 2 skipped (workspace; 4,033 in the `lale` package) |
+| `cargo nextest` | 4,051 passed, 0 skipped (workspace; 4,050 in the `lale` package) |
 | clippy          | clean, `-D warnings`                                             |
 | doctests        | 13 passed, 1 ignored                                             |
 | `lale-validate` | 0 HIGH / 1 MEDIUM / 139 LOW (140)                                |
+| example hash    | `b370a8c7…ac7`, plain and `--roundtrip`                          |
 
 The §4 acceptance matrix is the **permanent conformance suite**, not a
 one-time review artifact. Every row's fixture is a test; the row ID appears in

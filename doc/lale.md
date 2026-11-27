@@ -1032,6 +1032,14 @@ write matrix[1][5]     // ❌ runtime error: second dimension out of bounds (5 >
 the 1-based rule. An index against a live extent is checked at runtime, since the
 extent is a value known only while the program runs.
 
+An index may have **any integer type** — `u32`, `i64`, `byte`, and so on — not
+only `u64`. The access widens it to compare with the live count. A non-integer
+subscript is a compile error:
+
+```text
+ERROR at program.lale:2:9: array index must have an integer type, not 'f64'
+```
+
 ##### Value Semantics: Copy and Move
 
 An array is a _value_: assigning, passing, or binding it follows ordinary value
@@ -1235,6 +1243,11 @@ end fn
 the reference variable itself can still be rebound to another origin. A writable
 reference may be passed where a readonly one is expected; the reverse is
 rejected.
+
+An **optional array cannot be referenced**: `ref of array of T?` is rejected, and
+so is a parameter declared `ref xs as array of T?`. An absent optional has no
+descriptor to point at, and its presence can change under the reference. Unwrap
+first, or pass the optional by value.
 
 The modifier is **`readonly`, not `const`**. It limits what the holder can do
 through _this reference_; it does not make the origin immutable, because the
@@ -1988,6 +2001,28 @@ bump(xs)            // xs[1] is now one larger
 [References to Arrays](#references-to-arrays): passing it copies nothing but the
 handle.
 
+Because the callee writes through a `ref` parameter, its argument must be
+storage the caller still owns after the call — a variable, a field, an element,
+a forwarded `ref` parameter, or a string literal (its bytes live in static
+storage). A temporary is rejected, because every write the callee made through
+the parameter would be silently discarded:
+
+```lale
+fn zero_first(ref xs as array of i32) returns i32
+    var first as i32 = xs[1]
+    xs[1] = 0 as i32
+    return first
+end fn
+
+var xs as array of i32 = [4, 5, 6]
+zero_first(xs)                       // ✅ xs[1] becomes 0
+zero_first(copy of xs)               // ✅ explicit scratch copy; the write is discarded on purpose
+// zero_first(make_array())          // ❌ the result is a temporary
+```
+
+`copy of` is the explicit exception: it asks for an independent value, and the
+call owns that copy, so writes the callee performs are meant to be discarded.
+
 For a read-only view, prefer `readonly ref of T`: it documents the intent and
 rejects accidental writes. A compiler-inferred read-only reference — one the
 compiler deduces without being told — is deferred to 2.0.0 (see
@@ -2056,6 +2091,7 @@ end if
 - `has value` / `has no value` test presence (return `bool`); `expr == nothing` and `expr != nothing` are the expression forms (either operand order)
 - `value of expr` unwraps — runtime abort if absent. Like Rust's `unwrap()` on `None`, skipping the `has value` check is a programmer error that aborts the program.
 - The compiler warns when `value of` is used on a variable that has no visible `has value` / `has no value` check in the same scope, catching unguarded unwraps at compile time.
+- **Assignment wraps, like initialisation.** A non-optional right-hand side assigned to a `T?` target makes it present: `o = 5` on an `i32?` sets both the presence flag and the payload, exactly as `var o as i32? = 5` does. Assigning an optional value (`o = p`, `o = nothing`) stores it as it stands. This holds for a local or imported variable, a `ref` parameter, a struct field (including a nested path such as `box.inner.value`), and an array element.
 - **The `?` operator**: Propagates `nothing` upward. If the expression is absent, the enclosing function returns `nothing` immediately. At the top level, it prints an error and exits with code 1. Only valid in functions returning `T?` or at the top level.
 
   ```lale

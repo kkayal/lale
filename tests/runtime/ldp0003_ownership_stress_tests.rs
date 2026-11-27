@@ -7,10 +7,8 @@
 //! leak detector, so a missing recursive destructor or a shallow copy shows up
 //! as `HEAP LEAK` rather than as a passing output comparison.
 //!
-//! Two cases from the review's matrix are still blocked by open ownership
-//! defects and are marked `#[ignore]`: an enum payload struct with more than one
-//! `text` ([T-054]) and a struct-field assignment from a stored value ([T-055]).
-//! Remove the `ignore` attributes when review decision D5 lands.
+//! The cases that were blocked by [T-054] and [T-055] are active now that
+//! review decision D5 is implemented.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -262,9 +260,8 @@ check()
 }
 
 /// Review matrix: an enum payload struct with two `text` fields must release
-/// both buffers. Blocked by [T-054] (review D5), which releases only the first.
+/// both buffers (T-054, decided D5).
 #[test]
-#[ignore = "blocked by T-054 (review D5): a struct payload with two text fields leaks the second"]
 fn enum_payload_struct_with_two_text_fields_releases_both() {
   let code = r#"
 type Payload
@@ -295,9 +292,8 @@ check()
 }
 
 /// Review matrix: assigning a stored `text` to a struct field deep-copies it and
-/// releases the overwritten field. Blocked by [T-055] (review D5).
+/// releases the overwritten field (T-055, decided D5).
 #[test]
-#[ignore = "blocked by T-055 (review D5): a stored value is stored into a field without a copy"]
 fn struct_field_assignment_from_a_stored_text_is_a_copy() {
   let code = r#"
 type Person
@@ -320,5 +316,91 @@ check()
     heap_leak_count(&stderr),
     0,
     "the overwritten field must be released and the source left owned: {stderr}"
+  );
+}
+
+/// An enum variant with two direct `text` fields releases both (T-054).
+#[test]
+fn enum_variant_with_two_text_fields_releases_both() {
+  let code = r#"
+enum E
+    Pair(text, text)
+    Empty
+end enum
+
+fn check() returns nothing
+    var e as E = Pair("a", "b")
+    write 1 as i32
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "1", "stderr: {stderr}");
+  assert_eq!(
+    heap_leak_count(&stderr),
+    0,
+    "both direct text buffers must be released: {stderr}"
+  );
+}
+
+/// A payload field that follows a multiword payload starts at a later slot
+/// word: the destructor must free the text after the `i64`, not the second
+/// word of the first text (T-044, T-054).
+#[test]
+fn enum_variant_with_text_after_a_scalar_releases_both_texts() {
+  let code = r#"
+enum E
+    Triple(text, i64, text)
+    Empty
+end enum
+
+fn check() returns nothing
+    var e as E = Triple("a", 7 as i64, "bc")
+    write 1 as i32
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "1", "stderr: {stderr}");
+  assert_eq!(
+    heap_leak_count(&stderr),
+    0,
+    "both text buffers must be released, including the one after the scalar: {stderr}"
+  );
+}
+
+/// A nested struct-field assignment copies the stored value and releases the
+/// overwritten field (T-055).
+#[test]
+fn nested_struct_field_assignment_copies_and_releases() {
+  let code = r#"
+type Inner
+    name as text
+end type
+
+type Outer
+    inner as Inner
+end type
+
+fn check() returns nothing
+    var o as Outer = Outer(Inner("Bob"))
+    var s as text = "Alice"
+    o.inner.name = s
+    write s
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "Alice", "stderr: {stderr}");
+  assert_eq!(
+    heap_leak_count(&stderr),
+    0,
+    "the nested field must be copied and the old value released: {stderr}"
   );
 }

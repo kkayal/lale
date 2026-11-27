@@ -691,3 +691,64 @@ probe()
     "the field must not be written or read after the abort, got: {stdout}"
   );
 }
+
+/// A field name is resolved against the object's **own** type, not by scanning
+/// every registered layout. `y` is field 1 of `A` and field 0 of `B`; the
+/// synthetic `optional_T` structs also carry a field called `value`. A
+/// name-based scan picked whichever layout came first, so one of the reads or
+/// writes landed at the wrong offset — and the choice changed between runs.
+#[test]
+fn a_shared_field_name_resolves_against_the_object_type() {
+  let code = r#"
+type A
+    x as i32
+    y as i32
+end type
+
+type B
+    y as i32
+    z as i32
+end type
+
+fn check() returns nothing
+    var a as A = A(1 as i32, 2 as i32)
+    var b as B = B(3 as i32, 4 as i32)
+    a.y = 7 as i32
+    b.y = 8 as i32
+    write a.x
+    write a.y
+    write b.y
+    write b.z
+end fn
+
+check()
+"#;
+  let stdout = run_interpreter(code);
+  assert_eq!(stdout.trim(), "1\n7\n8\n4", "got: {stdout}");
+}
+
+/// A nested field whose name also exists on a synthetic optional struct is read
+/// and written through the nested struct, not through the optional's payload.
+#[test]
+fn a_nested_field_named_value_uses_the_containing_struct() {
+  let code = r#"
+type Inner
+    value as i32?
+end type
+
+type Outer
+    inner as Inner
+end type
+
+fn check() returns nothing
+    var o as Outer = Outer(Inner(1 as i32))
+    o.inner.value = 5 as i32
+    write o.inner.value has value
+    write value of o.inner.value
+end fn
+
+check()
+"#;
+  let stdout = run_interpreter(code);
+  assert_eq!(stdout.trim(), "true\n5", "got: {stdout}");
+}
