@@ -1539,6 +1539,331 @@ check()
   assert_allocation_failures_are_clean(code, 20);
 }
 
+/// A struct element's fields are copied one after another; a failure in a later
+/// field releases the fields already copied and the enclosing array payload
+/// (LDP-0003 Z3.17, Annex B).
+#[test]
+fn struct_element_copy_releases_partial_fields_under_an_allocation_cap() {
+  let code = r#"
+type Pair
+    first as text
+    second as text
+end type
+
+fn check() returns nothing
+    var xs as array of Pair = [Pair("aa", "bb"), Pair("cc", "dd")]
+    var ys as array of Pair = xs
+    write ys[1].first
+end fn
+
+check()
+"#;
+  assert_allocation_failures_are_clean(code, 20);
+}
+
+/// A by-value parameter of an owning struct copies each field through the
+/// compiled leaf; a later field's failure releases the earlier one.
+#[test]
+fn struct_parameter_copy_releases_partial_fields_under_an_allocation_cap() {
+  let code = r#"
+type Pair
+    first as text
+    second as text
+end type
+
+fn show(copy p as Pair) returns nothing
+    write p.first
+end fn
+
+fn check() returns nothing
+    var xs as array of Pair = [Pair("aa", "bb")]
+    show(xs[1])
+end fn
+
+check()
+"#;
+  assert_allocation_failures_are_clean(code, 10);
+}
+
+/// An optional field copied earlier is released when a later field's copy
+/// fails, so the optional payload joins the cleanup chain like any other value.
+#[test]
+fn optional_field_copy_is_released_when_a_later_field_fails() {
+  let code = r#"
+type Three
+    a as text
+    b as text?
+    c as text
+end type
+
+fn check() returns nothing
+    var xs as array of Three = [Three("a", "b", "c")]
+    var ys as array of Three = xs
+    write ys[1].a
+end fn
+
+check()
+"#;
+  assert_allocation_failures_are_clean(code, 10);
+}
+
+/// An owning enum field is copied through its active variant, so a failure in a
+/// payload copy releases the enclosing array payload and the fields already
+/// copied (T-044, LDP-0003 Annex B).
+#[test]
+fn enum_payload_copy_is_cap_testable() {
+  let code = r#"
+enum E
+    One(text)
+    Zero
+end enum
+
+type Holder
+    e as E
+    tail as text
+end type
+
+fn check() returns nothing
+    var xs as array of Holder = [Holder(E.One("aa"), "bb")]
+    var ys as array of Holder = xs
+    switch ys[1].e
+        case One(p):
+            write p
+        case Zero:
+            write "zero"
+    end switch
+end fn
+
+check()
+"#;
+  assert_allocation_failures_are_clean(code, 10);
+}
+
+/// A constructor copies each owning place-argument; a failure while copying a
+/// later argument releases the earlier argument's copy.
+#[test]
+fn constructor_argument_copies_are_cap_testable() {
+  let code = r#"
+type Pair
+    first as text
+    second as text
+end type
+
+fn check() returns nothing
+    var words as array of text = ["aa", "bb"]
+    var p as Pair = Pair(words[1], words[2])
+    write p.first
+end fn
+
+check()
+"#;
+  assert_allocation_failures_are_clean(code, 10);
+}
+
+/// A fill copies the seed once per slot; a failure releases the payload and the
+/// slots already filled. The seed itself is the live source.
+#[test]
+fn fill_of_owning_elements_is_cap_testable() {
+  let code = r#"
+type Pair
+    first as text
+    second as text
+end type
+
+fn check() returns nothing
+    var ys as array of Pair of 3 elements filled with Pair("aa", "bb")
+    write ys[3].first
+end fn
+
+check()
+"#;
+  let (_, stderr, success) = run_lale(code);
+  assert!(success, "the uncapped run must succeed: {stderr}");
+
+  // The seed owns two text buffers and stays live on every abort; each failure
+  // must release the payload and the slots already filled.
+  for index in 1..=7 {
+    let n = index.to_string();
+    let (_, stderr, success) =
+      run_lale_with_args(&["run", "--no-color", "--alloc-fail-at", &n, "-"], code);
+    assert!(!success, "allocation {index} must fail: {stderr}");
+    assert_eq!(
+      heap_leak_count(&stderr),
+      2,
+      "a failed fill must leave only the seed's buffers (allocation {index}): {stderr}"
+    );
+  }
+}
+
+/// A fill seed read from stored storage is copied, so the fill's per-slot
+/// copies and its seed release do not consume the origin (LDP-0003 §3.1.1).
+#[test]
+fn fill_seed_from_a_stored_element_copies_it() {
+  let code = r#"
+type Pair
+    first as text
+    second as text
+end type
+
+fn check() returns nothing
+    var xs as array of Pair = [Pair("aa", "bb")]
+    var ys as array of Pair of 3 elements filled with xs[1]
+    write ys[3].first
+    write "|"
+    write xs[1].first
+end fn
+
+check()
+"#;
+  for args in [
+    &["run", "--no-color", "-"][..],
+    &["run", "--no-color", "--roundtrip", "-"][..],
+  ] {
+    let (stdout, stderr, success) = run_lale_with_args(args, code);
+    assert!(success, "program failed under {args:?}: {stderr}");
+    assert_eq!(
+      stdout.trim(),
+      "aa\n|\naa",
+      "stderr under {args:?}: {stderr}"
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "stderr under {args:?}: {stderr}"
+    );
+  }
+}
+
+/// A constructor argument copied inside an array literal receives the literal's
+/// cleanup frames, so a failure releases the enclosing payload too.
+#[test]
+fn a_nested_copy_inside_a_literal_releases_the_enclosing_payload() {
+  let code = r#"
+type Pair
+    first as text
+    second as text
+end type
+
+fn check() returns nothing
+    var words as array of text = ["aa", "bb"]
+    var xs as array of Pair = [Pair(words[1], words[2])]
+    write xs[1].first
+end fn
+
+check()
+"#;
+  let (_, stderr, success) = run_lale(code);
+  assert!(success, "the uncapped run must succeed: {stderr}");
+
+  // The `words` array is the live source: the literal payload and both argument
+  // copies must be released on failure, so every abort leaves its three buffers
+  // behind.
+  for index in 2..=4 {
+    let n = index.to_string();
+    let (_, stderr, success) =
+      run_lale_with_args(&["run", "--no-color", "--alloc-fail-at", &n, "-"], code);
+    assert!(!success, "allocation {index} must fail: {stderr}");
+    assert_eq!(
+      heap_leak_count(&stderr),
+      3,
+      "a failure after the source is live must leave only the source's buffers \
+       (allocation {index}): {stderr}"
+    );
+  }
+}
+
+/// Binding an owning struct from a stored value deep-copies it: writing one
+/// binding's field must not consume the other's buffer (LDP-0003 §3.1.1).
+#[test]
+fn binding_a_struct_from_a_stored_value_copies_it() {
+  let code = r#"
+type Pair
+    first as text
+    second as text
+end type
+
+fn check() returns nothing
+    var p as Pair = Pair("aa", "bb")
+    var q as Pair = p
+    write q.first
+    write "|"
+    write p.first
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "aa\n|\naa", "stderr: {stderr}");
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
+
+/// The same value semantics for a `text` binding.
+#[test]
+fn binding_a_text_from_a_stored_value_copies_it() {
+  let code = r#"
+fn check() returns nothing
+    var a as text = "hello"
+    var b as text = a
+    write b
+    write "|"
+    write a
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "hello\n|\nhello", "stderr: {stderr}");
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
+
+/// Assignment from a stored value copies an owning struct.
+#[test]
+fn assigning_a_struct_from_a_stored_value_copies_it() {
+  let code = r#"
+type Pair
+    first as text
+    second as text
+end type
+
+fn check() returns nothing
+    var p as Pair = Pair("aa", "bb")
+    var q as Pair = Pair("cc", "dd")
+    q = p
+    write q.first
+    write "|"
+    write p.first
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "aa\n|\naa", "stderr: {stderr}");
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
+
+/// Assignment from a stored value copies `text`.
+#[test]
+fn assigning_a_text_from_a_stored_value_copies_it() {
+  let code = r#"
+fn check() returns nothing
+    var a as text = "hello"
+    var b as text = "world"
+    b = a
+    write b
+    write "|"
+    write a
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "hello\n|\nhello", "stderr: {stderr}");
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
+
 /// `size of` reports shallow content size: `.elements × sizeof(T)` for arrays,
 /// `.bytes` for `text` and `binary`, and a pure text literal folds.
 #[test]

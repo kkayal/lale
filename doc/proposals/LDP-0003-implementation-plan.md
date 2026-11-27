@@ -2750,9 +2750,16 @@ bytes, and the nested owning-element case; each test sweeps every allocation the
 program makes until the cap is past it, and asserts that a literal failure leaves
 nothing behind and that every copy failure leaves the source's buffers only.
 
-Known limits (unchanged by this fix): an `Optional(T)` element whose payload is a
-`text` still copies through the interpreter's `DeepCopy` — the checked leaf covers
-`text`/`binary` elements and struct fields, not an optional payload.
+**Known limit — closed (2026-11-27).** The original note said an `Optional(T)`
+element whose payload is a `text` still copies through the interpreter's
+`DeepCopy`. The C4-3 probe showed the limit was broader and not
+optional-specific: a type that owned only `text` / `binary` / optional payloads
+(no dynamic array) lowered its whole copy to `DeepCopy`, and the compiled struct
+copy did not track the fields it had already built. The copy dispatch now uses
+the compiled path for every owning aggregate, and the cleanup chain records each
+completed value (struct field, optional payload, call argument, parameter, fill
+slot). Enum copies dispatch on the active variant and are compiled too; the
+remaining enum limitation is in the text destructor, not the copy (see C4-3).
 
 #### The original defect
 
@@ -3727,24 +3734,87 @@ the proposal or removal from the plan. All five are resolved.
 
 ### Category 4 — known limitations recorded by this plan
 
-These are accepted for now, each with a tracked entry where one exists. The
-question for each is whether 1.0.0 accepts it or schedules it. Item 8 was a
-silent-error decision; it is now resolved by flattening the memory model.
+These are accepted for now. Items 1, 2, 4, and 5 are general limitations,
+tracked in `TODO.md`; they need no array decision. Item 3 is resolved; items 6
+and 7 are plan-specific: the question for each is whether 1.0.0 accepts it or
+schedules it. Item 8 was a silent-error decision; it is now resolved by
+flattening the memory model.
 
-1. **C4-1 — Reciprocal units cannot be written** (`<1/K>`), so
-   `#unit of inverse(m)` has no readable spelling to compare against
-   `[T-047]`.
-2. **C4-2 — A dependency module's semantic diagnostics are dropped**
-   `[T-045]`: the array escape, freeze, unit, and element-type rules are
-   unenforced in a `use`d module; IR generation repeats only the C-ABI checks.
+1. **C4-1 — Reciprocal units cannot be written** — **tracked in [T-047]; not
+   an array limitation.** The array side (`inverse`'s reciprocal unit) is
+   implemented and tested; the missing `<1/K>` spelling is general unit
+   grammar.
+2. **C4-2 — A dependency module's semantic diagnostics are dropped** —
+   **tracked in [T-045]; not an array limitation.** The array escape, freeze,
+   unit, and element-type rules are unenforced in a `use`d module; IR
+   generation repeats only the C-ABI checks.
 3. **C4-3 — An `Optional(text)` element copy bypasses the checked leaf** under
-   `--alloc-fail-at` (A-2's known limit): a failing allocation inside the
-   interpreter's `DeepCopy` for that one shape is not a compiled check.
-4. **C4-4 — An integer `^` stays on the runtime path** `[T-005]`: the
-   interpreter computes it in floating point while keeping the integer result
-   type, so folding would disagree with the program.
-5. **C4-5 — A member read of a constant struct/enum global does not fold**
-   `[T-052]`; an element of a constant array does.
+   `--alloc-fail-at` (A-2's known limit). **✅ Resolved (2026-11-27).** The probe
+   found the note understated and mislabelled the shape:
+
+   - Optional element types have no spelling in 1.0.0 (§2.1.2), so the literal
+     "`Optional(text)` element" cannot occur.
+   - The reachable shape is an `Optional(text)` **field** of a struct that is
+     copied (a struct element of an array, for example). The same leak occurs
+     with no optional and no array at all: a struct with two `text` fields
+     copied by value abandoned the first field when the second copy failed.
+   - The cause was the copy dispatch. A type that owned only `text` / `binary` /
+     optional payloads (no dynamic array) lowered its whole copy to the
+     interpreter's `DeepCopy`, which has no compiled failure branch; and even
+     the compiled struct copy did not track the fields it had already built.
+
+   What changed:
+
+   - `emit_owned_value_copy_guarded` copies **any** optional whose payload owns
+     heap data (presence branch, payload copy, rebuild) and carries the
+     enclosing cleanup frames into the payload.
+   - A struct copy records each owning field, and a fill / array / parameter /
+     argument copy records each completed value, as a `CopyCleanup::Value`
+     frame. A failure releases the frames innermost-first.
+   - The copy dispatch uses `type_owns_heap_data` instead of
+     `type_owns_dynamic_array` for by-value parameters, returns, variable
+     bindings (including a field or element read), whole-variable assignments,
+     field/element assignments from an array-element borrow, constructor
+     arguments, array-literal elements, and fill slots. A fill seed read from
+     stored storage is copied into the fill, so its per-slot copies and its
+     post-loop release cannot consume the origin.
+   - Enum copies dispatch on the active variant and copy each owning payload
+     field through the compiled path.
+   - Expression-level copies (a literal element, a fill seed, a constructor
+     argument) inherit the enclosing frames through `IrGenerator::copy_frames`,
+     so a nested call cannot bypass them.
+
+   Tests: `struct_element_copy_releases_partial_fields_under_an_allocation_cap`,
+   `struct_parameter_copy_releases_partial_fields_under_an_allocation_cap`,
+   `optional_field_copy_is_released_when_a_later_field_fails`,
+   `enum_payload_copy_is_cap_testable`,
+   `constructor_argument_copies_are_cap_testable`,
+   `fill_of_owning_elements_is_cap_testable`,
+   `fill_seed_from_a_stored_element_copies_it`,
+   `a_nested_copy_inside_a_literal_releases_the_enclosing_payload`, and the
+   value-semantics regressions `binding_a_struct_from_a_stored_value_copies_it`,
+   `binding_a_text_from_a_stored_value_copies_it`,
+   `assigning_a_struct_from_a_stored_value_copies_it`, and
+   `assigning_a_text_from_a_stored_value_copies_it`
+   (`tests/runtime/dynamic_array_tests.rs`).
+
+   Residual: the **enum text destructor** still assumes a variant payload field
+   is a direct `text`, so an enum whose payload is a struct with more than one
+   `text` field leaks one buffer on a normal run (`collect_text_allocas` frees
+   only the first word of a struct-typed payload field). The enum copy itself is
+   compiled now; the leak is in destruction and is tracked in [T-054].
+
+   The field-assignment ownership gap found by the same probe — a stored RHS is
+   stored into a field without a copy, and the overwritten field is not released
+   — is [T-055].
+
+4. **C4-4 — An integer `^` stays on the runtime path** — **tracked in
+   [T-005]; not an array limitation.** The interpreter computes it in floating
+   point while keeping the integer result type, so folding would disagree with
+   the program.
+5. **C4-5 — A member read of a constant struct/enum global does not fold** —
+   **tracked in [T-052]; not an array limitation.** An element of a constant
+   array does.
 6. **C4-6 — Tier C is unverified until a second backend exists** (A-6), and a
    C-ABI export's C-side linkage is structural only (A-7).
 7. **C4-7 — Folding has no size cap, so a huge global costs compiler memory.**
@@ -3788,6 +3858,6 @@ o.inner.values` and the implicit reference an inline read produces write
 ### Current counts
 
 After the category-1 fixes, the C3-2 equality tests, the C3-3 Hadamard-division
-work, and the resize-diagnostic alignment: **3,999 tests** in the `lale` package
-(**4,000** in the workspace), clippy-clean, and the acceptance matrix is green
-for every row the tests exercise.
+work, the resize-diagnostic alignment, and the C4-3 copy-dispatch fix:
+**4,011 tests** in the `lale` package (**4,012** in the workspace), clippy-clean,
+and the acceptance matrix is green for every row the tests exercise.

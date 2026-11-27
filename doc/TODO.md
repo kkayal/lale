@@ -20,44 +20,47 @@ convenience only and may change.
 8. LSP code actions — Small (~1–2 d)
 9. ✅ ~~Nested field-assignment target diagnostics~~ — Small (~0.5–1 d) — [T-048]
 10. A failing `assert` aborts with an interpreter error instead of its message — Small (~0.5 d) — [T-053]
-11. `pointer to` behind `unsafe` — Small–Medium (~1–2 d)
-12. Integer `^` stores a float under an integer result type — Small–Medium (~1–2 d) — [T-005]
-13. Dependency-module semantic diagnostics are dropped — Small–Medium (~0.5–1 d) — [T-045]
-14. ✅ ~~`#unit of` over any expression~~ — Medium (~1–2 d) — [T-046]
-15. Reciprocal unit spellings — Medium (~1–2 d) — [T-047] — _after #14_
-16. ✅ ~~Enum payload tagged-union layout~~ — Medium (~2–4 d) — [T-044] — _unblocked enum-variant array fields_
-17. User-specified numeric formatting — Medium (~2–4 d)
-18. Compile-time `#when` / `#match` / `#switch` — Medium (~2–4 d)
-19. Named arguments for type constructors — Medium (~2–4 d)
-20. LSP go-to-definition (cross-file) — Medium (~2–4 d)
-21. LSP go-to-references — Medium (~2–4 d)
-22. LSP rename symbol — Medium (~2–3 d) — _after #21_
-23. LSP formatting — Medium (~2–4 d)
-24. Enforce the module API at call sites — Medium (~2–4 d) — [T-049] — _after [T-007] and [T-031] item 5_
-25. Additional stdlib functions — Medium (~3–5 d)
-26. Arena/region-based allocation — Medium–Large (~3–7 d)
-27. ✅ ~~Runtime-error formatting in the IR (AOT/self-hosting consistency)~~ — Medium–Large (~3–7 d)
-28. Remaining constant-propagation extensions — Medium–Large (~3–7 d) — _after #12, #18_
-29. Narrow integer widths — Large (~1–2 w)
-30. AOT materialises values in canonical little-endian — Small (~0.5–1 d) — _once AOT exists_
-31. Review error reporting pipeline — Large (~1–2 w)
-32. Resource types with destructors — Large (~1–2 w)
-33. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #31 (soft)_
-34. ✅ ~~Module-level constants: both array forms fold~~ — [T-050]
-35. ✅ ~~Stale bounds-check and implementation-status documentation~~ — Small (~0.5 d) — [T-051]
+11. An enum payload that is a struct with more than one `text` leaks all but the first — Small (~0.5–1 d) — [T-054]
+12. Struct-field assignment aliases a stored value and leaks the old field — Small (~0.5–1 d) — [T-055]
+13. `pointer to` behind `unsafe` — Small–Medium (~1–2 d)
+14. Integer `^` stores a float under an integer result type — Small–Medium (~1–2 d) — [T-005]
+15. Dependency-module semantic diagnostics are dropped — Small–Medium (~0.5–1 d) — [T-045]
+16. ✅ ~~`#unit of` over any expression~~ — Medium (~1–2 d) — [T-046]
+17. Reciprocal unit spellings — Medium (~1–2 d) — [T-047] — _after #16_
+18. ✅ ~~Enum payload tagged-union layout~~ — Medium (~2–4 d) — [T-044] — _unblocked enum-variant array fields_
+19. User-specified numeric formatting — Medium (~2–4 d)
+20. Compile-time `#when` / `#match` / `#switch` — Medium (~2–4 d)
+21. Named arguments for type constructors — Medium (~2–4 d)
+22. LSP go-to-definition (cross-file) — Medium (~2–4 d)
+23. LSP go-to-references — Medium (~2–4 d)
+24. LSP rename symbol — Medium (~2–3 d) — _after #23_
+25. LSP formatting — Medium (~2–4 d)
+26. Enforce the module API at call sites — Medium (~2–4 d) — [T-049] — _after [T-007] and [T-031] item 5_
+27. Additional stdlib functions — Medium (~3–5 d)
+28. Arena/region-based allocation — Medium–Large (~3–7 d)
+29. ✅ ~~Runtime-error formatting in the IR (AOT/self-hosting consistency)~~ — Medium–Large (~3–7 d)
+30. Remaining constant-propagation extensions — Medium–Large (~3–7 d) — _after #14, #20_
+31. Narrow integer widths — Large (~1–2 w)
+32. AOT materialises values in canonical little-endian — Small (~0.5–1 d) — _once AOT exists_
+33. Review error reporting pipeline — Large (~1–2 w)
+34. Resource types with destructors — Large (~1–2 w)
+35. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #33 (soft)_
+36. ✅ ~~Module-level constants: both array forms fold~~ — [T-050]
+37. ✅ ~~Stale bounds-check and implementation-status documentation~~ — Small (~0.5 d) — [T-051]
 
 Notes on the non-obvious placements:
 
 - **#6 after #2** — the trailing-comments change should follow the comment-representation decision to avoid rework.
 - **#9 is the diagnostic only** — extending assignment targets to the full postfix chain is [T-032] row 4, which this fix does not wait for.
-- **#13 does not wait for #31** — a dependency module's dropped diagnostics are a local pipeline defect; the wider error-reporting refactor is not a prerequisite.
-- **#15 after #14** — satisfied: [T-046] is closed, so a reciprocal unit's
+- **#11 and #12 come from LDP-0003 C4-3** — both are pre-existing ownership defects found while closing the aggregate-copy cleanup; they are small and independent of the array work.
+- **#15 does not wait for #33** — a dependency module's dropped diagnostics are a local pipeline defect; the wider error-reporting refactor is not a prerequisite.
+- **#17 after #16** — satisfied: [T-046] is closed, so a reciprocal unit's
   observable `#unit of` check exists; the grammar addition can land on its own.
-- **#16 unblocks the enum-variant half of LDP-0003 Phase 4b-1** — array-typed variant fields stay gated until the payload slot can hold a descriptor; the same layout fixes the existing `text` variant payload failure.
-- **#22 after #21** — rename is built on go-to-references (hard dependency).
-- **#24 after [T-007] and [T-031] item 5** — enforcing the module API where a call is resolved needs the signature-keyed lookup and the `use` vs `import fn` decision.
-- **#28 after #12 and #18** — `pow` folding must match integer-power semantics, and `eval_const_value` consolidation assumes `#switch` exists.
-- **#33 after #31** — the audit is a _soft_ "ideally after" the error-pipeline refactor; if you'd rather run it at the next release boundary regardless, it can move up to the Medium tier.
+- **#18 unblocks the enum-variant half of LDP-0003 Phase 4b-1** — array-typed variant fields stay gated until the payload slot can hold a descriptor; the same layout fixes the existing `text` variant payload failure.
+- **#24 after #23** — rename is built on go-to-references (hard dependency).
+- **#26 after [T-007] and [T-031] item 5** — enforcing the module API where a call is resolved needs the signature-keyed lookup and the `use` vs `import fn` decision.
+- **#30 after #14 and #20** — `pow` folding must match integer-power semantics, and `eval_const_value` consolidation assumes `#switch` exists.
+- **#35 after #33** — the audit is a _soft_ "ideally after" the error-pipeline refactor; if you'd rather run it at the next release boundary regardless, it can move up to the Medium tier.
 
 ## Next Priority Features (ranked by impact)
 
@@ -1053,10 +1056,12 @@ Not registered — basic indentation and spacing rules
 
     #### Resolution
 
-    `try_generate_assign` releases the old `text` payload before the store; the
-    same path covers a `text` held by a struct field. A dynamic-array element's
-    `text` is still copied before the release when the value borrows the array.
-    Regression test: `text_reassignment_releases_the_previous_buffer`
+    `try_generate_assign` releases the old `text` payload before the store for a
+    whole variable. A `text` held by a struct **field** is not covered: the field
+    fallback neither copies a stored RHS nor releases the overwritten field
+    (follow-up: [T-055]). A dynamic-array element's `text` is still copied before
+    the release when the value borrows the array. Regression test:
+    `text_reassignment_releases_the_previous_buffer`
     (`tests/runtime/dynamic_array_tests.rs`). The leak detector reports no
     `HEAP LEAK`.
 
@@ -1227,7 +1232,8 @@ Not registered — basic indentation and spacing rules
       the enum's flat i64 words would shift every field after a multi-word payload
       (`Named(text)` then `i64` read the `i64` as 0).
     - `collect_text_allocas` maps each owning variant field's byte offset to the
-      enum word that carries it, so a `text` payload is released exactly once.
+      enum word that carries it, so a **direct** `text` payload is released
+      exactly once. A struct-typed payload field is [T-054].
     - `type_owns_dynamic_array` / `type_owns_heap_data` see through an enum to its
       variants, so an enum that owns a payload is copied and destroyed like any
       other owning aggregate.
@@ -1248,7 +1254,9 @@ Not registered — basic indentation and spacing rules
 
     #### Known limitations
 
-    None for 1.0.0. A sub-word payload field (`i8`, `bool`, `u8`) keeps its value
+    One open follow-up: [T-054], a struct-typed payload field with more than one
+    `text` leaks all but the first because the text pass reads only the field's
+    first word. A sub-word payload field (`i8`, `bool`, `u8`) keeps its value
     because a variant struct is word-aligned (ABI_SPECIFICATION.md §2), and a fill
     clause accepts a variant value directly: a variant constructor returns a value
     of the enum type, so `filled with Nothing` needs no `as` conversion.
@@ -1759,6 +1767,147 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     #### Depends on
 
     Nothing.
+
+25. **[T-054] An enum payload that is a struct with more than one `text` leaks all but the first**
+
+    #### Status
+
+    🟢 Not started — pre-existing; found while closing LDP-0003 C4-3
+
+    #### Source
+
+    `src/ir_gen.rs` `collect_text_allocas` (the enum arm) and `enum_word_index`.
+
+    #### Problem
+
+    The enum text pass treats every owning payload field as a direct `text`: it
+    extracts field 0 of the field's value as a `raw_ptr` and stores it in one
+    slot. When the field type is a **struct** with its own owning fields, that
+    word is the struct's first text pointer, and every later pointer is never
+    collected.
+
+    ```lale
+    type Payload
+        a as text
+        b as text
+    end type
+
+    enum E
+        One(Payload)
+        Zero
+    end enum
+
+    fn show(copy e as E) returns nothing
+        switch e
+            case One(p):
+                write p.a
+            case Zero:
+                write "zero"
+        end switch
+    end fn
+
+    var e as E = E.One(Payload("aa", "bb"))
+    show(e)
+    ```
+
+    The run prints `aa` and reports one leaked 3-byte buffer (`"bb"`). The copy
+    side is correct: `emit_owned_value_copy_guarded` dispatches on the active
+    variant and copies every owning payload field (LDP-0003 implementation plan
+    C4-3). The leak is in destruction.
+
+    #### Fix
+
+    Load the active variant struct from a slot — the pattern `clear_enum_value`
+    and the compiled enum copy use — then recurse into each owning payload field
+    with `collect_text_allocas`, pushing every pointer into `out` instead of
+    overwriting one slot. Keep the null initialization for a variant with no
+    text.
+
+    #### Tests
+    - The program above reports no `HEAP LEAK`.
+    - A variant with a direct `text` payload still frees exactly once.
+    - A fieldless variant stays a no-op.
+    - `--roundtrip` variant.
+
+    #### Effort
+
+    Small (~0.5–1 d), including the regression tests.
+
+    #### Depends on
+
+    Nothing. Extends [T-044]'s payload-slot work; the copy half is done.
+
+26. **[T-055] Struct-field assignment aliases a stored owning value and leaks the old field**
+
+    #### Status
+
+    🟢 Not started — pre-existing; found while closing LDP-0003 C4-3
+
+    #### Source
+
+    `src/ir_gen.rs` `try_generate_assign` (the non-array struct-field fallback
+    around `field_ptr`) and `rebuild_field_value`'s field arm.
+
+    #### Problem
+
+    The field-assignment path copies a value only when it **borrows an array
+    element**. A value read from ordinary storage is stored as-is, although the
+    field then shares a buffer the source still owns (LDP-0003 §3.1.1), and the
+    field being overwritten is never released.
+
+    ```lale
+    type Person
+        name as text
+    end type
+
+    fn check() returns nothing
+        var p as Person = Person("Bob")
+        var s as text = "Alice"
+        p.name = s
+        write s
+    end fn
+
+    check()
+    ```
+
+    `write s` prints `Alice` — the field and the variable share one buffer — and
+    the run reports one leaked 4-byte buffer: the overwritten `"Bob"`. At scope
+    exit both owners free the shared `"Alice"` buffer (the allocator tolerates
+    the second free). Reading `p.name` before `s` makes the aliasing visible as a
+    dangling `s`, because a `text` field read currently releases the field's
+    buffer ([T-042]).
+
+    A field assignment from a literal has the same old-field leak:
+    `p.name = "Alice"` reports the 4-byte `"Bob"` leak even though the new value
+    is an rvalue.
+
+    #### Fix
+
+    In the non-array field/element assignment path:
+    - Copy an owning RHS that reads stored storage
+      (`expr_reads_stored_owning_value`) with the compiled
+      `emit_owned_value_copy`, not only an array-element borrow.
+    - Release the overwritten field before the store, with the same two-step
+      split as scope exit: `emit_owned_text_destroy` unless the field type owns
+      a dynamic array, then `emit_owned_value_destroy` / the register
+      destructor.
+    - Apply the same rule in `rebuild_field_value`'s field arm for nested field
+      paths.
+
+    #### Tests
+    - `p.name = s`; `write s` prints `Alice`, and the run reports no leak.
+    - `p.name = "Alice"` releases the old `"Bob"` (no leak).
+    - A field whose struct also owns a dynamic array follows the same rules.
+    - `--roundtrip` variants.
+
+    #### Effort
+
+    Small (~0.5–1 d).
+
+    #### Depends on
+
+    Nothing. Relates to [T-040] (whole-variable reassignment), [T-042] (field
+    reads), and [T-048] (nested field targets).
 
 ---
 

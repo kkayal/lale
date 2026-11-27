@@ -396,27 +396,39 @@ pub struct IrGenerator<'a> {
   /// defined in that block, because a value created inside a conditional branch
   /// may never execute while the statement's continuation still runs.
   statement_temp_frames: Vec<(usize, Option<BlockId>)>,
+  /// Cleanup frames of the enclosing partial copy while an expression is being
+  /// generated inside it (a literal element or a fill seed). A copy reached
+  /// through expression generation merges these frames, so a failure inside a
+  /// nested call releases the enclosing payloads (LDP-0003 Annex B). Empty
+  /// outside such an expression.
+  copy_frames: Vec<CopyCleanup>,
 }
 
-/// A partially built dynamic-array copy that must be released if a deeper
+/// One frame of a partially built copy that must be released if a deeper
 /// allocation fails (LDP-0003 Z3.17).
 ///
-/// A copy allocates its payload first and each owning element afterwards, so a
-/// failure inside an element's copy leaves the enclosing frames' payloads — and
-/// the elements already stored in them — allocated. Recording each frame lets
-/// the failure path release them before the abort, innermost first, because an
-/// element is only stored into its parent after its own copy has succeeded (so
-/// the reverse order can never double-free).
+/// A copy allocates its buffers first and each owning member afterwards, so a
+/// failure inside a member's copy leaves the enclosing frames' payloads — and
+/// the members already built — allocated. Recording each frame lets the failure
+/// path release them before the abort, innermost first: a member is only stored
+/// into its parent after its own copy has succeeded, so the reverse order can
+/// never double-free.
 #[derive(Clone)]
-struct CopyCleanup {
-  /// The destination payload: the elements copied so far live here.
-  payload: ValueId,
-  /// How many elements have already been stored, as an `i64` value. It is the
-  /// progress at the point where a deeper allocation can fail, so it must be a
-  /// value in scope there rather than a slot read at failure time.
-  count: ValueId,
-  /// The element type, which decides how each copied element is destroyed.
-  element: IrType,
+enum CopyCleanup {
+  /// A dynamic-array payload with the elements already stored in it.
+  Elements {
+    /// The destination payload: the elements copied so far live here.
+    payload: ValueId,
+    /// How many elements have already been stored, as an `i64` value. It is the
+    /// progress at the point where a deeper allocation can fail, so it must be a
+    /// value in scope there rather than a slot read at failure time.
+    count: ValueId,
+    /// The element type, which decides how each copied element is destroyed.
+    element: IrType,
+  },
+  /// An owning aggregate value already copied (a struct field, or a value stored
+  /// by a nested copy). The failure path releases its heap buffers.
+  Value { value: ValueId, ty: IrType },
 }
 
 impl<'a> IrGenerator<'a> {
@@ -518,6 +530,7 @@ impl<'a> IrGenerator<'a> {
       on_exit_stmts: Vec::new(),
       statement_temporaries: Vec::new(),
       statement_temp_frames: Vec::new(),
+      copy_frames: Vec::new(),
     }
   }
 
@@ -4532,7 +4545,7 @@ impl<'a> IrGenerator<'a> {
           && matches!(self.get_value_type(value), IrType::Optional(_))
           && Self::expr_reads_stored_owning_value(value_expr) =>
       {
-        Some(self.emit_optional_dynamic_array_deep_copy(value, inner))
+        Some(self.emit_optional_deep_copy_guarded(value, inner, &[]))
       }
       // `value of o` on a stored optional hands out the payload descriptor: a
       // binding needs its own copy. The optional wrap below still applies.
@@ -4552,10 +4565,12 @@ impl<'a> IrGenerator<'a> {
       {
         Some(self.emit_dynamic_array_deep_copy(value, &ir_type))
       }
-      // A struct that owns an array field copies its payloads when bound from
-      // stored storage; an owned rvalue is moved (LDP-0003 §3.1.1).
-      (IrType::Struct { .. }, Some(value))
-        if self.type_owns_dynamic_array(&ir_type)
+      // Any owning aggregate bound from stored storage copies its buffers; an
+      // owned rvalue is moved (LDP-0003 §3.1.1). The compiled copy carries the
+      // partial-copy cleanup, so a failing allocation releases what it built
+      // (Annex B).
+      (_, Some(value))
+        if self.type_owns_heap_data(&ir_type)
           && Self::expr_reads_stored_owning_value(value_expr) =>
       {
         Some(self.emit_owned_value_copy(value, &ir_type))
@@ -4571,8 +4586,12 @@ impl<'a> IrGenerator<'a> {
       Some(value)
         if !matches!(ir_type, IrType::DynamicArray { .. })
           && Self::needs_deep_copy(&ir_type)
+          && !self.type_owns_heap_data(&ir_type)
           && self.expr_borrows_dynamic_array_element(value_expr) =>
       {
+        // An owning value read from an element was already copied above; this
+        // keeps the scalar-only aggregate path (a word copy with no buffers)
+        // for the types that own nothing.
         Some(self.builder.deep_copy(value, ir_type.clone()))
       }
       other => other,
@@ -4783,13 +4802,13 @@ impl<'a> IrGenerator<'a> {
             self.assign_optional_dynamic_array(ptr, &optional_type, &inner_type, &assign.value)?;
             return Ok(());
           }
-          // A struct that owns an array field follows value semantics on
-          // reassignment: a value read from stored storage is deep-copied, an
-          // owned rvalue is moved, and the old payloads are released before the
-          // new value is stored (LDP-0003 §2.1.8, §3.1.1).
-          if matches!(var_info.var_type, IrType::Struct { .. })
-            && self.type_owns_dynamic_array(&var_info.var_type)
-          {
+          // An owning aggregate follows value semantics on reassignment: a value
+          // read from stored storage is deep-copied, an owned rvalue is moved,
+          // and the old buffers are released before the new value is stored
+          // (LDP-0003 §2.1.8, §3.1.1). The compiled copy carries the
+          // partial-copy cleanup, so a failing allocation releases what it built
+          // (Annex B).
+          if self.type_owns_heap_data(&var_info.var_type) {
             let value =
               self.try_generate_expr_with_resolved_type(&assign.value, Some(&var_info.var_type))?;
             let value = if Self::expr_reads_stored_owning_value(&assign.value) {
@@ -4798,6 +4817,9 @@ impl<'a> IrGenerator<'a> {
               self.take_statement_temp(value);
               value
             };
+            if !self.type_owns_dynamic_array(&var_info.var_type) {
+              self.emit_owned_text_destroy(ptr, &var_info.var_type);
+            }
             self.emit_owned_value_destroy(ptr, &var_info.var_type);
             self.builder.store(value, ptr);
             return Ok(());
@@ -5111,7 +5133,11 @@ impl<'a> IrGenerator<'a> {
             let value = if Self::needs_deep_copy(&field_type)
               && self.expr_borrows_dynamic_array_element(&assign.value)
             {
-              self.builder.deep_copy(value, field_type.clone())
+              if self.type_owns_heap_data(&field_type) {
+                self.emit_owned_value_copy(value, &field_type)
+              } else {
+                self.builder.deep_copy(value, field_type.clone())
+              }
             } else {
               value
             };
@@ -5298,7 +5324,11 @@ impl<'a> IrGenerator<'a> {
           let value = if Self::needs_deep_copy(&field_type)
             && self.expr_borrows_dynamic_array_element(&assign.value)
           {
-            self.builder.deep_copy(value, field_type.clone())
+            if self.type_owns_heap_data(&field_type) {
+              self.emit_owned_value_copy(value, &field_type)
+            } else {
+              self.builder.deep_copy(value, field_type.clone())
+            }
           } else {
             value
           };
@@ -5487,14 +5517,16 @@ impl<'a> IrGenerator<'a> {
         match self.get_value_type(value) {
           IrType::Optional(_) => {
             if Self::expr_reads_stored_owning_value(value_expr) {
-              self.emit_optional_dynamic_array_deep_copy(value, inner)
+              let frames = self.copy_frames.clone();
+              self.emit_optional_deep_copy_guarded(value, inner, &frames)
             } else {
               value
             }
           }
           IrType::Ptr(_) => {
             let loaded = self.builder.load(value, inner.clone());
-            let copied = self.emit_dynamic_array_deep_copy(loaded, inner);
+            let frames = self.copy_frames.clone();
+            let copied = self.emit_dynamic_array_deep_copy_guarded(loaded, inner, &frames);
             self.builder.some(copied)
           }
           IrType::DynamicArray { .. } => {
@@ -5502,7 +5534,8 @@ impl<'a> IrGenerator<'a> {
             let descriptor = if moved {
               value
             } else {
-              self.emit_dynamic_array_deep_copy(value, inner)
+              let frames = self.copy_frames.clone();
+              self.emit_dynamic_array_deep_copy_guarded(value, inner, &frames)
             };
             let wrapped = self.builder.some(descriptor);
             if moved {
@@ -7039,19 +7072,44 @@ impl<'a> IrGenerator<'a> {
     Ok(allocation)
   }
 
-  /// Release one partially built copy: destroy the elements already stored, then
+  /// Release one partially built copy: destroy the members already stored, then
   /// free the payload.
   fn emit_partial_copy_cleanup(&mut self, frame: &CopyCleanup) {
-    self.emit_element_destroy_range(frame.payload, frame.count, &frame.element, "alloc.cleanup");
-    if !self.builder.module().has_extern_func("__lale_free_pointer") {
-      ice!(
-        "`__lale_free_pointer` is not declared, so a failed copy cannot release its partial \
-         payload"
-      );
+    match frame {
+      CopyCleanup::Elements {
+        payload,
+        count,
+        element,
+      } => {
+        self.emit_element_destroy_range(*payload, *count, element, "alloc.cleanup");
+        if !self.builder.module().has_extern_func("__lale_free_pointer") {
+          ice!(
+            "`__lale_free_pointer` is not declared, so a failed copy cannot release its partial \
+             payload"
+          );
+        }
+        self
+          .builder
+          .call_void_named("__lale_free_pointer", vec![*payload]);
+      }
+      CopyCleanup::Value { value, ty } => self.emit_register_value_release(*value, ty),
     }
-    self
-      .builder
-      .call_void_named("__lale_free_pointer", vec![frame.payload]);
+  }
+
+  /// Release an in-register owning value that a failed copy had already built.
+  ///
+  /// This mirrors the scope-exit split: `text` / `binary` bytes have their own
+  /// pass, and the dynamic-array destructor must not walk the same bytes a
+  /// second time (T-040). An owning value that reaches a cleanup frame is
+  /// always fully built — the copy only records it after success — so releasing
+  /// it cannot free a partial buffer.
+  fn emit_register_value_release(&mut self, value: ValueId, ty: &IrType) {
+    if !self.type_owns_dynamic_array(ty) {
+      let slot = self.builder.alloca(ty.clone());
+      self.builder.store(value, slot);
+      self.emit_owned_text_destroy(slot, ty);
+    }
+    self.emit_register_value_destroy(value, ty);
   }
 
   /// The byte offset of `index` elements, as i64.
@@ -7638,6 +7696,11 @@ impl<'a> IrGenerator<'a> {
     //   * by-value parameters (`copy` or the default) receive an SSA value;
     //     `str` values are deep-copied so the callee owns an independent buffer.
     //     Everything else is stored into a fresh stack slot like a local.
+    //
+    // A parameter copy that fails must release the copies already made for the
+    // earlier parameters (LDP-0003 Annex B). Caller-owned array descriptors are
+    // arguments, not copies, and stay out of the chain.
+    let mut parameter_frames: Vec<CopyCleanup> = Vec::new();
     for param in &fn_def.parameters {
       let param_type = self.type_name_to_ir_type(&param.type_annotation);
 
@@ -7663,15 +7726,25 @@ impl<'a> IrGenerator<'a> {
         // "Passing by value — rvalue moves, lvalue copies"). The same holds for
         // an optional array, whose descriptor the caller hands over inside the
         // optional payload. The callee's frame cleanup releases it exactly once.
+        let callee_copies =
+          !Self::is_owning_array_parameter(&param_type) && self.type_owns_heap_data(&param_type);
         let bound_value = if Self::is_owning_array_parameter(&param_type) {
           param_value_id
-        } else if self.type_owns_dynamic_array(&param_type) {
-          self.emit_owned_value_copy(param_value_id, &param_type)
+        } else if self.type_owns_heap_data(&param_type) {
+          // Every owning aggregate copies through the compiled path so a
+          // failing allocation releases its partial work (LDP-0003 Annex B).
+          self.emit_owned_value_copy_guarded(param_value_id, &param_type, &parameter_frames)
         } else if Self::needs_deep_copy(&param_type) {
           self.builder.deep_copy(param_value_id, param_type.clone())
         } else {
           param_value_id
         };
+        if callee_copies {
+          parameter_frames.push(CopyCleanup::Value {
+            value: bound_value,
+            ty: param_type.clone(),
+          });
+        }
 
         // Allocate stack storage for this parameter and store the (possibly
         // copied) incoming value into it.
@@ -8476,7 +8549,7 @@ impl<'a> IrGenerator<'a> {
               && !moves_local
               && Self::expr_is_owned_place(value_expr) =>
           {
-            if self.type_owns_dynamic_array(ret_ty) {
+            if self.type_owns_heap_data(ret_ty) {
               self.emit_owned_value_copy(value, ret_ty)
             } else {
               self.builder.deep_copy(value, ret_ty.clone())
@@ -10215,7 +10288,7 @@ impl<'a> IrGenerator<'a> {
           }
           let loaded = self.builder.load(address, value_type.clone());
           if operand_is_temporary && self.type_owns_heap_data(&value_type) {
-            let copied = self.builder.deep_copy(loaded, value_type.clone());
+            let copied = self.emit_owned_value_copy(loaded, &value_type);
             self.register_owned_temp(copied);
             return Ok(copied);
           }
@@ -12187,9 +12260,10 @@ impl<'a> IrGenerator<'a> {
           // §3.1.2).
           if operand_is_temporary && self.type_owns_heap_data(inner) {
             let copied = if matches!(inner.as_ref(), IrType::DynamicArray { .. }) {
-              self.emit_dynamic_array_deep_copy(unwrapped, inner)
+              let frames = self.copy_frames.clone();
+              self.emit_dynamic_array_deep_copy_guarded(unwrapped, inner, &frames)
             } else {
-              self.builder.deep_copy(unwrapped, inner.as_ref().clone())
+              self.emit_owned_value_copy(unwrapped, inner)
             };
             self.register_owned_temp_as(copied, inner.as_ref().clone());
             return copied;
@@ -12571,7 +12645,7 @@ impl<'a> IrGenerator<'a> {
       } else {
         value
       };
-      let copied = self.builder.deep_copy(value, target.clone());
+      let copied = self.emit_owned_value_copy(value, &target);
       // The copy owns its data. A binding claims it (`take_statement_temp`); an
       // unbound use (an equality, say) is released at the end of its statement.
       self.register_owned_temp_as(copied, target.clone());
@@ -13245,9 +13319,18 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
-  /// Deep-copy an optional dynamic array value: copy the payload when it is
-  /// present and rebuild the optional around the copy (LDP-0003 §3.1.1).
-  fn emit_optional_dynamic_array_deep_copy(&mut self, value: ValueId, inner: &IrType) -> ValueId {
+  /// Deep-copy an optional value: copy the payload when it is present and
+  /// rebuild the optional around the copy (LDP-0003 §3.1.1).
+  ///
+  /// The payload copy receives the enclosing partial-copy frames, so an
+  /// allocation failure inside it releases everything already built
+  /// (LDP-0003 Annex B).
+  fn emit_optional_deep_copy_guarded(
+    &mut self,
+    value: ValueId,
+    inner: &IrType,
+    cleanup: &[CopyCleanup],
+  ) -> ValueId {
     let optional_type = IrType::optional(inner.clone());
     let struct_name = self.ensure_optional_struct(inner);
     let present = self
@@ -13258,13 +13341,13 @@ impl<'a> IrGenerator<'a> {
       .extract_field(value, &struct_name, 1, inner.clone());
 
     let slot = self.builder.alloca(optional_type.clone());
-    let copy_block = self.builder.create_block("optional_array.copy");
-    let none_block = self.builder.create_block("optional_array.none");
-    let merge = self.builder.create_block("optional_array.merge");
+    let copy_block = self.builder.create_block("optional.copy");
+    let none_block = self.builder.create_block("optional.none");
+    let merge = self.builder.create_block("optional.merge");
     self.builder.cond_br(present, copy_block, none_block);
 
     self.builder.position_at(copy_block);
-    let copied = self.emit_dynamic_array_deep_copy(payload, inner);
+    let copied = self.emit_owned_value_copy_guarded(payload, inner, cleanup);
     let some = self.builder.some(copied);
     self.builder.store(some, slot);
     self.builder.br(merge);
@@ -13471,14 +13554,21 @@ impl<'a> IrGenerator<'a> {
   /// leave the constructed value and the place sharing one allocation that both
   /// later release (LDP-0003 §3.1.1). A place is therefore copied, exactly as a
   /// by-value parameter passed from a place is copied.
-  fn move_into_constructor(&mut self, value: ValueId, arg: &Expr) -> ValueId {
+  fn move_into_constructor(
+    &mut self,
+    value: ValueId,
+    arg: &Expr,
+    cleanup: &[CopyCleanup],
+  ) -> ValueId {
     if !Self::expr_is_owned_place(arg) {
       self.take_statement_temp(value);
       return value;
     }
     let ty = self.get_value_type(value);
     if self.type_owns_heap_data(&ty) {
-      self.emit_owned_value_copy(value, &ty)
+      let mut frames = self.copy_frames.clone();
+      frames.extend_from_slice(cleanup);
+      self.emit_owned_value_copy_guarded(value, &ty, &frames)
     } else {
       value
     }
@@ -13563,6 +13653,11 @@ impl<'a> IrGenerator<'a> {
     let moves_arguments =
       self.type_layouts.contains_key(&fn_name) || self.is_variant_constructor_name(&fn_name);
     let mut arg_values = Vec::new();
+    // A constructor copies each owning place-argument, so a failure while
+    // copying a later argument must release the copies already made
+    // (LDP-0003 Annex B). Moved rvalues are the caller's temporaries and stay
+    // out of the chain.
+    let mut argument_frames: Vec<CopyCleanup> = Vec::new();
     for (i, arg) in fn_call.arguments.iter().enumerate() {
       let resolved = pre_param_types.as_ref().and_then(|pts| pts.get(i));
       let is_ref = pre_param_modes
@@ -13610,7 +13705,13 @@ impl<'a> IrGenerator<'a> {
       } else {
         let value = self.generate_expr_with_resolved_type(arg, resolved);
         let value = if moves_arguments {
-          self.move_into_constructor(value, arg)
+          let owned_place = Self::expr_is_owned_place(arg);
+          let ty = self.get_value_type(value);
+          let value = self.move_into_constructor(value, arg, &argument_frames);
+          if owned_place && self.type_owns_heap_data(&ty) {
+            argument_frames.push(CopyCleanup::Value { value, ty });
+          }
+          value
         } else {
           value
         };
@@ -16341,12 +16442,15 @@ impl<'a> IrGenerator<'a> {
         // (LDP-0003 Z3.17).
         let mut frames = outer.to_vec();
         let stored = self.builder.const_int(IrType::I64, index as i64);
-        frames.push(CopyCleanup {
+        frames.push(CopyCleanup::Elements {
           payload,
           count: stored,
           element: (*element).clone(),
         });
-        let elem_val = self.generate_dynamic_array_element_value(elem_expr, element, &frames)?;
+        let saved_copy_frames = std::mem::replace(&mut self.copy_frames, frames.clone());
+        let elem_result = self.generate_dynamic_array_element_value(elem_expr, element, &frames);
+        self.copy_frames = saved_copy_frames;
+        let elem_val = elem_result?;
         let value_type = self.get_value_type(elem_val);
         if value_type != *element {
           return Err(CompileError::Generic(format!(
@@ -16360,7 +16464,7 @@ impl<'a> IrGenerator<'a> {
         // own copy (LDP-0003 §3.1.1).
         let borrowed = self.expr_borrows_dynamic_array_element(elem_expr);
         let elem_val = if self.type_owns_heap_data(element) && borrowed {
-          self.builder.deep_copy(elem_val, (*element).clone())
+          self.emit_owned_value_copy_guarded(elem_val, element, &frames)
         } else {
           elem_val
         };
@@ -16525,8 +16629,20 @@ impl<'a> IrGenerator<'a> {
     self.builder.br(done);
 
     self.builder.position_at(nonzero);
-    let value = self.generate_dynamic_array_element_value(value_expr, element, outer)?;
+    let saved_copy_frames = std::mem::replace(&mut self.copy_frames, outer.to_vec());
+    let value_result = self.generate_dynamic_array_element_value(value_expr, element, outer);
+    self.copy_frames = saved_copy_frames;
+    let value = value_result?;
     let value = self.coerce_fill_value(value, element)?;
+    // A seed read from stored storage is borrowed: the per-slot copies and the
+    // release below must not touch the origin, so the fill takes its own value
+    // (LDP-0003 §3.1.1).
+    let value =
+      if self.type_owns_heap_data(element) && Self::expr_reads_stored_owning_value(value_expr) {
+        self.emit_owned_value_copy(value, element)
+      } else {
+        value
+      };
     if !self.builder.module().has_extern_func("__lale_malloc_u64") {
       return Err(CompileError::Generic(
         "`__lale_malloc_u64` is not declared in this module, so a dynamic array payload \
@@ -16562,9 +16678,16 @@ impl<'a> IrGenerator<'a> {
     // heap data: storing the shared seed in N slots would alias N values onto
     // one buffer, which the per-element destructor would then free N times. The
     // seed itself is only read here — it belongs to the expression that
-    // produced it (LDP-0003 §3.1.1).
+    // produced it (LDP-0003 §3.1.1). A failing copy releases the slots already
+    // filled and the payload (Annex B).
+    let mut frames = outer.to_vec();
+    frames.push(CopyCleanup::Elements {
+      payload,
+      count: i_val,
+      element: element.clone(),
+    });
     let slot_value = if self.type_owns_heap_data(element) {
-      self.builder.deep_copy(value, element.clone())
+      self.emit_owned_value_copy_guarded(value, element, &frames)
     } else {
       value
     };
@@ -16672,8 +16795,20 @@ impl<'a> IrGenerator<'a> {
         .builder
         .checked_mul(product, *count, IrType::U64, String::new(), 0, 0);
     }
-    let value = self.generate_dynamic_array_element_value(value_expr, element, outer)?;
+    let saved_copy_frames = std::mem::replace(&mut self.copy_frames, outer.to_vec());
+    let value_result = self.generate_dynamic_array_element_value(value_expr, element, outer);
+    self.copy_frames = saved_copy_frames;
+    let value = value_result?;
     let value = self.coerce_fill_value(value, element)?;
+    // A seed read from stored storage is borrowed: the per-slot copies and the
+    // release below must not touch the origin, so the fill takes its own value
+    // (LDP-0003 §3.1.1).
+    let value =
+      if self.type_owns_heap_data(element) && Self::expr_reads_stored_owning_value(value_expr) {
+        self.emit_owned_value_copy(value, element)
+      } else {
+        value
+      };
     if !self.builder.module().has_extern_func("__lale_malloc_u64") {
       return Err(CompileError::Generic(
         "`__lale_malloc_u64` is not declared in this module, so a dynamic array payload \
@@ -16705,7 +16840,13 @@ impl<'a> IrGenerator<'a> {
     let offset = self.builder.mul(i_val, elem_size, IrType::U64);
     let elem_ptr = self.builder.add(payload, offset, IrType::raw_ptr());
     let slot_value = if self.type_owns_heap_data(element) {
-      self.builder.deep_copy(value, element.clone())
+      let mut frames = outer.to_vec();
+      frames.push(CopyCleanup::Elements {
+        payload,
+        count: i_val,
+        element: element.clone(),
+      });
+      self.emit_owned_value_copy_guarded(value, element, &frames)
     } else {
       value
     };
@@ -17338,7 +17479,7 @@ impl<'a> IrGenerator<'a> {
     // element's allocation failure has to release: `index` elements are already
     // stored, and the element being copied now is not.
     let mut frames = outer.to_vec();
-    frames.push(CopyCleanup {
+    frames.push(CopyCleanup::Elements {
       payload: destination_payload,
       count: index,
       element: element.clone(),
@@ -17377,7 +17518,8 @@ impl<'a> IrGenerator<'a> {
   /// which is complete only for a scalar element type; when an aggregate holds
   /// a descriptor field, the type-directed copy has to happen here.
   fn emit_owned_value_copy(&mut self, value: ValueId, ty: &IrType) -> ValueId {
-    self.emit_owned_value_copy_guarded(value, ty, &[])
+    let frames = self.copy_frames.clone();
+    self.emit_owned_value_copy_guarded(value, ty, &frames)
   }
 
   /// [`Self::emit_owned_value_copy`] carrying the enclosing partial copies, so a
@@ -17391,17 +17533,89 @@ impl<'a> IrGenerator<'a> {
   ) -> ValueId {
     match ty {
       IrType::DynamicArray { .. } => self.emit_dynamic_array_deep_copy_guarded(value, ty, cleanup),
-      IrType::Optional(inner) if matches!(inner.as_ref(), IrType::DynamicArray { .. }) => {
-        self.emit_optional_dynamic_array_deep_copy(value, inner)
+      IrType::Optional(inner) if self.type_owns_heap_data(inner) => {
+        self.emit_optional_deep_copy_guarded(value, inner, cleanup)
       }
       IrType::Struct { name } if name == "text" || name == "binary" => {
         self.emit_checked_bytes_copy(value, name, cleanup)
       }
-      // An enum value's field list depends on its **active variant**, so it is
-      // copied by the value-kind-driven `DeepCopy` rather than by walking the
-      // enum's word slot (T-044).
+      // An enum value's field list depends on its **active variant**, so the
+      // copy dispatches on the discriminant and rebuilds the variant, exactly as
+      // the destructor does (T-044). Keeping it compiled lets a failing payload
+      // copy run the enclosing cleanup chain (LDP-0003 Annex B).
       IrType::Struct { name } if self.enum_variants.contains_key(name) => {
-        self.builder.deep_copy(value, ty.clone())
+        let cases: EnumVariantFields = self
+          .enum_variant_payload_fields(name)
+          .into_iter()
+          .map(|(variant, index, fields)| {
+            let owning = fields
+              .iter()
+              .filter(|(_, field_ty)| self.type_owns_heap_data(field_ty))
+              .cloned()
+              .collect::<Vec<_>>();
+            (variant, index, owning)
+          })
+          .filter(|(_, _, owning)| !owning.is_empty())
+          .collect();
+        if cases.is_empty() {
+          // No variant owns a buffer, so the word copy is complete.
+          return self.builder.deep_copy(value, ty.clone());
+        }
+
+        let enum_type = IrType::struct_ref(name);
+        let slot = self.builder.alloca(enum_type.clone());
+        self.builder.store(value, slot);
+        let disc = self
+          .builder
+          .extract_field(value, name.as_str(), 0u32, IrType::I64);
+        let done = self.builder.create_block("copy.enum.done");
+        for (variant, index, owning) in cases {
+          let variant_ty = format!("{name}__{variant}");
+          let index_value = self.builder.const_int(IrType::I64, index as i64);
+          let is_this = self.builder.eq(disc, index_value);
+          let case = self.builder.create_block(format!("copy.enum.{variant}"));
+          let next = self
+            .builder
+            .create_block(format!("copy.enum.{variant}.next"));
+          self.builder.cond_br(is_this, case, next);
+          self.builder.position_at(case);
+
+          let all_fields: Vec<(u32, IrType)> = match self.builder.module().struct_def(&variant_ty) {
+            Some(def) => def
+              .fields
+              .iter()
+              .enumerate()
+              .map(|(position, (_, field_ty))| (position as u32, field_ty.clone()))
+              .collect(),
+            None => ice!("no struct definition for '{variant_ty}' while copying an enum"),
+          };
+          let variant_value = self.builder.load(slot, IrType::struct_ref(&variant_ty));
+          let mut frames = cleanup.to_vec();
+          let mut rebuilt = Vec::with_capacity(all_fields.len());
+          for (field_index, field_ty) in all_fields {
+            let field =
+              self
+                .builder
+                .extract_field(variant_value, &variant_ty, field_index, field_ty.clone());
+            if owning.iter().any(|(owned, _)| *owned == field_index) {
+              let copied = self.emit_owned_value_copy_guarded(field, &field_ty, &frames);
+              frames.push(CopyCleanup::Value {
+                value: copied,
+                ty: field_ty.clone(),
+              });
+              rebuilt.push(copied);
+            } else {
+              rebuilt.push(field);
+            }
+          }
+          let copied = self.builder.build_struct_value(&variant_ty, rebuilt);
+          self.builder.store(copied, slot);
+          self.builder.br(done);
+          self.builder.position_at(next);
+        }
+        self.builder.br(done);
+        self.builder.position_at(done);
+        self.builder.load(slot, enum_type)
       }
       IrType::Struct { name } => {
         let fields: Vec<(String, IrType)> = match self.builder.module().struct_def(name) {
@@ -17409,11 +17623,22 @@ impl<'a> IrGenerator<'a> {
           None => ice!("no struct definition for '{name}' while copying its value"),
         };
         let mut copied = Vec::with_capacity(fields.len());
+        // A field copied earlier must be released if a later field's copy
+        // fails, so each owning field joins the cleanup chain before the next
+        // one is attempted (LDP-0003 Annex B).
+        let mut frames = cleanup.to_vec();
         for (index, (_, field_ty)) in fields.iter().enumerate() {
           let field = self
             .builder
             .extract_field(value, name, index as u32, field_ty.clone());
-          copied.push(self.emit_owned_value_copy_guarded(field, field_ty, cleanup));
+          let copied_field = self.emit_owned_value_copy_guarded(field, field_ty, &frames);
+          if self.type_owns_heap_data(field_ty) {
+            frames.push(CopyCleanup::Value {
+              value: copied_field,
+              ty: field_ty.clone(),
+            });
+          }
+          copied.push(copied_field);
         }
         self.builder.build_struct_value(name, copied)
       }
