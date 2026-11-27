@@ -60,6 +60,10 @@ It is repeated here because the rest of the plan follows it:
    completed array lifecycle and fill work (Phase 9). It is an optimisation
    only: a missed case keeps the heap form, and it can never change a program's
    meaning.
+10. **(C4-7 addendum)** A compiler-robustness phase (Phase 10): a failed
+    compiler allocation must print a clear out-of-memory message and exit with a
+    defined status, not abort inside the allocator. It adds no language size
+    limit and changes no array rule.
 
 Two further constraints bind the sequence: `grow` / `shrink` must **not** land
 before the freeze-tracking pass that makes them reference-safe, and the
@@ -3447,18 +3451,66 @@ and the example hash are unchanged.
 **Effort.** Medium (~3–5 days): analysis and escape scan 1–1.5, IR/interpreter 1,
 tests 1, docs 0.5.
 
+## Phase 10 — Compiler OOM robustness (no size cap)
+
+**Goal.** When a compiler allocation cannot be served — notably while folding a
+large module-level initialiser — print a clear, fixed out-of-memory message and
+exit with a defined non-zero status instead of Rust's default allocator abort.
+The language keeps **no fold-size limit**: §2.1.6 is unchanged, and no conforming
+initialiser becomes illegal.
+
+**Preconditions.** Phase 3 (static folding) provides the fold context; the
+allocator hook is compiler-wide. No array semantics depend on this phase.
+
+**Work items.**
+
+1. **Allocator hook.** Install a global allocator wrapper over `System`. On a
+   null allocation from `alloc`, `alloc_zeroed`, or `realloc`, write a fixed
+   message (for example, “out of memory while compiling; the compiler cannot
+   continue”) to stderr without allocating, and terminate with a defined status.
+   Do not panic or unwind from the allocator.
+2. **Phase context.** Set a thread-local context at the fold entry (and other
+   large-allocation sites) so the message can name the phase, for example
+   “while folding a module-level initialiser”. Keep the hook allocation-free.
+3. **No language cap.** Do not add a size limit, a warning threshold, or a
+   fallback to load-time construction. The rule remains §2.1.6. A future
+   proposal-backed limit would be a separate decision.
+4. **Test hook.** Add a test-only, hidden failure injection (the compiler's
+   analogue of `--alloc-fail-at`, for example an environment variable) that
+   fails the _n_-th allocation. A subprocess test asserts the message, the phase
+   label, and the exit status; a second test exercises a non-folding allocation.
+5. **Documentation.** `ARCHITECTURE.md` records the compiler OOM contract and
+   its limits (an OS `SIGKILL` cannot be intercepted; compilation is not
+   resumed). Update this plan's Verification and traceability table.
+
+**Non-goals.** Recoverable compilation (no `try_reserve` audit of the folding
+path), a located `file:line` diagnostic, and any language-level size cap. A full
+fallible-allocation path is a separate decision.
+
+**Exit criteria.** A forced allocation failure produces the message and the
+defined status, never a raw allocator abort where `malloc` returns null; the
+phase label is present for a fold failure; the language still accepts the
+1,048,577-element fixture; the full suite, clippy, doctests, and the example hash
+are unchanged.
+
+**Effort.** Small (~0.5–1 day): allocator hook 0.25, context 0.25, tests 0.25,
+docs 0.25.
+
+**Depends on.** Phase 3 for the fold context; the hook itself is independent.
+
 ## Deferred (not planned here)
 
-Per the version plan (§6.2):
+Per the version plan (§6.2) and roadmap §3.2.1:
 
+- **1.1 (post-1.0 refinements):** recoverable allocation failure (`may fail`)
+  and reference-liveness (`drop r`).
 - **2.0.0:** ranged views (`view of T`, `xs[a to b]`), `readonly view`, view
   rendering, the view freeze rule, compiler-inferred read-only references,
   zero-copy + own at the FFI boundary, and `usize` / `isize`. (The grammar parses
   `view of T` from Phase 1 and reports "not implemented yet"; the functional view
   layer is 2.0.0.)
-- **Later:** recoverable allocation failure (`may fail`), flexible
-  `inline array of T of len elements` fields, `view of view of T`, and escaping
-  references via provenance/lifetime analysis.
+- **Later:** flexible `inline array of T of len elements` fields,
+  `view of view of T`, and escaping references via provenance/lifetime analysis.
 
 These are additive and must not be pulled forward into the 1.0.0 phases above.
 
@@ -3512,6 +3564,7 @@ check; "1.0.0" means it is also a final acceptance gate.
 | determinant/inverse bit-determinism                              | 6           | interpreter               | P1 Tier C                                                                      | Phase |
 | `export C fn`                                                    | 7           | grammar, semantic, IR     | plain-name + C-type-rule tests                                                 | Phase |
 | “Count never changes” stack lowering (§6.1.3)                    | 9           | semantic, IR, interpreter | IR/allocation-count + de-optimisation tests                                    | Phase |
+| Compiler OOM robustness (no size cap; C4-7)                      | 10          | compiler allocator, CLI   | forced-allocation-failure subprocess test; message + exit status               | 1.0.0 |
 | Declared capabilities; read-only-reference note (§4.2.1, §4.2.2) | 1, 4        | docs, semantic            | `ARCHITECTURE.md §5.2` / `§5.14d` present; `readonly` grammar + variance tests | 1.0.0 |
 
 ✅ Tests for resizing **failure** exist:
@@ -3550,6 +3603,9 @@ value (survivors plus added elements) remains (§4.2.4, Annex B).
 - **Stack-lowering escape** (Phase 9) — a missed escape route would let a frame
   buffer outlive its storage. The analysis must fail closed (keep the heap), and
   every de-optimisation route needs its own fixture.
+- **Compiler OOM reporting** (Phase 10) — the allocator hook must not allocate
+  while reporting, and cannot intercept an OS `SIGKILL`. It must fail closed (a
+  clean message and exit) wherever the allocator returns null.
 
 ## Annex — proposal/plan divergences awaiting a decision (2026-11-22)
 
@@ -3830,10 +3886,10 @@ the proposal or removal from the plan. All five are resolved.
 Items 1, 2, 4, and 5 are general limitations transferred to `TODO.md`; they
 need no array decision and are closed **for this document**. ☑ marks a transfer
 (the underlying issue stays open in its TODO item), while ✅ marks an issue
-resolved in general. Item 3 is resolved; item 7 is accepted for 1.0.0 (below);
-item 6 is **open** and activates with a second backend — it is not outstanding
-array work. Item 8 was a silent-error decision; it is now resolved by
-flattening the memory model.
+resolved in general. Item 3 is resolved; item 7 is now **open** as Phase 10
+(compiler OOM robustness, no language size cap); item 6 is **open** and
+activates with a second backend — it is not outstanding array work. Item 8 was a
+silent-error decision; it is now resolved by flattening the memory model.
 
 1. **C4-1 — Reciprocal units cannot be written** — **☑ Resolved for this
    document by transfer to [T-047]; not an array limitation.** The array side
@@ -3925,16 +3981,16 @@ flattening the memory model.
    - **Tracking.** `TODO.md` [T-038] records the same two obligations under its
      “Open verification” note; this entry is the plan-side record.
 7. **C4-7 — Folding has no size cap, so a huge global costs compiler memory.**
-   **✅ Accepted for 1.0.0 (2026-11-27).** The 1,048,576-element cap was a
-   plan-only limit that contradicted §2.1.6 (H-2 removed it); keeping the rule
-   exact means the only bound is the compiler's own resources. A
-   1,048,577-element `array of i32` is a ~3 MB initialiser in the printed IR and
-   folds in well under a second. No diagnostic is added: a size limit would make
-   some §2.1.6-conforming initialisers illegal and so needs a proposal change,
-   and no real program has hit the cost. An absurd initialiser exhausts the
-   compiler's resources; it never silently changes semantics. A future
-   proposal-backed limit, if evidence warrants one, must be a loud compile-time
-   error — not a silent fallback to load-time construction.
+   **⬜ Open — Phase 10 (2026-11-27).** The language keeps **no size cap**: the
+   1,048,576-element cap was a plan-only limit that contradicted §2.1.6 (H-2
+   removed it), and a cap would make some §2.1.6-conforming initialisers illegal.
+   Phase 10 addresses the actual failure mode: when a compiler allocation cannot
+   be served, the compiler must print a clear out-of-memory message and exit with
+   a defined status instead of aborting inside the allocator. No warning
+   threshold and no fallback to load-time construction. A 1,048,577-element
+   `array of i32` remains a ~3 MB initialiser that folds quickly; the risk is an
+   absurd initialiser, not a normal large one. A future proposal-backed size
+   limit remains a separate decision and must be a loud compile-time error.
 8. **C4-8 — A write through a `ref` to a _nested_ `inline` field is lost.**
    **✅ Resolved (2026-11-24) by flattening the memory model.** A top-level inline
    field's bytes are addressable, so `r[i] = v` writes the struct's bytes

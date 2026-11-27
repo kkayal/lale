@@ -222,23 +222,28 @@ in the plan's Risks section; its exit criteria require that every
 de-optimisation route keeps the heap form and that observable behavior does not
 change.
 
+A second planned 1.0.0 phase, **Phase 10**, is compiler robustness rather than
+an array semantic: a failed compiler allocation must print a clear
+out-of-memory message and exit, with no language size cap. It is listed in §8.
+
 ## 8. Open items after this review
 
-| Item       | Nature                                                                           | Activation / owner                                          |
-| ---------- | -------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| C4-6 / A-6 | Tier C is unverified until a second backend exists                               | roadmap §3.2 deliverables 5 (AOT) and 9 (conformance suite) |
-| C4-6 / A-7 | `export C fn`'s C-side linkage is structural only                                | roadmap §3.2 deliverable 4 (C callback ABI under AOT)       |
-| T-054      | The enum text destructor frees only the first `text` of a struct payload         | `TODO.md`; independent of the array design                  |
-| T-055      | A struct-field assignment from a stored value aliases it and leaks the old field | `TODO.md`; independent of the array design                  |
-| T-005      | An integer `^` runs in floating point, so it cannot fold                         | `TODO.md`; general language issue                           |
-| T-045      | A dependency module's semantic diagnostics are dropped                           | `TODO.md`; general module issue                             |
-| T-047      | Reciprocal units cannot be written                                               | `TODO.md`; general unit grammar                             |
-| T-052      | A member read of a constant struct/enum global does not fold                     | `TODO.md`; general constant-folding issue                   |
+| Item            | Nature                                                                               | Activation / owner                                          |
+| --------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------- |
+| C4-6 / A-6      | Tier C is unverified until a second backend exists                                   | roadmap §3.2 deliverables 5 (AOT) and 9 (conformance suite) |
+| C4-6 / A-7      | `export C fn`'s C-side linkage is structural only                                    | roadmap §3.2 deliverable 4 (C callback ABI under AOT)       |
+| C4-7 / Phase 10 | A compiler allocation failure prints a clear message and exits; no language size cap | Planned for 1.0.0; plan Phase 10                            |
+| T-054           | The enum text destructor frees only the first `text` of a struct payload             | `TODO.md`; independent of the array design                  |
+| T-055           | A struct-field assignment from a stored value aliases it and leaks the old field     | `TODO.md`; independent of the array design                  |
+| T-005           | An integer `^` runs in floating point, so it cannot fold                             | `TODO.md`; general language issue                           |
+| T-045           | A dependency module's semantic diagnostics are dropped                               | `TODO.md`; general module issue                             |
+| T-047           | Reciprocal units cannot be written                                                   | `TODO.md`; general unit grammar                             |
+| T-052           | A member read of a constant struct/enum global does not fold                         | `TODO.md`; general constant-folding issue                   |
 
-Deferred by design (2.0.0 or later, not review findings): ranged views,
-`readonly view`, view rendering, the view freeze rule, `may fail`, zero-copy
-`own`, `view of view of T`, flexible `inline` fields, and provenance-based
-escaping references.
+Deferred by design (1.1 or later, not review findings): `may fail` and
+reference-liveness (`drop r`). Deferred to 2.0.0: ranged views, `readonly view`,
+view rendering, the view freeze rule, zero-copy `own`, `view of view of T`,
+flexible `inline` fields, and provenance-based escaping references.
 
 ## 9. How to verify the evidence
 

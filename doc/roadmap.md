@@ -281,6 +281,7 @@ The graph mixes three kinds of edges:
 | 14  | Specification-stability audit                        | 1          | Every implemented feature is explicitly reviewed against "are we willing to freeze this behavior forever?": numeric conversions, overflow, floating-point, units, pointer/`unsafe`, scoping, `use`/`import`, overload resolution, `text` representation, error and formatting behavior, equality, enum/struct representation, and evaluation order. Any behavior not yet freeze-worthy is listed as a named 1.0.0 blocker. See [T-034].        |
 | 15  | Language-surface clarity (grammar review)            | 1          | The user-facing grammar behaviors listed in the "Language-surface clarity" work item ([T-032]) are each either changed or explicitly documented; no construct parses with a meaning a user cannot predict from its spelling.                                                                                                                                                                                                                   |
 | 16  | Dynamic arrays + whole-range references              | 1          | `array of T` is a descriptor — `{ptr, rank, count, capacity}` at rank 1, `{ptr, rank, count_1 … count_r}` above it; `grow`/`shrink`; deep-copy value semantics; `ref of T` / `ref to x` / `readonly` / `copy of`; `inline` fields; FFI `ref`/`copy`/`readonly ref` returns; the runtime `size of` operator; global constant folding to static storage. Per `doc/proposals/LDP-0003-dynamic-arrays-and-views.md`.                               |
+| 17  | Compiler OOM robustness (no language size cap)       | 1          | A failed compiler allocation prints a clear out-of-memory message and exits with a defined non-zero status instead of a raw allocator abort (where the allocator returns null); no fold-size limit is introduced (LDP-0003 C4-7 / Phase 10).                                                                                                                                                                                                   |
 
 **C interoperability is two promises, split across versions.**
 
@@ -300,6 +301,15 @@ freeze is the one thing that is breaking to change later. `doc/ABI_SPECIFICATION
 documents `c16`/`c32`/`c64` as two `fN` components — real first, then imaginary, contiguous
 with no padding, aligned to `fN` (2/4/8 bytes) — where each `fN` is the same IEEE
 binary16/32/64 representation, little-endian per the internal ABI.
+
+#### 3.2.1 Version 1.1 — post-1.0 refinements
+
+These are additive and are not 1.0.0 blockers:
+
+| Item                                        | Depends on            | Exit criterion                                                                                                                                                              |
+| ------------------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reference-liveness / `drop r`               | 1.0.0 reference model | A freeze ends after the reference's last use (or on an explicit `drop r`), with no dangling reference; 1.0.0 keeps the conservative `taken` mark (LDP-0003 §3.1.4, §8.1.3). |
+| Recoverable allocation failure (`may fail`) | 1.0.0 dynamic arrays  | An opt-in `may fail` on array construction, `grow`, or `shrink` records an error and continues; 1.0.0 is abort-only (LDP-0003 Annex B).                                     |
 
 ### 3.3 Version 2.0.0 — the systems foundation
 

@@ -3399,8 +3399,8 @@ acceptance matrix, and per-phase implementation notes are in
 #### Status
 
 🟢 Implemented through Phase 8. The functional 1.0.0 array design is in place;
-Phase 9 (the best-effort §6.1.3 stack lowering) remains planned, and the heap
-form is the current representation.
+Phase 9 (the best-effort §6.1.3 stack lowering) and Phase 10 (compiler OOM
+robustness, C4-7) remain planned. The heap form is the current representation.
 
 #### Open verification
 
@@ -3416,9 +3416,10 @@ A-7).
 
 1.0.0 ships owned dynamic arrays (`array of T`) and whole-range references (`ref of T`,
 `ref to x`, `readonly`, `copy of x`), plus `inline` fields and the FFI ownership modes
-(`ref`/`copy`/`readonly ref`). Ranged views (`view of T`, `xs[a to b]`) and `may fail` are
-deferred to a later version. The best-effort §6.1.3 stack lowering is an optimisation,
-never a semantic promise (Phase 9).
+(`ref`/`copy`/`readonly ref`). Ranged views (`view of T`, `xs[a to b]`) are
+deferred to 2.0.0; `may fail` and reference-liveness (`drop r`) to 1.1. The
+best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
+(Phase 9).
 
 #### Progress
 
@@ -3439,8 +3440,11 @@ never a semantic promise (Phase 9).
   plain C symbol name, and the C/Lale export split (`use` does not import a C export).
 - ⬜ Phase 9: the best-effort “count never changes” stack lowering (§6.1.3) —
   planned; the heap form is the current representation.
+- ⬜ Phase 10: compiler OOM robustness (C4-7) — planned; a clear out-of-memory
+  message and exit, with no language size cap.
+- ⬜ Deferred to 1.1: `may fail` and reference-liveness (`drop r`) — roadmap §3.2.1.
 - ⬜ Deferred to 2.0.0: ranged views, `readonly view`, view rendering, the view freeze rule,
-  `may fail`, zero-copy + own at the FFI boundary.
+  zero-copy + own at the FFI boundary.
 
 #### Open verification findings (2026-11-22)
 
