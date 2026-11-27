@@ -837,6 +837,8 @@ check()
 
 /// A rectangular type promises equal extents, so ragged rows are a compile
 /// error rather than a silent truncation.
+/// Z2.10: a rectangular type promises equal extents, so ragged rows are a compile
+/// error rather than a silent truncation.
 #[test]
 fn rectangular_initializer_with_unequal_rows_is_a_compile_error() {
   let code = r#"
@@ -1310,6 +1312,8 @@ check()
 /// `unsafe decl` of a dynamic array takes its shape from the extent clause and
 /// leaves the elements uninitialised (LDP-0003 §2.1.11). Writing then reading
 /// them must work, and the payload is released at scope exit.
+/// D1.01: `unsafe decl` takes its shape from the extent clause and leaves the
+/// elements uninitialised (LDP-0003 §2.1.11).
 #[test]
 fn unsafe_decl_reserves_storage_from_an_extent_clause() {
   let code = r#"
@@ -1384,6 +1388,8 @@ write "{m.dimensions[1]} {m.dimensions[2]}"
 /// without an element initialiser (LDP-0003 §2.1.11). The module-level form is
 /// static data with a null `ptr`; the function-local one builds the same
 /// descriptor when it executes. Both must survive IR serialisation.
+/// Z2.09: a module-level `0 by 5` declaration is static data with a null `ptr`
+/// and no runtime allocation.
 #[test]
 fn zero_product_declaration_without_initialiser() {
   let code = r#"
@@ -3464,5 +3470,56 @@ end switch
   assert!(
     !stderr.contains("HEAP LEAK"),
     "grow must release its seed and leave each element owning its own copy, got: {stderr}"
+  );
+}
+
+/// §2.1.3: `.elements` and `.dimensions` carry `<elements>`; `debug` must render
+/// the unit for a function-local array (review R8).
+#[test]
+fn debug_renders_the_element_count_unit() {
+  let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    debug xs.elements
+    debug xs.dimensions
+end fn
+
+check()
+"#;
+  let (_stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert!(
+    stderr.contains("DEBUG: xs.elements = 3 as u64 in <elements>"),
+    "expected the element-count unit, got: {stderr}"
+  );
+  assert!(
+    stderr.contains(r#""unit": "elements", "dimensions": [1], "values": [3]"#),
+    "expected the element-count unit on .dimensions, got: {stderr}"
+  );
+}
+
+/// AST-build errors include the declaration's `file:line:col` (review R7).
+#[test]
+fn ast_build_errors_carry_a_source_location() {
+  let (_stdout, stderr, success) = run_lale("var z as array of i32 of 0 elements filled with 0\n");
+  assert!(!success);
+  assert!(
+    stderr.contains("-:1:1: nothing to fill"),
+    "the zero-extent error must be located, got: {stderr}"
+  );
+
+  let (_stdout, stderr, success) = run_lale("var xs as array of i32 of 3 elements = [1, 2, 3]\n");
+  assert!(!success);
+  assert!(
+    stderr.contains("-:1:1: the element count is stated twice"),
+    "the double-count error must be located, got: {stderr}"
+  );
+
+  let (_stdout, stderr, success) =
+    run_lale("type T\n    x as array of i32 of 2 elements filled with 0\nend type\n");
+  assert!(!success);
+  assert!(
+    stderr.contains("-:2:5: a uniform-fill clause"),
+    "the type-field fill error must be located, got: {stderr}"
   );
 }

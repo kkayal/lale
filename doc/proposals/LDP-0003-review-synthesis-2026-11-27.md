@@ -778,3 +778,9 @@ Every finding in §2 and §8 appears in exactly one row of §10.1, and every
 process recommendation in §8.3 appears in Phase 11.14–11.17. The P0 items keep
 their §9 gate; a fix that is implemented does not change the gate until its
 regression passes. No finding is left as prose only.
+
+**Implementation status (2026-11-27).** The direct items are implemented and
+their regressions pass; the plan's Phase 11 records the per-item status. The
+decision-gated items (D1–D9) remain open. The ownership stress suite added by
+11.15 found and fixed one further partial-cleanup defect, pinned by its own
+test.

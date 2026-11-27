@@ -31,6 +31,28 @@ The concrete work touches these locations. They are referenced throughout.
 | Grammar            | `src/grammar/lale.pest`                                 | `array_type`, `rank`, `extent_clause` already present; `vector_type` still present                                     |
 | Type name builder  | `src/ast/expr_parser.rs` `build_type_name`              | rejects the bracket-prefix `[T]`; does not yet build `array of T`                                                      |
 
+## Implementation status
+
+This table is the current state, not the historical phase log. It is updated
+at each phase close so a reviewer does not have to reconstruct status from the
+per-phase notes.
+
+| Component                                         | Status                                         | Evidence                                       |
+| ------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------- |
+| Grammar and type recognition                      | Implemented                                    | Phase 1; parse and recognition tests           |
+| Descriptor, ABI layout, ownership provenance      | Implemented                                    | Phase 2; ABI §3.2, layout tests                |
+| Value semantics, static storage, jagged lifecycle | Implemented                                    | Phase 3; copy/move/destroy and leak tests      |
+| References, freeze, `grow` / `shrink`             | Implemented                                    | Phase 4; freeze and resize tests               |
+| FFI import boundary                               | Implemented                                    | Phase 5; F1 conformance rows                   |
+| Vector/matrix operator migration                  | Implemented                                    | Phase 6; M1 and P1 rows                        |
+| C export (`export C fn`)                          | Structurally implemented                       | Phase 7; C-side linkage pending AOT (A-7)      |
+| Fill clause                                       | Implemented                                    | Phase 8; D1 rows                               |
+| Ownership stress suite                            | Implemented                                    | Phase 11.15; `ldp0003_ownership_stress_tests`  |
+| Review follow-up                                  | Direct items implemented; D1–D9 decisions open | Phase 11                                       |
+| “Count never changes” stack lowering              | Planned                                        | Phase 9; best-effort, never a semantic promise |
+| Compiler OOM robustness                           | Planned                                        | Phase 10; no language size cap                 |
+| Cross-backend conformance                         | Pending AOT                                    | C4-6 / A-6; roadmap §3.2 deliverables 5 and 9  |
+
 ## Guiding order
 
 The proposal's implementation-gaps section (§4.1) fixes a hard dependency order.
@@ -3364,11 +3386,11 @@ Sites: `tests/runtime/{static_folding,dynamic_array,array_bounds_checking,grow_s
 
 - `doc/lale.md` (7 sites, plus the whole fill subsection),
   `doc/ARCHITECTURE.md` (3 sites).
-- One addition still outstanding from the retired `array_type.md`: the
-  "array, not list" vocabulary note belongs in `lale.md`'s array chapter
-  (Python's `list` is heterogeneous and boxed; Julia's `Array{T,1}` is the
-  analogue; `vec2`/`vec3`/`vec4` already occupy "vector"; `inline array`
-  is a C array member).
+- One addition from the retired `array_type.md` is present: the "array, not
+  list" vocabulary note is in `lale.md`'s array chapter (Python's `list` is
+  heterogeneous and boxed; Julia's `Array{T,1}` is the analogue;
+  `vec2`/`vec3`/`vec4` already occupy "vector"; `inline array` is a C array
+  member).
 
 ### 8g — Verification
 
@@ -3539,13 +3561,22 @@ ABI-stability promise ([T-057]).
 | 11.8  | R8 — `debug` unit                      | Direct               | Render `.elements` / `.dimensions` with the member's `<elements>` unit; `.rank` stays unitless.                                                                                                                                                                     | `debug` assertions for both; `.rank` unit empty; `#unit of` unchanged.                                                         |
 | 11.9  | R9 — inline extent `?`                 | Direct               | Print the declared extent in the shape-mismatch message; amend §3.2.1 to “positive compile-time constant”.                                                                                                                                                          | Message contains `0 elements`; positive-extent tests unchanged.                                                                |
 | 11.10 | R11 + E7 — documentation               | Direct               | `lale.md`: static-zero grow rule, runtime-zero no-eval, `.rank` type/unit. Proposal: §2.1.3 `.rank`, §2.1.7 self-reference, §3.2.1 positive, §6.2 stack-lowering row (planned for 1.0.0, best-effort, may slip). Plan: Phase 8f stale text.                         | Prettier and markdownlint; grep checklist.                                                                                     |
-| 11.11 | R12 — row → test table                 | Direct               | Add a row-ID → (test file, function) table for all 89 rows to `TODO.md` [T-038]; optionally add a checker that every ID resolves.                                                                                                                                   | Every row ID resolves.                                                                                                         |
+| 11.11 | R12 — row → test table                 | Direct               | Add a row-ID → test table for every §7 row to `TODO.md` [T-038]; optionally add a checker that every ID resolves.                                                                                                                                                   | Every row ID resolves (M2.07 is deferred with views).                                                                          |
 | 11.12 | E1/E2 — T-054, T-055                   | Decision D5          | Fix both ownership defects per their `TODO.md` entries; add the nested cases the reviews ask for.                                                                                                                                                                   | The TODO tests plus array-of-structs with `text` and nested arrays; leak detector; `--alloc-fail-at`.                          |
 | 11.13 | E3/E6 — T-045                          | Decision D6          | Enforce the dependency module's semantic diagnostics (escape, freeze, units, element type) in the per-module analysis loop; then add cross-module fixtures.                                                                                                         | Escape, resize-behind-reference, unit, and element-type rejection in a `use`d module; the C-ABI variant keeps its IR backstop. |
 | 11.14 | Process — status table                 | Direct               | Add a compact component → status → evidence table near the top of this plan; keep it current at phase close.                                                                                                                                                        | Manual review.                                                                                                                 |
 | 11.15 | Process — ownership stress suite       | Direct               | The first review's matrix: array of structs with `text`; array of structs with arrays; optional owning fields; enum → struct → array; nested-field reassignment; repeated grow/shrink; failed nested copy.                                                          | Leak detector; `--alloc-fail-at` sweep; `--roundtrip`.                                                                         |
 | 11.16 | Process — matrix as conformance suite  | Direct               | Make the §7 fixtures the permanent cross-backend suite and say so in the reviewer guide §9.                                                                                                                                                                         | Suite green on the interpreter; the AOT backend runs the same fixtures.                                                        |
 | 11.17 | Process — ABI contract                 | Direct + Decision D8 | `ABI_SPECIFICATION.md` §3.2 states pointer width, alignment, padding, endianness, descriptor layout, and allocator ownership. The cross-version promise is D8 / [T-057].                                                                                            | Document review; offset and `size of` fixtures for the supported hosts.                                                        |
+
+**Status (2026-11-27).** Implemented directly: 11.2, 11.3, 11.7–11.11, and
+11.14–11.17, with regression tests. The ownership stress suite (11.15) also
+exposed a real partial-cleanup gap — an owning constructor argument inside an
+array literal did not receive the enclosing literal's cleanup frames — which is
+now fixed and pinned by `a_failed_nested_copy_releases_what_it_built`. Its two
+review-matrix cases that depend on T-054/T-055 remain `#[ignore]` until D5
+lands. Still open: 11.1, 11.4–11.6, 11.12, and 11.13, which wait on decisions
+D1–D6.
 
 **Decision register.** Each decision names the options, the recommendation, and
 what the rejected option would cost. D1–D6 gate code work; D7–D9 gate a release

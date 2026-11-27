@@ -366,6 +366,8 @@ fn warnings_of(code: &str) -> Vec<String> {
     .collect()
 }
 
+/// F1.05: `xs.elements` passed to a unitless foreign count warns and names the
+/// unit and the fix.
 #[test]
 fn element_count_passed_to_a_unitless_foreign_parameter_warns() {
   let code = r#"
@@ -433,6 +435,8 @@ c_write(b.ptr, b.bytes)
   );
 }
 
+/// F1.06: a declared foreign unit turns a unit mismatch into an error, not a
+/// warning.
 #[test]
 fn a_declared_foreign_unit_turns_the_mismatch_into_an_error() {
   assert_error(
@@ -666,6 +670,7 @@ check()
   assert_eq!(stdout, "0\n0\n", "stderr: {stderr}");
 }
 
+/// F1.02: `(NULL, n > 0)` is a runtime contract violation, not a dereference.
 #[test]
 fn the_non_empty_null_contract_is_emitted() {
   let module = compile_to_ir(
@@ -708,6 +713,8 @@ check()
   );
 }
 
+/// F1.01/F1.07: a zero-count rank-1 `ref` is a valid empty value and keeps the
+/// library's pointer verbatim for release through the library's deallocator.
 #[test]
 fn zero_count_ref_preserves_the_origin_pointer() {
   let (stdout, stderr, ok) = run_source(
@@ -761,6 +768,8 @@ check()
   );
 }
 
+/// F1.03/F1.04: a rectangular zero-product result drops a stray non-null
+/// pointer, accepts the empty value, and never frees it.
 #[test]
 fn rectangular_zero_product_drops_a_stray_pointer() {
   // F1.03: `malloc(0)` yields a non-null pointer while the extent product is

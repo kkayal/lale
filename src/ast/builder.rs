@@ -297,6 +297,18 @@ pub fn build_program(pairs: Pairs<Rule>, source_file: &str) -> Result<Program, S
   })
 }
 
+/// Attach a source location to an AST-build error, matching the
+/// `file:line:col:` prefix the grammar and semantic diagnostics use.
+fn located(location: &SourceLocation, message: impl Into<String>) -> String {
+  format!(
+    "{}:{}:{}: {}",
+    location.source_file,
+    location.line,
+    location.col,
+    message.into()
+  )
+}
+
 /// Convert a parsed statement pair into an AST statement node.
 fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
   let rule = pair.as_rule();
@@ -727,11 +739,18 @@ fn build_enum_variant(pair: Pair<Rule>) -> Result<EnumVariant, String> {
 /// A uniform-fill clause is meaningful only on a `var` declaration (and on `grow`).
 /// Everywhere else --- a parameter, a struct field, an `unsafe decl` --- it is rejected
 /// rather than silently dropped (LDP-0003 §2.1.2).
-fn reject_fill_clause(ty: &TypeName, context: &str) -> Result<(), String> {
+fn reject_fill_clause(
+  ty: &TypeName,
+  context: &str,
+  location: &SourceLocation,
+) -> Result<(), String> {
   if ty.fill_value.is_some() {
-    return Err(format!(
-      "a uniform-fill clause (`filled with …`) is only valid in a `var` declaration, \
-       not in {context} (LDP-0003 §2.1.2)"
+    return Err(located(
+      location,
+      format!(
+        "a uniform-fill clause (`filled with …`) is only valid in a `var` declaration, \
+         not in {context} (LDP-0003 §2.1.2)"
+      ),
     ));
   }
   Ok(())
@@ -766,7 +785,7 @@ fn build_type_field(pair: Pair<Rule>) -> Result<TypeField, String> {
   }
 
   let field_type = field_type.ok_or("Type field requires a type")?;
-  reject_fill_clause(&field_type, "a type field")?;
+  reject_fill_clause(&field_type, "a type field", &location)?;
 
   Ok(TypeField {
     is_private,
@@ -829,11 +848,11 @@ fn build_var_def(pair: Pair<Rule>) -> Result<VarDefStmt, String> {
       .iter()
       .any(|d| matches!(d, Expr::IntLiteral(lit) if lit.value == 0))
     {
-      return Err(
+      return Err(located(
+        &location,
         "nothing to fill: this shape creates zero elements, so `filled with` can never \
-         run; a zero-product declaration needs no initialiser (LDP-0003 §2.1.2)"
-          .to_string(),
-      );
+         run; a zero-product declaration needs no initialiser (LDP-0003 §2.1.2)",
+      ));
     }
     let (fill_count, fill_dims) = if dims.len() <= 1 {
       (dims.first().cloned().map(Box::new), Vec::new())
@@ -857,18 +876,18 @@ fn build_var_def(pair: Pair<Rule>) -> Result<VarDefStmt, String> {
     && !annotation.array_dimensions.is_empty()
     && literal.fill.is_none()
   {
-    return Err(
+    return Err(located(
+      &location,
       "the element count is stated twice: the extent clause and the value list both \
-       give a count; drop the `of N elements` clause (LDP-0003 §2.1.10)"
-        .to_string(),
-    );
+       give a count; drop the `of N elements` clause (LDP-0003 §2.1.10)",
+    ));
   }
 
   Ok(VarDefStmt {
     is_export,
     is_import,
     is_loop_var: false,
-    name: name.ok_or("Definition requires a name")?,
+    name: name.ok_or_else(|| located(&location, "Definition requires a name"))?,
     type_annotation,
     unit,
     // A missing initializer is accepted here and checked by semantic analysis:
@@ -915,7 +934,7 @@ fn build_unsafe_decl(pair: Pair<Rule>) -> Result<UnsafeDeclStmt, String> {
   }
 
   if let Some(annotation) = type_annotation.as_ref() {
-    reject_fill_clause(annotation, "an `unsafe decl`")?;
+    reject_fill_clause(annotation, "an `unsafe decl`", &location)?;
   }
 
   Ok(UnsafeDeclStmt {
@@ -1376,7 +1395,7 @@ fn build_parameter(pair: Pair<Rule>) -> Result<Parameter, String> {
   }
 
   let type_annotation = type_annotation.ok_or("Parameter requires a type")?;
-  reject_fill_clause(&type_annotation, "a parameter")?;
+  reject_fill_clause(&type_annotation, "a parameter", &location)?;
 
   Ok(Parameter {
     pass_mode,

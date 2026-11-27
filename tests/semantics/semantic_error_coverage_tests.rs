@@ -1321,6 +1321,24 @@ unsafe decl m as 2D array of i32 of 5 elements
   );
 }
 
+/// Z2.07/Z2.08: the extent clause's count must match the rank for a `var`
+/// declaration too, not only for an `unsafe decl` (LDP-0003 §2.1.12).
+#[test]
+fn test_var_extent_count_mismatch_rejected() {
+  assert_error(
+    r#"
+var m as 2D array of i32 of 5 elements
+"#,
+    "extent clause states 1 extent(s)",
+  );
+  assert_error(
+    r#"
+var x as array of i32 of 5 by 3 elements
+"#,
+    "extent clause states 2 extent(s)",
+  );
+}
+
 /// Module-level storage is static data, so a nonzero payload would have to be
 /// allocated when the program loads (LDP-0003 §2.1.6).
 #[test]
@@ -3597,5 +3615,73 @@ fn f() returns nothing
 end fn
 "#,
     "declared 'K²' but initializer has 'K³'",
+  );
+}
+
+/// §2.1.4: a subscript is an integer. A typed non-integer index used to reach
+/// IR generation and abort as an internal compiler error; it must be an
+/// ordinary located semantic error (review R3a).
+#[test]
+fn test_array_index_requires_an_integer_type() {
+  assert_error(
+    r#"
+var xs as array of i32 = [10, 20]
+var i as f64 = 1
+write xs[i]
+"#,
+    "array index must have an integer type, not 'f64'",
+  );
+  assert_error(
+    r#"
+var xs as array of i32 = [10, 20]
+var flag as bool = true
+write xs[flag]
+"#,
+    "array index must have an integer type, not 'bool'",
+  );
+}
+
+/// Every integer width is accepted as a subscript (§2.1.4); the width rule
+/// itself is a separate recorded decision (R3b).
+#[test]
+fn test_array_index_accepts_any_integer_width() {
+  let analyzer = analyze_code(
+    r#"
+var xs as array of i32 = [10, 20]
+var small as u32 = 1
+var wide as i64 = 2
+write xs[small]
+write xs[wide]
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "integer subscripts of any width are accepted: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// §3.2.1: an `inline` field's extent is positive. The shape diagnostic must
+/// render the declared `0`, not `?` (review R9).
+#[test]
+fn test_inline_zero_extent_renders_the_declared_count() {
+  let analyzer = analyze_code(
+    r#"
+type Sample
+    values as inline array of i32 of 0 elements
+end type
+
+var s as Sample = Sample([1])
+"#,
+  );
+  assert!(
+    has_error(&analyzer, "must be a positive compile-time constant"),
+    "the positive-extent rule must fire: {:?}",
+    analyzer.get_errors()
+  );
+  assert!(
+    has_error(&analyzer, "declares 0 elements"),
+    "the shape diagnostic must render 0, not '?': {:?}",
+    analyzer.get_errors()
   );
 }

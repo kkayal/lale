@@ -11,6 +11,7 @@ mod division_by_zero_tests;
 mod dynamic_array_tests;
 mod grow_shrink_tests;
 mod jagged_array_tests;
+mod ldp0003_ownership_stress_tests;
 mod ldp0003_zero_extent_tests;
 mod logging_tests;
 mod move_on_tests;

@@ -1127,9 +1127,23 @@ shrink xs by n             // ✅ a count of elements
 // shrink xs by 2<m>       // ❌ the amount must be a count, not a length
 ```
 
-`grow xs by []` and `shrink xs by 0` do nothing. A `grow` whose value evaluates
-to `nothing` is **skipped** rather than failing, which is how an optional read
-decides whether to append:
+`grow xs by []` and `shrink xs by 0` do nothing. A **statically** zero
+uniform fill is a compile error — there is no element to fill — matching the
+rule for a declaration:
+
+```lale
+grow xs by 0 elements filled with 0   // ❌ compile error: nothing to fill
+```
+
+A **runtime** zero is a no-op, and the fill expression is **not evaluated**:
+
+```lale
+var n as u64 = 0
+grow xs by n elements filled with tick()   // tick() is not called
+```
+
+A `grow` whose value evaluates to `nothing` is **skipped** rather than failing,
+which is how an optional read decides whether to append:
 
 ```lale
 var more as array of i32? = nothing
@@ -3634,10 +3648,11 @@ The `#posix` and `#windows` constants enable platform-specific code paths withou
 | `size of expr`  | Returns shallow content size in bytes |
 | `#unit of expr` | Returns unit as string                |
 
-Arrays also expose two read-only members: `.elements` is the total element count
-(a product over the dimensions for a rectangular array) and `.dimensions` is a
-rank-1 `array of u64` holding the per-dimension counts. Both carry the
-`<elements>` unit; `size of` carries `<bytes>`.
+Arrays also expose three read-only members: `.elements` is the total element
+count (a product over the dimensions for a rectangular array), `.dimensions` is
+a rank-1 `array of u64` holding the per-dimension counts, and `.rank` is a
+unitless `u64` — the number of dimensions, not a count of elements. `.elements`
+and `.dimensions` carry the `<elements>` unit; `size of` carries `<bytes>`.
 
 `size of` measures **content**: an array's elements (`count × element size`),
 the bytes of a `text` or `binary`, and otherwise the value's storage size — a

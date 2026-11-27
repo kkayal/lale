@@ -273,12 +273,18 @@ cargo run --bin lale-validate
 
 Recorded baseline at 2026-11-27:
 
-| Check           | Result                                                |
-| --------------- | ----------------------------------------------------- |
-| `cargo nextest` | 4,015 passed (workspace; 4,014 in the `lale` package) |
-| clippy          | clean, `-D warnings`                                  |
-| doctests        | 13 passed, 1 ignored                                  |
-| `lale-validate` | 0 HIGH / 1 MEDIUM / 139 LOW (140)                     |
+| Check           | Result                                                           |
+| --------------- | ---------------------------------------------------------------- |
+| `cargo nextest` | 4,034 passed, 2 skipped (workspace; 4,033 in the `lale` package) |
+| clippy          | clean, `-D warnings`                                             |
+| doctests        | 13 passed, 1 ignored                                             |
+| `lale-validate` | 0 HIGH / 1 MEDIUM / 139 LOW (140)                                |
+
+The §4 acceptance matrix is the **permanent conformance suite**, not a
+one-time review artifact. Every row's fixture is a test; the row ID appears in
+the test's name or its doc comment, and `TODO.md` [T-038] carries the row-ID →
+test table. A future backend runs the same fixtures, and a divergence is
+reported against the row ID.
 
 The showcase example is the byte-identical regression fixture:
 

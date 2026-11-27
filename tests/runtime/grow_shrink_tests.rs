@@ -171,6 +171,8 @@ check()
 
 // ==================== OPTIONAL INITIALISERS AND EVALUATION ORDER ====================
 
+/// Z3.14: a `grow` value that evaluates to `nothing` is skipped, and the
+/// value expression runs exactly once.
 #[test]
 fn nothing_skips_the_grow_and_the_initialiser_runs_once() {
   let code = r#"
@@ -244,6 +246,8 @@ check()
 
 // ==================== RECTANGULAR RESIZING ====================
 
+/// Z3.16: a successful rectangular grow evaluates its value exactly once
+/// (`calls` is 1 in each case).
 #[test]
 fn zero_extent_rectangular_grows_change_the_shape_only() {
   let code = r#"
@@ -308,6 +312,8 @@ check_z303()
   assert_no_leak(&stderr);
 }
 
+/// Z3.06/Z3.07: a rank-1 slice grows rows (singleton-slice omission), while a
+/// rank-1 value on dimension 2 appends a column.
 #[test]
 fn rectangular_singleton_slice_and_column_forms() {
   let code = r#"
@@ -336,6 +342,7 @@ check_columns()
   assert_no_leak(&stderr);
 }
 
+/// Z3.13: growing a column then shrinking it restores the original values.
 #[test]
 fn rectangular_grow_then_shrink_restores_the_original() {
   let code = r#"
@@ -414,6 +421,8 @@ check()
 
 // ==================== OWNING ELEMENTS: DESTRUCTION AND SURVIVOR MOVE ====================
 
+/// Z3.09: shrinking a `text` matrix to zero columns releases the payload and
+/// destructs every dropped element exactly once.
 #[test]
 fn rectangular_text_shrink_destructs_every_dropped_element() {
   let code = r#"
@@ -433,6 +442,8 @@ check()
   assert_no_leak(&stderr);
 }
 
+/// Z3.18: growing a `text` matrix keeps every survivor's backing bytes, and
+/// shrinking it back destructs the dropped elements exactly once.
 #[test]
 fn text_survivors_move_without_leaking() {
   let code = r#"
@@ -605,6 +616,8 @@ check_global_field()
 
 // ==================== FAILURES ====================
 
+/// Z1.07: shrinking past the end aborts and names the requested amount and the
+/// live count.
 #[test]
 fn rank_one_shrink_past_the_end_aborts() {
   let code = r#"
@@ -623,6 +636,7 @@ check()
   );
 }
 
+/// Z3.11: shrinking a dimension past its extent aborts before modifying it.
 #[test]
 fn rectangular_shrink_past_the_extent_aborts() {
   let code = r#"

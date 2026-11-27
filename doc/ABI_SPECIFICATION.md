@@ -180,6 +180,27 @@ rD array of T = { ptr: pointer, rank: u64, count_1: u64, ..., count_r: u64 }
   increases it. Descriptor layout is fixed per rank so independently compiled
   Lale modules agree.
 
+#### Layout invariants
+
+- **Pointer width.** A `pointer` and every descriptor `ptr` are 8 bytes,
+  8-byte aligned. The 1.0.0 supported hosts are 64-bit; `usize` / `isize`
+  arrive in 2.0.0.
+- **Words.** Every `rank`, count, and `capacity` word is an 8-byte `u64`,
+  emitted little-endian, with no padding between words. The descriptor size is
+  therefore exactly `8 * 4` for rank 1 and `8 * (2 + r)` for rank `r > 1`.
+- **Alignment and padding.** A struct containing a descriptor follows AAPCS64
+  field order and natural alignment; a descriptor adds no padding beyond its
+  8-byte words. An `inline` array's size is `n * sizeof(T)` with the alignment
+  of `T`, and the enclosing struct's padding follows AAPCS64.
+- **Ownership.** The descriptor does not record an allocator. An owning array's
+  buffer is compiler-managed and released by the array's destructor; a
+  `ref` / `readonly ref` is non-owning and never freed. At the FFI boundary the
+  declaration decides: `copy` takes ownership of a Lale-owned deep copy, `ref`
+  keeps foreign ownership and is never freed (see §4).
+- **Versioning.** A change to any of these layout rules is a breaking ABI
+  change under §1. Cross-compiler-version compatibility of the descriptor is a
+  separate promise and is not added by this subsection.
+
 ---
 
 ## 4. FFI boundary (platform C ABI)

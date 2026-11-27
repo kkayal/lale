@@ -536,8 +536,16 @@ fn compile_and_execute(
     println!("\n======\n");
   }
 
-  // Build the AST from parse tree
-  let program = build_program(pairs, source_file)?;
+  // Build the AST from parse tree. A build error carries its declaration's
+  // `file:line:col` (review R7); print it directly instead of routing it through
+  // `?`, whose `Result` termination would wrap it in `Error: "…"`.
+  let program = match build_program(pairs, source_file) {
+    Ok(program) => program,
+    Err(message) => {
+      eprintln!("{}", message.red());
+      process::exit(1);
+    }
+  };
 
   // Optionally print the AST
   if print_ast {

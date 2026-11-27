@@ -230,6 +230,8 @@ check()
 }
 
 /// A `text` element compares as `text`; an empty array equals only an empty one.
+/// Z1.09: equality compares counts first, so `e == e`, `one == e`, and
+/// `one == one` are true, false, and true.
 #[test]
 fn deep_equality_of_text_and_empty_arrays() {
   let code = r#"
@@ -1181,6 +1183,9 @@ check()
 
 /// Underflow is not singularity (P1.02): `diag(1e-308, 1e-308)` has non-zero
 /// pivots, so its inverse exists, while the determinant underflows to `0`.
+/// P1.09: a zero pivot implies singularity (`inverse` is `nothing` and
+/// `determinant` is `0.0`), but a zero determinant does not imply a zero pivot;
+/// underflow is the counterexample.
 #[test]
 fn determinant_underflow_is_not_singularity() {
   let code = r#"

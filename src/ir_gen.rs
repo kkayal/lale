@@ -3128,6 +3128,21 @@ impl<'a> IrGenerator<'a> {
 
   /// Look up the physical unit of an expression.
   fn lookup_expr_unit(&self, expr: &Expr) -> String {
+    // The symbol manager's current scope is global during IR generation, so a
+    // local array is not resolvable through `UnitComputer`'s identifier path.
+    // Resolve the introspection unit from the IR's own type information first:
+    // `.elements`, `.dimensions`, and `.capacity` are counts of elements
+    // (LDP-0003 §2.1.3, §4.2.14). `.rank` stays unitless.
+    if let Expr::MemberAccess(acc) = expr
+      && matches!(
+        acc.member.node.as_str(),
+        "elements" | "dimensions" | "capacity"
+      )
+      && is_array_type_str(&self.lookup_expr_type(&acc.object))
+    {
+      return "elements".to_string();
+    }
+
     // Use UnitComputer for full expression unit analysis (handles `v^2`, `m * v`, etc.)
     // Falls back to searching all function scopes via lookup_var_unit when needed.
     if let Some(manager) = self.symbol_manager {
@@ -10087,7 +10102,11 @@ impl<'a> IrGenerator<'a> {
             other => ice!("dynamic-array literal hint expected, got '{other}'"),
           };
           let slot = self.builder.alloca(array_type.clone());
-          self.initialize_dynamic_array_from_literal(slot, &element, rank, arr_lit, &[])?;
+          // An array literal evaluated inside an enclosing partial copy must
+          // carry that copy's cleanup frames: if this literal's payload cannot
+          // be allocated, the enclosing payload is not yet complete either.
+          let frames = self.copy_frames.clone();
+          self.initialize_dynamic_array_from_literal(slot, &element, rank, arr_lit, &frames)?;
           let descriptor = self.builder.load(slot, array_type.clone());
           if wrap_optional {
             let optional_type = IrType::optional(array_type);

@@ -49,7 +49,7 @@ convenience only and may change.
 37. ✅ ~~Stale bounds-check and implementation-status documentation~~ — Small (~0.5 d) — [T-051]
 38. Assigning a non-optional value to an optional scalar silently clears it — Small (~0.5–1 d) — [T-056] — **1.0.0 gate**
 39. ABI descriptor stability across compiler versions is not stated — Small (~0.5 d) — [T-057]
-40. A write through a reference or field is reported “unused” — Small (~0.5 d) — [T-058]
+40. ✅ ~~A write through a reference or field is reported “unused”~~ — Small (~0.5 d) — [T-058]
 
 Notes on the non-obvious placements:
 
@@ -2032,7 +2032,9 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Status
 
-    🟢 Not started — pre-existing warning-quality issue (LDP-0003 review R10)
+    ✅ Done (2026-11-27) — a write to an indexed or field target now marks the
+    root binding used; a plain whole-variable assignment keeps the existing
+    warning.
 
     #### Source
 
@@ -2066,6 +2068,14 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     - Struct field write only → no warning.
     - A truly unused binding → warning unchanged.
     - The plain scalar assignment case → warning unchanged.
+
+    #### Done
+    - `visit_assign` marks the root binding used when the target has indices or
+      a field path (`src/semantic_analysis/analyzer.rs`).
+    - Tests: `test_reference_used_only_as_a_write_handle_is_not_unused`,
+      `test_struct_used_only_through_a_field_write_is_not_unused`, and
+      `test_plain_assignment_without_a_read_still_warns`
+      (`tests/semantics/unused_warnings_tests.rs`).
 
     #### Effort
 
@@ -3611,9 +3621,10 @@ best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
   message and exit, with no language size cap.
 - ⬜ Phase 11: review follow-up — the 2026-11-27 review findings and process
   recommendations, classified direct vs decision in
-  `doc/proposals/LDP-0003-review-synthesis-2026-11-27.md` §10. General items are
-  [T-056] (optional assignment), [T-057] (ABI descriptor stability), and
-  [T-058] (write-only reference warning).
+  `doc/proposals/LDP-0003-review-synthesis-2026-11-27.md` §10. The direct items
+  are implemented; D1–D9 remain open. General items: [T-056] (optional
+  assignment) and [T-057] (ABI descriptor stability) are open; [T-058]
+  (write-only reference warning) is done.
 - ⬜ Deferred to 1.1: `may fail` and reference-liveness (`drop r`) — roadmap §3.2.1.
 - ⬜ Deferred to 2.0.0: ranged views, `readonly view`, view rendering, the view freeze rule,
   zero-copy + own at the FFI boundary.
@@ -3645,6 +3656,25 @@ Every acceptance row now has a dedicated test: the Z-group rows in
 `tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
 `tests/runtime/array_operator_tests.rs` (Z1.01/05/06/08, Z2.01/02/05/11, M1.07,
 M1.13/14, P1.03/04 were the missing ones).
+
+#### Acceptance-row traceability
+
+Every row ID in the proposal's §7 matrix appears in the test that covers it,
+usually in the test name and otherwise in its doc comment. `M2.07` is the one
+exception: ranged views are 2.0.0, so the row is deferred with `view of T`.
+
+| Test file                                          | Row IDs                                                                                                           |
+| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `tests/runtime/ldp0003_zero_extent_tests.rs`       | D1.02, D1.03, M1.12, Z1.01–Z1.05, Z1.08, Z1.10, Z2.01–Z2.06, Z2.11, Z3.01–Z3.05, Z3.08, Z3.10, Z3.12, Z4.01–Z4.04 |
+| `tests/runtime/grow_shrink_tests.rs`               | Z1.06, Z1.07, Z3.06, Z3.07, Z3.09, Z3.11, Z3.13, Z3.14, Z3.16, Z3.18                                              |
+| `tests/runtime/dynamic_array_tests.rs`             | D1.01, Z2.09, Z2.10, Z3.17                                                                                        |
+| `tests/runtime/array_operator_tests.rs`            | M1.01, M1.02, M1.04–M1.11, M1.13, M1.14, P1.01–P1.15, Z1.09                                                       |
+| `tests/runtime/unit_query_tests.rs`                | P1.10                                                                                                             |
+| `tests/semantics/semantic_error_coverage_tests.rs` | M1.03, M1.13, M1.14, M2.01–M2.06, Z2.07, Z2.08                                                                    |
+| `tests/stdlib_io/ffi_return_contract_tests.rs`     | F1.01–F1.07                                                                                                       |
+
+To verify mechanically, extract every row ID from §7 and grep for it under
+`tests/`; every ID resolves except `M2.07`.
 
 The fixes also surfaced and closed two defects while the matrix tests were
 written (V-10: growing a zero-extent dimension by a nonzero block; V-11: a

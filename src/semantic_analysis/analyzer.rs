@@ -5992,8 +5992,28 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       let mut extents = Vec::with_capacity(field.field_type.array_dimensions.len());
       for dim in &field.field_type.array_dimensions {
         match dim {
-          Expr::UintLiteral(lit) => extents.push(lit.value),
+          Expr::UintLiteral(lit) if lit.value > 0 => extents.push(lit.value),
           Expr::IntLiteral(lit) if lit.value > 0 => extents.push(lit.value as u64),
+          Expr::UintLiteral(_) => {
+            // Keep the declared zero so the shape diagnostic reads `0`, not
+            // `?`; the extent itself is still rejected below (LDP-0003 §3.2.1).
+            extents.push(0);
+            self.add_error(
+              "an `inline` array extent must be a positive compile-time constant \
+               (LDP-0003 §3.2.1)",
+              &field.location,
+            );
+          }
+          Expr::IntLiteral(lit) => {
+            if lit.value == 0 {
+              extents.push(0);
+            }
+            self.add_error(
+              "an `inline` array extent must be a positive compile-time constant \
+               (LDP-0003 §3.2.1)",
+              &field.location,
+            );
+          }
           _ => self.add_error(
             "an `inline` array extent must be a positive compile-time constant \
              (LDP-0003 §3.2.1)",
@@ -6726,6 +6746,17 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
       self.mark_symbol_used(&assign.target.node[1]);
       return;
+    }
+
+    // Writing through an index or a field is a use of the root binding: the
+    // reference or struct is the handle through which the write happens. A
+    // plain whole-variable assignment (`x = …`) is not a read and keeps the
+    // existing unused warning (review R10).
+    if !assign.indices.is_empty() || assign.target.node.len() > 1 {
+      self.mark_symbol_used(target_name);
+      if let Ok(Some(symbol)) = self.symbols.lookup_var_symbol(target_name) {
+        self.mark_symbol_location_used(&symbol.source_location);
+      }
     }
 
     // A moved-from variable owns nothing, so writing an element or a field of
@@ -7966,20 +7997,24 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // scope's branch-only variables so they don't leak into this function.
     let outer_branch_only_vars = std::mem::take(&mut self.branch_only_vars);
 
-    // Clear T? tracking for the new function scope
-    self.optional_vars_in_scope.clear();
-    self.checked_optional_vars.clear();
+    // Clear T? tracking for the new function scope. The outer state is saved
+    // and restored around the body: leaving the callee's `ref` parameters or
+    // frozen origins in place would check later module-level statements against
+    // a scope that no longer exists (review R2). `array_var_extents` below uses
+    // the same save/restore pattern.
+    let outer_optional_vars = std::mem::take(&mut self.optional_vars_in_scope);
+    let outer_checked_optional = std::mem::take(&mut self.checked_optional_vars);
 
     // Clear ownership tracking for the new function scope: no variable is
     // moved-from yet, no path has left the function, and no reference freezes an
     // origin (LDP-0003 §3.1.2, §3.1.4).
-    self.local_owned_vars.clear();
-    self.frozen_roots.clear();
-    self.frozen_paths.clear();
-    self.ref_params.clear();
-    self.flow = FlowState::default();
-    self.flow_entry_stack.clear();
-    self.flow_exits_stack.clear();
+    let outer_local_owned = std::mem::take(&mut self.local_owned_vars);
+    let outer_frozen_roots = std::mem::take(&mut self.frozen_roots);
+    let outer_frozen_paths = std::mem::take(&mut self.frozen_paths);
+    let outer_ref_params = std::mem::take(&mut self.ref_params);
+    let outer_flow = std::mem::take(&mut self.flow);
+    let outer_flow_entry = std::mem::take(&mut self.flow_entry_stack);
+    let outer_flow_exits = std::mem::take(&mut self.flow_exits_stack);
 
     // Track `ref` parameters: they alias caller storage and may not be
     // rebound, returned, or resized (LDP-0003 §8.1.2).
@@ -8064,6 +8099,19 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Restore the outer scope's branch-only variables.
     self.branch_only_vars = outer_branch_only_vars;
+
+    // Restore the per-function analysis state saved at entry. Module-level
+    // statements after this function must not see its `ref` parameters, frozen
+    // origins, owning locals, optional bindings, or control-flow state (R2).
+    self.optional_vars_in_scope = outer_optional_vars;
+    self.checked_optional_vars = outer_checked_optional;
+    self.local_owned_vars = outer_local_owned;
+    self.frozen_roots = outer_frozen_roots;
+    self.frozen_paths = outer_frozen_paths;
+    self.ref_params = outer_ref_params;
+    self.flow = outer_flow;
+    self.flow_entry_stack = outer_flow_entry;
+    self.flow_exits_stack = outer_flow_exits;
   }
 
   /// Function signature declarations introduce symbols (for imported functions).
@@ -9976,6 +10024,21 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         }
         _ => {}
       }
+
+      // The subscript must be an integer. A bare literal has no type of its own
+      // (`expr_type` returns "unknown") and is accepted here; its value is
+      // covered by the 1-based check above. A typed non-integer index would
+      // otherwise reach code generation and abort with an internal compiler
+      // error, so reject it with an ordinary located diagnostic (LDP-0003
+      // §2.1.4).
+      let index_type = self.expr_type(index);
+      if index_type != "unknown" && !Self::is_integer_type_name(&index_type) {
+        self.add_error(
+          format!("array index must have an integer type, not '{index_type}' (LDP-0003 §2.1.4)"),
+          &self.expr_location(index),
+        );
+      }
+
       self.visit_expr(index);
     }
   }
@@ -11376,6 +11439,14 @@ impl<'a> SemanticAnalyzer<'a> {
         }
       }
     }
+  }
+
+  /// True for the source spellings of Lale's integer types.
+  fn is_integer_type_name(name: &str) -> bool {
+    matches!(
+      name,
+      "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "byte"
+    )
   }
 
   /// Render extents in the source's own words: `3`, or `2 by 3`.
