@@ -3400,6 +3400,16 @@ acceptance matrix, and per-phase implementation notes are in
 
 🟢 Implemented through Phase 8. The whole 1.0.0 array design is in place.
 
+#### Open verification
+
+The cross-backend half of the acceptance matrix is not yet exercised. Its Tier C
+rows compare the interpreter against a second backend, so they stay unverified
+until the 1.0.0 AOT backend and its interpreter/AOT conformance suite exist
+(roadmap §3.2 deliverables 5 and 9; LDP-0003 implementation plan C4-6 / A-6).
+The C-ABI export's **C-side** linkage is likewise structural only — no C caller
+exists until the AOT backend can emit the symbol (roadmap §3.2 deliverable 4;
+A-7).
+
 #### Scope
 
 1.0.0 ships owned dynamic arrays (`array of T`) and whole-range references (`ref of T`,
@@ -3475,8 +3485,12 @@ implementation plan.
 
 #### Depends on
 
-Nothing outstanding — the 1.0.0 freeze of dynamic-array semantics sits on the stable
-semantic foundation that roadmap §3.2 deliverable 1 provides.
+Nothing outstanding for the implemented semantics — the 1.0.0 freeze of
+dynamic-array semantics sits on the stable semantic foundation that roadmap §3.2
+deliverable 1 provides. The cross-backend half activates with roadmap §3.2
+deliverable 5 (AOT backend) and deliverable 9 (interpreter/AOT conformance
+suite); the C-side linkage half activates with deliverable 4 (C callback ABI
+under AOT). Neither is outstanding work for the array implementation.
 
 #### Effort
 

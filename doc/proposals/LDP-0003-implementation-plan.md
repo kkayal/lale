@@ -3734,20 +3734,22 @@ the proposal or removal from the plan. All five are resolved.
 
 ### Category 4 — known limitations recorded by this plan
 
-These are accepted for now. Items 1, 2, 4, and 5 are general limitations,
-tracked in `TODO.md`; they need no array decision. Item 3 is resolved; items 6
-and 7 are plan-specific: the question for each is whether 1.0.0 accepts it or
-schedules it. Item 8 was a silent-error decision; it is now resolved by
+Items 1, 2, 4, and 5 are general limitations transferred to `TODO.md`; they
+need no array decision and are closed **for this document**. ☑ marks a transfer
+(the underlying issue stays open in its TODO item), while ✅ marks an issue
+resolved in general. Item 3 is resolved; item 7 is accepted for 1.0.0 (below);
+item 6 is **open** and activates with a second backend — it is not outstanding
+array work. Item 8 was a silent-error decision; it is now resolved by
 flattening the memory model.
 
-1. **C4-1 — Reciprocal units cannot be written** — **tracked in [T-047]; not
-   an array limitation.** The array side (`inverse`'s reciprocal unit) is
-   implemented and tested; the missing `<1/K>` spelling is general unit
-   grammar.
+1. **C4-1 — Reciprocal units cannot be written** — **☑ Resolved for this
+   document by transfer to [T-047]; not an array limitation.** The array side
+   (`inverse`'s reciprocal unit) is implemented and tested; the missing `<1/K>`
+   spelling is general unit grammar.
 2. **C4-2 — A dependency module's semantic diagnostics are dropped** —
-   **tracked in [T-045]; not an array limitation.** The array escape, freeze,
-   unit, and element-type rules are unenforced in a `use`d module; IR
-   generation repeats only the C-ABI checks.
+   **☑ Resolved for this document by transfer to [T-045]; not an array
+   limitation.** The array escape, freeze, unit, and element-type rules are
+   unenforced in a `use`d module; IR generation repeats only the C-ABI checks.
 3. **C4-3 — An `Optional(text)` element copy bypasses the checked leaf** under
    `--alloc-fail-at` (A-2's known limit). **✅ Resolved (2026-11-27).** The probe
    found the note understated and mislabelled the shape:
@@ -3808,21 +3810,38 @@ flattening the memory model.
    stored into a field without a copy, and the overwritten field is not released
    — is [T-055].
 
-4. **C4-4 — An integer `^` stays on the runtime path** — **tracked in
-   [T-005]; not an array limitation.** The interpreter computes it in floating
-   point while keeping the integer result type, so folding would disagree with
-   the program.
+4. **C4-4 — An integer `^` stays on the runtime path** — **☑ Resolved for this
+   document by transfer to [T-005]; not an array limitation.** The interpreter
+   computes it in floating point while keeping the integer result type, so
+   folding would disagree with the program.
 5. **C4-5 — A member read of a constant struct/enum global does not fold** —
-   **tracked in [T-052]; not an array limitation.** An element of a constant
-   array does.
+   **☑ Resolved for this document by transfer to [T-052]; not an array
+   limitation.** An element of a constant array does.
 6. **C4-6 — Tier C is unverified until a second backend exists** (A-6), and a
-   C-ABI export's C-side linkage is structural only (A-7).
+   C-ABI export's C-side linkage is structural only (A-7). **⬜ Open — activates
+   with the 1.0.0 AOT backend; no action is possible before it.**
+   - **Tier C.** The acceptance matrix's cross-backend rows compare the
+     interpreter with a second backend. With one backend there is nothing to
+     compare, so the rows remain unverified. They activate with roadmap §3.2
+     deliverable 5 (AOT backend) and are exercised by deliverable 9
+     (interpreter/AOT conformance suite).
+   - **C-side linkage.** `export C fn` is verified structurally (an exported IR
+     function under its plain name) and callable from Lale, but no C caller
+     exists until AOT can emit the symbol. The executed half activates with
+     roadmap §3.2 deliverable 4 (C callback ABI under AOT).
+   - **Tracking.** `TODO.md` [T-038] records the same two obligations under its
+     “Open verification” note; this entry is the plan-side record.
 7. **C4-7 — Folding has no size cap, so a huge global costs compiler memory.**
-   The cap was a plan-only limit that contradicted §2.1.6; removing it makes
-   the rule exact. A 1,048,577-element `array of i32` is a ~3 MB initialiser in
-   the printed IR and folds in well under a second. _Decision:_ accept the
-   cost for 1.0.0, or introduce a diagnostic backed by the proposal (not a
-   silent cap).
+   **✅ Accepted for 1.0.0 (2026-11-27).** The 1,048,576-element cap was a
+   plan-only limit that contradicted §2.1.6 (H-2 removed it); keeping the rule
+   exact means the only bound is the compiler's own resources. A
+   1,048,577-element `array of i32` is a ~3 MB initialiser in the printed IR and
+   folds in well under a second. No diagnostic is added: a size limit would make
+   some §2.1.6-conforming initialisers illegal and so needs a proposal change,
+   and no real program has hit the cost. An absurd initialiser exhausts the
+   compiler's resources; it never silently changes semantics. A future
+   proposal-backed limit, if evidence warrants one, must be a loud compile-time
+   error — not a silent fallback to load-time construction.
 8. **C4-8 — A write through a `ref` to a _nested_ `inline` field is lost.**
    **✅ Resolved (2026-11-24) by flattening the memory model.** A top-level inline
    field's bytes are addressable, so `r[i] = v` writes the struct's bytes
