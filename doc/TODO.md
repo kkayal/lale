@@ -1064,10 +1064,10 @@ Not registered — basic indentation and spacing rules
     #### Resolution
 
     `try_generate_assign` releases the old `text` payload before the store for a
-    whole variable. A `text` held by a struct **field** is not covered: the field
-    fallback neither copies a stored RHS nor releases the overwritten field
-    (follow-up: [T-055]). A dynamic-array element's `text` is still copied before
-    the release when the value borrows the array. Regression test:
+    whole variable. A `text` held by a struct **field** was the follow-up
+    [T-055] — ✅ fixed (2026-11-27): the field fallback copies a stored owning RHS
+    and releases the overwritten field. A dynamic-array element's `text` is still
+    copied before the release when the value borrows the array. Regression test:
     `text_reassignment_releases_the_previous_buffer`
     (`tests/runtime/dynamic_array_tests.rs`). The leak detector reports no
     `HEAP LEAK`.
@@ -1260,10 +1260,10 @@ Not registered — basic indentation and spacing rules
     array-payload round trip, returning an enum local) and the switch payload
     tests in `tests/control_flow/switch_tests.rs`.
 
-    #### Known limitations
+    #### Follow-up and notes
 
-    One open follow-up: [T-054], a struct-typed payload field with more than one
-    `text` leaks all but the first because the text pass reads only the field's
+    Follow-up [T-054] — ✅ fixed (2026-11-27): the text pass now walks the active
+    variant's field path and releases every `text` leaf, not only the field's
     first word. A sub-word payload field (`i8`, `bool`, `u8`) keeps its value
     because a variant struct is word-aligned (ABI_SPECIFICATION.md §2), and a fill
     clause accepts a variant value directly: a variant constructor returns a value
@@ -1976,10 +1976,10 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Decision
 
-    Choose one before implementing:
+    **Decided: (a) wrap** (2026-11-27). Options considered:
 
     (a) **wrap** — assign a present optional, consistent with initialisation
-    (recommended);
+    (chosen);
     (b) **reject** — a located type error requiring an optional RHS;
     (c) **document** the clear as intended — not recommended; it contradicts
     the initialisation rule.
@@ -2032,9 +2032,11 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Decision
 
+    **Decided: (a) version-scoped layout** (2026-11-27). Options considered:
+
     (a) **version-scoped layout** — document the invariants for the compiler
-    that emits them, with no cross-version promise (recommended: a promise
-    cannot be tested until a second backend or an older compiler exists);
+    that emits them, with no cross-version promise (chosen: a promise cannot
+    be tested until a second backend or an older compiler exists);
     (b) **promise compatibility** from 1.0.0 onward and add a fixture that pins
     the offsets.
 
@@ -3644,13 +3646,17 @@ best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
 - ✅ Phase 7: `export C fn` — the contextual `C` modifier, the C-ABI type rules
   (C-compatible scalars, `pointer`, and structs of those, `inline` arrays included), the
   plain C symbol name, and the C/Lale export split (`use` does not import a C export).
+- ✅ Phase 8: the fill clause — `of N elements filled with v` replaces the
+  bracketed fill value, the explicit-count growth form is removed, and a
+  statically zero fill is rejected (a runtime zero is a no-op that does not
+  evaluate the value).
 - ⬜ Phase 9: the best-effort “count never changes” stack lowering (§6.1.3) —
   planned; the heap form is the current representation.
 - ✅ Phase 10: compiler OOM robustness (C4-7) — `src/compiler_oom.rs` and the
   `lale` global allocator print a fixed out-of-memory message (naming the fold
   phase when applicable) and exit 1; no language size cap. Tests:
   `tests/tooling/compiler_oom_tests.rs`; contract: `ARCHITECTURE.md §4.11`.
-- ⬜ Phase 11: review follow-up — the 2026-11-27 review findings and process
+- ✅ Phase 11: review follow-up — the 2026-11-27 review findings and process
   recommendations, classified direct vs decision in
   `doc/proposals/LDP-0003-review-synthesis-2026-11-27.md` §10. All direct items are
   implemented, and decisions D1–D9 are implemented (2026-11-27). General items
@@ -3682,7 +3688,7 @@ All seven are fixed:
   `debug` asks for a typed operand and the row uses bound fixtures.
 
 Every acceptance row now has a dedicated test: the Z-group rows in
-`tests/runtime/ldp0003_zero_extent_tests.rs` (33 tests), Z1.06 in
+`tests/runtime/ldp0003_zero_extent_tests.rs` (35 tests), Z1.06 in
 `tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
 `tests/runtime/array_operator_tests.rs` (Z1.01/05/06/08, Z2.01/02/05/11, M1.07,
 M1.13/14, P1.03/04 were the missing ones).

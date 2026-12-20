@@ -563,7 +563,11 @@ An array `unsafe decl` states its count in an extent clause
 (`unsafe decl buffer as array of u8 of 1024 elements`). It is function-local:
 at module scope an array `unsafe decl` must have a zero-product shape, because
 module-level storage is static data and a nonzero payload would need allocation
-when the program loads.
+when the program loads. The element type must be **cleanup-free**: `array`,
+`text`, `binary`, optionals, and structs or enums containing any of them are
+rejected, because the destructor would follow uninitialised bytes. A fill clause
+cannot be combined with `unsafe decl` — `unsafe decl b as array of i32 of 1000
+elements filled with 0` is a compile error.
 
 ### Data Types
 
@@ -687,8 +691,9 @@ write filled[3]        // outputs 42
 
 The word is **array**, not list. A Lale array is homogeneous and stores
 contiguous raw values, like Julia's `Array{T,1}` — not Python's `list`, which is
-heterogeneous and holds pointers to boxed objects. "Vector" is already taken by
-`vec2` / `vec3` / `vec4`, and `inline array` is byte-for-byte a C array member.
+heterogeneous and holds pointers to boxed objects. A rank-1 array is Lale's
+vector — there are no dedicated vector types — and `inline array` is
+byte-for-byte a C array member.
 
 An **extent clause** may also be written (`array of i32 of 5 elements`). Extents
 are values, not part of the type, so `array of i32 of 5 elements` and
@@ -718,7 +723,9 @@ var arr as array of i32 = [10, 20, 30,]
 
 To build an array whose elements all start with the same value, state the count
 in the extent clause and the value after `filled with`. The value is evaluated
-once and copied into every slot.
+once and copied into every slot. When the element type owns memory (`text`,
+`binary`, an array, or a struct or enum containing one), each slot receives its
+own **deep copy**, so no buffer is shared between elements.
 
 ```lale
 var zeros as array of i32 of 1000 elements filled with 0   // 1000 zeros
@@ -770,6 +777,13 @@ write size of empty        // 0
 var no_rows as 2D array of i32 = []
 write no_rows.elements     // 0
 ```
+
+A zero extent is checked **before** the extents are multiplied, so a shape with
+a zero in it never produces a spurious overflow failure — even beside a huge
+extent such as `2D array of i64 of 0 by 9223372036854775807 elements`, which is
+accepted and stays empty with no allocation. When every extent is nonzero, an
+element count or byte size that overflows is a clean runtime failure before any
+allocation is attempted.
 
 ##### Rectangular and Jagged Arrays
 
@@ -1018,15 +1032,20 @@ The error shows:
 
 ##### Multiple Dimensions
 
-Each dimension is checked against its own live count:
+Each dimension is checked against its own live count. A failed check reports
+the whole index list and every extent of the array:
 
 ```lale
 var matrix as 2D array of i32 = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]
 
 write matrix[2][3]     // ✅ OK (2 ∈ [1,3], 3 ∈ [1,4])
-write matrix[4][1]     // ❌ runtime error: first dimension out of bounds (4 > 3)
-write matrix[1][5]     // ❌ runtime error: second dimension out of bounds (5 > 4)
+write matrix[4][1]     // ❌ runtime error: array index out of bounds (index=[4, 1], dimensions=[3, 4])
+write matrix[1][5]     // ❌ runtime error: array index out of bounds (index=[1, 5], dimensions=[3, 4])
 ```
+
+A rectangular array with a zero extent reports the shape as well, for example
+`index=[1, 1], dimensions=[3, 0]`. The rank-1 form names the single index and
+the live count: `index=6, elements=5`.
 
 **Note**: a literal index below 1 is rejected at compile time because it violates
 the 1-based rule. An index against a live extent is checked at runtime, since the
@@ -1173,6 +1192,13 @@ grow dimension 1 of m by [[5, 6]]       // add a row
 shrink dimension 2 of m by 1            // drop the last column from every row
 grow dimension 2 of m by 2 elements filled with 0   // add two zero columns
 ```
+
+For a single slice, the outer brackets may be omitted: the value is read as one
+rank-1 slice along the other dimension. On the same `2 × 2` matrix,
+`grow dimension 1 of m by [7, 8]` adds one row (`[[1, 2], [3, 4], [7, 8]]`),
+and `grow dimension 2 of m by [7, 8]` appends one column
+(`[[1, 2, 7], [3, 4, 8]]`) — growing columns adds an element to each row, it
+does not replace a row.
 
 The dimension is 1-based. A rectangular array is always compact, so a resize
 rebuilds its buffer. The plain `grow xs by <value>` form is for rank-1 arrays; a
@@ -1440,8 +1466,12 @@ buf = allocate(2048)
 > memory management of the `text` type. String embedding, type-to-string
 > conversions, and concatenation all allocate heap memory behind the scenes.
 > The compiler automatically frees `text` data at scope exit — you never write
-> `release` for a string. This is an intentional, documented compromise:
-> simplicity of use wins over strict explicitness.
+> `release` for a string. One case is not auto-freed: a temporary string built
+> by embedding, concatenation, or conversion and passed **straight** to a
+> function argument (`writeFile(fd, "{x}")`) is neither named nor an output
+> statement, so it leaks one allocation per call. Bind it to a variable first
+> (`var line as text = "{x}"`), then pass `line`. This is an intentional,
+> documented compromise: simplicity of use wins over strict explicitness.
 >
 > For raw pointer allocations, use `allocate` and `release`:
 >
@@ -3685,11 +3715,17 @@ The `#posix` and `#windows` constants enable platform-specific code paths withou
 | `size of expr`  | Returns shallow content size in bytes |
 | `#unit of expr` | Returns unit as string                |
 
-Arrays also expose three read-only members: `.elements` is the total element
+Arrays also expose five read-only members: `.elements` is the total element
 count (a product over the dimensions for a rectangular array), `.dimensions` is
-a rank-1 `array of u64` holding the per-dimension counts, and `.rank` is a
-unitless `u64` — the number of dimensions, not a count of elements. `.elements`
-and `.dimensions` carry the `<elements>` unit; `size of` carries `<bytes>`.
+a rank-1 `array of u64` holding the per-dimension counts, `.rank` is a unitless
+`u64` — the number of dimensions, not a count of elements — `.ptr` is the raw
+`pointer` to the element storage (`null` when nothing is allocated), and
+`.capacity` is the allocated slot count of a rank-1 array. `.elements`,
+`.dimensions`, and `.capacity` carry the `<elements>` unit; `size of` carries
+`<bytes>`. A rectangular array has no `.capacity`. For rank 1, `capacity >=
+elements` always, `grow` never decreases `capacity`, and `shrink` never
+increases it (the growth policy is unspecified). Assigning to any of these
+members is a compile error.
 
 `size of` measures **content**: an array's elements (`count × element size`),
 the bytes of a `text` or `binary`, and otherwise the value's storage size — a

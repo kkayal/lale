@@ -37,16 +37,16 @@ Out of scope for this review:
 
 ## 2. Reading order
 
-| #   | Document                        | What it answers                                                                 |
-| --- | ------------------------------- | ------------------------------------------------------------------------------- |
-| 1   | LDP-0003 §1–§3                  | The design: type, declaration, ownership, references, FFI, views, operators     |
-| 2   | LDP-0003 §4                     | The implementation boundary and the specification changes the design requires   |
-| 3   | LDP-0003 §7                     | The acceptance matrix — the fixtures every implementation claim must satisfy    |
-| 4   | LDP-0003 §8 and Annexes A–B     | Open design points, the resolved view-parameter question, fallible allocation   |
-| 5   | Implementation plan, phases 1–9 | What was built, in what order, with which verification at each landing          |
-| 6   | Plan annex (categories 1–4)     | Every proposal/plan divergence, its decision, and the applied change            |
-| 7   | `TODO.md` [T-038]               | The stable tracker, plus the two defects (T-054, T-055) found by the C4-3 probe |
-| 8   | This guide                      | Orientation and the limits of the evidence                                      |
+| #   | Document                         | What it answers                                                                 |
+| --- | -------------------------------- | ------------------------------------------------------------------------------- |
+| 1   | LDP-0003 §1–§3                   | The design: type, declaration, ownership, references, FFI, views, operators     |
+| 2   | LDP-0003 §4                      | The implementation boundary and the specification changes the design requires   |
+| 3   | LDP-0003 §7                      | The acceptance matrix — the fixtures every implementation claim must satisfy    |
+| 4   | LDP-0003 §8 and Annexes A–B      | Open design points, the resolved view-parameter question, fallible allocation   |
+| 5   | Implementation plan, phases 1–11 | What was built, in what order, with which verification at each landing          |
+| 6   | Plan annex (categories 1–4)      | Every proposal/plan divergence, its decision, and the applied change            |
+| 7   | `TODO.md` [T-038]                | The stable tracker, plus the two defects (T-054, T-055) found by the C4-3 probe |
+| 8   | This guide                       | Orientation and the limits of the evidence                                      |
 
 The plan is long because it is a phase log. A reviewer short on time can read
 §7 of the proposal, the plan's annex, and §8 of this guide, and consult the
@@ -100,7 +100,7 @@ The groups are:
 §7.12 maps each group to the specification sections it exercises.
 
 **Where the tests are.** The Z-group rows are in
-`tests/runtime/ldp0003_zero_extent_tests.rs` (33 tests), with Z1.06 in
+`tests/runtime/ldp0003_zero_extent_tests.rs` (35 tests), with Z1.06 in
 `tests/runtime/grow_shrink_tests.rs`; the M1 and P1 rows are in
 `tests/runtime/array_operator_tests.rs`. The C4-3 regressions are in
 `tests/runtime/dynamic_array_tests.rs`, the C4-8 regression in
@@ -156,8 +156,8 @@ C3-5 the C-ABI type enumeration is published in §3.3 and points at
 | ID   | Outcome                                                                                                                                           |
 | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
 | C4-1 | ☑ → [T-047] — reciprocal units cannot be written (general unit grammar)                                                                           |
-| C4-2 | ☑ → [T-045] — a dependency module's semantic diagnostics are dropped                                                                              |
-| C4-3 | ✅ fixed 2026-11-27; residuals split into [T-054] and [T-055]                                                                                     |
+| C4-2 | ✅ fixed (Phase 11.13) — dependency-module semantic diagnostics are reported against that module's path                                           |
+| C4-3 | ✅ fixed 2026-11-27; residuals [T-054] and [T-055] fixed too                                                                                      |
 | C4-4 | ☑ → [T-005] — an integer `^` stays on the runtime path                                                                                            |
 | C4-5 | ☑ → [T-052] — a member read of a constant struct/enum global does not fold                                                                        |
 | C4-6 | ⬜ open — Tier C and the C-side linkage activate with the AOT backend (A-6, A-7)                                                                  |
@@ -332,7 +332,6 @@ detector working, not an array defect.
 
 [T-005]: ../TODO.md
 [T-038]: ../TODO.md
-[T-045]: ../TODO.md
 [T-047]: ../TODO.md
 [T-052]: ../TODO.md
 [T-054]: ../TODO.md

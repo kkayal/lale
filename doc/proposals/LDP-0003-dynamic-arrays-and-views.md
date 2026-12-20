@@ -2923,9 +2923,10 @@ the freeze-tracking pass that makes them reference-safe.
 - **The `C` modifier** --- the export grammar, and making an
   `export C fn` symbol a plain C name.
 
-### 4.2 Planned specification changes (apply on approval)
+### 4.2 Specification changes (applied with acceptance)
 
-None of the following is applied until the design is approved.
+These changes to the companion documents were applied when the design was
+accepted (2026-11-27). They are kept here as the record of what changed and why.
 
 #### 4.2.1 `ARCHITECTURE.md §5.2` --- add a `#### Declared capabilities` subsection
 
@@ -4199,7 +4200,9 @@ complete or the feature is implemented.
 
 **Blocking Lale 1.0.0:** none --- all 1.0.0 design decisions are settled
 and recorded in §8.1.2. The 1.0.0 specification is complete and the
-implementation is complete through Phase 8 (see
+implementation is complete through Phase 11 --- Phases 1–8, 10 (compiler OOM
+robustness), and 11 (review follow-up); Phase 9, the best-effort stack
+lowering, remains a planned optimisation (see
 `doc/proposals/LDP-0003-implementation-plan.md`); §4.1 is the historical gap
 list that drove that work.
 
@@ -4570,14 +4573,15 @@ open work of the 1.0.0 contract.
 
 #### 8.1.3 Work items
 
-- **The compiler and documentation work** listed in §4.2.
-- **Copy-cost warning wording.** The §1 warning that a by-value array
-  parameter deep-copies at every call must suggest only the 1.0.0
-  alternatives --- `copy`, `ref`, and `readonly ref` --- and must not
-  mention `view`, which is a 2.0.0 feature (§1, §3.1.4).
-- **`roadmap.md` / `TODO.md` coherence.** Adopting this design also
-  requires the §4.2.8 re-adaptation, because `roadmap.md` §3.2 row 16 and
-  `TODO.md [T-038]` currently describe the rank-1-only model.
+- **The compiler and documentation work** listed in §4.2 — **✅ applied**
+  (2026-11-27).
+- **Copy-cost warning wording** — **✅ done**: the §1 warning that a by-value
+  array parameter deep-copies at every call suggests only the 1.0.0
+  alternatives --- `copy`, `ref`, and `readonly ref` --- and does not
+  mention `view` (§1, §3.1.4).
+- **`roadmap.md` / `TODO.md` coherence** — **✅ done**: the §4.2.8
+  re-adaptation brought `roadmap.md` §3.2 row 16 and `TODO.md [T-038]` into
+  line with the full array model.
 - **Possible freeze-rule relaxation (`drop r`).** An explicit release
   annotation that ends a reference's freeze --- so the origin may grow or
   shrink once the reference is no longer needed --- is a candidate future

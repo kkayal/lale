@@ -2029,6 +2029,9 @@ explicit conversion instructions where needed.
 - `GetFieldPtr` – pointer to a field by precomputed byte offset.
 - `StructFieldPtr` – pointer to a named field, resolved from the struct definition.
 - `PtrToInt`, `IntToPtr`
+- `ExtractArrayElement(dst, src, index, element_ty)` – load one element of an array value at a runtime index.
+- `Move(dst, src)` – transfer ownership of a value without copying.
+- `Destroy(value, ty)` – recursively release every heap-owned buffer the value reaches; static payloads are never released.
 - `BoundsCheck(index, length)` – trap via the runtime-error path (stderr + abort) on violation.
 - `ZeroCheck(operand)` – trap via the runtime-error path on zero (div/mod guard).
 
@@ -2147,7 +2150,7 @@ run to end of line; they are ignored by parsers.
 Example:
 
 ```text
-; ir-version: 1.1
+; ir-version: 2.0
 ; Module: example
 
 %text = type { ptr: Ptr, bytes: I64, chars: I64 }
@@ -2440,7 +2443,7 @@ them, keeping the IR module free of AST dependencies.
 
 **Carrying and serialising the contract.** The resolved `FfiReturnSpec` is stored
 on the `ExternFunc` as `ffi_return`. The IR printer appends it as a trailing
-`[copy array 1 0]` / `[readonly ref text 1]` (IR format minor 1.1), and the IR
+`[copy array 1 0]` / `[readonly ref text 1]` (IR format 2.0), and the IR
 parser reads it back, so `--roundtrip` preserves it. A contract-free extern keeps
 the historical `declare @name(params) -> ret` spelling. Generated code declares
 the text-scan hook lazily; `copy_module_to_target` copies a module's contracted
@@ -2623,7 +2626,7 @@ import fn signature write(fd as i32, buf as pointer, count as i64) returns i64
 The message is pre-formatted before the call. For example, an array bounds violation produces:
 
 ```text
-ERROR at main.lale:42:15: array index out of bounds (index=15, length=10)
+ERROR at main.lale:42:15: array index out of bounds (index=15, elements=10)
 ```
 
 The formatting (source location, error type, diagnostic values) is done at the call site — the hook receives a complete, ready-to-output string. The caller is responsible for terminating the program (typically via `__lale_exit`).
@@ -3000,12 +3003,10 @@ Lale uses 1‑based array indexing. The first element of an array is accessed vi
    - **Mathematica / Wolfram Language** — the leading symbolic mathematics system; 1‑based throughout.
    - **ALGOL 68, APL, AWK, COBOL, Lua, Pascal, Smalltalk** — a broad spectrum of languages spanning scientific, business, and systems programming that have successfully used 1‑based indexing without sacrificing performance or interoperability.
    - The fact that such a diverse set of languages — from high‑performance compiled languages (Fortran, Julia) to interactive environments (MATLAB, R, Mathematica) — all converged on 1‑based indexing is strong evidence that it is the natural choice for a language targeting scientific and mathematical users.
-3. **C Interoperability via Wrapper Layer:** Following Julia's model:
+3. **C Interoperability with Explicit Counts:** C pointers are 0‑based, so Lale does not translate indices automatically at the FFI boundary:
    - Standard Lale code is 1‑based: `arr[1]` is the first element.
-   - FFI boundary automatically adjusts indices when calling C functions.
-   - Wrapper functions handle index translation transparently.
-   - Low‑level code can use `unsafe` blocks to access 0‑based memory directly.
-   - Result: Scientific code is intuitive; C library interop is managed by the wrapper layer.
+   - An array crosses the FFI boundary as a raw `pointer` plus its element count (`xs.ptr`, `xs.elements`); index translation stays explicit in the calling code.
+   - Low‑level code reads and writes 0‑based memory directly through the raw pointer (`unsafe value at`).
 4. **Error Prevention in Science:** Off‑by‑one errors in numerical computation are costly. 1‑based indexing aligns with mathematical formulas, reducing transcription errors when implementing algorithms from papers.
 
 #### Example
@@ -3021,9 +3022,17 @@ loop var i as i32 from 1 to 10
 end loop
 ```
 
+#### Index Types
+
+Any integer width is a valid subscript — `u8`/`u16`/`u32`/`u64` and
+`i8`/`i16`/`i32`/`i64` — and the access widens the value to the comparison
+width (LDP-0003 §2.1.4). A non-integer subscript is rejected with a located
+semantic error (`array index must have an integer type, not 'f64'`). `byte` is
+a raw 8-bit octet, deliberately not a number, so it is not a subscript type.
+
 #### Impact
 
-Requires FFI wrapper functions for C library bindings, but eliminates off‑by‑one errors in mathematical code and aligns Lale with the scientific computing ecosystem.
+Eliminates off‑by‑one errors in mathematical code and aligns Lale with the scientific computing ecosystem. C interoperability passes a raw pointer and an explicit count rather than a wrapper layer that translates indices.
 
 ### 5.10 Array Initialisation and the Extent Clause
 
@@ -3176,19 +3185,31 @@ count word. For `matrix as 2D array of i32`, accessing `matrix[i][j]` checks
 
 #### Error Message Format
 
+Rank 1:
+
 ```text
 ERROR at <filename>:<line>:<column>: array index out of bounds (index=<value>, elements=<count>)
 ```
+
+Rank 2 and above — the whole index list and all extents:
+
+```text
+ERROR at <filename>:<line>:<column>: array index out of bounds (index=[<i1>, <i2>, …], dimensions=[<n1>, <n2>, …])
+```
+
+For example, a `3 × 4` matrix accessed at `[4, 1]` reports
+`index=[4, 1], dimensions=[3, 4]`; a `3 × 0` matrix at `[1, 1]` reports
+`index=[1, 1], dimensions=[3, 0]` (LDP-0003 §2.1.4).
 
 The error includes:
 
 - **Filename:** Source filename (basename only, e.g., `program.lale`).
 - **Location:** Line and column (1‑based).
-- **Details:** The attempted index value and the live element count.
+- **Details:** The attempted index (or index list) and the live element count (or all extents).
 
 #### Implementation
 
-- Array indexing emits a dedicated `BoundsCheck(index, length)` IR instruction (see §4.7); the interpreter renders the message and aborts when the index is outside `1..=count`.
+- Array indexing emits a dedicated `BoundsCheck` IR instruction (see §4.7) whose rendered message carries the index or index list; the interpreter aborts when an index is outside `1..=count`.
 - A literal index below 1 is rejected at compile time (it violates the 1-based rule). A limit against a live extent is a runtime check, because the extent is a value.
 - Release builds keep every check; no build flag disables them.
 
@@ -3433,6 +3454,16 @@ by-reference default) to _explicitly acknowledge the copy_. Code that wrote
 `readonly ref of T` is written in the **type** position rather than the modifier
 position, because a reference's read-only capability cannot be inferred — it
 must be declared (see “Read-only references” below).
+
+#### What may be passed to a `ref` parameter
+
+A `ref` parameter aliases the caller's storage, so the argument must be an
+addressable storage place: a local or global variable, a field, an array
+element, a forwarded `ref` parameter, a string literal (whose bytes live in
+static storage), or an explicit `copy of x` scratch copy. A call result, an
+array literal, `value of …`, and any other temporary are rejected with a located
+diagnostic. The rule applies to every parameter type, not only arrays (LDP-0003
+Phase 11, decision D1).
 
 #### What "copy" means, by type
 
@@ -3679,6 +3710,7 @@ end if
 - `value of expr` unwraps a present optional; unwrapping an absent optional is a runtime error (the interpreter writes a message to stderr and aborts). Like Rust's `unwrap()` on `None`, this is a programmer error — the contract is that the caller must check `has value` first.
 - No `some()` or `none` keywords appear in user code — producing and consuming optionals uses existing language constructs
 - **The `?` operator** (`expr?`) propagates `nothing` upward: if `expr` is absent, the enclosing function returns `nothing`. At the top level, it prints an error and exits. Only valid in functions returning `T?` or at the top level. In debug mode, propagation prints full diagnostics; in release mode, a brief message.
+- **Assignment wraps too** — initialisation and assignment follow the same rule: a non-optional value assigned to an optional target is stored as a present optional (`o = 5 as i32` makes `o` present with `5`); `nothing` clears, and an optional right-hand side is stored as it stands. This applies to a local or imported variable, a `ref` parameter, a struct field (including a nested field path), and an array element (LDP-0003 §2.1.2, Phase 11 decision D9).
 
 #### Implementation
 

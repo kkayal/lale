@@ -683,8 +683,14 @@ of the plan, an ownership stress suite, module-boundary regression tests for
 T-045, keeping the acceptance matrix as a permanent conformance suite, and an
 ABI-stability contract (pointer width, alignment, endianness, padding, version
 compatibility, allocator guarantees). The second review adds the §6.2 wording
-(E7) and the metadata flip on approval. The release-gating part is applied in
-§9; the rest is recorded here and not implemented.
+(E7) and the metadata record on approval.
+
+All of these are implemented (2026-11-27): the status table (Plan 11.14), the
+ownership stress suite (11.15), the module-boundary tests (11.13), the
+conformance suite (11.16), the ABI contract (11.17, D8 / [T-057]), the §6.2
+wording (E7), and the metadata record (D7: `implemented: null` plus Status
+notes, because the ranged-view layer is 2.0.0). The release-gating
+classification is §9.
 
 ## 9. Release-gating classification
 
@@ -697,8 +703,8 @@ with a future backend; P3 is backlog.
 | --------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Design approval       | Prevents approving the design direction                   | **None.** Both reviews approve the direction. R3's integer-width wording and R6's optional-array `ref` surface need a written decision, but neither rejects the design.                                                                                                                                                                             |
 | Release sign-off — P0 | Prevents declaring the 1.0.0 implementation release-ready | **All closed 2026-11-27.** T-055, T-054, T-045, R1, R2, R3 (the ICE; the width decision is resolved as D2). R4 is closed by D9 (wrap). Both external reviews treat T-055/T-054/T-045 as P0; the second allows an explicit 1.0.0 deviation entry instead of a fix, which preserves honesty but weakens the ownership guarantee — the fix was chosen. |
-| Release sign-off — P1 | Resolve before release or waive explicitly                | **All resolved 2026-11-27.** R3's width rule (D2), R5 (D3), R6 (D4), C4-7 / Phase 10 (compiler OOM robustness), the first external review's status table, module-boundary tests, and ownership stress suite.                                                                                                                                        |
-| Verification — P2     | Activates with the AOT backend; not a defect              | C4-6 / A-6 (Tier C), A-7 (C-side linkage), native C interoperability, the ABI-stability contract.                                                                                                                                                                                                                                                   |
+| Release sign-off — P1 | Resolve before release or waive explicitly                | **All resolved 2026-11-27.** R3's width rule (D2), R5 (D3), R6 (D4), C4-7 / Phase 10 (compiler OOM robustness), the ABI-stability contract (D8 / [T-057]), the first external review's status table, module-boundary tests, and ownership stress suite.                                                                                             |
+| Verification — P2     | Activates with the AOT backend; not a defect              | C4-6 / A-6 (Tier C), A-7 (C-side linkage), and native C interoperability.                                                                                                                                                                                                                                                                           |
 | Backlog — P3          | Quality, diagnostics, performance; does not block release | R7–R12; Phase 9 stack lowering (planned optimisation, never a semantic promise).                                                                                                                                                                                                                                                                    |
 
 **Deferred (tracked elsewhere).** Reference-liveness (`drop r`) and recoverable
