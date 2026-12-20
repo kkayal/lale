@@ -359,7 +359,7 @@ write "values unit={#unit of p.values}"
   );
 }
 
-// ==================== Inline array views (LDP-0003 §3.2.2, Phase 4a-ii-3) ====================
+// ==================== Inline array views (LDP-0003 §3.2.2) ====================
 
 /// Reading an `inline` field yields a reference over its own bytes, so `write`
 /// renders the elements exactly as an owning array does (§3.4).

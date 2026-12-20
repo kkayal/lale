@@ -1,4 +1,4 @@
-//! Count-never-changes stack lowering (LDP-0003 §6.1.3, Phase 9).
+//! Count-never-changes stack lowering (LDP-0003 §6.1.3).
 //!
 //! A function-local dynamic array with a provably constant positive count whose
 //! payload cannot escape the frame keeps its element buffer in a fixed frame

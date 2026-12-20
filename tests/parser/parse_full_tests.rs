@@ -30,7 +30,7 @@ fn type_name_accepts_a_full_match() {
 
 #[test]
 fn vector_type_spellings_were_removed() {
-  // `vecN of T` was removed with the array migration (LDP-0003 Phase 6e); a
+  // `vecN of T` was removed with the array migration (LDP-0003); a
   // rank-N array replaces it, so the old spelling no longer parses as a type.
   // The whole-input rule matters here: a prefix match would accept `vec3` as a
   // user type name and silently ignore `of f64`.
@@ -43,7 +43,7 @@ fn vector_type_spellings_were_removed() {
   }
 }
 
-// ==================== REFERENCES (LDP-0003 Phase 4a-i) ====================
+// ==================== REFERENCES (LDP-0003) ====================
 
 #[test]
 fn reference_type_spellings_parse_fully() {

@@ -213,7 +213,7 @@ pointer = { "pointer" ~ !(ms_ln ~ "to") }
 //   See doc/proposals/LDP-0003-dynamic-arrays-and-views.md §2.1.9–§2.1.13.
 //   The legacy bracketed array spellings were removed with the array
 //   implementation (LDP-0003 §4.2.15), so `type_name` has no bracket form.
-//   The specialised vector types (vec2/vec3/vec4) were removed with Phase 6e;
+//   The specialised vector types (vec2/vec3/vec4) were removed with the array implementation;
 //   rank-1 and rank-2 arrays replace them.
 //   `of` = what it's made of (storage), `in` = what it represents (physics)
 optional_marker = _{ "?" }

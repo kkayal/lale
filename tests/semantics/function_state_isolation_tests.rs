@@ -1,4 +1,4 @@
-//! Per-function analyzer state must not leak into module scope (review R2).
+//! Per-function analyzer state must not leak into module scope.
 //!
 //! `visit_fn_def` analyses each body with its own `ref` parameters, frozen
 //! origins, owning locals, optional bindings, and control-flow state. Leaving

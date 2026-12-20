@@ -1,4 +1,4 @@
-//! Static folding of global dynamic-array initialisers (LDP-0003 Phase 3b).
+//! Static folding of global dynamic-array initialisers (LDP-0003).
 //!
 //! A module-level array must initialise to a compile-time constant (§2.1.6), and
 //! that constant folds into **static storage**: the descriptor and every payload

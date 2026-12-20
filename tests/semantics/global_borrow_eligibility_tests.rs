@@ -1,4 +1,4 @@
-//! Borrowing long-lived storage: the whole-module eligibility rule (O2).
+//! Borrowing long-lived storage: the whole-module eligibility rule.
 //!
 //! A `ref to` a module global or a suite variable is legal only when the origin
 //! has internal linkage, has never been exposed to code the compiler cannot see

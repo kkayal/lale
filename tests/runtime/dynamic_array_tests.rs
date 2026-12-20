@@ -1,14 +1,14 @@
-//! Dynamic arrays (LDP-0003 2b-i, 3a).
+//! Dynamic arrays (LDP-0003).
 //!
 //! `array of T` is a descriptor `{ ptr, rank, count, capacity }` whose payload
 //! lives in a separate buffer (LDP-0003 §4.2.4, ABI §3.2). A rectangular
 //! `ND array of T` shares the descriptor shape but carries one `count_i` per
 //! dimension and no capacity, with elements in compact row-major order. This
 //! suite covers construction from a literal, `.elements` / `.dimensions`,
-//! `size of`, indexing, scope-exit release, by-value parameters/returns
-//! (2b-i-3, 2b-i-4), whole-array formatting, and the per-element copy and
+//! `size of`, indexing, scope-exit release, by-value parameters/returns,
+//! whole-array formatting, and the per-element copy and
 //! destruction that an owning element type (`text`, a struct with an owning
-//! field) requires (3a).
+//! field) requires.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -207,7 +207,7 @@ end test suite
 }
 
 /// A rectangular literal builds the per-dimension counts and one compact
-/// row-major payload (LDP-0003 2b-i-4).
+/// row-major payload (LDP-0003).
 #[test]
 fn rectangular_array_is_constructed_from_a_nested_literal() {
   let code = r#"
@@ -227,7 +227,7 @@ check()
   );
 }
 
-// ==================== INDEXING (LDP-0003 2b-i) ====================
+// ==================== INDEXING (LDP-0003) ====================
 
 /// Reads the first, middle, and last element of a rank-1 dynamic array.
 #[test]
@@ -412,7 +412,7 @@ check()
   assert_eq!(stdout.trim(), "20", "stderr: {stderr}");
 }
 
-// ==================== BY-VALUE PARAMETERS AND RETURNS (2b-i-3) ============
+// ==================== BY-VALUE PARAMETERS AND RETURNS ============
 
 /// A by-value parameter is an independent deep copy: the callee may mutate its
 /// own elements, and the caller's array is untouched.
@@ -695,7 +695,7 @@ check()
   );
 }
 
-// ==================== RECTANGULAR RANKS (LDP-0003 2b-i-4) ====================
+// ==================== RECTANGULAR RANKS (LDP-0003) ====================
 
 /// A 2x3 literal builds per-dimension counts and one compact row-major payload.
 /// The count is the product of the extents and the size is that product times
@@ -2001,7 +2001,7 @@ write samples[2].z
 /// An `array of text` owns each element's bytes, so construction, indexing, and
 /// scope-exit destruction must each be element-aware: indexing hands out the
 /// element value, and the descriptor's destructor releases every element before
-/// the element buffer itself (LDP-0003 §3.1.1, Phase 3a).
+/// the element buffer itself (LDP-0003 §3.1.1).
 #[test]
 fn array_of_text_constructs_indexes_copy_and_destroys() {
   let code = r#"
@@ -2714,7 +2714,7 @@ check()
   );
 }
 
-// ============ ARRAY REFERENCES AND RECTANGULAR PARTIAL INDICES (4a-i) ========
+// ============ ARRAY REFERENCES AND RECTANGULAR PARTIAL INDICES ========
 
 /// `ref to xs` points at a copy of the descriptor without copying the payload;
 /// indexing, `.elements`, `size of`, and rendering all read the origin.
@@ -3080,7 +3080,7 @@ check()
   );
 }
 
-// ============ TEXT / BINARY REFERENCES (4a-ii-1, LDP-0003 §3.1.4) ============
+// ============ TEXT / BINARY REFERENCES (LDP-0003 §3.1.4) ============
 
 /// A `ref of text` is a pointer to a copy of the text descriptor: rendering,
 /// `.bytes`, `.chars`, `.ptr`, `size of`, and `copy of` all read the origin.
@@ -3297,8 +3297,8 @@ check()
 
 /// `copy of` a text reference owns its bytes: the copy has its own buffer, so it
 /// is independent of the origin (and of the reference into it). Reassigning the
-/// *origin* while the reference is live is the element-level freeze, Phase
-/// 4a-ii-2, so it is not exercised here.
+/// *origin* while the reference is live is the element-level freeze, so it
+/// is not exercised here.
 #[test]
 fn text_reference_copy_is_independent() {
   let code = r#"
@@ -3324,7 +3324,7 @@ check()
   );
 }
 
-// ============ ELEMENT-LEVEL FREEZE (4a-ii-2, LDP-0003 §3.1.4, §8.1.2) ========
+// ============ ELEMENT-LEVEL FREEZE (LDP-0003 §3.1.4, §8.1.2) ========
 
 /// A write to a *different* element does not disturb a reference into `xs[2]`:
 /// the referenced element still reads its original value.
@@ -3482,7 +3482,7 @@ end switch
 }
 
 /// §2.1.3: `.elements` and `.dimensions` carry `<elements>`; `debug` must render
-/// the unit for a function-local array (review R8).
+/// the unit for a function-local array.
 #[test]
 fn debug_renders_the_element_count_unit() {
   let code = r#"
@@ -3506,7 +3506,7 @@ check()
   );
 }
 
-/// AST-build errors include the declaration's `file:line:col` (review R7).
+/// AST-build errors include the declaration's `file:line:col`.
 #[test]
 fn ast_build_errors_carry_a_source_location() {
   let (_stdout, stderr, success) = run_lale("var z as array of i32 of 0 elements filled with 0\n");

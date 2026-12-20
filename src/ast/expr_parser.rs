@@ -728,7 +728,7 @@ fn build_array_type(pair: Pair<Rule>) -> Result<TypeName, String> {
             Rule::expression => extents.push(build_expression(ext)?),
             Rule::fill_tail => {
               // `of N elements filled with v` — carried out of the type so the
-              // declaration or `grow` can lower it into the initialiser (Phase 8b).
+              // declaration or `grow` can lower it into the initialiser.
               for tail in ext.into_inner() {
                 if tail.as_rule() == Rule::expression {
                   fill_value = Some(Box::new(build_expression(tail)?));

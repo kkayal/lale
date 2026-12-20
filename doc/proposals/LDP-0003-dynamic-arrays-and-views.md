@@ -2833,8 +2833,7 @@ migrated to array-aware operations with the checks above.
 
 > **Status (2026-11-22):** this section is the historical gap list that drove the
 > implementation. All items except the ranged-view layer and `may fail` are
-> implemented; see `doc/proposals/LDP-0003-implementation-plan.md` for the phase
-> record.
+> implemented; §8 records the settled decisions and their rationale.
 
 ### 4.1 Implementation gaps
 
@@ -4199,10 +4198,10 @@ complete or the feature is implemented.
 #### 8.1.1 Decisions still to make
 
 **Blocking Lale 1.0.0:** none --- all 1.0.0 design decisions are settled
-and recorded in §8.1.2. The 1.0.0 specification is complete and the
-implementation is complete through Phase 11 --- Phases 1–11, including the
-best-effort stack lowering (Phase 9) and compiler OOM robustness (Phase 10);
-§4.1 is the historical gap list that drove that work.
+and recorded in §8.1.2. The 1.0.0 specification is complete and its
+implementation is complete (2026-11-27, with the best-effort stack lowering
+finished on 2026-12-20), including compiler OOM robustness; §4.1 is the
+historical gap list that drove that work.
 
 **For the ranged-view layer and later versions:**
 
@@ -4444,7 +4443,8 @@ open work of the 1.0.0 contract.
   establish that the array's data pointer does not escape the frame;
   otherwise the buffer stays on the heap. It remains best-effort and
   is never a semantic promise, so restricting it cannot change a
-  program's meaning.
+  program's meaning. Its accepted risk, the fail-closed rule, and the
+  return-path exclusion are recorded in §8.2.4.
 - **References and views are distinct --- decided.** `ref of T` is a
   direct pointer to the data and freezes growth, shrinkage, and
   reassignment; `view of T` is a pointer to the origin's descriptor,
@@ -4611,6 +4611,313 @@ the IR spelling of the dynamic array is settled as `array<i32>` in
   (`grow xs by [7, 8]`), and a uniform fill states it once in the clause
   (`grow xs by 3 elements filled with 0`); the explicit-count form is gone
   (§2.1.8).
+
+### 8.2 Rationale for settled design decisions
+
+This section records the reasoning behind the design decisions taken while the
+1.0.0 array layer was implemented and reviewed on 2026-11-27. It is explanatory,
+not an additional source of requirements: the rule itself lives in the section
+cited in each item. The records that originally held these arguments have been
+retired, so the reasons are kept here for future readers and for anyone who
+revisits an alternative.
+
+#### 8.2.1 Language rules settled in review
+
+**D1 --- A `ref` parameter requires an addressable argument.** The review found
+that `bump(get())` compiled when `bump` took `ref xs as array of i32`: the
+parameter was bound to the temporary returned by `get()`, every write went into
+that temporary, and the caller's array stayed unchanged with no diagnostic. The
+same held for a scalar `ref` parameter. Two options were considered: (a)
+require an addressable storage location, reusing the check `ref to` already
+performs, or (b) allow temporaries and document that writes are discarded.
+Option (a) was chosen because a `ref` parameter promises to alias the caller's
+storage; a call that silently throws the callee's writes away is exactly the sort
+of invisible mistake the language refuses elsewhere. The rule accepts a variable,
+a field, an array element, a forwarded `ref` parameter, a string literal (whose
+bytes live in static storage), and the explicit `copy of x` scratch copy; a call
+result, an array literal, `value of …`, and any other temporary are rejected with
+a located diagnostic (§3.1.4).
+
+**D2 --- Any integer type may index an array.** The review found two problems
+together: a non-integer index such as `f64` reached IR generation and caused an
+internal compiler error instead of a diagnostic, and every integer type was
+accepted even though §2.1.4 said an index is `u64`. The choice was between
+restricting indices to `u64` and migrating `examples/complex.lale` (which uses
+`loop var i as i32`) and ordinary loop counters, or accepting any integer type
+and documenting the widening. Any integer type was chosen: the canonical fixture
+and normal loops index with `i32`, so a `u64`-only rule would force a cast at
+every loop, and the index is widened to the comparison width in any case. A
+non-integer subscript is now a located semantic error, and `byte` is named as a
+raw octet rather than a number, so it is not a subscript type either (§2.1.4,
+`lale.md`).
+
+**D3 --- A statically zero `grow … elements filled with` is a compile error.**
+The review found that a declaration rejected a statically zero fill but the
+matching `grow xs by 0 elements filled with v` was accepted and treated as a
+no-op. The question was whether to make `grow` an error like a declaration, or to
+amend §2.1.8 and document the no-op, including the asymmetry. Making it an error
+was chosen because the same situation should get the same answer in both places:
+a fill with no element to fill can never run, and silently accepting one hides a
+mistake. The runtime-zero case is unchanged: when the count is zero only at run
+time, the `grow` is a no-op and the fill expression is not evaluated, because
+the language cannot reject what it cannot know before the program runs
+(§2.1.8).
+
+**D4 --- A `ref` parameter of an optional array is rejected.** The review found
+that `fn f(ref xs as array of i32?)` was accepted although the proposal neither
+allowed nor specified it. It was effectively read-only --- presence tests worked,
+but no mutation was expressible --- and the alternative was to write down the
+permitted operations. Rejection was chosen to match the existing rejection of
+`ref of array of T?`: an absent optional has no descriptor to point at, and the
+optional's presence can change while the reference exists, which would break the
+freeze guarantee. Allowing a `ref` whose writes all fail or are meaningless would
+invite wrong expectations. The rule is stated in §3.1.4 and §2.1.2.
+
+**D5 --- Fix the two ownership defects; do not record them as 1.0.0
+deviations.** Two external reviewers found that storing a value from ordinary
+storage into a struct field did not copy it and did not release the overwritten
+field, so the two locations shared a buffer and the old buffer leaked; and that
+an enum destructor treated a variant payload as a single `text`, so a struct
+payload with two `text` fields released only the first. Both violate the
+ownership table in ordinary (non-failing) execution --- assignment from an
+lvalue is meant to deep-copy, and every owned buffer is meant to be released
+exactly once. The alternative was to add explicit "known 1.0.0 deviations" to
+the proposal. The defects were fixed instead, because a written exception would
+weaken the central promise of the deep-copy design for the sake of shipping a
+known-wrong assignment. Field assignment now copies a stored owning value and
+releases the overwritten field, and enum destruction loads the active variant
+and walks each owning payload field (`TODO.md` [T-054] and [T-055]).
+
+**D6 --- Enforce semantic rules in dependency modules; do not scope the claim to
+single-module programs.** The review showed that a module imported with `use`
+could export `fn leak() returns ref of array of i32` returning `ref to` a local
+array without any diagnostic: the dependency module's semantic errors were
+dropped, so the escape, freeze, unit, and element-type rules could be bypassed
+by moving code into another file. The alternative was to leave the rules
+unenforced there and change §8.1.2's "closed by construction" claim to apply
+only within one module. Fixing the diagnostic collection was chosen because
+otherwise a safety guarantee would depend on how a program is split into files,
+and a caller in another module cannot see where an invalid reference came from.
+Each module's errors and warnings are now reported against that module's own path
+and stop compilation (`TODO.md` [T-045]). The argument that no cross-call
+analysis is needed now holds across module boundaries too.
+
+**D7 --- Accept the proposal after the blocking review gate closed.** The
+question was when the front matter should move from `draft` to `accepted`:
+immediately, with a note that implementation was still open, or once the
+release-blocking findings were closed. The gate closed on 2026-11-27, so the
+proposal was accepted then, with the decided date set. `implemented` stays `null`
+because the proposal as a whole includes the 2.0.0 view layer; the trailing
+_Status notes_ section records what the 1.0.0 delivery includes. Keeping the two
+acts apart --- approving the design, and declaring the implementation finished
+--- is the reason for the two fields.
+
+**D8 --- The descriptor layout is version-scoped, not promised across compiler
+versions.** The question was whether 1.0.0 should promise that a struct or array
+descriptor laid out by one compiler version keeps the same bytes in a later one.
+It does not: the ABI specification states the layout invariants for the emitting
+compiler --- pointer width, alignment, padding, endianness, the descriptor
+fields, and allocator ownership --- so code built with the same toolchain
+interoperates with C. A cross-version promise was rejected because there is only
+one implementation to test it against; a promise that cannot be checked could
+mislead a foreign library. This is tracked as `TODO.md` [T-057]
+(`ABI_SPECIFICATION.md` §3.2).
+
+**D9 --- Assigning a non-optional value to an optional scalar wraps it.** The
+review found that `o = 5 as i32` on an `i32?` variable cleared the optional,
+while `var o as i32? = 5 as i32` wrapped the value --- so initialisation and
+assignment disagreed, and the assignment silently lost the value. The choices
+were to wrap, to reject the assignment, or to document the clearing. Wrapping was
+chosen because it makes assignment follow the same rule as initialisation and
+keeps existing-looking code correct; rejecting would force an explicit optional
+spelling at every assignment for no gain, and documenting the clear would
+preserve a silent wrong result. The wrap applies at every assignment site: a
+variable, an imported global, an array element, a struct field and a nested
+field path, and a `ref` parameter (§2.1.2; `ARCHITECTURE.md` §5.17; `TODO.md`
+[T-056]).
+
+#### 8.2.2 Proposal inconsistencies resolved during implementation
+
+**C2-1 --- The rectangular out-of-bounds message is always the list form.** §2.1.4
+requires a rectangular access to list every index against every extent, for
+example `index=[2, 5], dimensions=[3, 4]`. The Z2.03 acceptance row, for
+`no_columns[1][1]` on a `3 by 0` matrix, instead quoted the rank-1 form
+`index=1, elements=0`. The two could not both be produced by one access. The row
+was restated in the list form, and every quoted diagnostic uses the same
+separator, so Z2.03 reads `index=[1, 1], dimensions=[3, 0]`. The alternative ---
+changing §2.1.4 so a zero failing extent keeps the rank-1 form --- was rejected
+because the message would then depend on the value of the extent and would
+disagree with Z2.04 and the other matrix rows.
+
+**C2-2 --- The unit follows the element-creation clause.** The proposal and the
+user guide showed the unit before the extent (`array of f64 in <m> of 10 ...`),
+but that order does not parse. The grammar reads the unit as a suffix of the
+declaration after the element-creation clause:
+`var positions as array of f64 of 10 elements filled with 0 in <m>`. The
+documents were moved to the accepted order; the grammar did not change. The
+alternative --- accepting the unit before the extent --- was rejected because the
+unit is a declaration suffix, not part of the type: each variable, field,
+parameter, and return type parses its own trailing `in <unit>`, so a unit inside
+the array type would have to be carried back out of the type through the AST and
+every consumer, and both orders would then parse with no canonical spelling. The
+§7 fixtures already used the trailing order.
+
+**C2-3 --- `#unit of` accepts an expression.** Several notes said
+`#unit of determinant(m)` was not expressible and that `#unit of` failed on
+anything except a global or a member field, but the probe showed both
+`#unit of determinant(m)` and `#unit of (a dot b)` work. The entries quoted
+wording that a fix in the same increment had already replaced. The record was
+corrected, the implementation issue `TODO.md` [T-046] is closed, and
+`p1_10_determinant_unit_is_static_for_a_fill` pins the expression form. A
+re-probe found no residual limitation: a local scalar, an array element, a
+parameter, a call returning a unit-bearing array, a `determinant`, and a dot
+product all resolve. The one nearby rejection is a different rule ---
+`determinant` of a unit-bearing matrix with a runtime extent is rejected because
+its result unit would not be static (§3.7), not because of `#unit of`.
+
+**C2-4 --- Stale statements in the retired implementation notes.** A number of
+sentences in the working notes described earlier behaviour: a non-constant
+global initialiser that had become an error, jagged global arrays that had become
+foldable, a fill whose count appeared twice, a root-freeze rule that omitted
+`grow`, and a rectangular partial index called a view although §2.1.7 makes it
+an lvalue. They were corrected against the implemented rules, and the rules
+themselves live in this proposal and in `ARCHITECTURE.md`; nothing in this
+category changed the language.
+
+**C2-5 --- `elements` and `dimensions` are ordinary field names.** An early note
+claimed those two names were reserved for the array properties. The actual rule
+is type-directed: there are no reserved words, a user field named `elements` or
+`dimensions` is ordinary storage, and only an array operand reads the property
+(§2.1.9, §2.1.13). The test asserting the old rule was replaced by
+`test_elements_and_dimensions_fields_are_allowed`.
+
+#### 8.2.3 Rules the proposal was silent on and now records
+
+**C3-1 --- A module-level `unsafe decl` must have a zero-product shape.** Module
+storage is static data, so a nonzero uninitialised payload would have to be
+allocated when the program loads, which §2.1.6 forbids. The implementation
+rejects `unsafe decl xs as array of i32 of 5 elements` at module scope and tells
+the programmer to declare it inside a function; a zero-product shape such as
+`unsafe decl m as 2D array of i32 of 3 by 0 elements` is accepted because it has
+no element slots. §2.1.2 now states the rule with both examples, and the stale
+`lale.md` example was corrected. The alternative --- a static descriptor with a
+null payload --- was rejected because the descriptor would report an element
+count it cannot address.
+
+**C3-2 --- Optional arrays have a written construction and ownership surface.**
+The proposal used `array of T?` as the result of `inverse` and as the operand of
+a conditional `grow`, but it did not say how optional arrays are built, copied,
+moved, or cleared; those rules existed only in the implementation. §2.1.2 now
+states construction: `nothing`, an owning array wrapped automatically, the `?`
+binding to the outermost array, `has value` / `value of`, the accepted positions
+(locals, globals, by-value parameters, returns, struct fields), and the §2.1.6
+rule for globals. §3.1.2 states the ownership rules: an lvalue is copied, an
+rvalue is moved, reassignment releases the previous payload, `nothing` clears
+the optional, destruction follows the ordinary ownership rule, and
+`ref of array of T?` is rejected. Equality with `nothing` (`==`, `!=`, either
+operand order) lowers to the presence tag for any `T?`; `nothing` compared with
+a non-optional operand is a semantic error. Declaring optional arrays a general
+feature outside this proposal was rejected because §3.7 and Annex B already
+depend on the type.
+
+**C3-3 --- `/` is scalar-only; `⊘` is the element-wise quotient.** The proposal
+listed component-wise `+` and `-` as examples and said `*` between two arrays is
+not element-wise, while the implementation had made `+`, `-`, `*`, `/`, and `%`
+element-wise. The resolution keeps `+`, `-`, `%`, and `⊘` (Hadamard division, each
+element divided by the matching element), keeps scalar `*` and matrix
+multiplication separate, and withdraws `/` between arrays: `a / b` is a semantic
+error that names `a ⊘ b`. The reason is that a slash between two arrays is
+ambiguous --- readers cannot tell whether it means element-wise division or a
+matrix solve such as `A * inverse(B)` --- and documentation alone would leave
+that ambiguity in place. Giving the pointwise quotient its own operator removes
+it structurally; `%` stays element-wise because it has no matrix counterpart and
+is unambiguous. The rule is documented in §3.7, `lale.md`, and
+`ARCHITECTURE.md §5.20`, with parser, semantic, runtime, unit, and zero-divisor
+tests. Removing both `/` and `%` was rejected because `%` is unambiguous.
+
+**C3-4 --- An array in an enum variant follows the ordinary ownership rules.**
+After enum payloads moved to a tagged-union representation, a variant payload
+can hold an array, and a fill can accept a variant value without an `as`
+conversion. The proposal did not discuss enums there. §3.1.2 now states that a
+variant payload follows the ordinary copy, move, and destruction rules; the
+typed-context acceptance is the fill's ordinary rule --- the element position
+supplies the enum type --- not an array-specific surface.
+
+**C3-5 --- The C-ABI type set is published.** An `export C fn` has no marshalling
+layer: the declaration is the C signature, so every parameter and return must
+have a C layout. The implementation permits fixed-width integers and floats,
+`byte`, `bool`, `pointer`, and a non-recursive struct whose every field is
+allowed (an `inline array` field is checked through its element type). It
+rejects dynamic arrays, `text`, `binary`, `T?`, enums, references and views,
+`f16`, `char`, an empty struct, and a struct with an owning field. The reasons
+are layout and ownership: a dynamic array, `text`, and `binary` are descriptors;
+`T?` is a packed presence struct; an enum is a tag plus a payload; a reference
+is a Lale handle; `f16` has no portable C type; Lale `char` is a 4-byte Unicode
+scalar value rather than C's 1-byte `char`; and an owning field's buffer may
+only be freed by Lale's allocator. The import direction differs: `import fn` maps
+C types in, marshals `text`/`binary`, and returns arrays, `text`, and `binary`
+through the `ref`/`copy` descriptor contracts. §3.3 now publishes the full
+allowed and rejected enumeration with the reason for each and points to
+`ABI_SPECIFICATION.md §4` for byte layout; `lale.md` keeps the user-facing
+summary.
+
+#### 8.2.4 Stack lowering, its accepted risk, and the memory model
+
+**Stack lowering is restricted to arrays that cannot escape the frame.** The
+optimisation of §6.1.3 places a local array's elements in a frame slot instead
+of on the heap only when the compiler can show that the data pointer cannot
+outlive the frame. The preceding sections specified the optimisation but not the
+failure it must avoid; the reasoning is recorded here. A lowered descriptor
+points into the current call's stack frame. If a pointer or descriptor derived
+from it survives the return --- stored in a global or suite variable, returned,
+passed to FFI, converted to a raw `pointer`, or exposed through an `inline`
+field --- a later read or write reaches memory that belongs to a finished call.
+That is silent wrong behaviour (or a crash), not a compile error, and unlike an
+unlowered array the result is unsafe.
+
+**The risk is accepted, and the analysis fails closed.** The risk is accepted
+because the lowering is an optional optimisation that never changes a program's
+meaning as long as the escape analysis is conservative. The compiler clears the
+lowerability flag on every known escape, resize, or whole-array write route:
+`grow`, `shrink`, whole-variable reassignment, a runtime-count initialiser,
+`.ptr`, `pointer to`, `ref to`, a `ref` argument, storing the array into an
+`inline` field, a return, a loop-body declaration, a global or suite store, and
+a copy binding. The analyzer must clear the flag on any route where the array's
+whole value moves or its storage can change; code generation then re-checks
+eligibility and folds the count itself, and keeps the heap on any doubt. Every
+route has a dedicated fixture. Element writes to the lowered array itself
+(`a[i] = v`, compound element writes) do not clear the flag: the count is
+unchanged, the slot stays, and owning elements are still destroyed exactly once
+when the frame ends. A frame slot is never freed by the heap deallocator; its
+`Destroy` clears the pointer and the frame cleanup reclaims the slot after the
+element destructors have run. The alternative --- leaving the optimisation
+unimplemented --- was rejected because a fail-closed optimisation with full
+fixtures is safe and useful; the alternative failure --- trusting an incomplete
+escape analysis --- is the risk this decision accepts and mitigates.
+
+**A returned local stays on the heap.** The §6.1.3 argument assumes that
+returning an array materialises a heap copy, but the current return path
+**moves** a local array's payload out of the frame (an ownership transfer with no
+copy). A returned local therefore clears the lowerability flag and keeps the
+heap form. This is deliberate: lowering a returned local under the current
+return path would let the descriptor point into a frame that is being left. If
+the return path is later changed to match the heap-copy assumption, this
+exclusion can be revisited; until then the assumption must not be relied on.
+
+**Nested struct fields are flattened to ABI offsets in the memory model.** The
+proposal requires a write through a `ref` to a nested `inline` field to reach
+the origin (§3.2.3). The interpreter originally stored a struct-typed field as
+one aggregate entry, so a nested `inline` field had no address of its own: a
+view was built over a copy in the frame and writing through it changed only that
+copy. The memory model now lays an ordinary struct-typed field out at its ABI
+offset and flattens its fields recursively when storing, reconstructing the
+value when loading. Enum slots are the deliberate exception: their payload
+fields are kept whole in the word representation that the `switch` binding and
+the destructor read. This makes a nested inline view address the origin --- both
+`ref to o.inner.values` and the implicit reference from an inline read write
+through --- and makes byte-level FFI layout agree with the value model at every
+level. The alternative, rejecting a nested inline write, would contradict §3.2.3
+and break a valid C-layout struct.
 
 ## Annex A --- View parameter passing (resolved)
 
@@ -4798,19 +5105,18 @@ cleanup itself must never double-free or leak.
 
 ## Status notes
 
-- 2026-12-20 — Phase 9 (the best-effort “count never changes” stack lowering,
-  §6.1.3) is implemented: a function-local array with a provably constant count
-  and a non-escaping payload uses a frame slot; the observable value is
-  unchanged and the lowering is never a semantic promise. The proposal as a
-  whole remains accepted, not fully implemented (the ranged-view layer is
-  2.0.0), so `implemented` stays `null`.
+- 2026-12-20 — The best-effort “count never changes” stack lowering (§6.1.3) is
+  implemented: a function-local array with a provably constant count and a
+  non-escaping payload uses a frame slot; the observable value is unchanged and
+  the lowering is never a semantic promise. The proposal as a whole remains
+  accepted, not fully implemented (the ranged-view layer is 2.0.0), so
+  `implemented` stays `null`.
 - 2026-11-27 — Accepted (decided 2026-11-27). The 1.0.0 dynamic-array and
-  whole-range reference layer is implemented. The ranged-view layer (§3.5) is
-  out of scope for LDP-0003's 1.0.0 delivery and is tracked as `roadmap.md`
-  §3.3 item 10 (2.0.0); plan Phase 9 (best-effort stack lowering) and Phase 10
-  (compiler OOM robustness) were planned at that date (both are now implemented;
-  Phase 9 on 2026-12-20). The proposal as a whole is therefore accepted, not
-  implemented (LDP-0001 §3.2), so `implemented` stays `null`.
+  whole-range reference layer is implemented, as is compiler OOM robustness.
+  The ranged-view layer (§3.5) is out of scope for LDP-0003's 1.0.0 delivery and
+  is tracked as `roadmap.md` §3.3 item 10 (2.0.0); the best-effort stack lowering
+  was completed on 2026-12-20. The proposal as a whole is therefore accepted,
+  not implemented (LDP-0001 §3.2), so `implemented` stays `null`.
 - 2026-11-27 — The §4.2 specification changes were applied, and the
   view-layer questions in §8.1.1 were recorded as out of scope for the 1.0.0
   delivery.

@@ -85,7 +85,7 @@
 
 /// IR text-format major version. Increment on breaking changes.
 /// 2.0 removes the `vec<T>` type spelling and the `buildvec*` /
-/// `extractvecelement` instructions (LDP-0003 Phase 6e).
+/// `extractvecelement` instructions (LDP-0003 §3.7).
 pub const IR_FORMAT_MAJOR: u32 = 2;
 /// IR text-format minor version. Increment on additive, backward-compatible changes.
 pub const IR_FORMAT_MINOR: u32 = 0;

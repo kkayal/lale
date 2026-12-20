@@ -1018,7 +1018,7 @@ fn build_grow(pair: Pair<Rule>) -> Result<GrowStmt, String> {
       Rule::grow_fill_clause => {
         // `by N elements filled with v` — the clause carries the count and the value
         // (LDP-0003 §2.1.8). It is lowered to the same initialiser the bracketed fill
-        // produced before Phase 8.
+        // produced before the fill-clause change.
         let clause_location = location_from_pair(&inner);
         let mut extents: Vec<Expr> = Vec::new();
         let mut fill: Option<Expr> = None;

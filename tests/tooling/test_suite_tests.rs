@@ -520,7 +520,7 @@ fn test_run_roundtrip_flag_executes_reconstructed_ir() {
 /// IR carries `getfieldptr`/`load`/`extractarrayelem` with array types in the
 /// type operands, so the printed module must survive serialization and the
 /// `Ptr(Array)` → `Array` constructor conversion must not reach an ICE
-/// (LDP-0003 §3.2.1, Phase 4a-0).
+/// (LDP-0003 §3.2.1).
 #[test]
 fn test_roundtrip_with_inline_array_field() {
   let code = r#"

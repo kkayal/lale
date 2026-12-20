@@ -1,5 +1,5 @@
 //! Compiler out-of-memory reporting and its hidden test injection
-//! (LDP-0003 C4-7 / implementation-plan Phase 10).
+//! (LDP-0003 §2.1.6).
 //!
 //! A compiler allocation that cannot be served must print a fixed message and
 //! exit with the defined status, never a raw allocator abort. The injection

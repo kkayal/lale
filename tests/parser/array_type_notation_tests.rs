@@ -5,8 +5,8 @@
 //!
 //! 1. The nested spelling `array of array of T` **parses** and is the explicit **jagged** form
 //!    (LDP-0003 §4.2.12). `array of T` (rank 1) and `ND array of T` (rectangular) are the other
-//!    two spellings. All three are implemented: rank 1 and rectangular in 2b-i, and the jagged
-//!    lifecycle in Phase 3c.
+//!    two spellings. All three are implemented: rank 1, rectangular, and the jagged
+//!    lifecycle (LDP-0003 §2.1.7).
 //! 2. `2D` / `3D` / `4D` are read as a **rank token**, not as the literal `2` followed by
 //!    the identifier `D` (§6, and the lexical note in §8.2).
 //!
@@ -235,7 +235,7 @@ fn test_ranked_nested_spelling_parses_in_the_grammar() {
 #[test]
 fn test_nested_spelling_reaches_semantic_analysis() {
   // It must get past the AST build, which is what makes semantic analysis see
-  // the jagged type rather than a grammar error (LDP-0003 Phase 3c).
+  // the jagged type rather than a grammar error (LDP-0003).
   let analyzer = analyze("var m as array of array of i32 = [[1, 2], [3, 4]]\n");
   assert!(
     analyzer.get_errors().is_empty(),
@@ -254,7 +254,7 @@ fn test_semantic_analysis_allows_the_jagged_spelling() {
   );
   assert!(
     !has_error(analyzer.get_errors(), "not implemented yet"),
-    "the jagged lifecycle is implemented (LDP-0003 Phase 3c); errors: {:?}",
+    "the jagged lifecycle is implemented (LDP-0003); errors: {:?}",
     analyzer.get_errors()
   );
 }
@@ -297,7 +297,8 @@ fn test_jagged_spelling_in_a_parameter_is_allowed() {
 
 #[test]
 fn test_rank_one_dynamic_array_is_no_longer_reported_as_unimplemented() {
-  // `array of i32` was valid notation but gated until LDP-0003 2b-i. It is now
+  // `array of i32` was valid notation but gated until the dynamic-array
+  // implementation. It is now
   // implemented for construction from a literal, so the gate must not fire.
   let analyzer = analyze("var xs as array of i32 = [1, 2, 3]\n");
   assert!(
@@ -562,7 +563,7 @@ fn test_type_string_renders_ownership_wrapper() {
 
 #[test]
 fn test_reference_type_source_must_be_count_carrying() {
-  // LDP-0003 4a-i: `ref of array of T` is implemented; a non-count-carrying
+  // LDP-0003: `ref of array of T` is implemented; a non-count-carrying
   // source is rejected by the reference rule.
   let analyzer = analyze("var r as ref of i32 = 0\n");
   assert!(
@@ -691,11 +692,11 @@ fn test_reference_to_non_count_carrying_variant_field_is_rejected() {
   );
 }
 
-// ==================== 12b. RANK-1 IS ACCEPTED, THE REST STAY GATED (2b-i) ====
+// ==================== 12b. RANK-1 IS ACCEPTED, THE REST STAY GATED ====
 
 #[test]
 fn test_rank_one_dynamic_array_local_is_accepted() {
-  // LDP-0003 2b-i: a rank-1 dynamic array is constructible from a literal.
+  // LDP-0003: a rank-1 dynamic array is constructible from a literal.
   let analyzer = analyze("fn f() returns nothing\n  var xs as array of i32 = [1, 2, 3]\nend fn\n");
   assert!(
     analyzer.get_errors().is_empty(),
@@ -706,7 +707,7 @@ fn test_rank_one_dynamic_array_local_is_accepted() {
 
 #[test]
 fn test_rank_two_dynamic_array_is_accepted() {
-  // LDP-0003 2b-i-4: a rectangular dynamic array is constructible from a nested
+  // LDP-0003: a rectangular dynamic array is constructible from a nested
   // literal once its descriptor and row-major payload are implemented.
   let analyzer =
     analyze("fn f() returns nothing\n  var grid as 2D array of i32 = [[1], [2]]\nend fn\n");
@@ -719,7 +720,7 @@ fn test_rank_two_dynamic_array_is_accepted() {
 
 #[test]
 fn test_jagged_dynamic_array_is_accepted_with_a_ragged_literal() {
-  // LDP-0003 Phase 3c: the jagged lifecycle is implemented, so the type and a
+  // LDP-0003: the jagged lifecycle is implemented, so the type and a
   // ragged nested literal are both valid.
   let analyzer =
     analyze("fn f() returns nothing\n  var xs as array of array of i32 = [[1], [2, 3]]\nend fn\n");
@@ -732,7 +733,7 @@ fn test_jagged_dynamic_array_is_accepted_with_a_ragged_literal() {
 
 #[test]
 fn test_by_value_dynamic_array_parameter_is_accepted() {
-  // 2b-i-3: a rank-1 array parameter is passed by value (deep copy).
+  // A rank-1 array parameter is passed by value (deep copy).
   let analyzer = analyze("fn f(xs as array of i32) returns nothing\n  move on\nend fn\n");
   assert!(
     !has_error(analyzer.get_errors(), "not implemented yet"),
@@ -743,7 +744,7 @@ fn test_by_value_dynamic_array_parameter_is_accepted() {
 
 #[test]
 fn test_ref_and_copy_dynamic_array_parameters_are_accepted() {
-  // LDP-0003 4a-i: a `ref` parameter aliases the caller's array and `copy` is
+  // LDP-0003: a `ref` parameter aliases the caller's array and `copy` is
   // an explicit by-value acknowledgement.
   for decl in [
     "fn f(ref xs as array of i32) returns nothing\n  move on\nend fn\n",
@@ -760,7 +761,7 @@ fn test_ref_and_copy_dynamic_array_parameters_are_accepted() {
 
 #[test]
 fn test_dynamic_array_return_type_is_accepted() {
-  // 2b-i-3: returning a local array transfers its payload to the caller.
+  // Returning a local array transfers its payload to the caller.
   let code =
     "fn f() returns array of i32\n  var xs as array of i32 = [1, 2]\n  return xs\nend fn\n";
   let analyzer = analyze(code);
@@ -773,7 +774,7 @@ fn test_dynamic_array_return_type_is_accepted() {
 
 #[test]
 fn test_dynamic_array_struct_field_is_accepted() {
-  // LDP-0003 Phase 4b-1: a struct field may own a dynamic array; the struct's
+  // LDP-0003: a struct field may own a dynamic array; the struct's
   // lifecycle constructs, reads, writes, copies, and destroys the descriptor.
   for code in [
     "type S\n  xs as array of i32\nend type\n",
@@ -860,7 +861,7 @@ fn test_dynamic_array_rendered_type_helpers() {
   );
 }
 
-// ==================== 13. SOURCE TYPE → IR TYPE (LDP-0003 Phase 2) ====================
+// ==================== 13. SOURCE TYPE → IR TYPE (LDP-0003) ====================
 
 #[test]
 fn test_dynamic_array_maps_to_descriptor_type_not_scalar() {

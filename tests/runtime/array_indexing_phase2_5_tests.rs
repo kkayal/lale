@@ -2,7 +2,7 @@
 //!
 //! Array types reach the IR through the dynamic spellings (`array of T` /
 //! `ND array of T`); the legacy bracketed source spellings were removed with
-//! LDP-0003 Phase 3d. The stride tests below are the row-major arithmetic the
+//! LDP-0003. The stride tests below are the row-major arithmetic the
 //! rectangular indexing path shares, expressed over plain extent lists.
 
 #[cfg(test)]

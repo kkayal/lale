@@ -59,7 +59,7 @@ pub enum VarScope {
 /// The reference-escape rules treat both kinds alike: a reference stored there
 /// would outlive the frame that created its origin (LDP-0003 §3.1.4). Suite
 /// variables are an **implementation restriction** beyond the proposal's
-/// wording, which names globals only (implementation plan O1b).
+/// wording, which names globals only.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SharedStorage {
   /// A module-level global.

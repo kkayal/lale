@@ -1,9 +1,9 @@
-//! Optional dynamic arrays (`array of T?`, LDP-0003 Phase 4b-0).
+//! Optional dynamic arrays (`array of T?`, LDP-0003).
 //!
 //! An optional array is the generic optional packing around an array descriptor:
 //! it is either `nothing` or one owned descriptor. It exists so `grow` can take
 //! an optional initialiser (`nothing` skips the grow, §2.1.8 / Annex B) and so
-//! `inverse` can return the optional form of a rank-2 array (Phase 6).
+//! `inverse` can return the optional form of a rank-2 array (LDP-0003).
 //!
 //! These tests cover construction (`nothing`, an auto-wrapped literal), `has
 //! value` / `value of`, copy independence, reassignment (including clearing to

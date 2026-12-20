@@ -1,4 +1,4 @@
-//! Array operators (LDP-0003 Phase 6a–6d, §3.7).
+//! Array operators (LDP-0003 §3.7).
 //!
 //! A rank-1 array is the vector representation and a rank-2 rectangular array
 //! the matrix representation, so the component-wise operations, the dot and

@@ -1,5 +1,5 @@
 //! Compiler out-of-memory reporting and the hidden test injection
-//! (LDP-0003 C4-7 / implementation-plan Phase 10).
+//! (LDP-0003 §2.1.6).
 //!
 //! A compiler allocation that cannot be served must end the run with a clear,
 //! fixed message and a defined non-zero status instead of Rust's default

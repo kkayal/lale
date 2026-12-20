@@ -816,7 +816,7 @@ pub struct SemanticAnalyzer<'a> {
   /// Writes into long-lived storage (module globals and suite variables) seen so
   /// far in this module. They are checked after the module is fully visited,
   /// because a write may sit in a function visited after the borrow
-  /// (LDP-0003 §3.1.4, §8.1.2 — open point O2).
+  /// (LDP-0003 §3.1.4, §8.1.2).
   shared_mutations: Vec<SharedMutation>,
   /// `ref to` origins that name long-lived storage. Each is checked once the
   /// module's mutation set is complete; a borrow of a mutable global is a
@@ -1045,7 +1045,7 @@ fn constant_index_value(expr: &Expr) -> Option<u64> {
 }
 
 /// A write into long-lived storage: a module global or a suite variable
-/// (LDP-0003 §3.1.4, §8.1.2 — open point O2).
+/// (LDP-0003 §3.1.4, §8.1.2).
 #[derive(Debug, Clone)]
 struct SharedMutation {
   /// Which long-lived storage the write targets.
@@ -1465,7 +1465,7 @@ impl<'a> SemanticAnalyzer<'a> {
   /// implement.
   ///
   /// A temporary descriptor would have to be constructed (or released) at the end
-  /// of its statement, which is the value-semantics work of LDP-0003 Phase 3.
+  /// of its statement, which is the value-semantics work of LDP-0003.
   /// Until then the operand must be a variable; failing loudly here beats
   /// generating an internal error or leaking the temporary.
   fn reject_rvalue_dynamic_array_operand(&mut self, expr: &Expr, context: &str) {
@@ -1474,7 +1474,7 @@ impl<'a> SemanticAnalyzer<'a> {
       let location = self.expr_location(expr);
       self.add_error(
         format!(
-          "{context} a dynamic-array value is not implemented yet; bind it to a variable first (design: LDP-0003 Phase 3)"
+          "{context} a dynamic-array value is not implemented yet; bind it to a variable first (LDP-0003)"
         ),
         &location,
       );
@@ -3354,7 +3354,7 @@ impl<'a> SemanticAnalyzer<'a> {
       // A `ref` parameter aliases the caller's storage, so its argument must be
       // addressable. A temporary has no storage to alias, and every write the
       // callee performs through the parameter would be silently discarded
-      // (review R1, decided D1). This applies to every parameter type, not only
+      // (§8.2.1 D1). This applies to every parameter type, not only
       // arrays; a `ref` parameter is itself addressable, and a string literal is
       // static storage, so both stay legal.
       if param.pass_mode.is_ref() && !is_addressable_storage_expr(arg) {
@@ -5628,7 +5628,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
 
     // Check borrows of long-lived storage now that every write in this module
-    // has been visited (LDP-0003 §3.1.4, §8.1.2; open point O2).
+    // has been visited (LDP-0003 §3.1.4, §8.1.2).
     self.check_shared_storage_borrows();
 
     // Seed copies (`var copy as array of T = seed`) need the whole module's
@@ -6075,9 +6075,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         );
       }
       // A non-`inline` array field is an ABI descriptor owned by the struct's
-      // lifecycle (LDP-0003 Phase 4b-1): construction, copy, destruction, and
+      // lifecycle (LDP-0003): construction, copy, destruction, and
       // `ref to` all recurse through it. A reference field owns nothing, so it
-      // is an ordinary 8-byte pointer (4a-i), and an `inline` field is the
+      // is an ordinary 8-byte pointer, and an `inline` field is the
       // descriptorless fixed form (§3.2.1).
     }
 
@@ -6087,7 +6087,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Remember which fields are `inline` fixed arrays (and their extents), so an
     // array view of one — which needs a synthesised descriptor — can be
     // diagnosed where it is used, and its literal initialiser can be checked
-    // against the declared shape (LDP-0003 §3.2.1, Phase 4a-ii).
+    // against the declared shape (LDP-0003 §3.2.1).
     let mut inline_fields: std::collections::HashMap<String, Vec<u64>> =
       std::collections::HashMap::new();
     for field in type_def.fields.iter().filter(|field| field.is_inline) {
@@ -6892,7 +6892,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Writing through an index, a field, or a `ref` parameter is a use of the
     // root binding: the reference or struct is the handle through which the
     // write happens. A plain whole-variable assignment (`x = …`) is not a read
-    // and keeps the existing unused warning (review R10).
+    // and keeps the existing unused warning.
     if !assign.indices.is_empty()
       || assign.target.node.len() > 1
       || self.ref_params.contains(target_name)
@@ -7058,7 +7058,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       );
     }
 
-    // Record the write for the whole-module borrow check (O2). A write into
+    // Record the write for the whole-module borrow check. A write into
     // long-lived storage can invalidate a reference taken elsewhere in the
     // module, which the per-function freeze below cannot see.
     self.record_shared_mutation(&assign.target.node, &assign.indices, &assign.location);
@@ -7498,7 +7498,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.check_resize_amount(&grow.amount, &grow.location);
       // A statically zero fill has no element to fill, so `filled with` can
       // never run. A runtime zero stays a no-op and does not evaluate the fill
-      // (LDP-0003 §2.1.8; review R5, decided D3).
+      // (LDP-0003 §2.1.8; §8.2.1 D3).
       if Self::literal_count(&grow.amount) == Some(0) {
         self.add_error(
           "nothing to fill: a statically zero `grow` adds no element, so `filled with` can \
@@ -7684,7 +7684,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     if compound.target.node.len() == 2 && !compound.indices.is_empty() {
       self.add_error(
         "compound assignment through a reference field is not implemented yet; assign the \
-         element (design: LDP-0003 Phase 4a-i)",
+         element (LDP-0003)",
         &compound.location,
       );
     }
@@ -7964,7 +7964,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // By-value dynamic-array parameters and returns are implemented; a `ref`
     // parameter aliases the caller's descriptor and `copy` remains an explicit
-    // by-value acknowledgement (LDP-0003 Phase 4a-i). `ref` on a value that is
+    // by-value acknowledgement (LDP-0003). `ref` on a value that is
     // already a reference is meaningless.
     for param in &fn_def.parameters {
       if param.pass_mode.is_ref()
@@ -7977,7 +7977,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
       // An optional array has no descriptor when it is absent, so there is no
       // storage for a `ref` parameter to alias. The value form remains available
-      // (review R6, decided D4).
+      // (§8.2.1 D4).
       if param.pass_mode.is_ref() {
         let type_str = TypeInference::type_name_to_string(&param.type_annotation);
         if TypeInference::is_optional_type(&type_str) {
@@ -8188,7 +8188,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Clear T? tracking for the new function scope. The outer state is saved
     // and restored around the body: leaving the callee's `ref` parameters or
     // frozen origins in place would check later module-level statements against
-    // a scope that no longer exists (review R2). `array_var_extents` below uses
+    // a scope that no longer exists. `array_var_extents` below uses
     // the same save/restore pattern.
     let outer_optional_vars = std::mem::take(&mut self.optional_vars_in_scope);
     let outer_checked_optional = std::mem::take(&mut self.checked_optional_vars);
@@ -9350,7 +9350,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // released at the end of the expression and the reference would dangle.
       self.visit_expr(&un.operand);
       // A reference to long-lived storage must be provably stable across the
-      // whole module (O2); the obligation is checked after the module is
+      // whole module; the obligation is checked after the module is
       // visited, because a write may sit in a later function.
       self.record_shared_borrow(&un.operand, &un.location);
       // Writes through the reference mutate the origin, so it is no longer a
@@ -9575,10 +9575,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.visit_type_name(&conv.target_type);
 
     // Converting to a dynamic array would have to produce an independent
-    // descriptor and payload; that is the by-value copy of LDP-0003 2b-i-3.
+    // descriptor and payload; that is the by-value copy defined by LDP-0003.
     if conv.target_type.array_element.is_some() {
       self.add_error(
-        "conversions to a dynamic array type are not implemented yet (design: LDP-0003 2b-i-3)",
+        "conversions to a dynamic array type are not implemented yet (LDP-0003)",
         &conv.location,
       );
       return;
@@ -10281,11 +10281,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// Type name validation: checks for backend-specific restrictions, and the language's
   /// array-notation rules (LDP-0003 §4.2.12).
   ///
-  /// A dynamic array (`array of T` or `ND array of T`) is implemented as of LDP-0003
-  /// 2b-i: it is a `2 + rank`-word descriptor whose payload is constructed from a
+  /// A dynamic array (`array of T` or `ND array of T`) is implemented (LDP-0003):
+  /// it is a `2 + rank`-word descriptor whose payload is constructed from a
   /// literal and indexed per dimension. The jagged form (`array of array of T`) is a
   /// rank-1 array whose element carries its own descriptor and buffer, so it is
-  /// accepted as well (LDP-0003 Phase 3c).
+  /// accepted as well (LDP-0003).
   fn visit_type_name(&mut self, type_name: &TypeName) {
     // Ownership wrappers (LDP-0003 §3.1.4). `view of T` stays deferred; a
     // reference is accepted when its source is a count-carrying type.
@@ -10351,7 +10351,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // The jagged form nests a descriptor inside a descriptor; each inner array owns
     // its own buffer, so construction, copying, and destruction recurse one level
-    // per nested descriptor (LDP-0003 §2.1.7, Phase 3c). `ref` / `view` wrappers and
+    // per nested descriptor (LDP-0003 §2.1.7). `ref` / `view` wrappers and
     // optionals were already rejected above, before this point.
   }
 
@@ -10387,7 +10387,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // array-typed loop variables, so report it here with a real diagnostic.
     if range.var_type.is_array() {
       self.add_error(
-        "a loop variable cannot have an array type (design: LDP-0003 Phase 3)",
+        "a loop variable cannot have an array type (LDP-0003)",
         &range.location,
       );
     }
@@ -11519,7 +11519,7 @@ impl<'a> SemanticAnalyzer<'a> {
   /// variable, walking intermediate field types. `None` otherwise.
   ///
   /// Used to reject a whole-field assignment (`s.values = ...`), which needs the
-  /// synthesised array view (LDP-0003 Phase 4a-ii).
+  /// synthesised array view (LDP-0003).
   fn inline_field_path_extents(&self, path: &[String]) -> Option<Vec<u64>> {
     let (root, rest) = path.split_first()?;
     if rest.is_empty() {
@@ -11578,7 +11578,7 @@ impl<'a> SemanticAnalyzer<'a> {
   /// storage, so the argument must be an array literal whose shape matches the
   /// declared extents. Anything else — an owning array's descriptor, another
   /// inline field, a call result — would be read as raw element bytes, so it is
-  /// rejected until 4a-ii's array view exists (LDP-0003 §3.2.1).
+  /// rejected (LDP-0003 §3.2.1).
   fn check_inline_field_constructor_args(&mut self, fn_call: &FnCall) {
     let Some(type_name) = fn_call.target.node.last() else {
       return;
@@ -11636,7 +11636,7 @@ impl<'a> SemanticAnalyzer<'a> {
             "the initialiser is not a rectangular literal of that shape"
           } else {
             "the initialiser is not an array literal; passing an array value needs the \
-             synthesised view (design: LDP-0003 Phase 4a-ii)"
+             synthesised view (LDP-0003)"
           };
           self.add_error(
             format!(
@@ -11953,7 +11953,7 @@ impl<'a> SemanticAnalyzer<'a> {
     });
   }
 
-  /// Record a `ref to` whose root is long-lived storage (O2).
+  /// Record a `ref to` whose root is long-lived storage.
   fn record_shared_borrow(&mut self, origin: &Expr, location: &SourceLocation) {
     let Some(path) = FrozenPath::of_origin(origin) else {
       return;
@@ -12022,7 +12022,7 @@ impl<'a> SemanticAnalyzer<'a> {
   }
 
   /// Check every `ref to` into long-lived storage once the module's writes are
-  /// known (LDP-0003 §3.1.4, §8.1.2; implementation-plan open point O2).
+  /// known (LDP-0003 §3.1.4, §8.1.2).
   ///
   /// Three conditions make a long-lived origin borrowable: internal linkage, no
   /// exposure the compiler cannot see through (`is_shared`), and no write that
@@ -12213,7 +12213,7 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// Reject a dynamic-array type in a position that LDP-0003 2b-i does not implement.
+  /// Reject a dynamic-array type in a position that LDP-0003 does not implement.
   ///
   /// Rank-1 dynamic arrays are constructible from a literal as locals and as globals.
   /// Every other type position (parameters, returns, and data-carrying fields) still
@@ -12222,7 +12222,7 @@ impl<'a> SemanticAnalyzer<'a> {
   fn reject_dynamic_array_in_position(&mut self, type_name: &TypeName, position: &str) {
     if type_name.array_element.is_some() {
       self.add_error(
-        format!("{position} are not implemented yet (design: LDP-0003 2b-i)"),
+        format!("{position} are not implemented yet (LDP-0003)"),
         &type_name.location,
       );
     }

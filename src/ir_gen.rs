@@ -112,7 +112,7 @@ struct ResizeTarget {
   /// The target array's declared IR type.
   array_type: IrType,
   /// Set for a struct field: the containing value must be rebuilt after the
-  /// descriptor changes (4b-1's aggregate-field rule).
+  /// descriptor changes (the aggregate-field rule).
   field: Option<ResizeFieldCommit>,
 }
 
@@ -216,7 +216,7 @@ pub fn base_type_to_ir_type_free(base_type: &BaseType) -> IrType {
   }
 }
 
-/// Pure mapping from a source `TypeName` to an `IrType` (LDP-0003 Phase 2).
+/// Pure mapping from a source `TypeName` to an `IrType` (LDP-0003).
 ///
 /// The array form maps to `IrType::DynamicArray` with the element and **rank
 /// only**. Extents are values, not part of the type, so they are never folded in
@@ -3158,7 +3158,7 @@ impl<'a> IrGenerator<'a> {
   /// Wrap a non-optional assignment value when the target is an optional, so
   /// `o = 5` stores a present optional instead of overwriting the presence
   /// flag. An existing optional (`o = q`, `o = nothing`) is stored as it is.
-  /// This matches initialisation (review T-056, decided D9).
+  /// This matches initialisation (TODO.md [T-056]; §8.2.1 D9).
   fn coerce_optional_assignment(&mut self, value: ValueId, target: &IrType) -> ValueId {
     let IrType::Optional(inner) = target else {
       return value;
@@ -5530,7 +5530,7 @@ impl<'a> IrGenerator<'a> {
             let value = self.coerce_optional_assignment(value, &field_type);
             // A value read from storage is an lvalue: the field needs its own
             // copy, and the value it overwrites must be released first
-            // (LDP-0003 §3.1.1, review T-055). A value read from a dynamic
+            // (LDP-0003 §3.1.1). A value read from a dynamic
             // array's element borrows that array's payload for the same reason.
             let value = if self.type_owns_heap_data(&field_type)
               && (Self::expr_reads_stored_owning_value(&assign.value)
@@ -5732,7 +5732,7 @@ impl<'a> IrGenerator<'a> {
           let value = self.coerce_optional_assignment(value, &field_type);
           // The same value-semantics rule as the two-segment path: a stored
           // value is copied and the overwritten field is released by
-          // `rebuild_field_value` (LDP-0003 §3.1.1, review T-055).
+          // `rebuild_field_value` (LDP-0003 §3.1.1).
           let value = if self.type_owns_heap_data(&field_type)
             && (Self::expr_reads_stored_owning_value(&assign.value)
               || self.expr_borrows_dynamic_array_element(&assign.value))
@@ -6307,7 +6307,7 @@ impl<'a> IrGenerator<'a> {
     })
   }
 
-  /// Rebuild a containing struct after a field resize (4b-1's aggregate-field
+  /// Rebuild a containing struct after a field resize (the aggregate-field
   /// rule: the field is replaced in the value and the value is stored back).
   ///
   /// The old descriptor is not destroyed: the resize already released or reused
@@ -7790,7 +7790,7 @@ impl<'a> IrGenerator<'a> {
             if matches!(element_type, IrType::DynamicArray { .. }) {
               return Err(CompileError::Generic(
                 "compound assignment to a whole sub-array is not implemented yet; assign \
-                   elements individually (design: LDP-0003 Phase 4)"
+                   elements individually (LDP-0003)"
                   .to_string(),
               ));
             }
@@ -12815,7 +12815,7 @@ impl<'a> IrGenerator<'a> {
 
     if is_array_type_str(&type_str) {
       ice!(
-        "`size of` on array expression with type '{}' has no descriptor to read — LDP-0003 2b-ii",
+        "`size of` on array expression with type '{}' has no descriptor to read",
         type_str
       );
     }
@@ -14875,7 +14875,7 @@ impl<'a> IrGenerator<'a> {
   }
 
   /// ABI byte offset of a struct field, shared with the interpreter's layout so
-  /// `ir_gen` and the runtime agree (LDP-0003 Phase 2).
+  /// `ir_gen` and the runtime agree (LDP-0003).
   fn struct_field_offset(&self, type_name: &str, field_idx: usize) -> i64 {
     match self.builder.module().struct_layout(type_name) {
       Some(layout) => match layout.offsets.get(field_idx) {
@@ -17627,7 +17627,7 @@ impl<'a> IrGenerator<'a> {
         }
         Some(Constant::Struct(values))
       }
-      // A nested dynamic array is the jagged form (Phase 3c); it folds through
+      // A nested dynamic array is the jagged form (LDP-0003); it folds through
       // the same literal path as a top-level array global. An identifier seeds
       // the value from another constant array global. An optional has no
       // constant spelling yet, and an inline fixed-array field has no
@@ -18446,8 +18446,8 @@ impl<'a> IrGenerator<'a> {
   /// Whether a value of this type owns heap data of its own.
   ///
   /// Ownership matters in two places. A dynamic array's element type owns
-  /// buffers when it needs per-element copy and destruction (LDP-0003 Phase
-  /// 3a): `text`, `binary`, a struct with an owning field, a nested array, an
+  /// buffers when it needs per-element copy and destruction (LDP-0003
+  /// §3.1.2): `text`, `binary`, a struct with an owning field, a nested array, an
   /// owning optional, or a vector with an owning component. A returned local
   /// of such a type hands its buffers to the caller instead of letting the
   /// frame cleanup free them (LDP-0003 §3.1.2). A scalar-only struct, a scalar
@@ -19224,7 +19224,7 @@ mod tests {
   use super::*;
 
   /// A rendered dynamic-array type string must map back to the descriptor type
-  /// rather than reaching the "unknown type" internal error (LDP-0003 2b-i).
+  /// rather than reaching the "unknown type" internal error (LDP-0003).
   #[test]
   fn dynamic_array_type_string_maps_to_descriptor_type() {
     let generator = IrGenerator::new("test");

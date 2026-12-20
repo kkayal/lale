@@ -1471,7 +1471,7 @@ fn test_shape_only_declaration_extent_count_mismatch_rejected() {
   );
 }
 
-// ==================== DYNAMIC-ARRAY INITIALISER SHAPE (LDP-0003 2b-i-4) ====================
+// ==================== DYNAMIC-ARRAY INITIALISER SHAPE (LDP-0003) ====================
 
 /// A rank-2 type needs rows: a flat list cannot say what each row's extent is.
 /// This used to surface as a bare IR-generation error.
@@ -1845,7 +1845,7 @@ end fn
   );
 }
 
-// ==================== REFERENCES (LDP-0003 Phase 4a-i) ====================
+// ==================== REFERENCES (LDP-0003) ====================
 
 #[test]
 fn test_reference_source_must_be_count_carrying() {
@@ -1875,7 +1875,7 @@ end fn
 #[test]
 fn test_text_and_binary_references_are_accepted() {
   // `text` and `binary` are count-carrying types, so `ref of` accepts them
-  // (LDP-0003 §3.1.4, Phase 4a-ii-1).
+  // (LDP-0003 §3.1.4).
   let analyzer = analyze_code(
     r#"
 fn f() returns nothing
@@ -2307,7 +2307,7 @@ end fn
 #[test]
 fn test_suite_variable_with_reference_field_is_rejected() {
   // Suite variables are shared by every case and outlive each case, so the
-  // escape rule covers them exactly as it covers a module global (O1b).
+  // escape rule covers them exactly as it covers a module global.
   assert_error(
     r#"
 type Holder
@@ -2778,7 +2778,7 @@ var g as Grid = Grid(4, [[1, 2, 3], [4, 5]])
 }
 
 /// An owning array's descriptor is not the field's element bytes, so passing one
-/// is rejected until 4a-ii synthesises the array view.
+/// is rejected (LDP-0003 §3.2.1).
 #[test]
 fn test_inline_field_rejects_an_array_value_argument() {
   assert_error(
@@ -2991,7 +2991,7 @@ end fn
 }
 
 /// Assigning a whole `inline` array field copies the value's elements into the
-/// field's own bytes (4a-ii-3); the literal's shape is checked statically.
+/// field's own bytes; the literal's shape is checked statically.
 #[test]
 fn test_whole_inline_field_assignment_is_accepted() {
   let analyzer = analyze_code(
@@ -3034,7 +3034,7 @@ end fn
   );
 }
 
-// ==================== ELEMENT-LEVEL FREEZE (LDP-0003 Phase 4a-ii-2) ====================
+// ==================== ELEMENT-LEVEL FREEZE (LDP-0003) ====================
 
 /// A live reference into a struct field freezes that field: reassigning it
 /// would leave the reference's descriptor copy dangling (§3.1.4, §8.1.2).
@@ -3380,7 +3380,7 @@ end fn
   );
 }
 
-// ==================== GROW / SHRINK (LDP-0003 PHASE 4B-2) ====================
+// ==================== GROW / SHRINK (LDP-0003) ====================
 
 #[test]
 fn test_grow_through_ref_parameter_is_rejected() {
@@ -3633,7 +3633,7 @@ end fn
 
 /// §3.1.1/§3.1.4: a `ref` parameter aliases the caller's storage, so its
 /// argument must be an lvalue. A temporary would silently discard the callee's
-/// writes (review R1, decided D1).
+/// writes (§8.2.1 D1).
 #[test]
 fn test_ref_parameter_requires_an_addressable_argument() {
   assert_error(
@@ -3660,7 +3660,7 @@ bump(5 as i32)
 }
 
 /// §3.1.4: a variable, a field, an element, and a forwarded `ref` parameter are
-/// all addressable (decided D1).
+/// all addressable (§8.2.1 D1).
 #[test]
 fn test_ref_parameter_accepts_variable_field_element_and_forwarded_ref() {
   let analyzer = analyze_code(
@@ -3697,7 +3697,7 @@ end fn
 }
 
 /// A string literal is static storage, so a `ref of text` parameter may alias
-/// it even though a call result or an arithmetic value may not (decided D1).
+/// it even though a call result or an arithmetic value may not (§8.2.1 D1).
 #[test]
 fn test_ref_text_parameter_accepts_a_string_literal() {
   let analyzer = analyze_code(
@@ -3719,7 +3719,7 @@ end fn
 }
 
 /// §2.1.2/§3.1.4: an optional array has no descriptor when absent, so a `ref`
-/// parameter cannot alias it (review R6, decided D4).
+/// parameter cannot alias it (§8.2.1 D4).
 #[test]
 fn test_ref_optional_array_parameter_is_rejected() {
   assert_error(
@@ -3750,7 +3750,7 @@ end fn
 
 /// §2.1.4: a subscript is an integer. A typed non-integer index used to reach
 /// IR generation and abort as an internal compiler error; it must be an
-/// ordinary located semantic error (review R3a).
+/// ordinary located semantic error.
 #[test]
 fn test_array_index_requires_an_integer_type() {
   assert_error(
@@ -3780,7 +3780,7 @@ write xs[raw]
 }
 
 /// Every integer width is accepted as a subscript (§2.1.4); the width rule
-/// itself is a separate recorded decision (R3b).
+/// itself is a separate recorded decision (§8.2.1 D2).
 #[test]
 fn test_array_index_accepts_any_integer_width() {
   let analyzer = analyze_code(
@@ -3800,7 +3800,7 @@ write xs[wide]
 }
 
 /// §3.2.1: an `inline` field's extent is positive. The shape diagnostic must
-/// render the declared `0`, not `?` (review R9).
+/// render the declared `0`, not `?`.
 #[test]
 fn test_inline_zero_extent_renders_the_declared_count() {
   let analyzer = analyze_code(

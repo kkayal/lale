@@ -1,4 +1,4 @@
-//! Ownership stress suite for nested owning values (review §8.3 / Phase 11.15).
+//! Ownership stress suite for nested owning values.
 //!
 //! The existing suites cover each rule in isolation. This file combines them:
 //! arrays of structs that own `text` or nested arrays, optional owning fields,
@@ -260,7 +260,7 @@ check()
 }
 
 /// Review matrix: an enum payload struct with two `text` fields must release
-/// both buffers (T-054, decided D5).
+/// both buffers (T-054, §8.2.1 D5).
 #[test]
 fn enum_payload_struct_with_two_text_fields_releases_both() {
   let code = r#"
@@ -292,7 +292,7 @@ check()
 }
 
 /// Review matrix: assigning a stored `text` to a struct field deep-copies it and
-/// releases the overwritten field (T-055, decided D5).
+/// releases the overwritten field (T-055, §8.2.1 D5).
 #[test]
 fn struct_field_assignment_from_a_stored_text_is_a_copy() {
   let code = r#"

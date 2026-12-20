@@ -450,7 +450,7 @@ pub enum Instruction {
   /// Move a value: `dst` takes over `src`, and `src` is left moved-from
   /// (`null`). A moved-from value owns nothing, so destroying it is a no-op.
   /// The *binding* rules that decide when a value is moved rather than copied
-  /// are Phase 3; this is only the runtime primitive.
+  /// are defined by LDP-0003 §3.1.2; this is only the runtime primitive.
   Move { dst: ValueId, src: ValueId },
   /// Destroy a value: recursively release every heap-owned buffer it reaches.
   /// Static payloads (a global's initialiser) are never released. This is the

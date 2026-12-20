@@ -83,7 +83,7 @@ mod parity;
 /// Every request goes through [`lale::compiler_oom::note_allocation`] first so
 /// the hidden test injection can fail a chosen allocation. A request that
 /// `System` cannot serve is reported with a fixed message and a defined exit
-/// status instead of Rust's default allocator abort (LDP-0003 C4-7 / Phase 10).
+/// status instead of Rust's default allocator abort (LDP-0003 §2.1.6).
 struct CompilerAllocator;
 
 // SAFETY: every method delegates to `System` after the OOM hook; the hook
@@ -593,7 +593,7 @@ fn compile_and_execute(
   }
 
   // Build the AST from parse tree. A build error carries its declaration's
-  // `file:line:col` (review R7); print it directly instead of routing it through
+  // `file:line:col`; print it directly instead of routing it through
   // `?`, whose `Result` termination would wrap it in `Error: "…"`.
   let program = match build_program(pairs, source_file) {
     Ok(program) => program,
@@ -727,7 +727,7 @@ fn compile_and_execute(
   let mut root_used_symbols = std::collections::HashSet::new();
   // Diagnostics from dependency modules. They are reported with the module's
   // own path; dropping them let a `use`d module bypass the escape, freeze, unit,
-  // and element-type rules (review E3/E6, decided D6).
+  // and element-type rules (§8.2.1 D6).
   let mut module_error_messages = Vec::new();
   let mut module_warning_messages = Vec::new();
 

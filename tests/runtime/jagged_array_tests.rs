@@ -1,4 +1,4 @@
-//! Jagged dynamic arrays (LDP-0003 Phase 3c).
+//! Jagged dynamic arrays (LDP-0003).
 //!
 //! `array of array of T` is a rank-1 array whose element type is itself a
 //! dynamic array. The outer descriptor owns one buffer of inner descriptors,

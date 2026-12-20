@@ -789,7 +789,7 @@ fn test_module_ffi_text_hook_declaration_reaches_the_root() {
 }
 
 /// A semantic error in a `use`d module fails the build and is reported against
-/// that module's own path (review E3/E6, decided D6).
+/// that module's own path (§8.2.1 D6).
 #[test]
 fn test_dependency_module_semantic_error_is_reported() {
   let dir = tempfile::tempdir().unwrap();

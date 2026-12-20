@@ -496,7 +496,7 @@ unused_params(1, 2, 3)
   );
 }
 
-/// A write through a reference is a genuine use of the handle (review R10):
+/// A write through a reference is a genuine use of the handle:
 /// the reference is how the element is reached, even though it is never read.
 #[test]
 fn test_reference_used_only_as_a_write_handle_is_not_unused() {

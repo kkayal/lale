@@ -1505,7 +1505,7 @@ Additional types (`QualifiedFunctionName`, `VariableKey`, `QualifiedTypeName`) a
 A dynamic array is the only container type. A rank-1 array is the vector
 representation and a rank-2 rectangular array the matrix representation, so the
 operations a reader would expect from specialised vector and matrix types are
-defined on array operands (LDP-0003 §3.7, Phase 6). The rules below are the
+defined on array operands (LDP-0003 §3.7). The rules below are the
 semantic contracts; code generation for them is described in §4.7.10.
 
 **What is defined.**
@@ -2722,7 +2722,7 @@ A compiler allocation that cannot be served ends the run with a clear, fixed
 message and a **defined non-zero status** (currently `1`, the CLI's general
 error status), instead of Rust's default allocator abort. There is **no
 language or fold-size limit**: LDP-0003 §2.1.6 is unchanged, and no conforming
-module-level initialiser becomes illegal (LDP-0003 C4-7, plan Phase 10).
+module-level initialiser becomes illegal (LDP-0003 §2.1.6).
 
 ```text
 out of memory while compiling; the compiler cannot continue
@@ -2785,7 +2785,7 @@ compiler may instead place the elements in a fixed-size **frame slot** — an
 `alloca` whose storage ends with the function call — and keep the descriptor
 (`{ ptr = slot address, rank, count, capacity = count }`) pointing at it. The
 observable value is identical to the heap form; only the storage changes.
-This lowering (LDP-0003 §6.1.3, plan Phase 9) is **best-effort and never a
+This lowering (LDP-0003 §6.1.3) is **best-effort and never a
 semantic promise**: any missed or doubtful case keeps the heap payload, so no
 program's meaning depends on it.
 
@@ -3536,7 +3536,7 @@ element, a forwarded `ref` parameter, a string literal (whose bytes live in
 static storage), or an explicit `copy of x` scratch copy. A call result, an
 array literal, `value of …`, and any other temporary are rejected with a located
 diagnostic. The rule applies to every parameter type, not only arrays (LDP-0003
-Phase 11, decision D1).
+§3.1.4, §8.2.1 D1).
 
 #### What "copy" means, by type
 
@@ -3783,7 +3783,7 @@ end if
 - `value of expr` unwraps a present optional; unwrapping an absent optional is a runtime error (the interpreter writes a message to stderr and aborts). Like Rust's `unwrap()` on `None`, this is a programmer error — the contract is that the caller must check `has value` first.
 - No `some()` or `none` keywords appear in user code — producing and consuming optionals uses existing language constructs
 - **The `?` operator** (`expr?`) propagates `nothing` upward: if `expr` is absent, the enclosing function returns `nothing`. At the top level, it prints an error and exits. Only valid in functions returning `T?` or at the top level. In debug mode, propagation prints full diagnostics; in release mode, a brief message.
-- **Assignment wraps too** — initialisation and assignment follow the same rule: a non-optional value assigned to an optional target is stored as a present optional (`o = 5 as i32` makes `o` present with `5`); `nothing` clears, and an optional right-hand side is stored as it stands. This applies to a local or imported variable, a `ref` parameter, a struct field (including a nested field path), and an array element (LDP-0003 §2.1.2, Phase 11 decision D9).
+- **Assignment wraps too** — initialisation and assignment follow the same rule: a non-optional value assigned to an optional target is stored as a present optional (`o = 5 as i32` makes `o` present with `5`); `nothing` clears, and an optional right-hand side is stored as it stands. This applies to a local or imported variable, a `ref` parameter, a struct field (including a nested field path), and an array element (LDP-0003 §2.1.2, §8.2.1 D9).
 
 #### Implementation
 
@@ -3875,7 +3875,7 @@ dot product (`·`, `dot`), the cross product (`⨯`, `cross`), Hadamard division
 (`⊘`), matrix multiplication, `transpose`, `determinant`, and `inverse` are
 defined on array operands (LDP-0003 §3.7). The former `vec2 of T` / `vec3 of T` / `vec4 of T`
 types, their `vecN(...)` constructors, and the matching IR type/instruction set
-were removed once the array operators were complete (LDP-0003 Phase 6e).
+were removed once the array operators were complete (LDP-0003 §3.7).
 
 #### The `X of T` constructor family
 
@@ -3956,7 +3956,7 @@ var position as array of f64 in <m> = [1.0, 2.0, 3.0]
 
 #### Implementation
 
-Implemented (LDP-0003 Phases 6a–6e): the array operators (§4.5.10), their code
+Implemented (LDP-0003 §3.7): the array operators (§4.5.10), their code
 generation (§4.7.10), the `Determinant` / `Inverse` instructions, and the
 removal of the vector grammar rules, `BaseType::Vec2/3/4`, `TypeName.inner_type`,
 `IrType::Vec2/3/4`, `Cross`, `BuildVec*`, `ExtractVecElement`, and

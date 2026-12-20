@@ -1,4 +1,4 @@
-//! `grow` / `shrink` (LDP-0003 Phase 4b-2).
+//! `grow` / `shrink` (LDP-0003).
 //!
 //! These tests cover the observable contract of §2.1.8: the rank-1 and
 //! rectangular resize paths, capacity reuse, optional initialisers (`nothing`
@@ -889,7 +889,7 @@ check_self()
 }
 
 /// §2.1.8: a statically zero fill has no element to fill, so it is a compile
-/// error; a runtime zero remains a no-op (review R5, decided D3).
+/// error; a runtime zero remains a no-op (§8.2.1 D3).
 #[test]
 fn a_static_zero_fill_grow_is_a_compile_error() {
   for code in [

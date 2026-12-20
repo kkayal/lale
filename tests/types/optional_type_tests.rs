@@ -1267,7 +1267,7 @@ end if
 }
 
 // =============================================================================
-// Assignment to an optional scalar wraps a non-optional RHS (T-056, decided D9)
+// Assignment to an optional scalar wraps a non-optional RHS (T-056, §8.2.1 D9)
 // =============================================================================
 
 #[test]

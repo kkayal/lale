@@ -1,4 +1,4 @@
-//! C-ABI export type rules (LDP-0003 §3.3, §4.2.5, Phase 7).
+//! C-ABI export type rules (LDP-0003 §3.3, §4.2.5).
 //!
 //! An `export C fn` is a declaration to C. The boundary is the *declared* foreign
 //! signature — there is no marshalling layer — so each parameter and the return

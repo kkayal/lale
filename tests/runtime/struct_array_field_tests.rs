@@ -1,4 +1,4 @@
-//! Dynamic-array struct fields (`type` fields of array type, LDP-0003 Phase 4b-1).
+//! Dynamic-array struct fields (`type` fields of array type, LDP-0003).
 //!
 //! A non-`inline` array field is an owning descriptor inside the aggregate. The
 //! struct's own lifecycle constructs, reads, writes, copies, and destroys it;

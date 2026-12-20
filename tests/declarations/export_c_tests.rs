@@ -1,4 +1,4 @@
-//! The `C` modifier on an export: `export C fn` (LDP-0003 §3.3, Phase 7).
+//! The `C` modifier on an export: `export C fn` (LDP-0003 §3.3).
 //!
 //! `C` is a *contextual* modifier after `export` (never a reserved word). It
 //! selects the C ABI and the plain C symbol name, and restricts the signature to
