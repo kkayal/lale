@@ -49,6 +49,7 @@
 //! lale run program.lale --no-color
 //! ```
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::error::Error;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
@@ -76,6 +77,58 @@ use lale::{LaleParser, Rule};
 
 mod builtins;
 mod parity;
+
+/// Global allocator wrapper for the `lale` binary.
+///
+/// Every request goes through [`lale::compiler_oom::note_allocation`] first so
+/// the hidden test injection can fail a chosen allocation. A request that
+/// `System` cannot serve is reported with a fixed message and a defined exit
+/// status instead of Rust's default allocator abort (LDP-0003 C4-7 / Phase 10).
+struct CompilerAllocator;
+
+// SAFETY: every method delegates to `System` after the OOM hook; the hook
+// terminates the process instead of returning a null pointer to the caller.
+#[global_allocator]
+static COMPILER_ALLOCATOR: CompilerAllocator = CompilerAllocator;
+
+unsafe impl GlobalAlloc for CompilerAllocator {
+  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    lale::compiler_oom::note_allocation();
+    // SAFETY: `layout` is valid per the allocator contract; `System` adds no
+    // requirements of its own.
+    let ptr = unsafe { System.alloc(layout) };
+    if ptr.is_null() {
+      lale::compiler_oom::report_out_of_memory(lale::compiler_oom::active_phase());
+    }
+    ptr
+  }
+
+  unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+    lale::compiler_oom::note_allocation();
+    // SAFETY: see `alloc`.
+    let ptr = unsafe { System.alloc_zeroed(layout) };
+    if ptr.is_null() {
+      lale::compiler_oom::report_out_of_memory(lale::compiler_oom::active_phase());
+    }
+    ptr
+  }
+
+  unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    // SAFETY: the caller passes a pointer from this allocator with its layout.
+    unsafe { System.dealloc(ptr, layout) }
+  }
+
+  unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    lale::compiler_oom::note_allocation();
+    // SAFETY: the caller passes a pointer from this allocator with its layout
+    // and a valid new size per the GlobalAlloc contract.
+    let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+    if new_ptr.is_null() {
+      lale::compiler_oom::report_out_of_memory(lale::compiler_oom::active_phase());
+    }
+    new_ptr
+  }
+}
 
 /// Extract just the filename from a path, or return the path as-is if it's "-"
 fn display_filename(path: &str) -> String {
@@ -310,6 +363,9 @@ enum Command {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+  // Arm the hidden compiler-OOM test hook before any further allocation.
+  lale::compiler_oom::arm_from_env();
+
   // Show hint if no arguments and stdin is piped
   let has_args = std::env::args().len() > 1;
   if !has_args && !io::stdin().is_terminal() {

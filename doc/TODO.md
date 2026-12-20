@@ -1238,9 +1238,10 @@ Not registered — basic indentation and spacing rules
       back as the variant type, so a field is read at its own ABI offset. Indexing
       the enum's flat i64 words would shift every field after a multi-word payload
       (`Named(text)` then `i64` read the `i64` as 0).
-    - `collect_text_allocas` maps each owning variant field's byte offset to the
-      enum word that carries it, so a **direct** `text` payload is released
-      exactly once. A struct-typed payload field is [T-054].
+    - `collect_text_allocas` spills the enum value into its slot, loads the slot
+      as the active variant struct, and walks the variant-relative field path to
+      each text leaf, so a **direct** or struct-typed `text` payload is released
+      exactly once (T-054).
     - `type_owns_dynamic_array` / `type_owns_heap_data` see through an enum to its
       variants, so an enum that owns a payload is copied and destroyed like any
       other owning aggregate.
@@ -1782,12 +1783,13 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Status
 
-    ✅ Done (2026-11-27) — the text pass collects **one slot per text leaf**
-    (`collect_text_field_paths`) and extracts each leaf with the payload
-    field's **slot word** (its ABI byte offset ÷ 8). The word index matters
-    because the enum's own struct is a flat run of eight-byte words: a `text`
-    that follows a `text` or a scalar starts at a later word than its
-    variant-relative field index. Verified by
+    ✅ Done (2026-11-27) — the text pass collects **one path per `text`/`binary`
+    leaf** (`collect_text_field_paths`), walking nested structs and optionals. In
+    each case it spills the enum value into a slot of the enum type, loads the
+    slot **as the active variant struct**, and extracts the leaf by its
+    variant-relative field path. The destructor uses the same variant-load
+    pattern and extracts each owning payload field by its variant field index
+    (`clear_enum_value`'s pattern). Verified by
     `enum_variant_with_two_text_fields_releases_both`,
     `enum_variant_with_text_after_a_scalar_releases_both_texts`, and
     `enum_payload_struct_with_two_text_fields_releases_both`.
@@ -3602,9 +3604,9 @@ acceptance matrix, and per-phase implementation notes are in
 #### Status
 
 🟢 Implemented through Phase 11. The functional 1.0.0 array design and the
-2026-11-27 review follow-up (direct items and decisions D1–D9) are in place.
-Phase 9 (the best-effort §6.1.3 stack lowering) and Phase 10 (compiler OOM
-robustness, C4-7) remain planned. The heap form is the current representation.
+2026-11-27 review follow-up (direct items and decisions D1–D9) are in place,
+as is Phase 10 (compiler OOM robustness, C4-7). Phase 9 (the best-effort §6.1.3
+stack lowering) remains planned. The heap form is the current representation.
 
 #### Open verification
 
@@ -3644,8 +3646,10 @@ best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
   plain C symbol name, and the C/Lale export split (`use` does not import a C export).
 - ⬜ Phase 9: the best-effort “count never changes” stack lowering (§6.1.3) —
   planned; the heap form is the current representation.
-- ⬜ Phase 10: compiler OOM robustness (C4-7) — planned; a clear out-of-memory
-  message and exit, with no language size cap.
+- ✅ Phase 10: compiler OOM robustness (C4-7) — `src/compiler_oom.rs` and the
+  `lale` global allocator print a fixed out-of-memory message (naming the fold
+  phase when applicable) and exit 1; no language size cap. Tests:
+  `tests/tooling/compiler_oom_tests.rs`; contract: `ARCHITECTURE.md §4.11`.
 - ⬜ Phase 11: review follow-up — the 2026-11-27 review findings and process
   recommendations, classified direct vs decision in
   `doc/proposals/LDP-0003-review-synthesis-2026-11-27.md` §10. All direct items are

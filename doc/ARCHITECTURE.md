@@ -83,6 +83,7 @@ This document describes the internal architecture of the Lale compiler for devel
    - 4.9 [Future AOT Backends](#49-future-aot-backends)
    - 4.10 [Validation Tool](#410-validation-tool)
      - [Validation Stages](#validation-stages)
+   - 4.11 [Compiler Out-of-Memory Handling](#411-compiler-out-of-memory-handling)
 5. [Language Design Decisions](#5-language-design-decisions)
    - 5.1 [UTF‑8 Everywhere](#51-utf8-everywhere)
    - 5.2 [Inferred Properties: No `const` or `mutability` Keywords (SSA-Based)](#52-inferred-properties-no-const-or-mutability-keywords-ssa-based)
@@ -2701,6 +2702,66 @@ Orphaned handlers (code for removed constructs) are flagged as `⚠ ORPHAN` with
 ##### Source
 
 `src/bin/validate.rs`
+
+---
+
+### 4.11 Compiler Out-of-Memory Handling
+
+#### Decision
+
+A compiler allocation that cannot be served ends the run with a clear, fixed
+message and a **defined non-zero status** (currently `1`, the CLI's general
+error status), instead of Rust's default allocator abort. There is **no
+language or fold-size limit**: LDP-0003 §2.1.6 is unchanged, and no conforming
+module-level initialiser becomes illegal (LDP-0003 C4-7, plan Phase 10).
+
+```text
+out of memory while compiling; the compiler cannot continue
+out of memory while compiling (folding a module-level initialiser); the compiler cannot continue
+```
+
+#### How it works
+
+The `lale` binary installs a `#[global_allocator]` wrapper over `System`
+(`src/main.rs`). Every allocation request first calls
+`lale::compiler_oom::note_allocation`, and a null result from `System` calls
+`report_out_of_memory` instead of returning null to the caller (which would
+reach Rust's `handle_alloc_error`).
+
+Reporting runs **inside the allocator**, so it must not allocate: the message
+pieces are static byte strings written straight to stderr, and the process
+exits immediately. A second failure while reporting aborts rather than
+recursing.
+
+The phase label comes from a thread-local `PhaseGuard`: `dynamic_array_constant`
+enters `"folding a module-level initialiser"` and `constant_aggregate` enters
+`"reading a folded constant"`. A nested guard keeps the outer phase, so a read
+inside a fold reports the fold. The guard is a label only; it does not change
+what is folded or how.
+
+#### Test hook
+
+Two hidden environment variables, not listed in `--help`, make the failure
+testable without requesting gigabytes of memory:
+
+- `LALE_COMPILER_OOM_AT=<n>` — fail the _n_-th counted allocation after arming
+  (1-based; read at the start of `main`).
+- `LALE_COMPILER_OOM_PHASE=<substring>` — count only allocations made while the
+  active phase label contains the substring (for example `folding`).
+
+The subprocess tests in `tests/tooling/compiler_oom_tests.rs` assert the
+message, the fold phase label, and exit status `1`; they also verify that an
+unmatched phase filter and a disarmed injection leave the program unaffected.
+
+#### Limits
+
+- An OS `SIGKILL` (the OOM killer) cannot be intercepted.
+- Compilation is not resumed: there is no `try_reserve` audit or recoverable
+  compilation path. A located `file:line` diagnostic is not produced.
+- The hook covers the whole `lale` process's Rust allocations (compilation and
+  interpretation). It does not cover the interpreter's Lale-heap allocations,
+  which are managed by `MemoryManager`/`AllocLog` and report through the
+  runtime-error path.
 
 ---
 

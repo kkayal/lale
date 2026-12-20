@@ -1,6 +1,7 @@
 //! CLI, test-runner, and tooling tests.
 
 mod cli_tests;
+mod compiler_oom_tests;
 mod critical_issue_tests;
 mod missing_code_tests;
 mod os_detection_tests;

@@ -8,7 +8,7 @@ author: Kağan Kayal
 decided-by: Kağan Kayal
 created: 2026-11-10
 decided: 2026-11-27
-implemented: 2026-11-27
+implemented: null # 1.0.0 array/reference layer delivered 2026-11-27; views are 2.0.0 — see Status notes
 supersedes: null
 superseded-by: null
 docs-touched:
@@ -4204,6 +4204,11 @@ list that drove that work.
 
 **For the ranged-view layer and later versions:**
 
+These questions are **out of scope for LDP-0003's 1.0.0 delivery**. The
+ranged-view layer is a 2.0.0 deliverable (`roadmap.md` §3.3 item 10); they are
+recorded here so the view layer's design starts from a written list, not as
+open work of the 1.0.0 contract.
+
 - **Views of `text` / `binary`, and global origins.** Reassignment and
   storage invalidation of `text` / `binary` views lack rules
   comparable to the array rules (§3.5.3). The escape stance for views is
@@ -4787,3 +4792,16 @@ cleanup itself must never double-free or leak.
 - **Warn when a `may fail` error is never consulted.** As with the
   aggregate-copy warning, a `may fail` operation whose error is never
   read before the function returns could be flagged.
+
+## Status notes
+
+- 2026-11-27 — Accepted (decided 2026-11-27). The 1.0.0 dynamic-array and
+  whole-range reference layer is implemented. The ranged-view layer (§3.5) is
+  out of scope for LDP-0003's 1.0.0 delivery and is tracked as `roadmap.md`
+  §3.3 item 10 (2.0.0); plan Phases 9 (best-effort stack lowering) and 10
+  (compiler OOM robustness) remain planned. The proposal as a whole is
+  therefore accepted, not implemented (LDP-0001 §3.2), so `implemented` stays
+  `null`.
+- 2026-11-27 — The §4.2 specification changes were applied, and the
+  view-layer questions in §8.1.1 were recorded as out of scope for the 1.0.0
+  delivery.

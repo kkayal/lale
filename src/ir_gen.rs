@@ -741,6 +741,14 @@ impl<'a> IrGenerator<'a> {
         if cases.is_empty() {
           return;
         }
+        // Read the payload through the **active variant** (T-044): spill the
+        // enum value into its word slot, load the slot as the variant struct in
+        // each case, and extract by the variant field index. Indexing the flat
+        // slot directly would need the field's byte offset converted to a word
+        // (a `text` spans three words), and the variant load keeps the layout
+        // typed for a backend.
+        let slot = self.builder.alloca(IrType::struct_ref(&enum_name));
+        self.builder.store(value, slot);
         let disc = self
           .builder
           .extract_field(value, &enum_name, 0u32, IrType::I64);
@@ -755,15 +763,14 @@ impl<'a> IrGenerator<'a> {
             .create_block(format!("destroy.enum.{variant}.next"));
           self.builder.cond_br(is_this, case, next);
           self.builder.position_at(case);
+          let variant_value = self.builder.load(slot, IrType::struct_ref(&variant_ty));
           for (field_index, field_ty) in owning {
-            // `value` is the enum's flat word slot: a variant-relative field
-            // index must be translated to its slot word, since a multiword
-            // payload shifts the following fields (T-044). A nested struct
-            // payload recurses through `emit_register_value_destroy`.
-            let index = self.enum_slot_word_index(&variant_ty, field_index);
-            let field = self
-              .builder
-              .extract_field(value, &enum_name, index, field_ty.clone());
+            // A nested struct payload recurses through
+            // `emit_register_value_destroy`.
+            let field =
+              self
+                .builder
+                .extract_field(variant_value, &variant_ty, field_index, field_ty.clone());
             self.emit_register_value_destroy(field, &field_ty);
           }
           self.builder.br(done);
@@ -1124,28 +1131,6 @@ impl<'a> IrGenerator<'a> {
       .collect()
   }
 
-  /// The word index of a variant payload field inside the enum's **slot**
-  /// value (LDP-0003 §4.2.16, T-044).
-  ///
-  /// The enum's own struct is a run of eight-byte words sized for the widest
-  /// variant, while a variant struct places its payload fields at word-aligned
-  /// byte offsets. A field that follows a multiword payload (a `text` is three
-  /// words) therefore starts at a later slot word than its variant-relative
-  /// field index suggests: extracting with the field index would read the
-  /// middle of the preceding payload.
-  fn enum_slot_word_index(&self, variant_ty: &str, field_index: u32) -> u32 {
-    let Some(layout) = self.builder.module().struct_layout(variant_ty) else {
-      ice!("no ABI layout for enum variant struct '{variant_ty}'");
-    };
-    let Some(offset) = layout.offsets.get(field_index as usize).copied() else {
-      ice!("enum variant '{variant_ty}' has no field {field_index}");
-    };
-    match u32::try_from(offset / 8) {
-      Ok(index) => index,
-      Err(_) => ice!("enum variant field offset {offset} exceeds a slot word index"),
-    }
-  }
-
   /// True for a by-value parameter that already arrives owning its array
   /// payload — a bare descriptor or an optional descriptor — so the callee
   /// adopts it instead of copying again (LDP-0003 §3.1.2).
@@ -1244,6 +1229,13 @@ impl<'a> IrGenerator<'a> {
             slot
           })
           .collect();
+        // Read the payload through the **active variant** (T-044, T-054): the
+        // enum value is spilled into its word slot and each case loads the
+        // slot as its variant struct, then walks the variant-relative field
+        // indices. The flat slot cannot be indexed by the variant field index
+        // because a `text` payload spans three words.
+        let enum_slot = self.builder.alloca(IrType::struct_ref(name));
+        self.builder.store(value, enum_slot);
         let disc = self.builder.extract_field(value, name, 0, IrType::I64);
         let done = self.builder.create_block("enum.text.done");
         for (variant, index, leaves) in cases {
@@ -1256,12 +1248,15 @@ impl<'a> IrGenerator<'a> {
             .create_block(format!("enum.text.{variant}.next"));
           self.builder.cond_br(is_this, case, next);
           self.builder.position_at(case);
+          let variant_value = self
+            .builder
+            .load(enum_slot, IrType::struct_ref(&variant_ty));
           for (leaf_index, path) in leaves.iter().enumerate() {
-            let mut field = value;
+            let mut field = variant_value;
             let mut field_ty = IrType::Struct {
               name: variant_ty.clone(),
             };
-            for (depth, &step) in path.iter().enumerate() {
+            for &step in path {
               let struct_name = match &field_ty {
                 IrType::Struct { name } => name.clone(),
                 IrType::Optional(inner) => crate::ir::optional_struct_name(inner),
@@ -1273,19 +1268,9 @@ impl<'a> IrGenerator<'a> {
                 .struct_def(&struct_name)
                 .and_then(|def| def.fields.get(step as usize).map(|(_, ty)| ty.clone()))
                 .unwrap_or_else(|| ice!("enum text path leaves '{struct_name}' at field {step}"));
-              // `value` is the enum's flat word slot, so the first step is a
-              // slot word index rather than a variant field index (T-044).
-              let (source_name, index) = if depth == 0 {
-                (
-                  name.to_string(),
-                  self.enum_slot_word_index(&struct_name, step),
-                )
-              } else {
-                (struct_name, step)
-              };
               field = self
                 .builder
-                .extract_field(field, &source_name, index, next_ty.clone());
+                .extract_field(field, &struct_name, step, next_ty.clone());
               field_ty = next_ty;
             }
             let IrType::Struct { name: text_name } = &field_ty else {
@@ -2029,6 +2014,7 @@ impl<'a> IrGenerator<'a> {
   /// module load has no value known at compile time. Indices are 1-based, as in
   /// the language; a read past the folded extent returns `None`.
   fn constant_aggregate(&self, expr: &Expr) -> Option<Constant> {
+    let _phase = crate::compiler_oom::PhaseGuard::enter("reading a folded constant");
     let mut expr = expr;
     while let Expr::Grouped(inner) = expr {
       expr = inner;
@@ -17113,6 +17099,7 @@ impl<'a> IrGenerator<'a> {
     rank: u64,
     arr_lit: &ArrayLiteral,
   ) -> Option<Constant> {
+    let _phase = crate::compiler_oom::PhaseGuard::enter("folding a module-level initialiser");
     // `[fill N elements with v]` is rank-1 and needs a constant count and value.
     if let (Some(count_expr), Some(value_expr)) = (&arr_lit.fill_count, &arr_lit.fill) {
       if rank != 1 {

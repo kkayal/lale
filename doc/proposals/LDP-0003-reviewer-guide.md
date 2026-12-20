@@ -66,9 +66,11 @@ phase records only for the topic under review.
   describes the pre-Phase-1 state; for example, it lists `Vec2`/`Vec3`/`Vec4`
   and a 64-byte struct hardcode, both removed by Phase 6e and Phase 2.
 - **The proposal's metadata is now `accepted`.** LDP-0003 was flipped from
-  `status: draft` on 2026-11-27 (decision D7), with `decided` and `implemented`
-  set to that date, after the P0 gate in synthesis §9 closed. The flip is a
-  release record, not a new design decision.
+  `status: draft` on 2026-11-27 (decision D7), with `decided` set to that date
+  and `implemented` left `null`, after the P0 gate in synthesis §9 closed. The
+  proposal as a whole includes the 2.0.0 view layer and plan Phases 9–10, so
+  LDP-0001 §3.2 keeps it `accepted`; a trailing Status notes section records the
+  1.0.0 delivery. The flip is a release record, not a new design decision.
 
 ## 4. The acceptance matrix
 
@@ -151,16 +153,16 @@ C3-5 the C-ABI type enumeration is published in §3.3 and points at
 
 **Category 4 — known limitations:**
 
-| ID   | Outcome                                                                                        |
-| ---- | ---------------------------------------------------------------------------------------------- |
-| C4-1 | ☑ → [T-047] — reciprocal units cannot be written (general unit grammar)                        |
-| C4-2 | ☑ → [T-045] — a dependency module's semantic diagnostics are dropped                           |
-| C4-3 | ✅ fixed 2026-11-27; residuals split into [T-054] and [T-055]                                  |
-| C4-4 | ☑ → [T-005] — an integer `^` stays on the runtime path                                         |
-| C4-5 | ☑ → [T-052] — a member read of a constant struct/enum global does not fold                     |
-| C4-6 | ⬜ open — Tier C and the C-side linkage activate with the AOT backend (A-6, A-7)               |
-| C4-7 | ✅ accepted for 1.0.0 — no fold-size cap; a future limit must be a loud compile-time error     |
-| C4-8 | ✅ fixed — the memory model flattens nested structs, so a nested `inline` write reaches origin |
+| ID   | Outcome                                                                                                                                           |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| C4-1 | ☑ → [T-047] — reciprocal units cannot be written (general unit grammar)                                                                           |
+| C4-2 | ☑ → [T-045] — a dependency module's semantic diagnostics are dropped                                                                              |
+| C4-3 | ✅ fixed 2026-11-27; residuals split into [T-054] and [T-055]                                                                                     |
+| C4-4 | ☑ → [T-005] — an integer `^` stays on the runtime path                                                                                            |
+| C4-5 | ☑ → [T-052] — a member read of a constant struct/enum global does not fold                                                                        |
+| C4-6 | ⬜ open — Tier C and the C-side linkage activate with the AOT backend (A-6, A-7)                                                                  |
+| C4-7 | ✅ implemented (Phase 10) — a compiler OOM prints a clear message and exits 1; no fold-size cap; a future limit must be a loud compile-time error |
+| C4-8 | ✅ fixed — the memory model flattens nested structs, so a nested `inline` write reaches origin                                                    |
 
 ## 6. Worked example: what "resolved" means — C4-3
 
@@ -225,9 +227,11 @@ in the plan's Risks section; its exit criteria require that every
 de-optimisation route keeps the heap form and that observable behavior does not
 change.
 
-A second planned 1.0.0 phase, **Phase 10**, is compiler robustness rather than
-an array semantic: a failed compiler allocation must print a clear
-out-of-memory message and exit, with no language size cap. It is listed in §8.
+A second 1.0.0 phase, **Phase 10**, is compiler robustness rather than
+an array semantic: a failed compiler allocation prints a clear out-of-memory
+message (naming the fold phase when applicable) and exits with status `1`; the
+language keeps no size cap. It is implemented (`src/compiler_oom.rs`,
+`tests/tooling/compiler_oom_tests.rs`, `ARCHITECTURE.md` §4.11) and listed in §8.
 
 A third planned 1.0.0 phase, **Phase 11**, was the review follow-up. Its items
 were classified **direct** (ready to implement) or **decision** (needed a
@@ -241,20 +245,20 @@ implemented (2026-11-27).
 The table lists what a reviewer could still find **open**. Rows closed on
 2026-11-27 are marked ✅ and kept for the record.
 
-| Item            | Nature                                                                                                                                                                 | Activation / owner                                             |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| C4-6 / A-6      | Tier C is unverified until a second backend exists                                                                                                                     | roadmap §3.2 deliverables 5 (AOT) and 9 (conformance suite)    |
-| C4-6 / A-7      | `export C fn`'s C-side linkage is structural only                                                                                                                      | roadmap §3.2 deliverable 4 (C callback ABI under AOT)          |
-| C4-7 / Phase 10 | A compiler allocation failure prints a clear message and exits; no language size cap                                                                                   | Planned for 1.0.0; plan Phase 10                               |
-| T-005           | An integer `^` runs in floating point, so it cannot fold                                                                                                               | `TODO.md`; general language issue                              |
-| T-047           | Reciprocal units cannot be written                                                                                                                                     | `TODO.md`; general unit grammar                                |
-| T-052           | A member read of a constant struct/enum global does not fold                                                                                                           | `TODO.md`; general constant-folding issue                      |
-| ✅ R1–R12       | Array-scoped review findings, diagnostics, rendering, documentation, traceability                                                                                      | Implemented 2026-11-27; plan Phase 11                          |
-| ✅ D1–D9        | Decisions on the `ref` temporary, index width, static-zero grow, optional-array `ref`, ownership defects, module diagnostics, metadata, ABI scope, optional assignment | Implemented 2026-11-27; plan Phase 11 register                 |
-| ✅ T-045        | A dependency module's semantic diagnostics are dropped                                                                                                                 | Fixed; each module's diagnostics are reported against its path |
-| ✅ T-054, T-055 | Enum text-destructor leak; struct-field aliasing and old-field leak                                                                                                    | Fixed; independent of the array design                         |
-| ✅ T-056, T-057 | Optional-assignment clearing; descriptor layout stability                                                                                                              | Fixed (D9 wrap; D8 version-scoped layout)                      |
-| ✅ T-058        | A write through a reference or field is reported “unused”                                                                                                              | Fixed (R10)                                                    |
+| Item               | Nature                                                                                                                                                                 | Activation / owner                                             |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| C4-6 / A-6         | Tier C is unverified until a second backend exists                                                                                                                     | roadmap §3.2 deliverables 5 (AOT) and 9 (conformance suite)    |
+| C4-6 / A-7         | `export C fn`'s C-side linkage is structural only                                                                                                                      | roadmap §3.2 deliverable 4 (C callback ABI under AOT)          |
+| ✅ C4-7 / Phase 10 | A compiler allocation failure prints a clear message and exits 1; no language size cap                                                                                 | Implemented (2026-11-27); `ARCHITECTURE.md` §4.11              |
+| T-005              | An integer `^` runs in floating point, so it cannot fold                                                                                                               | `TODO.md`; general language issue                              |
+| T-047              | Reciprocal units cannot be written                                                                                                                                     | `TODO.md`; general unit grammar                                |
+| T-052              | A member read of a constant struct/enum global does not fold                                                                                                           | `TODO.md`; general constant-folding issue                      |
+| ✅ R1–R12          | Array-scoped review findings, diagnostics, rendering, documentation, traceability                                                                                      | Implemented 2026-11-27; plan Phase 11                          |
+| ✅ D1–D9           | Decisions on the `ref` temporary, index width, static-zero grow, optional-array `ref`, ownership defects, module diagnostics, metadata, ABI scope, optional assignment | Implemented 2026-11-27; plan Phase 11 register                 |
+| ✅ T-045           | A dependency module's semantic diagnostics are dropped                                                                                                                 | Fixed; each module's diagnostics are reported against its path |
+| ✅ T-054, T-055    | Enum text-destructor leak; struct-field aliasing and old-field leak                                                                                                    | Fixed; independent of the array design                         |
+| ✅ T-056, T-057    | Optional-assignment clearing; descriptor layout stability                                                                                                              | Fixed (D9 wrap; D8 version-scoped layout)                      |
+| ✅ T-058           | A write through a reference or field is reported “unused”                                                                                                              | Fixed (R10)                                                    |
 
 Deferred by design (1.1 or later, not review findings): `may fail` and
 reference-liveness (`drop r`). Deferred to 2.0.0: ranged views, `readonly view`,
@@ -280,7 +284,7 @@ Recorded baseline at 2026-11-27:
 
 | Check           | Result                                                           |
 | --------------- | ---------------------------------------------------------------- |
-| `cargo nextest` | 4,051 passed, 0 skipped (workspace; 4,050 in the `lale` package) |
+| `cargo nextest` | 4,055 passed, 0 skipped (workspace; 4,054 in the `lale` package) |
 | clippy          | clean, `-D warnings`                                             |
 | doctests        | 13 passed, 1 ignored                                             |
 | `lale-validate` | 0 HIGH / 1 MEDIUM / 139 LOW (140)                                |

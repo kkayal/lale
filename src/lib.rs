@@ -171,6 +171,7 @@ macro_rules! ice {
 // Standard Rust module declarations — each looks for src/<name>.rs or src/<name>/mod.rs
 pub mod ast;
 pub mod builtins;
+pub mod compiler_oom;
 pub mod config;
 pub mod error;
 pub mod exit_paths;

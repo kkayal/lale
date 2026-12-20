@@ -708,10 +708,12 @@ conservative `taken` freeze and abort-only allocation are the 1.0.0 rules.
 
 **Metadata implication.** The design gate is clear and the P0 gate closed on
 2026-11-27, so the proposal's front matter now reads `status: accepted` with
-the decided and implemented dates (decision D7). The earlier decision to leave
-metadata unchanged was reversed by the user's approval of D7. The second
-review's request to retire standalone rationale notes is satisfied (§1 of the
-proposal).
+the decided date (decision D7). `implemented` stays `null`: the proposal as a
+whole includes the 2.0.0 view layer and plan Phases 9–10, so LDP-0001 §3.2
+keeps it `accepted`; a trailing Status notes section records the 1.0.0
+delivery. The earlier decision to leave metadata unchanged was reversed by the
+user's approval of D7. The second review's request to retire standalone
+rationale notes is satisfied (§1 of the proposal).
 
 ## 10. Decision vs direct implementation
 
@@ -784,8 +786,8 @@ plan's Phase 11 records the per-item status and the chosen rulings. The
 ownership stress suite added by 11.15 found and fixed one further
 partial-cleanup defect, pinned by its own test. Running the completed suite
 then found two more field/payload-resolution defects — a field name resolved
-by scanning every layout (H-10), and an enum payload field extracted by its
-variant-relative index instead of its slot word (H-11) — both fixed and pinned
-in the plan's annex. A string literal and `copy of x` are the two explicit
-exceptions to D1's addressable-argument rule, because a literal is static
-storage and `copy of` is the scratch-copy idiom.
+by scanning every layout (H-10), and an enum destructor indexing the flat slot
+with the variant-relative field index instead of reading the active variant
+struct (H-11) — both fixed and pinned in the plan's annex. A string literal and
+`copy of x` are the two explicit exceptions to D1's addressable-argument rule,
+because a literal is static storage and `copy of` is the scratch-copy idiom.
