@@ -6,7 +6,8 @@ runs entirely client-side: no user code is ever executed on a server, and the
 page can be hosted from any static file server.
 
 The page shows two panels — type Lale source on the left, click **Run** (or
-press `Ctrl`/`Cmd` + `Enter`), and the program's output appears on the right.
+press `Ctrl`/`Cmd` + `Enter`, or `Ctrl` + `R` while the editor has focus), and
+the program's output appears on the right.
 
 ## How it works
 

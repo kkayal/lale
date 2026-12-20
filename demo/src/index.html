@@ -88,6 +88,12 @@
         text-transform: uppercase;
         letter-spacing: 0.05em;
       }
+      .pane label .hint {
+        margin-left: 0.5rem;
+        font-size: 0.75rem;
+        text-transform: none;
+        letter-spacing: normal;
+      }
       textarea {
         flex: 1;
         resize: none;
@@ -121,7 +127,7 @@
     </header>
     <main>
       <section class="pane">
-        <label for="source">Source</label>
+        <label for="source">Source <span class="hint">Ctrl+R to run</span></label>
         <textarea id="source" spellcheck="false">write "Hello from Lale!"</textarea>
       </section>
       <section class="pane">

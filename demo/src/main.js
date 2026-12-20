@@ -124,6 +124,7 @@ const outputEl = document.getElementById("output");
 const statusEl = document.getElementById("status");
 
 async function run() {
+  if (runButton.disabled) return;
   runButton.disabled = true;
   statusEl.textContent = "compiling…";
   outputEl.value = "";
@@ -143,7 +144,14 @@ async function run() {
 runButton.addEventListener("click", run);
 
 sourceEl.addEventListener("keydown", (event) => {
-  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+  const runShortcut =
+    ((event.ctrlKey || event.metaKey) && event.key === "Enter") ||
+    (event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "r");
+  if (runShortcut) {
     event.preventDefault();
     run();
   }
