@@ -3,7 +3,7 @@
 **Audience.** An external reviewer who knows compilers and language design but
 not this project.
 
-**Date.** 2026-11-27.
+**Date.** 2026-11-27 (baseline counts updated 2026-12-20).
 
 **Subject.** [LDP-0003](LDP-0003-dynamic-arrays-and-views.md) is the design
 record and the **normative** document. Its
@@ -37,16 +37,16 @@ Out of scope for this review:
 
 ## 2. Reading order
 
-| #   | Document                         | What it answers                                                                 |
-| --- | -------------------------------- | ------------------------------------------------------------------------------- |
-| 1   | LDP-0003 §1–§3                   | The design: type, declaration, ownership, references, FFI, views, operators     |
-| 2   | LDP-0003 §4                      | The implementation boundary and the specification changes the design requires   |
-| 3   | LDP-0003 §7                      | The acceptance matrix — the fixtures every implementation claim must satisfy    |
-| 4   | LDP-0003 §8 and Annexes A–B      | Open design points, the resolved view-parameter question, fallible allocation   |
-| 5   | Implementation plan, phases 1–11 | What was built, in what order, with which verification at each landing          |
-| 6   | Plan annex (categories 1–4)      | Every proposal/plan divergence, its decision, and the applied change            |
-| 7   | `TODO.md` [T-038]                | The stable tracker, plus the two defects (T-054, T-055) found by the C4-3 probe |
-| 8   | This guide                       | Orientation and the limits of the evidence                                      |
+| #   | Document                         | What it answers                                                                                        |
+| --- | -------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 1   | LDP-0003 §1–§3                   | The design: type, declaration, ownership, references, FFI, views, operators                            |
+| 2   | LDP-0003 §4                      | The implementation boundary and the specification changes the design requires                          |
+| 3   | LDP-0003 §7                      | The acceptance matrix — the fixtures every implementation claim must satisfy                           |
+| 4   | LDP-0003 §8 and Annexes A–B      | Open design points, the resolved view-parameter question, fallible allocation                          |
+| 5   | Implementation plan, phases 1–11 | What was built, in what order, with which verification at each landing                                 |
+| 6   | Plan annex (categories 1–4)      | Every proposal/plan divergence, its decision, and the applied change                                   |
+| 7   | `TODO.md` [T-038]                | The stable tracker, plus the two defects (T-054, T-055) found by the C4-3 probe, both fixed 2026-11-27 |
+| 8   | This guide                       | Orientation and the limits of the evidence                                                             |
 
 The plan is long because it is a phase log. A reviewer short on time can read
 §7 of the proposal, the plan's annex, and §8 of this guide, and consult the
@@ -217,10 +217,11 @@ Three things a reviewer should know:
 1. **It is best-effort and never a semantic promise.** A missed case simply
    keeps the array on the heap. No program's meaning depends on it.
 2. **The heap remains the default.** `TODO.md` [T-038] marks Phase 9 `✅`; the
-   analyzer clears `variables.stack_lowerable` on every resize, write, or
-   escaping use, IR generation re-checks eligibility and fails closed to the
-   heap, and every de-optimisation route has a fixture (including copies, which
-   keep the heap in this increment).
+   analyzer clears `variables.stack_lowerable` on every resize, whole-variable
+   write, or escaping use (element writes to the lowered array itself keep the
+   slot), IR generation re-checks eligibility and fails closed to the heap, and
+   every de-optimisation route has a fixture (including copies, which keep the
+   heap in this increment).
 3. **The return path is a precondition.** The current return path _moves_ a
    local's payload, so §6.1.3's “a return materialises a heap copy” assumption
    is not relied on: a local that may be returned disables the lowering. The
@@ -246,8 +247,8 @@ implemented (2026-11-27).
 
 ## 8. Open items after this review
 
-The table lists what a reviewer could still find **open**. Rows closed on
-2026-11-27 are marked ✅ and kept for the record.
+The table lists what a reviewer could still find **open**. Closed rows are
+marked ✅ and kept for the record.
 
 | Item               | Nature                                                                                                                                                                 | Activation / owner                                                      |
 | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
@@ -330,8 +331,7 @@ detector working, not an array defect.
 - **`--alloc-fail-at` is a hidden, test-only flag.** It is not part of the user
   interface; the leak/cleanup tests use it to force failure at a chosen
   allocation.
-- **The proposal is `draft` by choice.** Its metadata will be updated when the
-  external review closes; the absence of a `decided` date is not an oversight.
+
 - **One backend, one memory model.** Behaviour is verified on the interpreter.
   AOT consistency is a design obligation, not a measured fact.
 

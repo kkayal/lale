@@ -19,7 +19,8 @@ combined release gates, and Section 11 the follow-up cross-document review.
 The external findings are not merged into R1–R12.
 
 **Baseline re-run for the self-review.** `cargo nextest run --workspace` — 4,015
-passed, 0 failed; `cargo test --workspace --doc` — 13 passed, 1 ignored;
+passed, 0 failed (snapshot at the 2026-11-27 self-review; current counts are in
+the plan annex _Current counts_ and the reviewer guide §9); `cargo test --workspace --doc` — 13 passed, 1 ignored;
 `cargo clippy --workspace --all-targets -- -D warnings` — clean;
 `cargo run --bin lale-validate` — 0 HIGH / 1 MEDIUM / 139 LOW (140);
 `examples/complex.lale` plain and `--roundtrip` — both
@@ -708,7 +709,7 @@ with a future backend; P3 is backlog.
 | Release sign-off — P0 | Prevents declaring the 1.0.0 implementation release-ready | **All closed 2026-11-27.** T-055, T-054, T-045, R1, R2, R3 (the ICE; the width decision is resolved as D2). R4 is closed by D9 (wrap). Both external reviews treat T-055/T-054/T-045 as P0; the second allows an explicit 1.0.0 deviation entry instead of a fix, which preserves honesty but weakens the ownership guarantee — the fix was chosen. |
 | Release sign-off — P1 | Resolve before release or waive explicitly                | **All resolved 2026-11-27.** R3's width rule (D2), R5 (D3), R6 (D4), C4-7 / Phase 10 (compiler OOM robustness), the ABI-stability contract (D8 / [T-057]), the first external review's status table, module-boundary tests, and ownership stress suite.                                                                                             |
 | Verification — P2     | Activates with the AOT backend; not a defect              | C4-6 / A-6 (Tier C), A-7 (C-side linkage), and native C interoperability.                                                                                                                                                                                                                                                                           |
-| Backlog — P3          | Quality, diagnostics, performance; does not block release | R7–R12; Phase 9 stack lowering — ✅ implemented 2026-12-20 (best-effort optimisation, never a semantic promise; the accepted escape risk and its fail-closed mitigation are in the plan’s Risks section).                                                                                                                                           |
+| Backlog — P3          | Quality, diagnostics, performance; does not block release | ✅ R7–R12 (implemented 2026-11-27; plan Phase 11); ✅ Phase 9 stack lowering — implemented 2026-12-20 (best-effort optimisation, never a semantic promise; the accepted escape risk and its fail-closed mitigation are in the plan’s Risks section).                                                                                                |
 
 **Deferred (tracked elsewhere).** Reference-liveness (`drop r`) and recoverable
 allocation failure (`may fail`) are deferred to **1.1** and tracked in

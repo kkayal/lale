@@ -151,7 +151,7 @@ The entire pipeline treats UTF‑8 as a first‑class citizen. The grammar suppo
 - **No hidden control flow** – exception handling is absent; all errors are explicit.
 - **No hidden coercions** – Boolean conditions must be Boolean.
 
-  **One documented exception:** `text` and `binary` are the two types where the compiler manages heap memory automatically. String embedding (`"x = {x}"`), type-to-string conversions, and concatenation all allocate behind the scenes. The compiler tracks every `text` value and frees its data at the correct point — the user never writes `release` for a string. This is a deliberate compromise: these types are part of the grammar and the compiler takes full responsibility. For raw pointer allocations, use `allocate` / `release`. See [§5.14a](#514a-the-text-type).
+  **One documented exception:** `text`, `binary`, and dynamic arrays (`array of T`) are the types where the compiler manages heap memory automatically. String embedding (`"x = {x}"`), type-to-string conversions, and concatenation all allocate behind the scenes; a dynamic array owns its element buffer (heap by default, static for a global constant, and a frame slot under the best-effort stack lowering of [§4.12](#412-count-never-changes-stack-lowering)). The compiler tracks every such value and frees its data at the correct point — the user never writes `release` for a string or an array. This is a deliberate compromise: these types are part of the grammar and the compiler takes full responsibility. For raw pointer allocations, use `allocate` / `release`. See [§5.14a](#514a-the-text-type) and LDP-0003 §6.1.1.
 
 **3. Memory Safety without GC (garbage collection) or Lifetime Annotations**
 A simple, per‑function escape rule replaces lifetimes: “References to local variables must not escape the function.” Pointers to globals are safe because they outlive the current scope; pointers passed as parameters are _assumed_ to outlive the call, but this is not verified across a call boundary. This rule is enforced at compile time.
@@ -2796,12 +2796,15 @@ The semantic analyzer records a per-variable `stack_lowerable` flag in the
 `SqliteSymbolManager::set_stack_lowerable`). The flag starts true only for a
 function-local dynamic-array declaration whose count is statically known and
 positive (a literal, a static fill, or a `.dimensions` binding). It is cleared
-whenever the variable is resized (`grow` / `shrink`), reassigned, passed as a
-`ref` argument, referenced (`ref to`), addressed (`pointer to`), has `.ptr`
-read, stored in a field, element, global, or suite variable, or returned.
-Declarations inside a loop body, in a test case, or of an optional or reference
-type are not eligible, and a copy binding (`var b as array of T = a`) keeps the
-heap in this increment.
+whenever the variable is resized (`grow` / `shrink`), whole-variable reassigned,
+passed as a `ref` argument, referenced (`ref to`), addressed (`pointer to`), has
+`.ptr` read, the array is stored into a field, element, global, or suite
+variable, or returned. An element write to the lowered array itself (`a[i] = v`,
+compound element writes) does **not** clear the flag: the count is unchanged,
+the slot stays, and owning elements are still destroyed exactly once at frame
+exit. Declarations inside a loop body, in a test case, or of an optional or
+reference type are not eligible, and a copy binding (`var b as array of T = a`)
+keeps the heap in this increment.
 
 IR generation (`IrGenerator::stack_lowering_plan`) requires the database flag
 **and** a positive constant count it can fold itself; if either check fails the
@@ -2833,8 +2836,8 @@ avoid exhausting the native stack, since the lowering is best-effort and the
 heap remains the default. The regression suite is
 `tests/runtime/stack_lowering_tests.rs`: it asserts the frame slot and absent
 payload allocation for literals, static fills, and `.dimensions`, round-trip
-preservation, owning-element destruction, and one de-optimisation fixture per
-escape route.
+preservation, owning-element destruction, an element write that keeps the slot,
+and one de-optimisation fixture per escape route.
 
 ---
 
@@ -3378,7 +3381,7 @@ So the accurate picture is not "the book is gone" but "**my rights to it are tem
 
 ### 5.14a The `text` Type
 
-Lale's built‑in string type is a **fat pointer**: a struct `{ ptr: pointer, bytes: u64, chars: u64 }` that carries both a data address and a byte count. It is one of two compiler-managed heap types (the other is `binary`) — the user never writes `release` for a string.
+Lale's built‑in string type is a **fat pointer**: a struct `{ ptr: pointer, bytes: u64, chars: u64 }` that carries both a data address and a byte count. It is one of the compiler-managed heap types (with `binary` and dynamic arrays, `array of T`) — the user never writes `release` for a string.
 
 #### Definition
 
@@ -3396,7 +3399,7 @@ There is no Rust-side pre-registration of `text`. In the production pipeline, bu
 
 #### What Makes `text` Special
 
-`text` is one of two types that use heap memory (the other is `binary`). All other types—primitives (`i32`, `f64`), composites (`type Point … end type`), arrays—live entirely on the stack or in registers. `text` and `binary` allocate and free heap memory via `allocate`/`release`, and the compiler handles all of it silently:
+`text` is one of the compiler-managed types that own heap memory (`binary` and dynamic arrays, `array of T`, are the others). Primitives (`i32`, `f64`) and composites (`type Point … end type`) live in value storage — the stack, registers, or a global slot — and an `inline array` field lives inline in its struct. A dynamic array's descriptor lives in value storage while its element buffer is owned and managed by the compiler (heap by default, static for a global constant, frame-local under the best-effort stack lowering of §4.12; LDP-0003 §6.1.1). `text`, `binary`, and dynamic arrays allocate and free heap memory via `allocate`/`release`, and the compiler handles all of it silently:
 
 | Concern                 | How the compiler handles it                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -3422,7 +3425,7 @@ The deferred statement runs once in the function epilogue — which every return
 
 #### Decision
 
-`text` and `binary` are the two types where the compiler manages heap memory automatically. The user never writes `release` for a string — the compiler tracks every `text` value and inserts deallocation at the correct point. This is an intentional, documented compromise: the `text` type is part of the grammar and the language definition, and the compiler takes full responsibility for its correct memory management.
+`text`, `binary`, and dynamic arrays (`array of T`) are the types where the compiler manages heap memory automatically. The user never writes `release` for a string — the compiler tracks every `text` value and inserts deallocation at the correct point. This is an intentional, documented compromise: the `text` type is part of the grammar and the language definition, and the compiler takes full responsibility for its correct memory management.
 
 #### Why This Breaks "Explicit Over Implicit"
 

@@ -10,8 +10,8 @@ listed at the end but not sequenced here.
 
 Each phase records the state at the moment it landed. A _Verification_
 paragraph's test count and `lale-validate` totals are snapshots of that
-increment, not current claims; the current counts are recorded under
-_Coverage (2026-11-22)_ and the annex's _Current counts_.
+increment, not current claims; _Coverage (2026-11-22)_ is also a snapshot. The
+authoritative current counts are recorded under the annex's _Current counts_.
 
 **Reviewer guide:** [LDP-0003-reviewer-guide.md](LDP-0003-reviewer-guide.md)
 gives an external reviewer the reading order, the normative/tracking split, the
@@ -516,8 +516,9 @@ Phase 4 feature. Phase 2 completes with the rename. The steps are:
   (through Phase 7) and the suite is green; that tag marks the array
   implementation. Phase 4a-i records the same gate, which supersedes this
   reminder's original Phase-3d wording.
-- Refresh `doc/silent_errors_audit.md` at this release boundary (`doc/TODO.md`
-  [T-018]); it still records compiler version 0.1.0.
+- `doc/silent_errors_audit.md` was refreshed for the 0.2.0 release boundary
+  (version 0.2.0, audit date 2026-11-21; `doc/TODO.md` [T-018] is current), so
+  the 0.1.0 reminder is resolved.
 - `[T-036]` optional packing: **resolved** — `T?` now uses the AAPCS64 packing
   `{ is_present: bool, value: T }` (payload at `align_up(1, align(T))`), and the
   fixed 16-byte layout is gone (`src/ir/module.rs`, `src/interpreter.rs`,
@@ -3157,6 +3158,9 @@ temporary. Covered by `debug_renders_field_and_rvalue_arrays` in
 
 ### Coverage (2026-11-22)
 
+This is a snapshot of the 2026-11-22 verification pass; the authoritative
+current counts are under the annex's _Current counts_.
+
 The matrix rows that had no dedicated test now have one: Z1.01 (the remaining
 properties), Z1.05, Z1.08, Z2.01, Z2.02, Z2.05, Z2.11, M1.07, M1.13, M1.14,
 P1.03, and P1.04, plus Z1.06's capacity-preservation half. The Z-group tests live
@@ -3430,8 +3434,10 @@ keeps the array on the heap.
   keeps the heap in this increment, and a declaration inside a loop body, in a
   test case, or of an optional or reference type is not eligible.
 - Every element has a fixed positive size (`ir_type_size` is known).
-- The variable is never resized (`grow` / `shrink`), never reassigned, and never
-  a `ref` / view target that can outlive the frame.
+- The variable is never resized (`grow` / `shrink`), never whole-variable
+  reassigned, and never a `ref` / view target that can outlive the frame. An
+  element write to the lowered array itself (`a[i] = v`, compound element
+  writes) leaves the count unchanged and keeps the slot.
 - The narrow escape check passes: the data pointer is not passed to FFI, not
   derived into a raw pointer, not exposed through an `inline` field, not stored
   in a global or suite variable, and not moved out of the frame. A returned
@@ -3443,8 +3449,8 @@ keeps the array on the heap.
 
 1. **Analysis.** Add a “count is provably constant” fact to the per-variable
    record, reusing `is_reassigned` / `is_shared`. A runtime-count initialiser,
-   `grow`, `shrink`, whole-array assignment, an element/field escape, or any
-   aliasing de-optimises to the heap form.
+   `grow`, `shrink`, whole-array assignment, storing the array into a field or
+   element (an escape), or any aliasing de-optimises to the heap form.
 2. **Escape scan.** Implement the narrow check above. If the compiler cannot
    decide, keep the heap. Do not widen it into a general provenance/lifetime
    analysis (that is deferred, §6.2).
@@ -3465,10 +3471,11 @@ keeps the array on the heap.
    - A non-escaping literal/fill local lowers: the IR shows a frame slot and no
      `__lale_malloc_u64` for the payload; element reads, writes, `size of`, and
      owning-element destruction are unchanged; no heap free for the payload.
-   - Each de-optimisation route keeps the heap: `grow`, `shrink`, reassignment,
-     a runtime count, `.ptr` passed to FFI, `pointer to`, `ref to`, a `ref`
-     argument, an `inline` field, a return, a loop-body declaration, and a
-     global/suite store. A copy binding also keeps the heap.
+     Element writes to the lowered array itself (`a[i] = v`) keep the slot.
+   - Each de-optimisation route keeps the heap: `grow`, `shrink`, whole-variable
+     reassignment, a runtime count, `.ptr` passed to FFI, `pointer to`, `ref to`,
+     a `ref` argument, an `inline` field, a return, a loop-body declaration, and
+     a global/suite store. A copy binding also keeps the heap.
    - A `.dimensions` temporary (a constant `rank`-element array) lowers too.
    - `--roundtrip` preserves the lowered form and the output.
    - An `--alloc-fail-at` sweep shows the stack-lowered payload adds no step to
@@ -3484,8 +3491,10 @@ owning elements are destructed exactly once; the full suite, clippy, doctests,
 and the example hash are unchanged.
 
 **Result (implemented 2026-12-20).** The semantic analyzer records the flag as
-`variables.stack_lowerable` (SQLite) and clears it on every resize, write, or
-escaping use; IR generation re-checks eligibility and folds the count itself
+`variables.stack_lowerable` (SQLite) and clears it on every resize,
+whole-variable write, or escaping use (element writes to the lowered array
+itself leave the count unchanged and keep the slot); IR generation re-checks
+eligibility and folds the count itself
 (`stack_lowering_plan`), failing closed to the heap on any doubt. A lowered
 local emits `alloca [N x T]` named `stack_payload`, bitcasts it to the
 `ptr` word, and skips `__lale_malloc_u64`; a zero count keeps the null-pointer
@@ -3591,7 +3600,7 @@ and the ABI-stability promise ([T-057]); all three are resolved.
 | 11.7  | R7 — three unlocated errors            | Direct               | Give the three `Err(String)` paths (`src/ast/builder.rs` `build_var_def` and `reject_fill_clause`) the declaration's location and the ordinary diagnostic prefix.                                                                                                                                           | One test per message asserts `file:line:col`; messages unchanged.                                                                                   |
 | 11.8  | R8 — `debug` unit                      | Direct               | Render `.elements` / `.dimensions` with the member's `<elements>` unit; `.rank` stays unitless.                                                                                                                                                                                                             | `debug` assertions for both; `.rank` unit empty; `#unit of` unchanged.                                                                              |
 | 11.9  | R9 — inline extent `?`                 | Direct               | Print the declared extent in the shape-mismatch message; amend §3.2.1 to “positive compile-time constant”.                                                                                                                                                                                                  | Message contains `0 elements`; positive-extent tests unchanged.                                                                                     |
-| 11.10 | R11 + E7 — documentation               | Direct               | `lale.md`: static-zero grow rule, runtime-zero no-eval, `.rank` type/unit. Proposal: §2.1.3 `.rank`, §2.1.7 self-reference, §3.2.1 positive, §6.2 stack-lowering row (planned for 1.0.0, best-effort, may slip). Plan: Phase 8f stale text.                                                                 | Prettier and markdownlint; grep checklist.                                                                                                          |
+| 11.10 | R11 + E7 — documentation               | Direct               | `lale.md`: static-zero grow rule, runtime-zero no-eval, `.rank` type/unit. Proposal: §2.1.3 `.rank`, §2.1.7 self-reference, §3.2.1 positive, §6.2 stack-lowering row (best-effort; implemented). Plan: Phase 8f stale text.                                                                                 | Prettier and markdownlint; grep checklist.                                                                                                          |
 | 11.11 | R12 — row → test table                 | Direct               | Add a row-ID → test table for every §7 row to `TODO.md` [T-038]; optionally add a checker that every ID resolves.                                                                                                                                                                                           | Every row ID resolves (M2.07 is deferred with views).                                                                                               |
 | 11.12 | E1/E2 — T-054, T-055                   | Decision D5          | **Decided (a) fix.** Struct-field assignment copies a stored owning RHS and releases the overwritten field (two-segment and nested paths). The enum destructors spill the enum value into its slot, load the slot as the active variant, and extract each payload field by its variant field index (T-054). | The TODO tests plus array-of-structs with `text` and nested arrays; leak detector; `--alloc-fail-at`.                                               |
 | 11.13 | E3/E6 — T-045                          | Decision D6          | **Decided (a) enforce.** The per-module loop accumulates each module's errors and warnings and prints them against that module's path; compilation fails on any error.                                                                                                                                      | Escape, resize-behind-reference, unit, and element-type rejection in a `use`d module; the C-ABI variant keeps its IR backstop.                      |
@@ -3836,11 +3845,12 @@ value (survivors plus added elements) remains (§4.2.4, Annex B).
   array is always safe, a wrongly lowered one is not. The risk is accepted
   because the lowering is an optimisation that never changes a program's
   meaning as long as the analysis fails closed: the analyzer clears
-  `variables.stack_lowerable` on every known escape or mutation route, IR
-  generation re-checks eligibility and keeps the heap on any doubt, and every
-  route (`grow`, `shrink`, reassignment, a runtime count, `.ptr`, `pointer to`,
-  `ref to`, a `ref` argument, an `inline` field, a return, a loop-body
-  declaration, a global/suite store, and a copy binding) has a fixture in
+  `variables.stack_lowerable` on every known escape, resize, or whole-array
+  write route, IR generation re-checks eligibility and keeps the heap on any
+  doubt, and every route (`grow`, `shrink`, whole-variable reassignment, a
+  runtime count, `.ptr`, `pointer to`, `ref to`, a `ref` argument, storing the
+  array into an `inline` field, a return, a loop-body declaration, a
+  global/suite store, and a copy binding) has a fixture in
   `tests/runtime/stack_lowering_tests.rs`. A returned local stays excluded
   because the current return path moves the payload while §6.1.3 assumes a heap
   copy. The fixed-slot and owning-element obligations are met: `Destroy` still

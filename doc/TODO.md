@@ -806,33 +806,35 @@ Not registered — basic indentation and spacing rules
    - Fixed the grammar so a leading comment before the _first_ top-level statement attaches as `leading` (the `program` rule's leading `os_ln` no longer swallows it) — `src/grammar/lale.pest`.
    - Added `tests/comment_attachment_tests.rs` covering leading, trailing, and standalone placement (including multiple leading comments and `///` docs).
 
-4. **[T-018] Repeat the deep silent-errors audit (stale)**
+4. **[T-018] Repeat the deep silent-errors audit (current for 0.2.0)**
 
    #### Status
 
-   🟡 Deferred — repeat at the next release boundary
+   🟡 Current for 0.2.0 — repeat at the next release boundary
 
    #### Source
 
-   `doc/silent_errors_audit.md` (audit date 2026-08-05) vs. `Cargo.toml`
-   (`version = "0.1.0"`)
+   `doc/silent_errors_audit.md` (version 0.2.0, audit date 2026-11-21) matches
+   `Cargo.toml` (`version = "0.2.0"`)
 
    #### Problem
 
-   The text-scanner in `lale-validate` (currently **0 HIGH / 11 MEDIUM / 157 LOW**)
+   The text-scanner in `lale-validate` (currently **0 HIGH / 1 MEDIUM / 139 LOW**)
    catches syntactic patterns, but the _manual_ deep audit in
    `doc/silent_errors_audit.md` catches what the scanner misses: empty `catch`
    blocks, `unwrap_or_default`, bare `return` without `add_error()`, and semantic
-   match-arm fall-through. That audit is now stale — it was written against an
-   earlier version and the header carries no version string to compare against
-   the current `0.1.0`.
+   match-arm fall-through. The audit was refreshed for version 0.2.0 (audit date
+   2026-11-21); its header now records the audited version, and its deep-audit
+   rows report 0 HIGH / 0 MEDIUM / 3 LOW. Its header and summary still quote
+   **138 LOW** for the scanner while the scanner now reports **139 LOW**; that
+   one-count discrepancy should be reconciled on the next pass.
 
    #### When to do it
 
    Per `AGENTS.md` §"Deep Audit Reminder on Version Change", a version bump is the
    right cadence — not every commit. At the next release boundary, re-run the
-   full manual audit, update `doc/silent_errors_audit.md`, and (ideally) record
-   the audited version in its header so future drift is detectable automatically.
+   full manual audit, update `doc/silent_errors_audit.md`, and check that its
+   header version matches `Cargo.toml` so drift is detectable automatically.
 
    #### Cross-reference
    - `AGENTS.md` — "Silent Error Tracking" § Rule 2
@@ -3654,12 +3656,13 @@ best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
 - ✅ Phase 9: the best-effort “count never changes” stack lowering (§6.1.3) —
   a function-local array with a provably constant count and a non-escaping
   payload uses an `alloca [N x T]` frame slot instead of a heap payload. The
-  analyzer records `variables.stack_lowerable` and clears it on every escape or
-  mutation; IR generation re-checks eligibility and keeps the heap on any
-  doubt. The interpreter skips `Storage::Stack` in `release_buffer` while still
-  destroying owning elements. Tests: `tests/runtime/stack_lowering_tests.rs`;
-  contract: `ARCHITECTURE.md §4.12`. A copy binding and all de-optimisation
-  routes keep the heap.
+  analyzer records `variables.stack_lowerable` and clears it on every escape,
+  resize, or whole-variable write; element writes to the lowered array itself
+  keep the slot (the count is unchanged). IR generation re-checks eligibility
+  and keeps the heap on any doubt. The interpreter skips `Storage::Stack` in
+  `release_buffer` while still destroying owning elements. Tests:
+  `tests/runtime/stack_lowering_tests.rs`; contract: `ARCHITECTURE.md §4.12`.
+  A copy binding and all de-optimisation routes keep the heap.
 - ✅ Phase 10: compiler OOM robustness (C4-7) — `src/compiler_oom.rs` and the
   `lale` global allocator print a fixed out-of-memory message (naming the fold
   phase when applicable) and exit 1; no language size cap. Tests:
