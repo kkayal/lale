@@ -44,7 +44,8 @@ fn maybe_value(flag as bool) returns i64?
     end if
 end fn
 
-var result as bool = maybe_value(true) has value
+var result as bool = false
+result = maybe_value(true) has value
 if result
     write "ok"
 else
@@ -67,7 +68,8 @@ fn maybe_value(flag as bool) returns i64?
     end if
 end fn
 
-var result as bool = maybe_value(false) has no value
+var result as bool = false
+result = maybe_value(false) has no value
 if result
     write "ok"
 else
@@ -90,7 +92,8 @@ fn maybe_value(flag as bool) returns i64?
     end if
 end fn
 
-var val as i64 = value of maybe_value(true)
+var val as i64 = 0
+val = value of maybe_value(true)
 write "{val}"
 "#;
   let (success, output) = run_lale(code);
@@ -109,7 +112,8 @@ fn maybe_value(flag as bool) returns i64?
     end if
 end fn
 
-var val as i64 = value of maybe_value(false)
+var val as i64 = 0
+val = value of maybe_value(false)
 write "{val}"
 "#;
   let (success, output) = run_lale(code);
@@ -177,7 +181,8 @@ fn test_optional_f64() {
 	    return a / b
 	end fn
 
-var result as f64? = safe_divide(10.0, 2.0)
+var result as f64? = nothing
+result = safe_divide(10.0, 2.0)
 if result has value
     write "ok"
 else
@@ -200,7 +205,8 @@ fn maybe_flag(flag as bool) returns bool?
     end if
 end fn
 
-var result as bool? = maybe_flag(true)
+var result as bool? = nothing
+result = maybe_flag(true)
 if result has value
     write "present"
 else
@@ -250,8 +256,10 @@ fn get_value(x as i64) returns i64?
     end if
 end fn
 
-var a as i64? = get_value(10)
-var b as i64? = get_value(0)
+var a as i64? = nothing
+a = get_value(10)
+var b as i64? = nothing
+b = get_value(0)
 
 if a has value
     if b has no value
@@ -295,7 +303,8 @@ write "ok"
 fn test_parse_float_valid() {
   let code = r#"
 use all from std.full
-var val as f64? = parse_float("3.14")
+var val as f64? = nothing
+val = parse_float("3.14")
 if val has value
     write "ok"
 else
@@ -311,7 +320,8 @@ end if
 fn test_parse_float_invalid_abc() {
   let code = r#"
 use all from std.full
-var val as f64? = parse_float("abc")
+var val as f64? = nothing
+val = parse_float("abc")
 if val has no value
     write "ok"
 else
@@ -331,7 +341,8 @@ end if
 fn test_parse_float_empty() {
   let code = r#"
 use all from std.full
-var val as f64? = parse_float("")
+var val as f64? = nothing
+val = parse_float("")
 if val has no value
     write "ok"
 else
@@ -351,7 +362,8 @@ end if
 fn test_parse_float_trailing_garbage() {
   let code = r#"
 use all from std.full
-var val as f64? = parse_float("123abc")
+var val as f64? = nothing
+val = parse_float("123abc")
 if val has no value
     write "ok"
 else
@@ -371,7 +383,8 @@ end if
 fn test_parse_int_valid() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int("42")
+var val as i64? = nothing
+val = parse_int("42")
 if val has value
     write "ok"
 else
@@ -387,7 +400,8 @@ end if
 fn test_parse_int_rejects_float() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int("3.14")
+var val as i64? = nothing
+val = parse_int("3.14")
 if val has no value
     write "ok"
 else
@@ -407,7 +421,8 @@ end if
 fn test_parse_int_rejects_abc() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int("abc")
+var val as i64? = nothing
+val = parse_int("abc")
 if val has no value
     write "ok"
 else
@@ -427,7 +442,8 @@ end if
 fn test_parse_int_negative() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int("-5")
+var val as i64? = nothing
+val = parse_int("-5")
 if val has value
     write "ok"
 else
@@ -443,7 +459,8 @@ end if
 fn test_parse_uint_valid() {
   let code = r#"
 use all from std.full
-var val as u64? = parse_uint("99")
+var val as u64? = nothing
+val = parse_uint("99")
 if val has value
     write "ok"
 else
@@ -459,7 +476,8 @@ end if
 fn test_parse_uint_rejects_negative() {
   let code = r#"
 use all from std.full
-var val as u64? = parse_uint("-1")
+var val as u64? = nothing
+val = parse_uint("-1")
 if val has no value
     write "ok"
 else
@@ -479,7 +497,8 @@ end if
 fn test_parse_uint_rejects_float() {
   let code = r#"
 use all from std.full
-var val as u64? = parse_uint("1.5")
+var val as u64? = nothing
+val = parse_uint("1.5")
 if val has no value
     write "ok"
 else
@@ -499,7 +518,8 @@ end if
 fn test_parse_uint_rejects_abc() {
   let code = r#"
 use all from std.full
-var val as u64? = parse_uint("abc")
+var val as u64? = nothing
+val = parse_uint("abc")
 if val has no value
     write "ok"
 else
@@ -526,7 +546,8 @@ end if
 fn test_parse_int_rejects_leading_whitespace() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int(" 42")
+var val as i64? = nothing
+val = parse_int(" 42")
 if val has no value
     write "ok"
 else
@@ -546,7 +567,8 @@ end if
 fn test_parse_int_rejects_trailing_whitespace() {
   let code = r#"
 use all from std.full
-var val as i64? = parse_int("42 ")
+var val as i64? = nothing
+val = parse_int("42 ")
 if val has no value
     write "ok"
 else
@@ -566,7 +588,8 @@ end if
 fn test_parse_float_rejects_leading_whitespace() {
   let code = r#"
 use all from std.full
-var val as f64? = parse_float(" 3.14")
+var val as f64? = nothing
+val = parse_float(" 3.14")
 if val has no value
     write "ok"
 else
@@ -586,7 +609,8 @@ end if
 fn test_parse_uint_rejects_trailing_whitespace() {
   let code = r#"
 use all from std.full
-var val as u64? = parse_uint("99 ")
+var val as u64? = nothing
+val = parse_uint("99 ")
 if val has no value
     write "ok"
 else
@@ -608,7 +632,8 @@ fn test_strtol_honors_base() {
 import fn signature strtol(nptr as pointer, endptr as pointer, base as i32) returns i64
 var s as text = "ff"
 var endptr as pointer = 0 as pointer
-var val as i64 = strtol(s.ptr, pointer to endptr, 16 as i32)
+var val as i64 = 0
+val = strtol(s.ptr, pointer to endptr, 16 as i32)
 if val == 255 as i64
     write "ok"
 else
@@ -626,7 +651,8 @@ fn test_strtoul_honors_base() {
 import fn signature strtoul(nptr as pointer, endptr as pointer, base as i32) returns u64
 var s as text = "ff"
 var endptr as pointer = 0 as pointer
-var val as u64 = strtoul(s.ptr, pointer to endptr, 16 as i32)
+var val as u64 = 0
+val = strtoul(s.ptr, pointer to endptr, 16 as i32)
 if val == 255 as u64
     write "ok"
 else
@@ -647,7 +673,8 @@ fn test_add_error_and_last_error() {
   let code = r#"
 use all from std.full
 add error "something broke"
-var msg as text = last error
+var msg as text = ""
+msg = last error
 write msg
 "#;
   let (success, output) = run_lale(code);
@@ -696,10 +723,12 @@ fn test_last_error_consumes() {
 use all from std.full
 add error "alpha"
 add error "beta"
-var first as text = last error
+var first as text = ""
+first = last error
 // first should be "beta" (LIFO) — just write it to verify
 write first
-var second as text = last error
+var second as text = ""
+second = last error
 // second should be "alpha"
 write second
 	if not (errors has messages)
@@ -721,7 +750,8 @@ write second
 fn test_last_error_empty_stack_returns_nothing() {
   let code = r#"
 use all from std.full
-var msg as text = last error
+var msg as text = ""
+msg = last error
 write msg
 "#;
   let (success, output) = run_lale(code);
@@ -814,8 +844,10 @@ fn maybe() returns i64?
     return 42
 end fn
 
-var opt as i64? = maybe()
-var val as i64 = value of opt
+var opt as i64? = nothing
+opt = maybe()
+var val as i64 = 0
+val = value of opt
 "#;
   let (success, output) = run_lale(code);
   assert!(success, "Code should compile successfully");
@@ -834,9 +866,11 @@ fn maybe() returns i64?
     return 42
 end fn
 
-	var result as i64? = maybe()
+	var result as i64? = nothing
+	result = maybe()
 	if result has value
-	    var val as i64 = value of result
+	    var val as i64 = 0
+	    val = value of result
 	    write "{val}"
 	else
 	    move on
@@ -883,7 +917,8 @@ fn maybe() returns i64?
     return nothing
 end fn
 
-var val as i64? = maybe()
+var val as i64? = nothing
+val = maybe()
 if val has value
     write "present"
 else
@@ -900,6 +935,33 @@ end if
 }
 
 #[test]
+fn test_no_warn_grow_optional_initialiser() {
+  // A `grow` initialiser consumes the optional: `nothing` skips the grow, so
+  // passing a T? variable here handles the absent case and must not be
+  // reported as unchecked.
+  let code = r#"
+fn maybe() returns array of i32?
+    return nothing
+end fn
+
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var more as array of i32? = maybe()
+    grow xs by more
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "Code should compile successfully: {output}");
+  assert!(
+    !output.contains("never checked with"),
+    "Should NOT warn when the optional feeds a `grow`, got: {}",
+    output
+  );
+}
+
+#[test]
 fn test_no_warn_checked_optional_has_no_value() {
   // T? variable checked with has no value should NOT emit a warning
   let code = r#"
@@ -907,7 +969,8 @@ fn maybe() returns i64?
     return nothing
 end fn
 
-	var val as i64? = maybe()
+	var val as i64? = nothing
+	val = maybe()
 	if val has no value
 	    write "absent"
 	else
@@ -919,6 +982,35 @@ end fn
   assert!(
     !output.contains("never checked with"),
     "Should NOT warn when checked with has no value, got: {}",
+    output
+  );
+}
+
+#[test]
+fn test_no_warn_optional_compared_with_nothing() {
+  // `val == nothing` / `val != nothing` is a presence check, so it counts like
+  // `has value` / `has no value` (LDP-0003 §3.1.2).
+  let code = r#"
+fn maybe() returns i64?
+    return nothing
+end fn
+
+fn check() returns nothing
+    var val as i64? = maybe()
+    if val == nothing
+        write "absent"
+    else
+        write "present"
+    end if
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "Code should compile successfully: {output}");
+  assert!(
+    !output.contains("never checked with"),
+    "Should NOT warn when compared with `nothing`, got: {}",
     output
   );
 }
@@ -991,7 +1083,8 @@ fn process(val as f64) returns f64?
     return x
 end fn
 
-var r as f64? = process(1.0)
+var r as f64? = nothing
+r = process(1.0)
 if r has value
     write "ok"
 else
@@ -1019,7 +1112,8 @@ fn process(val as f64) returns f64?
     return x
 end fn
 
-var r as f64? = process(-1.0)
+var r as f64? = nothing
+r = process(-1.0)
 if r has no value
     write "absent"
 else
@@ -1056,7 +1150,8 @@ fn process(val as f64) returns f64?
     return x + 1.0
 end fn
 
-var r as f64? = process(5.0)
+var r as f64? = nothing
+r = process(5.0)
 if r has value
     write "ok"
 else
@@ -1079,7 +1174,8 @@ fn maybe(val as f64) returns f64?
     end if
 end fn
 
-var x as f64 = maybe(-1.0)?
+var x as f64 = 0
+x = maybe(-1.0)?
 write "should not reach"
 "#;
   let (success, output) = run_lale(code);
@@ -1168,4 +1264,102 @@ end if
 "#;
   let (success, output) = run_lale(code);
   assert!(!success, "Expected ?= to be rejected, got: {}", output);
+}
+
+// =============================================================================
+// Assignment to an optional scalar wraps a non-optional RHS (T-056, §8.2.1 D9)
+// =============================================================================
+
+#[test]
+fn test_optional_scalar_assignment_wraps_a_value() {
+  let code = r#"
+fn check() returns nothing
+    var o as i32? = 1 as i32
+    o = 5 as i32
+    write o has value
+    write value of o
+
+    var q as i32? = 7 as i32
+    o = q
+    write value of o
+
+    o = nothing
+    write o has no value
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "program failed: {output}");
+  assert!(
+    output.contains("true\n5\n7\ntrue"),
+    "expected present optionals after assignment, got: {output}"
+  );
+}
+
+#[test]
+fn test_optional_scalar_ref_parameter_assignment_wraps() {
+  let code = r#"
+fn set(ref x as i32?) returns nothing
+    x = 5 as i32
+end fn
+
+fn check() returns nothing
+    var o as i32? = 1 as i32
+    set(o)
+    write o has value
+    write value of o
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "program failed: {output}");
+  assert!(output.contains("true\n5"), "got: {output}");
+}
+
+#[test]
+fn test_optional_scalar_struct_field_assignment_wraps() {
+  let code = r#"
+type Box
+    value as i32?
+end type
+
+fn check() returns nothing
+    var b as Box = Box(1 as i32)
+    b.value = 5 as i32
+    write b.value has value
+    write value of b.value
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "program failed: {output}");
+  assert!(output.contains("true\n5"), "got: {output}");
+}
+
+#[test]
+fn test_optional_scalar_nested_field_assignment_wraps() {
+  let code = r#"
+type Inner
+    value as i32?
+end type
+
+type Outer
+    inner as Inner
+end type
+
+fn check() returns nothing
+    var o as Outer = Outer(Inner(1 as i32))
+    o.inner.value = 5 as i32
+    write o.inner.value has value
+    write value of o.inner.value
+end fn
+
+check()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(success, "program failed: {output}");
+  assert!(output.contains("true\n5"), "got: {output}");
 }

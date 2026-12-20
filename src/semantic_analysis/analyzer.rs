@@ -86,7 +86,7 @@
 //!   line 3097 — check_binary_type_compatibility (free function)
 //!   line 3168 — impl SemanticAnalyzer: binary ops & underflow
 //!   line 3176 —   check_unsigned_underflow
-//!   line 3235 —   extract_literal_value / extract_dimension_from_type (L3258) / extract_element_type (L3294)
+//!   line 3235 —   extract_literal_value
 //!   line 3307 — Compile-time evaluation (eval_const_condition, eval_const_expr, eval_compiler_const)
 //!   line 3532 — Stdlib loading (load_stdlib_signatures, load_stdlib_signatures_recursive)
 //!   line 3642 — is_non_boolean_condition / is_non_boolean_expr (free functions)
@@ -106,7 +106,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use super::const_eval::{
-  ArithOp, EvalResult, NumericFoldOp, fold_binary, fold_cmp, fold_neg, numeric_fold_op,
+  ArithOp, EvalResult, fold_binary, fold_binary_op, fold_bit_not, fold_concat, fold_neg,
+  operator_fold,
 };
 use super::const_value::ConstValue;
 use super::error_types::SemanticError;
@@ -114,9 +115,9 @@ use super::expression_analysis::ExpressionAnalyzer;
 use super::memory_safety::MemorySafetyChecker;
 use super::module_resolver::{ModuleId, ModuleResolver};
 use super::sqlite_symbol_management::{
-  FnInfo, FnScopeKey, SqliteSymbolManager, TypeFieldInfo, VarScope,
+  FnInfo, FnScopeKey, SharedStorage, SharedStorageId, SqliteSymbolManager, TypeFieldInfo, VarScope,
 };
-use super::type_compatibility::{TypeChecker, TypeInference};
+use super::type_compatibility::{TypeChecker, TypeInference, is_array_type_str};
 use super::type_conversion::{TypeCategory, TypeValidator};
 use super::unit_computer::UnitComputer;
 use crate::unit_analysis::UnitAnalyzer;
@@ -168,6 +169,29 @@ fn numeric_literal_value(expr: &Expr) -> Option<f64> {
   }
 }
 
+/// True when `expr` names storage a `ref` parameter can alias: a variable, a
+/// field or element path, or a parenthesised form of one. A call result,
+/// literal, or conversion is a temporary and has no storage (review D1).
+fn is_addressable_storage_expr(expr: &Expr) -> bool {
+  match expr {
+    Expr::Identifier(_) => true,
+    Expr::Grouped(inner) => is_addressable_storage_expr(inner),
+    Expr::MemberAccess(member) => is_addressable_storage_expr(&member.object),
+    Expr::ArrayIndex(index) => is_addressable_storage_expr(&index.array),
+    // A string literal's bytes live in static storage for the whole program, so
+    // it is an origin a `ref` can alias — unlike a call result or an arithmetic
+    // value, whose storage dies at the end of the statement (LDP-0003 §2.1.6,
+    // §3.1.4). The call site materialises a descriptor copy, so a callee that
+    // writes through the parameter cannot corrupt the literal.
+    Expr::StringLiteral(_) => true,
+    // `copy of x` explicitly asks for an independent value, and the call owns
+    // the materialised copy. Passing it to a `ref` parameter is the documented
+    // scratch-buffer idiom: the callee's writes are meant to be discarded.
+    Expr::Unary(un) if matches!(un.operator, UnaryOp::CopyOf) => true,
+    _ => false,
+  }
+}
+
 /// Return the name of the root variable of an lvalue expression, if any.
 ///
 /// `pointer to arr[i]` / `pointer to p.field` make the whole array/struct
@@ -180,6 +204,38 @@ fn lvalue_root_name(expr: &Expr) -> Option<String> {
     Expr::ArrayIndex(ai) => lvalue_root_name(&ai.array),
     Expr::MemberAccess(ma) => lvalue_root_name(&ma.object),
     _ => None,
+  }
+}
+
+/// The remediation hint appended to a type-mismatch diagnostic.
+///
+/// Reference types have no explicit cast: the source type must match exactly,
+/// and an owned value is obtained with `copy of` (LDP-0003 §3.1.4). The generic
+/// `x as T` hint would suggest a conversion the language does not have.
+fn mismatch_conversion_hint(value: &Expr, declared_type: &str, value_type: &str) -> String {
+  if TypeInference::type_string_contains_reference(declared_type)
+    || TypeInference::type_string_contains_reference(value_type)
+  {
+    "References do not convert implicitly: use `ref to` an origin of the declared type, \
+     or `copy of` for an owned value (LDP-0003 §3.1.4)"
+      .to_string()
+  } else {
+    format!(
+      "Use explicit conversion: {} as {}",
+      ExpressionAnalyzer::expr_to_string(value),
+      declared_type
+    )
+  }
+}
+
+/// Join a named-type field onto a reference path: `Holder` + `r` → `Holder.r`,
+/// and `Outer` + `inner` + `Inner.r` → `Outer.inner.Inner.r`. Field paths appear
+/// only in reference-escape diagnostics, never in control flow.
+fn join_field_path(owner: &str, field: &str, rest: &str) -> String {
+  if rest.is_empty() {
+    format!("{owner}.{field}")
+  } else {
+    format!("{owner}.{field}.{rest}")
   }
 }
 
@@ -230,6 +286,9 @@ fn structurally_equal(a: &Expr, b: &Expr) -> bool {
       if a.fill.is_some() != b.fill.is_some() {
         return false;
       }
+      if a.fill_count.is_some() != b.fill_count.is_some() {
+        return false;
+      }
       let elements_eq = a
         .elements
         .iter()
@@ -239,7 +298,11 @@ fn structurally_equal(a: &Expr, b: &Expr) -> bool {
         (Some(av), Some(bv)) => structurally_equal(av, bv),
         _ => true,
       };
-      elements_eq && fill_eq
+      let count_eq = match (&a.fill_count, &b.fill_count) {
+        (Some(ac), Some(bc)) => structurally_equal(ac, bc),
+        _ => true,
+      };
+      elements_eq && fill_eq && count_eq
     }
     (Expr::FnCallExpr(a), Expr::FnCallExpr(b)) => {
       a.target.node == b.target.node
@@ -304,6 +367,29 @@ fn is_float_scalar_type(ty: &str) -> bool {
   matches!(ty, "f16" | "f32" | "f64")
 }
 
+/// Whether `field_name` is a read-only descriptor field of `type_name`.
+///
+/// `text` and `binary` own the buffer their descriptor points at. Lale code may
+/// read `ptr`, `bytes`, and `chars` — FFI needs the address and the length — but
+/// assigning to them would let a program fabricate ownership of memory it does
+/// not own. `private` is the wrong tool here, because it would also block reads
+/// from other modules (LDP-0003 §4.2.16).
+fn is_readonly_descriptor_field(type_name: &str, field_name: &str) -> bool {
+  let type_name = type_name.trim_start_matches('%');
+  match type_name {
+    "text" => matches!(field_name, "ptr" | "bytes" | "chars"),
+    "binary" => matches!(field_name, "ptr" | "bytes"),
+    // An array's address, element count, rank, shape, and spare capacity are
+    // facts about the buffer it owns; assigning them would fabricate a
+    // descriptor (LDP-0003 §2.1.3, §4.2.16).
+    _ if is_array_type_str(type_name) => matches!(
+      field_name,
+      "elements" | "dimensions" | "rank" | "ptr" | "capacity"
+    ),
+    _ => false,
+  }
+}
+
 /// Produce a canonical key for a `switch` literal pattern, used for duplicate
 /// detection. Numeric spellings are normalized by the scrutinee type so that
 /// `0x1A` and `26` (or `3` and `3.0`) compare equal.
@@ -362,15 +448,6 @@ fn type_name_equal(a: &TypeName, b: &TypeName) -> bool {
   if a.base_type != b.base_type || a.is_optional != b.is_optional {
     return false;
   }
-  match (&a.inner_type, &b.inner_type) {
-    (None, None) => {}
-    (Some(ia), Some(ib)) => {
-      if ia != ib {
-        return false;
-      }
-    }
-    _ => return false,
-  }
   if a.array_dimensions.len() != b.array_dimensions.len() {
     return false;
   }
@@ -416,6 +493,7 @@ fn exprs_structurally_equivalent(a: &Expr, b: &Expr) -> bool {
 }
 
 /// Extract the integer value from a literal expression, if it is one.
+#[allow(clippy::manual_ok_err)] // the hex arm spells the `Option` out so the silent-error scanner does not flag `.ok()`
 fn try_extract_constant_int(expr: &Expr) -> Option<i64> {
   match expr {
     Expr::IntLiteral(l) => Some(l.value),
@@ -426,11 +504,15 @@ fn try_extract_constant_int(expr: &Expr) -> Option<i64> {
         None
       }
     }
-    Expr::HexLiteral(h) => i64::from_str_radix(
+    // Grammar-validated hex literal: the parse cannot fail here. `None` is the
+    // documented “not a representable constant” result, not a silent fallback.
+    Expr::HexLiteral(h) => match i64::from_str_radix(
       h.value.trim_start_matches("0x").trim_start_matches("0X"),
       16,
-    )
-    .ok(),
+    ) {
+      Ok(value) => Some(value),
+      Err(_) => None,
+    },
     Expr::Grouped(inner) => try_extract_constant_int(inner),
     Expr::Conversion(conv) => try_extract_constant_int(&conv.operand),
     _ => None,
@@ -717,6 +799,279 @@ pub struct SemanticAnalyzer<'a> {
   seen_test_suite_names: std::collections::HashSet<String>,
   /// Name of the suite whose cases are currently being visited (for scope keys).
   current_suite_name: Option<String>,
+  /// Function-local variables whose value owns heap buffers, so a `return` of
+  /// one moves those buffers to the caller (LDP-0003 §3.1.2). Parameters and
+  /// globals are never move sources, so they are not recorded here.
+  local_owned_vars: std::collections::HashMap<String, SourceLocation>,
+  /// Roots `xs` of live references (`ref to xs`) in the current function. A
+  /// frozen root may not be reassigned as a whole, because the reference holds
+  /// a copy of the descriptor that would go stale (LDP-0003 §3.1.4, §8.1.2).
+  /// Element writes stay allowed; `grow` / `shrink` reuse this mark in 4b.
+  frozen_roots: std::collections::HashMap<String, SourceLocation>,
+  /// Sub-objects (`p.name`, `xs[2]`, `rows[1]`) that live references point at in
+  /// the current function. Overwriting such a sub-object would leave the
+  /// reference dangling, so it is an element-level freeze (LDP-0003 §3.1.4,
+  /// §8.1.2). The whole-variable case lives in `frozen_roots`.
+  frozen_paths: Vec<FrozenPath>,
+  /// Writes into long-lived storage (module globals and suite variables) seen so
+  /// far in this module. They are checked after the module is fully visited,
+  /// because a write may sit in a function visited after the borrow
+  /// (LDP-0003 §3.1.4, §8.1.2).
+  shared_mutations: Vec<SharedMutation>,
+  /// `ref to` origins that name long-lived storage. Each is checked once the
+  /// module's mutation set is complete; a borrow of a mutable global is a
+  /// compile error.
+  shared_borrows: Vec<SharedBorrow>,
+  /// Names of `ref` (alias) parameters in the current function. A `ref`
+  /// parameter aliases the caller's storage: it may mutate elements but may not
+  /// be rebound or returned (LDP-0003 §8.1.2).
+  ref_params: std::collections::HashSet<String>,
+  /// Function-local variables currently eligible for the count-never-changes
+  /// stack lowering (LDP-0003 §6.1.3). Cleared for a variable as soon as a
+  /// resize, whole-variable write, or escaping use is seen. Mirrors the
+  /// `variables.stack_lowerable` column, which is what IR generation reads.
+  stack_lowerable_names: std::collections::HashSet<String>,
+  /// Moved-from and reachability state along the current linear path.
+  flow: FlowState,
+  /// Entry state of the branch currently being visited (one per `begin_branch`).
+  flow_entry_stack: Vec<FlowState>,
+  /// Exit states of the branches of each open control-flow construct (innermost
+  /// last). `end_branch` records one per branch; the construct's join consumes
+  /// them.
+  flow_exits_stack: Vec<Vec<FlowState>>,
+  /// Fields declared `inline` in a `type` definition, keyed by the enclosing
+  /// type's name, with the declared extents (outermost first). An inline field
+  /// reads as a `ref of ND array of T` over its own bytes (LDP-0003 §3.2.2).
+  inline_array_fields:
+    std::collections::HashMap<String, std::collections::HashMap<String, Vec<u64>>>,
+  /// Declared extents of array variables, whose shape the element-wise array
+  /// operators check statically (LDP-0003 §3.7). `Some(extents)` means every
+  /// extent folded to a compile-time constant; `None` records that the name
+  /// denotes an array whose shape is *not* statically known here (a shadowing
+  /// declaration, or a later whole-variable write, a `grow`, or a `shrink`).
+  /// A name that is absent from the map is never an array operand.
+  array_var_extents: std::collections::HashMap<String, Option<Vec<u64>>>,
+  /// IR function names defined in this module, with the source name and whether
+  /// the definition is a C-ABI export. A C-ABI export keeps its plain name, and
+  /// the IR has one flat name space, so it may not collide with another
+  /// function's IR name (LDP-0003 §3.3).
+  defined_ir_names: std::collections::HashMap<String, (String, bool)>,
+  /// Module-level array variables whose own initialiser is a compile-time
+  /// constant (LDP-0003 §2.1.6). A later global may seed its value from one.
+  constant_array_globals: std::collections::HashSet<String>,
+  /// Seed copies awaiting the whole-module mutation check.
+  pending_seed_initializers: Vec<PendingArraySeed>,
+  /// Element, field, and `size of` reads of constant array globals awaiting the
+  /// whole-module mutation check (LDP-0003 §2.1.6).
+  pending_constant_reads: Vec<PendingConstantRead>,
+  /// Optional aggregate globals whose own initialiser is a compile-time
+  /// constant, so `value of` over them can fold to that payload (LDP-0003
+  /// §2.1.6).
+  constant_optional_aggregates: std::collections::HashSet<String>,
+  /// Module-level array names written or aliased anywhere in the program. A
+  /// seed with a mutated name is not a compile-time constant.
+  mutated_array_globals: std::collections::HashSet<String>,
+  /// Nesting depth of the `loop` bodies being visited. A `var` declared inside a
+  /// loop is re-initialised on every iteration, so its initialiser's constant is
+  /// not its value at a use site (LDP-0003 §2.1.6).
+  loop_depth: usize,
+}
+
+/// Moved-from and reachability state along one linear path (LDP-0003 §3.1.2).
+///
+/// A variable whose owned buffer has been transferred (a `return` of a local)
+/// is *moved-from*: reading it is a compile error until it is reinitialised.
+/// `terminated` records that the path has already left the function, which is
+/// what lets conditional moves join correctly: a branch that returns does not
+/// constrain the state after the construct.
+#[derive(Debug, Clone, Default)]
+struct FlowState {
+  moved: std::collections::HashSet<String>,
+  terminated: bool,
+}
+
+/// A `var copy as array of T = seed` declaration whose fold depends on `seed`
+/// never being written or aliased anywhere in the module (LDP-0003 §2.1.6).
+///
+/// The mutation set is only complete after the whole program has been visited —
+/// a write may sit in a function declared later — so the check is deferred to
+/// the end of `visit_program`.
+struct PendingArraySeed {
+  /// The declaration being checked.
+  target: String,
+  /// The constant array global it copies.
+  seed: String,
+  /// Where to report a rejection.
+  location: SourceLocation,
+}
+
+/// A read out of a constant array global — `xs[2]`, `rows[1].total`, or
+/// `size of xs` — whose fold depends on the global never being written,
+/// resized, or aliased anywhere in the module (LDP-0003 §2.1.6).
+///
+/// Like a seed copy, the read is a compile-time fact only if the array's value
+/// or shape is fixed for the whole program, so the check is deferred to the end
+/// of `visit_program`.
+struct PendingConstantRead {
+  /// The global the read is rooted at.
+  base: String,
+  /// Where to report a rejection.
+  location: SourceLocation,
+  /// What the read needs from the binding.
+  kind: ConstantReadKind,
+}
+
+/// What a deferred constant read needs from its binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstantReadKind {
+  /// An element, field, or `size of` read: the array's value and shape, which
+  /// the array mutation set already tracks.
+  Array,
+  /// `value of o` where the payload is a scalar, `text`, or `binary`: the
+  /// binding must also carry a tracked value (an absent optional aborts at run
+  /// time, so it is not a value).
+  OptionalScalarPayload,
+  /// `value of o` where the payload is an array or a struct/enum: the binding's
+  /// own initialiser must be structurally constant, which is what lets the IR
+  /// folder return the payload's static constant.
+  OptionalAggregatePayload,
+}
+
+/// One step of a read out of a constant array global: a 1-based index, or a
+/// struct field name.
+#[derive(Debug, Clone)]
+enum ConstantReadStep {
+  Index(u64),
+  Field(String),
+}
+
+/// How `value of <optional>` folds, by the payload's declared type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionalPayloadKind {
+  /// Not foldable: a pointer, a vector, or a type with no constant spelling.
+  Unsupported,
+  /// A scalar, `text`, or `binary` payload folds from the tracked value.
+  Scalar,
+  /// An array or struct/enum payload folds from the binding's static constant.
+  Aggregate,
+}
+
+/// A sub-object a live reference points at: the origin's root variable plus its
+/// field and index chain (LDP-0003 §3.1.4 “Freeze”, §8.1.2).
+///
+/// `fields` and `indices` mirror the split an assignment target already carries
+/// (`assign.target.node` minus the root, and `assign.indices`), so comparing a
+/// write against a frozen path needs no re-parsing. An index is `None` when it
+/// is not a compile-time constant; a `None` conservatively matches any element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrozenPath {
+  root: String,
+  fields: Vec<String>,
+  indices: Vec<Option<u64>>,
+}
+
+impl FrozenPath {
+  /// The path a `ref to <expr>` operand designates, when it is a stored lvalue:
+  /// a variable, a member chain, or an index chain over one.
+  fn of_origin(expr: &Expr) -> Option<Self> {
+    match expr {
+      Expr::Identifier(id) => Some(Self {
+        root: id.name().to_string(),
+        fields: Vec::new(),
+        indices: Vec::new(),
+      }),
+      Expr::Grouped(inner) => Self::of_origin(inner),
+      Expr::MemberAccess(member) => {
+        let mut path = Self::of_origin(&member.object)?;
+        path.fields.push(member.member.node.clone());
+        Some(path)
+      }
+      Expr::ArrayIndex(index) => {
+        let mut path = Self::of_origin(&index.array)?;
+        for index_expr in &index.indices {
+          path.indices.push(constant_index_value(index_expr));
+        }
+        Some(path)
+      }
+      _ => None,
+    }
+  }
+
+  /// True when the path names a sub-object rather than the whole variable.
+  fn is_subobject(&self) -> bool {
+    !self.fields.is_empty() || !self.indices.is_empty()
+  }
+
+  /// True when assigning `target` overwrites this referenced sub-object.
+  ///
+  /// That is the case when `target` is this path or a **prefix** of it. A longer
+  /// `target` writes *inside* the referenced object, which a reference permits
+  /// (`xs[i] = v` through `ref to xs`; a field of a referenced row). An index
+  /// matches when both are the same constant, or when either is unknown — the
+  /// conservative reading (§8.1.2).
+  fn is_overwritten_by(&self, target: &Self) -> bool {
+    self.root == target.root
+      && is_field_prefix(&target.fields, &self.fields)
+      && is_index_prefix(&target.indices, &self.indices)
+  }
+}
+
+/// True when `prefix` is a prefix of `whole` with identical field names.
+fn is_field_prefix(prefix: &[String], whole: &[String]) -> bool {
+  prefix.len() <= whole.len()
+    && prefix
+      .iter()
+      .zip(whole)
+      .all(|(prefix_field, whole_field)| prefix_field == whole_field)
+}
+
+/// True when `prefix` is a prefix of `whole` under the freeze matching rule: a
+/// known constant must match, and an unknown (`None`) index matches anything.
+fn is_index_prefix(prefix: &[Option<u64>], whole: &[Option<u64>]) -> bool {
+  prefix.len() <= whole.len()
+    && prefix.iter().zip(whole).all(|(prefix_index, whole_index)| {
+      prefix_index.is_none() || whole_index.is_none() || prefix_index == whole_index
+    })
+}
+
+/// The compile-time value of an index expression, when it has one.
+fn constant_index_value(expr: &Expr) -> Option<u64> {
+  match expr {
+    Expr::UintLiteral(lit) => Some(lit.value),
+    Expr::IntLiteral(lit) if lit.value >= 0 => Some(lit.value as u64),
+    Expr::Grouped(inner) => constant_index_value(inner),
+    _ => None,
+  }
+}
+
+/// A write into long-lived storage: a module global or a suite variable
+/// (LDP-0003 §3.1.4, §8.1.2).
+#[derive(Debug, Clone)]
+struct SharedMutation {
+  /// Which long-lived storage the write targets.
+  storage: SharedStorageId,
+  /// The written path; an empty path is a whole-variable write.
+  path: FrozenPath,
+  /// Where the write is, so the diagnostic can point at it.
+  location: SourceLocation,
+}
+
+/// A `ref to` whose root is long-lived storage. Checked after the module is
+/// fully visited, when every write in it is known.
+#[derive(Debug, Clone)]
+struct SharedBorrow {
+  /// Which long-lived storage the reference points into.
+  storage: SharedStorageId,
+  /// The referenced path; an empty path is the whole variable.
+  path: FrozenPath,
+  /// The origin as the source wrote it (`g`, `g[2]`, `math.values`), for the
+  /// diagnostic.
+  display: String,
+  /// The origin's linkage, captured where the name resolves in the right scope.
+  /// A `ref to` an exported or imported global is rejected outright.
+  linkage: Linkage,
+  /// Where the borrow is, so the diagnostic is reported there.
+  location: SourceLocation,
 }
 
 impl<'a> SemanticAnalyzer<'a> {
@@ -758,6 +1113,25 @@ impl<'a> SemanticAnalyzer<'a> {
       in_test_case: false,
       seen_test_suite_names: std::collections::HashSet::new(),
       current_suite_name: None,
+      local_owned_vars: std::collections::HashMap::new(),
+      frozen_roots: std::collections::HashMap::new(),
+      frozen_paths: Vec::new(),
+      shared_mutations: Vec::new(),
+      shared_borrows: Vec::new(),
+      ref_params: std::collections::HashSet::new(),
+      stack_lowerable_names: std::collections::HashSet::new(),
+      flow: FlowState::default(),
+      flow_entry_stack: Vec::new(),
+      flow_exits_stack: Vec::new(),
+      inline_array_fields: std::collections::HashMap::new(),
+      array_var_extents: std::collections::HashMap::new(),
+      defined_ir_names: std::collections::HashMap::new(),
+      constant_array_globals: std::collections::HashSet::new(),
+      pending_seed_initializers: Vec::new(),
+      pending_constant_reads: Vec::new(),
+      constant_optional_aggregates: std::collections::HashSet::new(),
+      mutated_array_globals: std::collections::HashSet::new(),
+      loop_depth: 0,
     }
   }
 
@@ -853,7 +1227,7 @@ impl<'a> SemanticAnalyzer<'a> {
   }
 
   /// Look up the type of a variable from the symbol table.
-  /// Returns the type string (e.g., "i32", "i32[5]", "f64[3][3]").
+  /// Returns the rendered type string (e.g., "i32", "array of f64").
   pub fn lookup_var_type(&self, name: &str) -> Option<String> {
     self.symbols.lookup_var_type(name)
   }
@@ -894,6 +1268,16 @@ impl<'a> SemanticAnalyzer<'a> {
       None => ice!("visit_suite_fn_def called outside a test suite — this is a compiler bug"),
     };
     let mut mangled = fn_def.clone();
+    if mangled.is_c_abi {
+      self.add_error(
+        "a C-ABI export must be defined at module scope; a test-suite function has no C \
+         symbol (LDP-0003 §3.3)",
+        &fn_def.location,
+      );
+      // Keep analyzing the body as an ordinary suite function, so unrelated
+      // problems in it are still reported.
+      mangled.is_c_abi = false;
+    }
     mangled.name.node = format!("{}::{}", suite, fn_def.name.node);
     self.visit_fn_def(&mangled);
   }
@@ -1028,6 +1412,72 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::ArrayIndex(a) => a.location.clone(),
       Expr::CompilerConst(c) => c.location.clone(),
       _ => SourceLocation::dummy(),
+    }
+  }
+
+  /// True when `expr` names existing storage for a dynamic-array value: a
+  /// variable (or a parenthesised one), a field read that yields a reference
+  /// (an `inline` array field or a reference-typed field, LDP-0003 §3.2.2), or a
+  /// **partial** index that lands on a stored inner descriptor (`rows[1]` of a
+  /// jagged array, §2.1.7). A full index yields an element, not an array, so it
+  /// is not storage.
+  fn names_dynamic_array_storage(&mut self, expr: &Expr) -> bool {
+    match expr {
+      Expr::Identifier(_) => true,
+      Expr::Grouped(inner) => self.names_dynamic_array_storage(inner),
+      Expr::ArrayIndex(_) => TypeInference::dynamic_array_rank(&self.expr_type(expr)).is_some(),
+      // A field read that yields a reference is a non-owning view over the
+      // aggregate's own bytes: no temporary descriptor of its own is built, so
+      // it is as stable as a variable.
+      Expr::MemberAccess(_) => TypeInference::type_string_contains_reference(&self.expr_type(expr)),
+      _ => false,
+    }
+  }
+
+  /// True when `expr` denotes stored, addressable count-carrying storage: a
+  /// variable, a stored field, or an **element or partial index** that lands on
+  /// an array, `text`, or `binary` subobject (`m[i]` of a rectangular array,
+  /// `rows[i]` of a jagged one, `xs[i]` of a `text` array; LDP-0003 §2.1.7,
+  /// §3.1.4). `ref to` accepts only these origins; a temporary has no stable
+  /// address.
+  fn is_referenceable_storage(&mut self, expr: &Expr) -> bool {
+    match expr {
+      Expr::Identifier(_) => true,
+      // A stored field is addressable, but only if the aggregate it belongs to is
+      // itself stored: `make().row` is an rvalue product of a call.
+      Expr::MemberAccess(member) => self.is_referenceable_storage(&member.object),
+      Expr::Grouped(inner) => self.is_referenceable_storage(inner),
+      // An index chain is storage only when its root is and the element is
+      // itself count-carrying: `m[i]` of a stored matrix and `xs[i]` of a `text`
+      // array qualify, `make()[1]` and `xs[i]` of an `i32` array do not.
+      Expr::ArrayIndex(index) => {
+        let element_type = self.expr_type(expr);
+        let count_carrying = TypeInference::dynamic_array_rank(&element_type).is_some()
+          || element_type == "text"
+          || element_type == "binary";
+        count_carrying && self.is_referenceable_storage(&index.array)
+      }
+      _ => false,
+    }
+  }
+
+  /// Reject an rvalue dynamic-array operand in a context this increment does not
+  /// implement.
+  ///
+  /// A temporary descriptor would have to be constructed (or released) at the end
+  /// of its statement, which is the value-semantics work of LDP-0003.
+  /// Until then the operand must be a variable; failing loudly here beats
+  /// generating an internal error or leaking the temporary.
+  fn reject_rvalue_dynamic_array_operand(&mut self, expr: &Expr, context: &str) {
+    let ty = self.expr_type(expr);
+    if TypeInference::dynamic_array_rank(&ty).is_some() && !self.names_dynamic_array_storage(expr) {
+      let location = self.expr_location(expr);
+      self.add_error(
+        format!(
+          "{context} a dynamic-array value is not implemented yet; bind it to a variable first (LDP-0003)"
+        ),
+        &location,
+      );
     }
   }
 
@@ -1215,7 +1665,8 @@ impl<'a> SemanticAnalyzer<'a> {
   ///
   /// * `EvalResult::Value` — the expression folded to a concrete constant.
   /// * `EvalResult::Unknown` — some operand is not a known constant, or the
-  ///   operation is not a numeric fold (logical/bitwise/shift/vector/string).
+  ///   operation is not foldable here (logical operators, array `~`, vector
+  ///   `dot`/`cross`, or an integer `^`).
   /// * `EvalResult::Trap` — the operation would trap at runtime (integer
   ///   overflow/underflow, division by zero, or a floating-point `NaN`).
   ///
@@ -1233,6 +1684,18 @@ impl<'a> SemanticAnalyzer<'a> {
   /// `emit_int_mul`/`emit_int_neg` in `src/ir_gen.rs`.
   pub fn expr_const_value_typed(&mut self, expr: &Expr, ty_hint: Option<&str>) -> EvalResult {
     match expr {
+      // Text concatenation folds when both sides are text constants. An array
+      // `~` has array operands, which are never `ConstValue`s, so it stays on
+      // the runtime path.
+      Expr::Binary(bin) if matches!(bin.operator, BinaryOp::Append) => {
+        let lhs = self.expr_const_value_typed(&bin.left, ty_hint);
+        let rhs = self.expr_const_value_typed(&bin.right, ty_hint);
+        match (lhs, rhs) {
+          (EvalResult::Value(l), EvalResult::Value(r)) => fold_concat(&l, &r),
+          (EvalResult::Trap, _) | (_, EvalResult::Trap) => EvalResult::Trap,
+          _ => EvalResult::Unknown,
+        }
+      }
       Expr::Binary(bin) => {
         // The fold key is the *operand* type: for arithmetic it equals the
         // result type, and for comparisons it is the numeric operand type
@@ -1243,8 +1706,8 @@ impl<'a> SemanticAnalyzer<'a> {
           _ => return EvalResult::Unknown,
         };
 
-        let fold_op = match numeric_fold_op(bin.operator) {
-          Some(op) => op,
+        let fold = match operator_fold(bin.operator) {
+          Some(fold) => fold,
           None => return EvalResult::Unknown,
         };
 
@@ -1256,22 +1719,31 @@ impl<'a> SemanticAnalyzer<'a> {
           _ => return EvalResult::Unknown,
         };
 
-        match fold_op {
-          NumericFoldOp::Arith(op) => fold_binary(op, &info, self.checked_overflow(), &l, &r),
-          NumericFoldOp::Cmp(op) => fold_cmp(op, &info, &l, &r),
-        }
+        fold_binary_op(fold, &info, self.checked_overflow(), &l, &r)
       }
-      Expr::Unary(un) if matches!(un.operator, UnaryOp::Neg) => {
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::Neg | UnaryOp::Invert) => {
         let operand_type = self.expr_type_with_context(&un.operand, ty_hint);
         let info = match TypeValidator::get_type_category(&operand_type) {
           TypeCategory::Numeric(info) => info,
           _ => return EvalResult::Unknown,
         };
         match self.expr_const_value_typed(&un.operand, Some(&operand_type)) {
-          EvalResult::Value(v) => fold_neg(&info, self.checked_overflow(), &v),
+          EvalResult::Value(v) => {
+            if matches!(un.operator, UnaryOp::Neg) {
+              fold_neg(&info, self.checked_overflow(), &v)
+            } else {
+              fold_bit_not(&info, &v)
+            }
+          }
           EvalResult::Trap => EvalResult::Trap,
           EvalResult::Unknown => EvalResult::Unknown,
         }
+      }
+      // `value of o` unwraps a constant optional. The analyzer stores an
+      // optional variable's tracked constant as its payload, so the unfolded
+      // operand's constant *is* the value (LDP-0003 §2.1.6).
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::ValueOf) => {
+        self.expr_const_value_typed(&un.operand, ty_hint)
       }
       // `Grouped` and `Conversion` are transparent: recurse with the typed
       // evaluator so a wrapped binary expression (e.g. `100 / (a + b)`) still
@@ -1349,19 +1821,28 @@ impl<'a> SemanticAnalyzer<'a> {
 
   /// Push a fresh branch frame (before visiting a branch body).
   fn begin_branch(&mut self) {
+    self.flow_entry_stack.push(self.flow.clone());
     self.branch_def_stack.push(BranchDefs::default());
   }
 
   /// Pop and return the definitions captured while visiting the current branch,
   /// and mark those names as sibling-defined so a later branch of the same
   /// construct treats a same-named definition as a join rather than a duplicate.
+  ///
+  /// The branch's moved-from state is recorded for the construct's join, and the
+  /// state is rewound to the branch entry so each sibling starts from the same
+  /// point (LDP-0003 §3.1.2).
   fn end_branch(&mut self) -> BranchDefs {
+    let exit = self.flow.clone();
+    if let Some(entry) = self.flow_entry_stack.pop() {
+      self.flow = entry;
+    }
+    if let Some(exits) = self.flow_exits_stack.last_mut() {
+      exits.push(exit);
+    }
     let defs = match self.branch_def_stack.pop() {
       Some(d) => d,
-      None => {
-        eprintln!("WARNING: end_branch called without a matching begin_branch");
-        BranchDefs::default()
-      }
+      None => ice!("end_branch called without a matching begin_branch — this is a compiler bug"),
     };
     if let Some(sibling) = self.sibling_defined_stack.last_mut() {
       for name in defs.vars.keys() {
@@ -1376,11 +1857,112 @@ impl<'a> SemanticAnalyzer<'a> {
     self
       .sibling_defined_stack
       .push(std::collections::HashSet::new());
+    self.flow_exits_stack.push(Vec::new());
   }
 
   /// Exit a control-flow construct: drop its sibling-defined set.
   fn exit_construct(&mut self) {
     self.sibling_defined_stack.pop();
+    self.flow_exits_stack.pop();
+  }
+
+  /// Capture the current moved-from / reachability state.
+  fn flow_snapshot(&self) -> FlowState {
+    self.flow.clone()
+  }
+
+  /// Take the branch exit states recorded for the construct being finished.
+  fn flow_take_construct_exits(&mut self) -> Vec<FlowState> {
+    match self.flow_exits_stack.last_mut() {
+      Some(exits) => std::mem::take(exits),
+      None => Vec::new(),
+    }
+  }
+
+  /// Join the branches of a construct: a variable is moved-from afterwards only
+  /// when every branch that can reach the join moved it, so a `return` on one
+  /// path never poisons another (LDP-0003 §3.1.2).
+  ///
+  /// `exits` holds one state per branch; a caller whose construct may not
+  /// execute at all (`when`, `loop`, `switch`) passes the entry state as an extra
+  /// branch, which is the not-taken path.
+  fn flow_join(&mut self, entry: &FlowState, exits: Vec<FlowState>) {
+    let live: Vec<&FlowState> = exits.iter().filter(|exit| !exit.terminated).collect();
+    if live.is_empty() {
+      // Every branch left the function, so what follows is unreachable. Keep the
+      // union of the moves so a read in that dead region still names the move it
+      // makes, and stay terminated.
+      self.flow.moved = exits
+        .iter()
+        .flat_map(|exit| exit.moved.iter().cloned())
+        .collect();
+      self.flow.terminated = true;
+      return;
+    }
+    let mut joined = live[0].moved.clone();
+    for branch in &live[1..] {
+      joined.retain(|name| branch.moved.contains(name));
+    }
+    self.flow.moved = joined;
+    self.flow.terminated = entry.terminated;
+  }
+
+  /// Whether a value of this declared type owns heap buffers, so returning a
+  /// local of the type hands them to the caller instead of letting the frame
+  /// cleanup free them (LDP-0003 §3.1.2).
+  ///
+  /// This mirrors `IrGenerator::type_owns_heap_data` on the rendered type string
+  /// the symbol table stores. A reference or a view owns nothing (§3.1.4).
+  fn type_owns_heap_data(&self, type_str: &str) -> bool {
+    let ty = type_str.trim();
+    if ty.is_empty() || ty == "unknown" || ty == "nothing" {
+      return false;
+    }
+    for prefix in [
+      "ref of ",
+      "view of ",
+      "readonly ref of ",
+      "readonly view of ",
+    ] {
+      if ty.starts_with(prefix) {
+        return false;
+      }
+    }
+    // `T?` owns exactly what `T` owns.
+    if let Some(inner) = ty.strip_suffix('?') {
+      return self.type_owns_heap_data(inner);
+    }
+    if ty == "text" || ty == "binary" {
+      return true;
+    }
+    // `array of T` / `ND array of T` owns its payload.
+    if TypeInference::dynamic_array_rank(ty).is_some() {
+      return true;
+    }
+    // A fixed array `T[N][M]` owns what its element type owns.
+    if ty.ends_with(']')
+      && let Some(open) = ty.find('[')
+    {
+      return self.type_owns_heap_data(&ty[..open]);
+    }
+    // A struct owns heap data when any of its fields does.
+    match self.symbols.lookup_type(ty) {
+      Some(def) => def
+        .fields
+        .iter()
+        .any(|(_, field_ty, _, _, _)| self.type_owns_heap_data(field_ty)),
+      None => false,
+    }
+  }
+
+  /// The variable a `return` expression moves out, if it is a plain (possibly
+  /// parenthesised) identifier.
+  fn moved_identifier(expr: &Expr) -> Option<String> {
+    match expr {
+      Expr::Identifier(id) if id.path.len() == 1 => Some(id.name().to_string()),
+      Expr::Grouped(inner) => Self::moved_identifier(inner),
+      _ => None,
+    }
   }
 
   /// True if `name` was defined in a previously-visited sibling branch of the
@@ -1868,10 +2450,25 @@ impl<'a> SemanticAnalyzer<'a> {
   fn validate_expr_types_in_stmt(&mut self, stmt: &Stmt) {
     match stmt {
       Stmt::VarDef(def) => {
-        self.validate_expr_type(&def.value, &def.location);
+        if let Some(value) = &def.value {
+          self.validate_expr_type(value, &def.location);
+        }
       }
       Stmt::Assign(assign) => {
         self.validate_expr_type(&assign.value, &assign.location);
+      }
+      Stmt::Grow(grow) => {
+        self.validate_expr_type(&grow.amount, &grow.location);
+        self.validate_expr_type(&grow.value, &grow.location);
+        for index in &grow.indices {
+          self.validate_expr_type(index, &grow.location);
+        }
+      }
+      Stmt::Shrink(shrink) => {
+        self.validate_expr_type(&shrink.amount, &shrink.location);
+        for index in &shrink.indices {
+          self.validate_expr_type(index, &shrink.location);
+        }
       }
       Stmt::CompoundAssign(ca) => {
         self.validate_expr_type(&ca.value, &ca.location);
@@ -2039,6 +2636,9 @@ impl<'a> SemanticAnalyzer<'a> {
         if let Some(val_expr) = &arr.fill {
           self.validate_expr_type(val_expr, location);
         }
+        if let Some(count_expr) = &arr.fill_count {
+          self.validate_expr_type(count_expr, location);
+        }
       }
       Expr::ArrayIndex(ai) => {
         for idx in &ai.indices {
@@ -2118,31 +2718,79 @@ impl<'a> SemanticAnalyzer<'a> {
               left_type
             }
           }
+          BinaryOp::Mul => {
+            // A scalar × array yields the array's type (LDP-0003 §3.7): with a
+            // literal on the left (`2 * xs`) the result is still the array, not
+            // the literal's own type. Two arrays multiply as matrices: matrix ×
+            // matrix keeps rank 2, and matrix × vector drops to rank 1.
+            let left_rank = TypeInference::dynamic_array_rank(&left_type);
+            let right_type = self.expr_type_with_context(&bin.right, None);
+            let right_rank = TypeInference::dynamic_array_rank(&right_type);
+            match (left_rank, right_rank) {
+              (Some(2), Some(1)) => match TypeInference::dynamic_array_element_type(&left_type) {
+                Some(element) => TypeInference::render_array_type(1, element),
+                None => left_type,
+              },
+              (Some(_), Some(_)) => left_type,
+              (Some(_), None) => left_type,
+              (None, Some(_)) => right_type,
+              (None, None) => left_type,
+            }
+          }
           _ => {
-            // Dot product: vecN<T> · vecN<T> → T, scalar · scalar → scalar
+            // Dot product: an array dot yields its element type (LDP-0003
+            // §3.7); a scalar dot is scalar × scalar.
             if bin.operator == BinaryOp::Dot {
-              // Return the inner type (scalar result)
-              if let Some(inner) = left_type.find('<')
-                && left_type.ends_with('>')
-              {
-                return left_type[inner + 1..left_type.len() - 1].to_string();
+              if let Some(element) = TypeInference::dynamic_array_element_type(&left_type) {
+                return element.to_string();
               }
-              // Scalar dot: return left_type (scalar × scalar = scalar)
               return left_type;
             }
-            // Cross product: vec3<T> ⨯ vec3<T> → vec3<T>
+            // A cross product keeps its operand type: a rank-1 array of three
+            // elements (§3.7). Scalar operands are rejected by semantic
+            // analysis.
             if bin.operator == BinaryOp::Cross {
-              return left_type; // result is same vec3 type
+              return left_type;
             }
             left_type
           }
         }
       }
       Expr::Unary(un) => match un.operator {
-        UnaryOp::Not => "bool".to_string(),
+        UnaryOp::Not => {
+          // `not` on an array is the component-wise negation of its boolean
+          // elements, so its result is the array (LDP-0003 §3.7).
+          let operand_type = self.expr_type_with_context(&un.operand, context);
+          if TypeInference::dynamic_array_rank(&operand_type).is_some() {
+            operand_type
+          } else {
+            "bool".to_string()
+          }
+        }
         UnaryOp::TypeOf | UnaryOp::UnitOf => "text".to_string(),
-        UnaryOp::SizeOf | UnaryOp::CountOf => "u64".to_string(),
+        UnaryOp::SizeOf => "u64".to_string(),
         UnaryOp::PointerTo => "pointer".to_string(),
+        UnaryOp::RefTo => {
+          // `ref to x` has type `ref of <x's type>`; the operand must already be
+          // an array (validated in `visit_unary`). An `inline` field already
+          // reads as a reference over its own bytes (LDP-0003 §3.2.3), so
+          // `ref to s.values` is that same reference, not a second wrapper.
+          let operand_type = self.expr_type_with_context(&un.operand, context);
+          if self.is_inline_field_access(&un.operand) {
+            operand_type
+          } else {
+            format!("ref of {operand_type}")
+          }
+        }
+        UnaryOp::CopyOf => {
+          // `copy of x` strips the reference wrapper: the result is the owning
+          // array type (LDP-0003 §3.1.4).
+          let operand_type = self.expr_type_with_context(&un.operand, context);
+          match TypeInference::strip_reference_prefix(&operand_type) {
+            Some((_, inner)) => inner.to_string(),
+            None => operand_type,
+          }
+        }
         UnaryOp::ValueAt => self.infer_value_at_type(&un.operand),
         UnaryOp::ValueOf => {
           // `value of expr` strips the optional wrapper:
@@ -2286,31 +2934,25 @@ impl<'a> SemanticAnalyzer<'a> {
           // Type must come from the annotation
           "[]".to_string()
         } else if let Some(first) = arr.elements.first() {
-          // Extract base type from context if provided (remove any array dimensions)
-          let base_context = context.map(|ctx| {
-            // If context has array dimensions (e.g., "u32[5]"), extract just the base ("u32")
-            if let Some(bracket_pos) = ctx.find('[') {
-              &ctx[..bracket_pos]
-            } else {
-              ctx
-            }
-          });
-
-          let element_type = self.expr_type_with_context(first, base_context);
-          let count = arr.elements.len();
-          // For nested arrays, dimensions should be outermost first
-          // E.g., [[a,b,c,d], [...], [...]] with 3 elements of type f64[4]
-          // should be f64[3][4], not f64[4][3]
-          if element_type.contains('[') {
-            // Element type already has dimensions (nested array)
-            // Insert the count as the outermost dimension
-            let base = element_type.split('[').next().unwrap_or("");
-            let remaining_dims = &element_type[base.len()..];
-            format!("{}[{}]{}", base, count, remaining_dims)
-          } else {
-            // Simple type, just append the dimension
-            format!("{}[{}]", element_type, count)
-          }
+          // A literal is one array layer, so its rendering is the `array of T`
+          // spelling. A nested literal consumes one layer of the declared
+          // context, which lets element literals infer the declared width
+          // (`2D array of i32 = [[1, 2], …]` infers `i32` for each element).
+          // An optional declared type (`array of i32?`) wraps the array, not its
+          // elements, so the literal infers against the inner array spelling.
+          let array_context = match context {
+            Some(ctx) => match ctx.strip_suffix('?') {
+              Some(inner) => Some(inner),
+              None => Some(ctx),
+            },
+            None => None,
+          };
+          let element_context = array_context
+            .and_then(TypeInference::dynamic_array_element_type)
+            .map(str::to_string);
+          let element_type =
+            self.expr_type_with_context(first, element_context.as_deref().or(array_context));
+          format!("array of {element_type}")
         } else {
           "[]".to_string()
         }
@@ -2325,21 +2967,41 @@ impl<'a> SemanticAnalyzer<'a> {
         if fn_name == "binary" {
           return "binary".to_string();
         }
-        // Check if it's a built-in vector constructor — infer inner type from first argument
-        if fn_name == "vec2" || fn_name == "vec3" || fn_name == "vec4" {
-          let inner = fn_call
-            .arguments
-            .first()
-            .map(|arg| self.expr_type_with_context(arg, context))
-            .unwrap_or_else(|| {
-              // Should not reach here: visit_fn_call_expr already rejects wrong argument counts
-              "f64".to_string()
-            });
-          return format!("{}<{}>", fn_name, inner);
-        }
         // Check if it's a type constructor
         if let Some(type_def) = self.symbols.lookup_type(fn_name) {
           return type_def.name.clone();
+        }
+        // `transpose` is a built-in array operation: a rank-2 operand gives a
+        // rank-2 result of the same element type (LDP-0003 §3.7).
+        if fn_name == "transpose" {
+          let argument_type = match fn_call.arguments.first() {
+            Some(argument) => self.expr_type_with_context(argument, None),
+            None => "unknown".to_string(),
+          };
+          if TypeInference::dynamic_array_rank(&argument_type) == Some(2)
+            && let Some(element) = TypeInference::dynamic_array_element_type(&argument_type)
+          {
+            return TypeInference::render_array_type(2, element);
+          }
+          return "unknown".to_string();
+        }
+        // `determinant` gives the element type; `inverse` gives the optional
+        // form of the rank-2 array (LDP-0003 §3.7).
+        if fn_name == "determinant" || fn_name == "inverse" {
+          let argument_type = match fn_call.arguments.first() {
+            Some(argument) => self.expr_type_with_context(argument, None),
+            None => "unknown".to_string(),
+          };
+          if TypeInference::dynamic_array_rank(&argument_type) == Some(2)
+            && let Some(element) = TypeInference::dynamic_array_element_type(&argument_type)
+          {
+            return if fn_name == "determinant" {
+              element.to_string()
+            } else {
+              format!("{}?", TypeInference::render_array_type(2, element))
+            };
+          }
+          return "unknown".to_string();
         }
         // Otherwise look up as a function (resolving a suite function name first).
         let resolved_fn_name = self.resolve_fn_name(fn_name);
@@ -2362,6 +3024,17 @@ impl<'a> SemanticAnalyzer<'a> {
           return member_type;
         }
         let object_type = self.expr_type_with_context(&acc.object, context);
+        // An `inline` array field reads as a **reference** over its own bytes
+        // (LDP-0003 §3.2.2): `ref of array of T` / `ref of ND array of T`.
+        if let Some(declared) = self.inline_field_type(&object_type, &acc.member.node) {
+          return format!("ref of {declared}");
+        }
+        // A reference is read through for its target's members: `r.bytes` on a
+        // `ref of text` is the text's `bytes` word (LDP-0003 §3.1.4).
+        let object_type = match TypeInference::strip_reference_prefix(&object_type) {
+          Some((_readonly, inner)) => inner.to_string(),
+          None => object_type,
+        };
         // Special case for `text`: its `ptr`/`bytes`/`chars` fields are defined
         // in builtins.lale and may not be resolvable through the type registry
         // in every analysis path, so resolve them directly.
@@ -2378,13 +3051,41 @@ impl<'a> SemanticAnalyzer<'a> {
             "bytes" => "u64".to_string(),
             _ => "unknown".to_string(),
           }
+        } else if is_array_type_str(&object_type) {
+          // Array introspection (LDP-0003 §2.1.3, §4.2.14): the total element
+          // count, the per-dimension extents, the rank, the payload address, and
+          // (rank 1 only) the spare capacity. The descriptor retains `count` and
+          // `count_i` words, but those are representation names, not source-level
+          // members.
+          match acc.member.node.as_str() {
+            "elements" => "u64".to_string(),
+            "dimensions" => "array of u64".to_string(),
+            "rank" => "u64".to_string(),
+            "ptr" => "pointer".to_string(),
+            "capacity" => {
+              // A rectangular array is always compact, so it has no spare
+              // capacity and the property is rank-1 only (LDP-0003 §2.1.3).
+              // `visit_member_access` reports the violation once; a type query
+              // must not report it again, and a `write` operand never asks for
+              // this type at all.
+              if TypeInference::dynamic_array_rank(&object_type) == Some(1) {
+                "u64".to_string()
+              } else {
+                "unknown".to_string()
+              }
+            }
+            // An unknown array member is reported by `visit_member_access`,
+            // which every member access passes through, whatever the
+            // surrounding statement asks for.
+            _ => "unknown".to_string(),
+          }
         } else if let Some(type_def) = self.symbols.lookup_type(&object_type) {
           // Look up the field type in the type definition.
           type_def
             .fields
             .iter()
-            .find(|(name, _, _, _)| name == &acc.member.node)
-            .map(|(_, ty, _, _)| ty.clone())
+            .find(|(name, _, _, _, _)| name == &acc.member.node)
+            .map(|(_, ty, _, _, _)| ty.clone())
             .unwrap_or_else(|| {
               self.add_error(
                 format!(
@@ -2400,17 +3101,12 @@ impl<'a> SemanticAnalyzer<'a> {
         }
       }
       Expr::ArrayIndex(idx) => {
-        let mut arr_type = self.expr_type_with_context(&idx.array, context);
-        // Remove N dimensions where N = number of indices
-        // E.g., f64[3][4] with 1 index → f64[4], with 2 indices → f64
-        for _ in 0..idx.indices.len() {
-          if let Some(last_bracket) = arr_type.rfind('[') {
-            arr_type = arr_type[..last_bracket].to_string();
-          } else {
-            break;
-          }
-        }
-        arr_type
+        let arr_type = self.expr_type_with_context(&idx.array, context);
+        // Each dynamic-array layer consumes its own rank of indices. Consuming
+        // fewer than the rank leaves a lower-rank rectangular array (an lvalue
+        // designating a row or plane, LDP-0003 §2.1.7); consuming more reaches
+        // the element type and a scalar stops the walk.
+        TypeInference::index_result_type(&arr_type, idx.indices.len())
       }
       Expr::CompilerConst(_) => "text".to_string(),
       Expr::Grouped(inner) => self.expr_type_with_context(inner, context),
@@ -2443,7 +3139,7 @@ impl<'a> SemanticAnalyzer<'a> {
   /// Compute the resulting unit of an expression.
   pub fn expr_unit(&mut self, expr: &Expr) -> ExprUnit {
     let mut unit_errors = Vec::new();
-    let mut computer = UnitComputer::new(self.symbols, &mut unit_errors);
+    let mut computer = UnitComputer::new(self.symbols, &self.array_var_extents, &mut unit_errors);
     let unit = computer.expr_unit(expr);
 
     // Add collected unit errors to the analyzer's error list
@@ -2461,9 +3157,16 @@ impl<'a> SemanticAnalyzer<'a> {
       return; // Built-in text/binary constructors don't have parameter units
     }
 
-    // Check if it's a built-in vector constructor (vec2/vec3/vec4)
-    if fn_name == "vec2" || fn_name == "vec3" || fn_name == "vec4" {
-      return; // Built-in vector constructors handled by IR gen
+    // `transpose` is a built-in array operation: it has no function symbol to
+    // look up, and its result carries its argument's unit (LDP-0003 §3.7).
+    if fn_name == "transpose" {
+      return;
+    }
+
+    // `determinant` / `inverse` are built-in array operations too; their units
+    // are computed from the argument in `UnitComputer`.
+    if fn_name == "determinant" || fn_name == "inverse" {
+      return;
     }
 
     // Check if it's a type constructor — validate field units against argument units
@@ -2481,12 +3184,29 @@ impl<'a> SemanticAnalyzer<'a> {
         return;
       }
 
-      for (i, ((field_name, _field_type, field_unit, _is_private), arg)) in type_info
+      for (i, ((field_name, field_type, field_unit, _is_private, _is_inline), arg)) in type_info
         .fields
         .iter()
         .zip(fn_call.arguments.iter())
         .enumerate()
       {
+        // A reference-typed field accepts only a compatible reference: owning
+        // values never convert implicitly into references (LDP-0003 §3.1.4).
+        if TypeInference::type_string_contains_reference(field_type) {
+          let arg_type = self.expr_type(arg);
+          if arg_type != "unknown" && !TypeInference::types_compatible(field_type, &arg_type) {
+            self.add_error(
+              format!(
+                "Argument {} type mismatch for field '{}': expected '{}' but got '{}'",
+                i + 1,
+                field_name,
+                field_type,
+                arg_type
+              ),
+              &fn_call.location,
+            );
+          }
+        }
         if let Some(declared_unit) = field_unit {
           let declared = ExprUnit::from_string(declared_unit);
           let arg_unit = self.expr_unit(arg);
@@ -2520,6 +3240,16 @@ impl<'a> SemanticAnalyzer<'a> {
       }
     };
 
+    // The FFI unit rule distinguishes imported (foreign) parameters from Lale
+    // ones (LDP-0003 §4.2.5). A declared unit is checked for both; the
+    // "unitless foreign parameter" warning applies only at the boundary.
+    let is_foreign = matches!(
+      self
+        .symbols
+        .lookup_function_qualified_name_and_linkage(&self.resolve_fn_name(fn_name)),
+      Ok(Some((_, linkage))) if linkage == "import"
+    );
+
     if fn_call.arguments.len() != fn_info.parameters.len() {
       self.add_error(
         format!(
@@ -2539,9 +3269,109 @@ impl<'a> SemanticAnalyzer<'a> {
       .zip(fn_call.arguments.iter())
       .enumerate()
     {
+      // Reference arguments are strict: `ref of T` takes a `ref of T` (or a
+      // writable reference where `readonly` is expected), and an owning value
+      // never converts implicitly (LDP-0003 §3.1.4). Other argument types keep
+      // the existing conversion behaviour in code generation.
+      let param_type_str = TypeInference::type_name_to_string(&param.type_annotation);
+      if TypeInference::type_string_contains_reference(&param_type_str) {
+        let arg_type = self.expr_type(arg);
+        if arg_type != "unknown" && !TypeInference::types_compatible(&param_type_str, &arg_type) {
+          self.add_error(
+            format!(
+              "Argument {} type mismatch for parameter '{}': expected '{}' but got '{}'",
+              i + 1,
+              param.name.node,
+              param_type_str,
+              arg_type
+            ),
+            &fn_call.location,
+          );
+        }
+      }
+      // Strict conversions for count-carrying array parameters
+      // (LDP-0003 §3.1.4). A `ref` parameter aliases storage, so an `inline`
+      // field may supply its bytes through a synthesised descriptor (§3.2.3),
+      // while a `ref of` *value* may not be passed. An owning array parameter
+      // needs an owned value: `copy of` is the explicit spelling.
+      if !TypeInference::type_string_contains_reference(&param_type_str)
+        && TypeInference::dynamic_array_rank(&param_type_str).is_some()
+      {
+        let arg_type = self.expr_type(arg);
+        let arg_is_reference = TypeInference::type_string_contains_reference(&arg_type);
+        if param.pass_mode.is_ref() {
+          if arg_is_reference && !self.is_inline_field_access(arg) {
+            self.add_error(
+              format!(
+                "Argument {} for parameter '{}' is a reference; a `ref` parameter aliases the \
+                 origin directly, so pass the array itself (LDP-0003 §3.1.4)",
+                i + 1,
+                param.name.node
+              ),
+              &fn_call.location,
+            );
+          }
+          // A `ref` parameter aliases the caller's descriptor, so the callee
+          // reads its counts through the parameter's own array type. A rank or
+          // element mismatch would make those reads silently wrong, so it is
+          // rejected (LDP-0003 §2.1.7, §3.1.4).
+          let arg_view = match TypeInference::strip_reference_prefix(&arg_type) {
+            Some((_, target)) => target,
+            None => arg_type.as_str(),
+          };
+          if TypeInference::dynamic_array_rank(&param_type_str).is_some()
+            && let Some(arg_rank) = TypeInference::dynamic_array_rank(arg_view)
+            && let Some(param_rank) = TypeInference::dynamic_array_rank(&param_type_str)
+            && (arg_rank != param_rank
+              || TypeInference::dynamic_array_element_type(arg_view)
+                != TypeInference::dynamic_array_element_type(&param_type_str))
+          {
+            self.add_error(
+              format!(
+                "Argument {} type mismatch for parameter '{}': expected '{}' but got '{}'; a \
+                 `ref` parameter aliases the caller's storage, so the array rank and element \
+                 type must match exactly (LDP-0003 §3.1.4)",
+                i + 1,
+                param.name.node,
+                param_type_str,
+                arg_view
+              ),
+              &fn_call.location,
+            );
+          }
+        } else if arg_is_reference {
+          self.add_error(
+            format!(
+              "Argument {} for parameter '{}' is a reference; a reference is not implicitly \
+               converted to an owning array, use `copy of` (LDP-0003 §3.1.4)",
+              i + 1,
+              param.name.node
+            ),
+            &fn_call.location,
+          );
+        }
+      }
+      // A `ref` parameter aliases the caller's storage, so its argument must be
+      // addressable. A temporary has no storage to alias, and every write the
+      // callee performs through the parameter would be silently discarded
+      // (§8.2.1 D1). This applies to every parameter type, not only
+      // arrays; a `ref` parameter is itself addressable, and a string literal is
+      // static storage, so both stay legal.
+      if param.pass_mode.is_ref() && !is_addressable_storage_expr(arg) {
+        self.add_error(
+          format!(
+            "Argument {} for parameter '{}' must be a variable, field, element, or string \
+             literal: a `ref` parameter aliases the caller's storage, and this expression is a \
+             temporary (LDP-0003 §3.1.1, §3.1.4)",
+            i + 1,
+            param.name.node
+          ),
+          &self.expr_location(arg),
+        );
+      }
+      let arg_unit = self.expr_unit(arg);
       if let Some(ref declared_unit) = param.unit {
         let declared = ExprUnit::from_string(&declared_unit.raw);
-        let arg_unit = self.expr_unit(arg);
 
         if !ExprUnit::same_unit(&declared, &arg_unit) {
           self.add_error(
@@ -2555,6 +3385,24 @@ impl<'a> SemanticAnalyzer<'a> {
             &fn_call.location,
           );
         }
+      } else if is_foreign && let ExprUnit::Unit(unit) = &arg_unit {
+        // The foreign side cannot check a unit, so a count such as
+        // `xs.elements` (<elements>) or `t.bytes` (<bytes>) would silently cross
+        // the boundary unverified. The binding author can declare the unit in
+        // the import signature to turn this into a checked contract.
+        let argument = ExpressionAnalyzer::expr_to_string(arg);
+        let param_type = TypeInference::type_name_to_string(&param.type_annotation);
+        self.add_warning(
+          format!(
+            "unit-carrying value passed to a unitless foreign parameter\n  \
+             `{argument}` has unit <{unit}>; parameter `{}` of `{fn_name}` declares no unit\n  \
+             The foreign side cannot check a unit, so this mismatch is not enforced.\n  \
+             To enforce it, declare the unit on the parameter in the import signature:\n    \
+             {} as {param_type} in <{unit}>",
+            param.name.node, param.name.node,
+          ),
+          &fn_call.location,
+        );
       }
     }
   }
@@ -2579,6 +3427,10 @@ impl<'a> SemanticAnalyzer<'a> {
         && let Some(name) = lvalue_root_name(arg)
       {
         self.symbols.mark_variable_shared(&name);
+        self.block_stack_lowering(&name);
+        // The callee can write through the parameter, so the argument is no
+        // longer a compile-time constant seed (LDP-0003 §2.1.6).
+        self.mutated_array_globals.insert(name);
       }
     }
   }
@@ -2622,18 +3474,19 @@ impl<'a> SemanticAnalyzer<'a> {
     }
 
     // Extend to pointer variables that hold a literal `pointer to <local>`.
+    // Long-lived storage means a module global or a test-suite variable: a
+    // suite substitutes its scope for the global scope (`ARCHITECTURE.md
+    // §4.5.7c`).
     if let Expr::Identifier(id) = expr
       && let Some(source) = self.local_pointer_vars.get(id.name()).cloned()
-      && self
-        .symbols
-        .get_symbol_table(VarScope::Global)
-        .contains_key(target_name)
+      && let Some(storage) = self.symbols.shared_storage_of(target_name)
     {
       self.add_error(
         format!(
-          "Cannot assign pointer to local variable '{}' (via pointer '{}') to global '{}': reference would escape function scope",
+          "Cannot assign pointer to local variable '{}' (via pointer '{}') to {} '{}': reference would escape function scope",
           source,
           id.name(),
+          storage.noun(),
           target_name
         ),
         location,
@@ -2739,10 +3592,13 @@ impl<'a> SemanticAnalyzer<'a> {
 
     TypeName {
       base_type,
-      inner_type: None,
       array_element: None,
+      rank: 0,
       array_dimensions: vec![], // Inferred types don't track array dimensions yet
+      fill_value: None,
       is_optional: false,
+      ownership: TypeOwnership::Owned,
+      reference_nesting: 0,
       location: SourceLocation {
         line: 0,
         col: 0,
@@ -2861,35 +3717,31 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// Validate array initialization.
+  /// Validate an array initialiser against its declared element type when the
+  /// declaration also carries an extent clause (`array of T of N elements`).
   ///
-  /// Rules:
-  /// 1. Partial initialization is not allowed: [1, 2, 3] for i32[10] is an error
-  /// 2. Fill syntax requires exact dimension match: [fill with 5] for i32[10]
-  /// 3. Element type of fill value must be compatible with array element type
+  /// Extents are values, not part of the type (LDP-0003 §2.1.10), so the count
+  /// itself is not checked here: an initialiser may contain any number of
+  /// elements. What remains is the fill count's kind and the element type, with
+  /// numeric literals allowed to infer the declared element width.
   fn validate_array_initialization(
     &mut self,
     declared_type: &TypeName,
     value: &Expr,
     location: &SourceLocation,
   ) {
-    // Only validate if this is an array type
+    // Without an extent clause the declared type has no extents to validate
+    // against; the element type is checked during construction.
     if declared_type.array_dimensions.is_empty() {
       return;
     }
 
     // Check if value is an array literal
     if let Expr::ArrayLiteral(arr) = value {
-      let declared_type_str = TypeInference::type_name_to_string(declared_type);
       let declared_base = TypeInference::base_type_to_string(&declared_type.base_type);
-
-      // Use context-aware type inference with the declared base type
-      let value_type_str = self.expr_type_with_context(value, Some(&declared_base));
 
       // Handle fill syntax
       if let Some(value_expr) = &arr.fill {
-        // For the new [fill with value] syntax, the dimension comes from the type annotation
-
         // Validate that element type matches with base type context
         let element_type = self.expr_type_with_context(value_expr, Some(&declared_base));
 
@@ -2916,57 +3768,40 @@ impl<'a> SemanticAnalyzer<'a> {
           }
         }
       } else if !arr.elements.is_empty() {
-        // Regular array literal - dimensions must match exactly
-        // But elements can have numeric flexibility (e.g., u32 literals in i32[10])
-        let declared_dims = TypeInference::extract_array_dimensions(&declared_type_str);
-        let value_dims = TypeInference::extract_array_dimensions(&value_type_str);
+        // Check element types with numeric flexibility (e.g. u32 literals in an
+        // `array of i32 of N elements`). The literal's first element is one
+        // level in (a nested literal) or the scalar itself (a flat one), so the
+        // comparison uses the innermost element type.
+        let inferred_full_type = match arr.elements.first() {
+          Some(first) => self.expr_type_with_context(first, Some(&declared_base)),
+          None => declared_base.clone(),
+        };
+        let mut inferred_base = inferred_full_type.clone();
+        while let Some(element) = TypeInference::dynamic_array_element_type(&inferred_base) {
+          inferred_base = element.to_string();
+        }
 
-        // First check dimensions match
-        if declared_dims != value_dims {
-          self.add_error(
-            format!(
-              "Array initialization dimensions mismatch: declared type is '{}' but initializer has type '{}'",
-              declared_type_str, value_type_str
-            ),
-            location,
+        if !TypeInference::types_compatible(&declared_base, &inferred_base) {
+          // Allow numeric flexibility for literals
+          let is_base_numeric = matches!(
+            declared_base.as_str(),
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
           );
-        } else {
-          // Dimensions match, check element types with numeric flexibility
-          let inferred_full_type = if let Some(first) = arr.elements.first() {
-            self.expr_type_with_context(first, Some(&declared_base))
-          } else {
-            declared_base.clone() // use declared base type if empty
-          };
+          let is_inferred_numeric = matches!(
+            inferred_base.as_str(),
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
+          );
 
-          // Extract base type from inferred type (strip array dimensions)
-          let inferred_base = if let Some(bracket_pos) = inferred_full_type.find('[') {
-            inferred_full_type[..bracket_pos].to_string()
-          } else {
-            inferred_full_type.clone()
-          };
-
-          if !TypeInference::types_compatible(&declared_base, &inferred_base) {
-            // Allow numeric flexibility for literals
-            let is_base_numeric = matches!(
-              declared_base.as_str(),
-              "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
-            );
-            let is_inferred_numeric = matches!(
-              inferred_base.as_str(),
-              "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
-            );
-
-            if let Some(first) = arr.elements.first() {
-              let is_numeric_valued = TypeChecker::is_numeric_valued(first);
-              if !(is_base_numeric && is_inferred_numeric && is_numeric_valued) {
-                self.add_error(
-                  format!(
-                    "Array element type mismatch: expected element type '{}' but got '{}'",
-                    declared_base, inferred_base
-                  ),
-                  location,
-                );
-              }
+          if let Some(first) = arr.elements.first() {
+            let is_numeric_valued = TypeChecker::is_numeric_valued(first);
+            if !(is_base_numeric && is_inferred_numeric && is_numeric_valued) {
+              self.add_error(
+                format!(
+                  "Array element type mismatch: expected element type '{}' but got '{}'",
+                  declared_base, inferred_base
+                ),
+                location,
+              );
             }
           }
         }
@@ -2974,14 +3809,1309 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
+  /// Fold an array type's extent clause to constant extents.
+  ///
+  /// An extent is an ordinary expression, and a runtime one is legal when a
+  /// value supplies the count elsewhere (LDP-0003 §2.1.11). The forms that have
+  /// no value need the shape before the program runs, so every non-constant
+  /// extent is reported at the type's location and the result is `None`.
+  fn constant_array_extents(&mut self, type_name: &TypeName, reason: &str) -> Option<Vec<u64>> {
+    let mut extents = Vec::with_capacity(type_name.array_dimensions.len());
+    for extent in &type_name.array_dimensions {
+      let value = match self.expr_const_value_typed(extent, Some("u64")) {
+        EvalResult::Value(ConstValue::Int(value)) if value >= 0 => value as u64,
+        EvalResult::Value(ConstValue::Uint(value)) => value,
+        _ => {
+          self.add_error(
+            format!("this extent must be a compile-time constant: {reason} (LDP-0003 §2.1.11)"),
+            &type_name.location,
+          );
+          return None;
+        }
+      };
+      extents.push(value);
+    }
+    Some(extents)
+  }
+
+  /// Fold an array type's extent clause to constant extents without reporting.
+  ///
+  /// Returns `None` as soon as one extent is not a compile-time constant. The
+  /// element-wise operator rules (LDP-0003 §3.7) use this to decide whether a
+  /// shape mismatch is statically knowable; anything else is left to the
+  /// generated runtime extent check.
+  fn try_constant_array_extents(&mut self, type_name: &TypeName) -> Option<Vec<u64>> {
+    let mut extents = Vec::with_capacity(type_name.array_dimensions.len());
+    for extent in &type_name.array_dimensions {
+      let value = match self.expr_const_value_typed(extent, Some("u64")) {
+        EvalResult::Value(ConstValue::Int(value)) if value >= 0 => value as u64,
+        EvalResult::Value(ConstValue::Uint(value)) => value,
+        _ => return None,
+      };
+      extents.push(value);
+    }
+    Some(extents)
+  }
+
+  /// Record (or forget) the static shape of an array variable.
+  ///
+  /// A second declaration of the same name — a shadowing one, or a sibling
+  /// branch's join — that disagrees with the recorded shape makes the shape
+  /// unknown rather than trusting either declaration: a wrong shape could
+  /// reject a valid program (LDP-0003 §3.7).
+  fn record_array_shape(&mut self, name: &str, shape: Option<Vec<u64>>) {
+    if let Some(previous) = self
+      .array_var_extents
+      .insert(name.to_string(), shape.clone())
+      && previous != shape
+    {
+      self.array_var_extents.insert(name.to_string(), None);
+    }
+  }
+
+  /// Forget a variable's static shape after an operation that can change it.
+  fn invalidate_array_shape(&mut self, name: &str) {
+    if self.array_var_extents.contains_key(name) {
+      self.array_var_extents.insert(name.to_string(), None);
+    }
+  }
+
+  /// Revoke stack-lowering eligibility for a local variable (LDP-0003 §6.1.3).
+  /// Called for every escaping or mutating use; a variable that was never
+  /// eligible costs nothing.
+  fn block_stack_lowering(&mut self, name: &str) {
+    if self.stack_lowerable_names.remove(name) {
+      self.symbols.set_stack_lowerable(name, false);
+    }
+  }
+
+  /// The root name of a bare identifier expression (through parentheses).
+  fn bare_identifier_root(expr: &Expr) -> Option<String> {
+    match expr {
+      Expr::Identifier(id) if id.path.len() == 1 => Some(id.name().to_string()),
+      Expr::Grouped(inner) => Self::bare_identifier_root(inner),
+      _ => None,
+    }
+  }
+
+  /// The static element count of an array initialiser, when it is provably
+  /// constant and positive.
+  ///
+  /// A literal or fill carries its extents in its own syntax; `.dimensions` has
+  /// one element per dimension of its operand. A copy from another array keeps
+  /// the heap in this increment, so it is not eligible. `None` means the count
+  /// is a runtime value (or zero, which needs no payload slot).
+  fn static_stack_lowerable_count(&mut self, value_expr: &Expr, rank: u64) -> Option<u64> {
+    let mut expr = value_expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    let shape: Vec<u64> = match expr {
+      Expr::ArrayLiteral(literal) => self.literal_array_shape(literal)?,
+      Expr::MemberAccess(access) if access.member.node == "dimensions" => {
+        let object_type = self.expr_type(&access.object);
+        let target = match TypeInference::strip_reference_prefix(&object_type) {
+          Some((_, inner)) => inner.to_string(),
+          None => object_type,
+        };
+        let object_rank = TypeInference::dynamic_array_rank(&target)?;
+        vec![object_rank]
+      }
+      _ => return None,
+    };
+    let extents = shape.get(..rank as usize)?;
+    if extents.contains(&0) {
+      return None;
+    }
+    let count = extents
+      .iter()
+      .try_fold(1u64, |acc, extent| acc.checked_mul(*extent))?;
+    (count > 0).then_some(count)
+  }
+
+  /// The shape of an array literal when it is statically evident: the extent of
+  /// each nested level, outermost first. `None` for a fill literal whose count
+  /// is a runtime value, a ragged literal, or a non-literal expression.
+  fn literal_array_shape(&mut self, literal: &ArrayLiteral) -> Option<Vec<u64>> {
+    if literal.fill.is_some() {
+      // A rank-N fill carries its extents in `fill_dims`; a rank-1 fill uses
+      // `fill_count`. Both must fold to compile-time constants for the shape to
+      // be statically known (LDP-0003 §2.1.8, §3.7).
+      let extents: Vec<&Expr> = if literal.fill_dims.is_empty() {
+        vec![literal.fill_count.as_deref()?]
+      } else {
+        literal.fill_dims.iter().collect()
+      };
+      let mut shape = Vec::with_capacity(extents.len());
+      for extent in extents {
+        let value = match self.expr_const_value_typed(extent, Some("u64")) {
+          EvalResult::Value(ConstValue::Int(value)) if value >= 0 => value as u64,
+          EvalResult::Value(ConstValue::Uint(value)) => value,
+          _ => return None,
+        };
+        shape.push(value);
+      }
+      return Some(shape);
+    }
+    let extent = literal.elements.len() as u64;
+    // The first element decides the nesting level; every sibling must agree,
+    // otherwise the literal is ragged and its shape is a runtime fact.
+    let mut first = true;
+    let mut inner: Option<Vec<u64>> = None;
+    for element in &literal.elements {
+      let mut element = element;
+      while let Expr::Grouped(grouped) = element {
+        element = grouped;
+      }
+      let shape = match element {
+        Expr::ArrayLiteral(nested) => Some(self.literal_array_shape(nested)?),
+        _ => None,
+      };
+      if first {
+        inner = shape;
+        first = false;
+      } else if shape != inner {
+        return None;
+      }
+    }
+    let mut shape = vec![extent];
+    if let Some(inner) = inner {
+      shape.extend(inner);
+    }
+    Some(shape)
+  }
+
+  /// A declared type whose module-level initialiser must be a compile-time
+  /// constant: a scalar family member, `text` / `binary`, or an array of one
+  /// (LDP-0003 §2.1.6). An aggregate or a pointer keeps its constructor path
+  /// until those constants are folded into static data.
+  fn needs_constant_global_initializer(type_str: &str) -> bool {
+    let base = TypeInference::optional_inner_type(type_str).trim();
+    if is_array_type_str(base) {
+      return true;
+    }
+    // `binary` is `Other` in the category table, so it is named explicitly.
+    matches!(
+      TypeValidator::get_type_category(base),
+      TypeCategory::Numeric(_) | TypeCategory::Bool | TypeCategory::String | TypeCategory::Char
+    ) || base == "binary"
+  }
+
+  /// Whether `expr` is foldable to a module-level constant (ARCHITECTURE §5.29,
+  /// LDP-0003 §2.1.6).
+  ///
+  /// The rule is recursive: a literal is constant when its parts are; a uniform
+  /// fill needs a constant count and a constant value; a type or enum-variant
+  /// constructor is constant when its arguments are; a variable reference is
+  /// constant only when the variable's value is tracked as a constant.
+  fn is_constant_initializer(&mut self, expr: &Expr, expected: Option<&str>) -> bool {
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    match expr {
+      Expr::ArrayLiteral(literal) => {
+        // The declared array type supplies the element type each leaf literal
+        // needs (a bare integer literal has no type on its own).
+        let element_type = expected
+          .and_then(TypeInference::dynamic_array_element_type)
+          .map(str::to_string);
+        if let Some(value) = &literal.fill {
+          let count_ok = literal.fill_count.as_deref().is_none_or(|count| {
+            matches!(
+              self.expr_const_value_typed(count, Some("u64")),
+              EvalResult::Value(_)
+            )
+          });
+          let dims_ok = literal.fill_dims.iter().all(|dimension| {
+            matches!(
+              self.expr_const_value_typed(dimension, Some("u64")),
+              EvalResult::Value(_)
+            )
+          });
+          count_ok && dims_ok && self.is_constant_initializer(value, element_type.as_deref())
+        } else {
+          literal
+            .elements
+            .iter()
+            .all(|element| self.is_constant_initializer(element, element_type.as_deref()))
+        }
+      }
+      Expr::NothingExpr => true,
+      // The IR folder evaluates logical operators and `not` on constants, so
+      // the gate admits the same forms (§2.1.6).
+      Expr::Binary(bin) if matches!(bin.operator, BinaryOp::And | BinaryOp::Or | BinaryOp::Xor) => {
+        self.is_constant_initializer(&bin.left, Some("bool"))
+          && self.is_constant_initializer(&bin.right, Some("bool"))
+      }
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::Not) => {
+        self.is_constant_initializer(&un.operand, Some("bool"))
+      }
+      // `size of` is a compile-time fact when the operand's content length is
+      // static (LDP-0003 §4.2.14); `is_constant_size_of` mirrors the IR folder.
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::SizeOf) => {
+        self.is_constant_size_of(&un.operand)
+      }
+      // A read out of a constant array global — `xs[2]`, `rows[1].total` — is
+      // itself constant when the index (or field) stays inside the folded value
+      // and the global is never mutated anywhere (LDP-0003 §2.1.6).
+      Expr::ArrayIndex(_) | Expr::MemberAccess(_) => self.is_constant_aggregate_read(expr),
+      // `value of o` is the optional's payload, which is a compile-time constant
+      // only while `o` itself is one.
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::ValueOf) => {
+        self.is_constant_optional_unwrap(&un.operand)
+      }
+      // A character (or boolean) literal is a constant by construction; the
+      // numeric evaluator does not model the `char` type.
+      Expr::CharLiteral(_) | Expr::BoolLiteral(_) => true,
+      Expr::Identifier(id) => {
+        // A constant global can seed another (`var b = a`); an identifier that
+        // is not a variable is a zero-argument enum variant (`Red`).
+        match self.symbols.lookup_var_symbol(id.name()) {
+          Ok(Some(_)) => self
+            .symbols
+            .lookup_variable_const_value(id.name())
+            .is_some(),
+          Ok(None) => true,
+          Err(_) => false,
+        }
+      }
+      // A conversion of a constant is constant. This also admits an enum
+      // variant under its explicit `as Enum` spelling, and mirrors the IR
+      // folder, which folds a conversion's operand.
+      Expr::Conversion(conversion) => {
+        let target = TypeInference::type_name_to_string(&conversion.target_type);
+        self.is_constant_initializer(&conversion.operand, Some(&target))
+      }
+      Expr::FnCallExpr(call) => {
+        // A type constructor (`Person("a", 1)`) or an enum-variant constructor
+        // (`Named("x")`, stored as `Thing__Named`) is constant when every
+        // argument is; a user function is not.
+        let last = call.target.node.last().map(String::as_str).unwrap_or("");
+        let joined = call.target.node.join("__");
+        let call_type = self.expr_type(expr);
+        let is_variant_constructor = expected.is_some_and(|enum_name| {
+          last != enum_name
+            && self
+              .symbols
+              .lookup_type(&format!("{enum_name}__{last}"))
+              .is_some()
+        });
+        let is_constructor = self.symbols.lookup_type(&joined).is_some()
+          || self.symbols.lookup_type(last).is_some()
+          || self
+            .symbols
+            .lookup_type(&format!("{call_type}__{last}"))
+            .is_some()
+          || is_variant_constructor;
+        is_constructor
+          && call
+            .arguments
+            .iter()
+            .all(|argument| self.is_constant_initializer(argument, None))
+      }
+      _ => matches!(
+        self.expr_const_value_typed(expr, expected),
+        EvalResult::Value(_)
+      ),
+    }
+  }
+
+  /// Whether `size of <operand>` is a compile-time fact (LDP-0003 §4.2.14).
+  ///
+  /// This mirrors the IR folder's `size_of_constant`: a pure text literal, a
+  /// constant `text`/`binary` value, a constant array's `count × element size`,
+  /// and any scalar's storage size are static; a runtime content length is not.
+  /// A struct or enum operand is excluded on both sides, because the runtime
+  /// helper falls back to a placeholder size for them.
+  fn is_constant_size_of(&mut self, operand: &Expr) -> bool {
+    // A pure text literal has a byte length even though it is not a `ConstValue`
+    // in the symbol table.
+    let mut inner = operand;
+    while let Expr::Grouped(grouped) = inner {
+      inner = grouped;
+    }
+    if let Expr::StringLiteral(literal) = inner
+      && literal
+        .parts
+        .iter()
+        .all(|part| matches!(part, StringPart::Text(_)))
+    {
+      return true;
+    }
+
+    let type_str = self.expr_type(operand);
+    // A reference is read through: `size of r` measures the target's content.
+    let content_type = match TypeInference::strip_reference_prefix(&type_str) {
+      Some((_readonly, inner)) => inner.to_string(),
+      None => type_str,
+    };
+
+    if content_type == "text" || content_type == "binary" {
+      // The length is the folded string's byte length, so the operand has to be
+      // a constant text value.
+      return matches!(
+        self.expr_const_value_typed(operand, Some(&content_type)),
+        EvalResult::Value(ConstValue::Text(_))
+      );
+    }
+
+    if is_array_type_str(&content_type) {
+      // The count (and hence the size) is static only for a constant array that
+      // is never resized or reassigned; that check is deferred to the end of the
+      // module, like a seed copy.
+      return self.is_constant_aggregate_read(operand);
+    }
+
+    // Any other operand keeps its declared storage size, which is static for a
+    // scalar, a struct/enum, an optional, or a pointer. An operand with no type
+    // of its own is rejected by `visit_unary` instead.
+    content_type != "unknown"
+  }
+
+  /// Whether `expr` reads a value out of a constant array global that stays
+  /// inside the folded value (LDP-0003 §2.1.6).
+  ///
+  /// The check is structural: the root is a module-level array whose own
+  /// initialiser is constant, every index is a literal within the declared
+  /// extent, and every field exists on the declared struct type. Whether the
+  /// array is *mutated* somewhere in the module is checked at the end of
+  /// `visit_program`, because the write may sit in a function declared later.
+  fn is_constant_aggregate_read(&mut self, expr: &Expr) -> bool {
+    let mut steps = Vec::new();
+    let Some(root) = Self::constant_read_steps(expr, &mut steps) else {
+      return false;
+    };
+    if root.is_qualified() || !self.constant_array_globals.contains(root.name()) {
+      return false;
+    }
+    let Some(declared) = self.symbols.lookup_var_type(root.name()) else {
+      return false;
+    };
+    let Some(Some(extents)) = self.array_var_extents.get(root.name()) else {
+      return false;
+    };
+    let mut extents = extents.clone();
+
+    // The result type is not needed: the IR folder materialises the value from
+    // the folded constant, and the gate only has to know the read stays inside
+    // it. The walk is what proves that.
+    if self
+      .constant_read_result_type(&declared, &mut extents, &steps)
+      .is_none()
+    {
+      return false;
+    }
+
+    self.pending_constant_reads.push(PendingConstantRead {
+      base: root.name().to_string(),
+      location: root.location.clone(),
+      kind: ConstantReadKind::Array,
+    });
+    true
+  }
+
+  /// Walk `steps` over the declared type `declared`, consuming an extent per
+  /// index, and return the type the read yields. `None` when a step leaves the
+  /// value: an index out of range, an index of a non-array, or a field a struct
+  /// does not have.
+  fn constant_read_result_type(
+    &self,
+    declared: &str,
+    extents: &mut Vec<u64>,
+    steps: &[ConstantReadStep],
+  ) -> Option<String> {
+    let mut ty = declared.to_string();
+    for step in steps {
+      match step {
+        ConstantReadStep::Index(position) => {
+          let extent = extents.first().copied()?;
+          // 1-based indexing: 0 and anything past the extent is out of range.
+          if *position == 0 || *position > extent {
+            return None;
+          }
+          extents.remove(0);
+          let rank = TypeInference::dynamic_array_rank(&ty)?;
+          let element = TypeInference::dynamic_array_element_type(&ty)?;
+          // One index step peels one array level: a rectangular rank-N type
+          // drops to rank N−1, and a rank-1 type yields its element (which is
+          // itself an array in a jagged type).
+          ty = if rank <= 1 {
+            element.to_string()
+          } else {
+            TypeInference::render_array_type((rank - 1) as usize, element)
+          };
+        }
+        ConstantReadStep::Field(field) => {
+          let definition = self.symbols.lookup_type(&ty)?;
+          let (_, field_type, _, _, _) = definition
+            .fields
+            .iter()
+            .find(|(name, _, _, _, _)| name == field)?;
+          ty = field_type.clone();
+        }
+      }
+    }
+    Some(ty)
+  }
+
+  /// Whether `value of <operand>` yields a compile-time constant (LDP-0003
+  /// §2.1.6).
+  ///
+  /// The operand must be a module-level optional binding whose payload has a
+  /// scalar or `text`/`binary` spelling, and the binding must be a program-wide
+  /// constant — never reassigned or shared anywhere in the module. That last
+  /// part is checked at the end of `visit_program`, because the write may sit in
+  /// a function declared later.
+  fn is_constant_optional_unwrap(&mut self, operand: &Expr) -> bool {
+    let mut inner = operand;
+    while let Expr::Grouped(grouped) = inner {
+      inner = grouped;
+    }
+    let Expr::Identifier(id) = inner else {
+      return false;
+    };
+    if id.is_qualified() {
+      return false;
+    }
+    let Some(ty) = self.symbols.lookup_var_type(id.name()) else {
+      return false;
+    };
+    if !TypeInference::is_optional_type(&ty) {
+      return false;
+    }
+    // The payload has to have a constant spelling: a scalar, `text`,
+    // `binary`, or an aggregate whose own initialiser folded.
+    let kind = self.optional_payload_kind(&ty);
+    match kind {
+      OptionalPayloadKind::Unsupported => return false,
+      OptionalPayloadKind::Scalar => {}
+      OptionalPayloadKind::Aggregate => {
+        if !self.constant_optional_aggregates.contains(id.name()) {
+          return false;
+        }
+      }
+    }
+
+    self.pending_constant_reads.push(PendingConstantRead {
+      base: id.name().to_string(),
+      location: id.location.clone(),
+      kind: match kind {
+        OptionalPayloadKind::Aggregate => ConstantReadKind::OptionalAggregatePayload,
+        _ => ConstantReadKind::OptionalScalarPayload,
+      },
+    });
+    true
+  }
+
+  /// Whether an expression is `nothing`, possibly grouped.
+  fn is_nothing_expr(expr: &Expr) -> bool {
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    matches!(expr, Expr::NothingExpr)
+  }
+
+  /// Classify an optional type by how `value of` over it folds.
+  /// `Unsupported` for a non-optional type, an unsupported payload, or an
+  /// optional of another optional. An aggregate payload is `Aggregate` even
+  /// when no global of that type has a constant initialiser; the caller decides
+  /// whether the particular binding qualifies.
+  fn optional_payload_kind(&self, type_str: &str) -> OptionalPayloadKind {
+    if !TypeInference::is_optional_type(type_str) {
+      return OptionalPayloadKind::Unsupported;
+    }
+    let payload = TypeInference::optional_inner_type(type_str)
+      .trim()
+      .to_string();
+    if matches!(
+      TypeValidator::get_type_category(&payload),
+      TypeCategory::Numeric(_) | TypeCategory::Bool | TypeCategory::Char
+    ) || payload == "text"
+      || payload == "binary"
+    {
+      return OptionalPayloadKind::Scalar;
+    }
+    if is_array_type_str(&payload) || self.symbols.lookup_type(&payload).is_some() {
+      return OptionalPayloadKind::Aggregate;
+    }
+    OptionalPayloadKind::Unsupported
+  }
+
+  /// Split a read expression into its root identifier and the index/field steps
+  /// applied to it, outermost last. `None` when any part is not an index or a
+  /// member access over such a root (a call result, a literal, …).
+  fn constant_read_steps<'e>(
+    expr: &'e Expr,
+    steps: &mut Vec<ConstantReadStep>,
+  ) -> Option<&'e IdentifierExpr> {
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    match expr {
+      Expr::ArrayIndex(index) => {
+        let root = Self::constant_read_steps(&index.array, steps)?;
+        for subscript in &index.indices {
+          steps.push(ConstantReadStep::Index(constant_index_value(subscript)?));
+        }
+        Some(root)
+      }
+      Expr::MemberAccess(access) => {
+        let root = Self::constant_read_steps(&access.object, steps)?;
+        steps.push(ConstantReadStep::Field(access.member.node.clone()));
+        Some(root)
+      }
+      Expr::Identifier(identifier) => Some(identifier),
+      _ => None,
+    }
+  }
+
+  /// Record a `var copy as array of T = seed` declaration for the end-of-module
+  /// mutation check (LDP-0003 §2.1.6).
+  ///
+  /// Returns false when the initialiser is not a bare array-global identifier,
+  /// so the caller reports the ordinary constant-requirement diagnostic.
+  fn defer_array_seed_initializer(
+    &mut self,
+    target: &str,
+    target_type: &str,
+    value: &Expr,
+    location: &SourceLocation,
+  ) -> bool {
+    if !is_array_type_str(target_type) || target_type.trim_end().ends_with('?') {
+      return false;
+    }
+    let mut value = value;
+    while let Expr::Grouped(inner) = value {
+      value = inner;
+    }
+    let Expr::Identifier(id) = value else {
+      return false;
+    };
+    if id.is_qualified() || !self.constant_array_globals.contains(id.name()) {
+      return false;
+    }
+    self.pending_seed_initializers.push(PendingArraySeed {
+      target: target.to_string(),
+      seed: id.name().to_string(),
+      location: location.clone(),
+    });
+    // A validated seed may itself seed a later global (`c = b`); the targets are
+    // checked in source order at the end of the module.
+    self.constant_array_globals.insert(target.to_string());
+    true
+  }
+
+  /// Validate seed copies once every statement (including later functions) has
+  /// been visited. A seed that is written or aliased anywhere has a runtime
+  /// value at the copy, so the copy cannot be folded (LDP-0003 §2.1.6).
+  ///
+  /// Seeds may chain (`b = a`, then `c = b`). The checks run in source order, so
+  /// a target is valid only when the seed before it is.
+  fn resolve_pending_seed_initializers(&mut self) {
+    let pending = std::mem::take(&mut self.pending_seed_initializers);
+    let pending_reads = std::mem::take(&mut self.pending_constant_reads);
+    let pending_targets: std::collections::HashSet<String> =
+      pending.iter().map(|seed| seed.target.clone()).collect();
+    // Literal-initialised arrays are valid unless they are mutated.
+    let mut valid: std::collections::HashSet<String> = self
+      .constant_array_globals
+      .iter()
+      .filter(|name| !pending_targets.contains(*name))
+      .filter(|name| !self.mutated_array_globals.contains(name.as_str()))
+      .cloned()
+      .collect();
+    for seed in pending {
+      if valid.contains(&seed.seed) {
+        valid.insert(seed.target);
+      } else {
+        self.add_error(
+          format!(
+            "a module-level `var` needs a compile-time constant initialiser; '{}' is \
+             reassigned or aliased elsewhere in the program, so its value here is a runtime \
+             fact. Move the setup into top-level code (ARCHITECTURE §5.29, LDP-0003 §2.1.6)",
+            seed.seed
+          ),
+          &seed.location,
+        );
+      }
+    }
+    // An element, field, or `size of` read has the same requirement: the array's
+    // value (or shape) must be fixed for the whole program. `value of` needs the
+    // optional's payload, so it asks for a program-wide constant binding.
+    for read in pending_reads {
+      let base_is_constant = match read.kind {
+        ConstantReadKind::Array => valid.contains(&read.base),
+        // A scalar payload needs a tracked value; an absent optional has none
+        // and would abort at run time, so it is not a constant.
+        ConstantReadKind::OptionalScalarPayload => {
+          self.symbols.is_effectively_constant_binding(&read.base)
+            && self
+              .symbols
+              .lookup_effectively_constant_value(&read.base)
+              .is_some()
+        }
+        // An aggregate payload folds from the binding's static initialiser, so
+        // only the never-mutated binding matters here.
+        ConstantReadKind::OptionalAggregatePayload => {
+          self.symbols.is_effectively_constant_binding(&read.base)
+            && self.constant_optional_aggregates.contains(&read.base)
+        }
+      };
+      if !base_is_constant {
+        let activity = match read.kind {
+          ConstantReadKind::Array => "reassigned, resized, or aliased",
+          ConstantReadKind::OptionalScalarPayload | ConstantReadKind::OptionalAggregatePayload => {
+            "reassigned or aliased"
+          }
+        };
+        self.add_error(
+          format!(
+            "a module-level `var` needs a compile-time constant initialiser; '{}' is \
+             {activity} elsewhere in the program, so this read is a runtime fact. Move the \
+             setup into top-level code (ARCHITECTURE §5.29, LDP-0003 §2.1.6)",
+            read.base
+          ),
+          &read.location,
+        );
+      }
+    }
+  }
+
+  /// The statically known shape of an array *value* expression, when there is
+  /// one: a tracked variable, or an array literal (LDP-0003 §3.7).
+  fn static_array_shape(&mut self, expr: &Expr) -> Option<Vec<u64>> {
+    let mut expr = expr;
+    while let Expr::Grouped(grouped) = expr {
+      expr = grouped;
+    }
+    match expr {
+      Expr::Identifier(id) => self.array_var_extents.get(id.name()).cloned().flatten(),
+      Expr::ArrayLiteral(literal) => self.literal_array_shape(literal),
+      _ => None,
+    }
+  }
+
+  /// Whether an expression is an array literal, possibly grouped. An untyped
+  /// literal has no 2D array type of its own, so a matrix operation needs it
+  /// bound to a declared array variable first (`transpose` and `determinant`
+  /// share this diagnostic, LDP-0003 §3.7).
+  fn is_array_literal_expr(expr: &Expr) -> bool {
+    match expr {
+      Expr::ArrayLiteral(_) => true,
+      Expr::Grouped(inner) => Self::is_array_literal_expr(inner),
+      _ => false,
+    }
+  }
+
+  /// The type of a `return` expression, reconciled with the declared return
+  /// type when the expression is an array literal (LDP-0003 §4.2.13).
+  ///
+  /// A literal is one array layer per nesting level, so its own type renders as
+  /// the jagged spelling (`array of array of f64`). That spelling describes the
+  /// same value as the rectangular declaration when the rank and the element
+  /// type agree, so the literal is checked against the declaration — shape and
+  /// element type — and then typed *as* the declaration. When either check
+  /// fails, the literal's own spelling is returned so the ordinary mismatch is
+  /// reported.
+  fn returned_value_type(
+    &mut self,
+    value: &Expr,
+    declared: &str,
+    location: &SourceLocation,
+  ) -> String {
+    let contextual = self.expr_type_with_context(value, Some(declared));
+    let mut expr = value;
+    while let Expr::Grouped(grouped) = expr {
+      expr = grouped;
+    }
+    let Expr::ArrayLiteral(literal) = expr else {
+      return contextual;
+    };
+    // The array type the literal must produce: an optional return wraps the
+    // array, so the literal is checked against the inner spelling.
+    let inner = TypeInference::optional_inner_type(declared);
+    let (Some(rank), Some(element)) = (
+      TypeInference::dynamic_array_rank(inner),
+      TypeInference::dynamic_array_element_type(inner),
+    ) else {
+      return contextual;
+    };
+
+    // Shape: the same rules a declaration applies, including the ragged-row and
+    // shallow-nesting diagnostics.
+    let jagged = Self::jagged_spelling_for(rank, element);
+    if self.validate_rectangular_literal_shape(inner, rank, &jagged, literal, location) {
+      return contextual;
+    }
+
+    // Element type: peel one array layer per rank off the inferred spelling and
+    // compare what remains with the declared element.
+    let mut peeled = contextual.as_str();
+    for _ in 0..rank {
+      match TypeInference::dynamic_array_element_type(peeled) {
+        Some(next) => peeled = next,
+        None => return contextual,
+      }
+    }
+    if peeled == element {
+      inner.to_string()
+    } else {
+      contextual
+    }
+  }
+
+  /// The jagged spelling with the given rank: rank 2 of `f64` is
+  /// `array of array of f64` (LDP-0003 §4.2.12).
+  fn jagged_spelling_for(rank: u64, element: &str) -> String {
+    let mut spelling = element.to_string();
+    for _ in 0..rank.max(1) {
+      spelling = format!("array of {spelling}");
+    }
+    spelling
+  }
+
+  /// The compile-time square extent of a matrix operand, when one is known.
+  /// `determinant`'s unit rule needs it (LDP-0003 §3.7).
+  fn static_square_extent(&mut self, expr: &Expr) -> Option<u64> {
+    let shape = self.static_array_shape(expr)?;
+    if shape.len() == 2 && shape[0] == shape[1] {
+      Some(shape[0])
+    } else {
+      None
+    }
+  }
+
+  /// The `determinant` unit rule of LDP-0003 §3.7: the result unit is the
+  /// element unit raised to the square extent, which is only a static Lale unit
+  /// when that extent is a compile-time constant. Dimensionless elements are
+  /// always fine.
+  fn check_determinant_unit_rule(
+    &mut self,
+    argument: &Expr,
+    argument_type: &str,
+    location: &SourceLocation,
+  ) {
+    let element_unit = self.expr_unit(argument);
+    if !matches!(element_unit, ExprUnit::Unit(_)) {
+      // Unitless elements give a unitless result whatever the extent; a unit
+      // that is already unknown carries its own diagnostic elsewhere.
+      return;
+    }
+    if self.static_square_extent(argument).is_none() {
+      self.add_error(
+        format!(
+          "determinant of a unit-bearing matrix with a runtime extent: '{argument_type}' has \
+           element unit {} and a square extent that is not a compile-time constant, so the \
+           result unit would not be a static Lale unit. Fixes: make the elements \
+           dimensionless, or state the extent as a compile-time constant (LDP-0003 §3.7)",
+          element_unit.display()
+        ),
+        location,
+      );
+    }
+  }
+
+  /// Validate that an array type used by a declaration without an element value
+  /// states a complete, usable shape (LDP-0003 §2.1.11).
+  ///
+  /// `zero_product_required` selects the safe-declaration rule: a `var` with no
+  /// initialiser must leave no element slot uninitialised, so its product must be
+  /// zero wherever it appears, while an `unsafe decl` only needs that at module
+  /// level (a function-local one may allocate a real payload at run time).
+  ///
+  /// Returns the constant extents when the shape is usable and constant.
+  fn validate_stated_array_shape(
+    &mut self,
+    declared_type: &TypeName,
+    declared_str: &str,
+    rank: u64,
+    location: &SourceLocation,
+    what: &str,
+    zero_product_required: bool,
+  ) -> Option<Vec<u64>> {
+    if declared_type.array_dimensions.is_empty() {
+      self.add_error(
+        format!(
+          "{what} needs an extent clause stating its count (`of N elements`; LDP-0003 §2.1.11)"
+        ),
+        location,
+      );
+      return None;
+    }
+    if declared_type.array_dimensions.len() as u64 != rank {
+      self.add_error(
+        format!(
+          "the extent clause states {} extent(s) but '{declared_str}' has rank {rank} \
+           (LDP-0003 §2.1.12)",
+          declared_type.array_dimensions.len()
+        ),
+        location,
+      );
+      return None;
+    }
+    let module_level = self.declaration_storage().is_some();
+    if !module_level && !zero_product_required {
+      // Function-local storage may allocate its payload at run time, so a
+      // runtime extent and a nonzero product are both fine here.
+      return None;
+    }
+    // A function-local declaration without an initialiser may state a
+    // zero-product shape whose other extents are runtime values: a statically
+    // zero extent makes the product zero whatever they are, so nothing is left
+    // uninitialised (LDP-0003 §2.1.11). The shape is then not a compile-time
+    // fact, but the descriptor can still be built at run time.
+    if !module_level && zero_product_required {
+      let mut any_zero = false;
+      let mut all_constant = true;
+      for extent in &declared_type.array_dimensions {
+        match self.expr_const_value_typed(extent, Some("u64")) {
+          EvalResult::Value(ConstValue::Int(0)) | EvalResult::Value(ConstValue::Uint(0)) => {
+            any_zero = true
+          }
+          EvalResult::Value(_) => {}
+          _ => all_constant = false,
+        }
+      }
+      if any_zero && !all_constant {
+        return None;
+      }
+    }
+    let reason = if module_level {
+      "module-level storage is static data, so its shape must be known when the program is compiled"
+    } else {
+      "a declaration without an initialiser states its whole shape, so the extents must be \
+       known when the program is compiled"
+    };
+    let extents = self.constant_array_extents(declared_type, reason)?;
+    // A zero extent anywhere yields a zero count; do not multiply the earlier
+    // nonzero extents first (LDP-0003 §2.1.3, Z4.04).
+    let product = if extents.contains(&0) {
+      Some(0)
+    } else {
+      extents
+        .iter()
+        .try_fold(1u64, |product, extent| product.checked_mul(*extent))
+    };
+    match product {
+      Some(0) => Some(extents),
+      Some(_) if module_level => {
+        self.add_error(
+          format!(
+            "{what} at module level needs a zero-product shape: '{declared_str}' would need \
+             its element payload allocated when the program loads, but module-level storage is \
+             static data (LDP-0003 §2.1.6). Declare it inside a function instead."
+          ),
+          location,
+        );
+        None
+      }
+      Some(_) => {
+        self.add_error(
+          format!(
+            "{what} needs a zero-product shape: '{declared_str}' would leave its elements \
+             uninitialised. Write an element list, or use `unsafe decl` to state that the \
+             storage is intentionally uninitialised (LDP-0003 §2.1.11)"
+          ),
+          location,
+        );
+        None
+      }
+      None => {
+        self.add_error(
+          format!("the product of the extents of '{declared_str}' overflows u64"),
+          location,
+        );
+        None
+      }
+    }
+  }
+
+  /// Validate a declaration whose value is its stated shape (LDP-0003 §2.1.11).
+  ///
+  /// The only accepted form is a zero-product array with constant extents: it
+  /// has no element slots to initialise, so the shape is the whole value. There
+  /// is no expression to analyse, so this path covers the type, the shape, and
+  /// the symbol-table entry, and nothing else.
+  fn validate_shape_only_var_def(&mut self, def: &VarDefStmt) {
+    let declared_type = match &def.type_annotation {
+      Some(declared_type) => declared_type,
+      None => {
+        self.add_error(
+          format!(
+            "'{}' has no initialiser, so it needs a declared array type whose extent clause \
+             states its shape (LDP-0003 §2.1.11)",
+            def.name.node
+          ),
+          &def.location,
+        );
+        return;
+      }
+    };
+    self.visit_type_name(declared_type);
+    let declared_str = TypeInference::type_name_to_string(declared_type);
+    match TypeInference::dynamic_array_rank(&declared_str) {
+      Some(rank) => {
+        for extent in &declared_type.array_dimensions {
+          self.visit_expr(extent);
+        }
+        let extents = self.validate_stated_array_shape(
+          declared_type,
+          &declared_str,
+          rank,
+          &def.location,
+          "a `var` without an initialiser",
+          true,
+        );
+        // The stated shape is a compile-time fact, so the element-wise and
+        // matrix rules can use it (LDP-0003 §3.7).
+        if let Some(extents) = extents {
+          self.record_array_shape(&def.name.node, Some(extents));
+        }
+      }
+      None => {
+        self.add_error(
+          format!(
+            "'{}' has no initialiser; a declaration needs a value unless it is a zero-product \
+             array whose shape is fully stated (LDP-0003 §2.1.11)",
+            def.name.node
+          ),
+          &def.location,
+        );
+      }
+    }
+
+    // Register the variable so later statements resolve it, mirroring the
+    // ordinary path. There is no initial value to fold into a constant.
+    let symbol_unit = def.unit.as_ref().map(|unit| unit.raw.clone());
+    self.record_branch_def(
+      &def.name.node,
+      &declared_str,
+      symbol_unit.clone(),
+      &def.location,
+    );
+    if !self.is_sibling_join(&def.name.node) {
+      self.register_variable_decl_with_pointer(
+        &def.name.node,
+        &def.name.span,
+        Some(declared_type),
+        symbol_unit,
+        def.is_export,
+        def.is_import,
+        true,
+        None,
+      );
+    }
+  }
+
+  /// Validate a dynamic-array initialiser's shape against its declared type.
+  ///
+  /// A rectangular rank `r` promises one contiguous block, so the literal must
+  /// nest `r` levels deep (`[[1, 2], [3, 4]]` for rank 2) and every list at a
+  /// given depth must have the same length. A rank-1 array takes a flat list; a
+  /// nested literal there is only valid when the element type is itself an array
+  /// (the jagged form, checked by [`Self::validate_nested_array_literals`]).
+  /// Rectangular shapes are checked here (LDP-0003 §4.2.12).
+  fn validate_rectangular_initializer_shape(
+    &mut self,
+    declared_type: &TypeName,
+    value: &Expr,
+    location: &SourceLocation,
+  ) {
+    if !declared_type.is_rectangular() {
+      return;
+    }
+    let Expr::ArrayLiteral(arr) = value else {
+      return;
+    };
+    let rank = declared_type.rank.max(1);
+    let type_str = TypeInference::type_name_to_string(declared_type);
+    let jagged = Self::jagged_spelling(declared_type);
+    self.validate_rectangular_literal_shape(&type_str, rank, &jagged, arr, location);
+  }
+
+  /// Shared shape rules for a rectangular array literal, whether it initialises
+  /// a declaration or a whole-array assignment (LDP-0003 §4.2.12). Returns true
+  /// when a shape error was reported, so a caller can suppress a follow-on type
+  /// mismatch that only reflects the invalid shape.
+  fn validate_rectangular_literal_shape(
+    &mut self,
+    type_str: &str,
+    rank: u64,
+    jagged_hint: &str,
+    arr: &ArrayLiteral,
+    location: &SourceLocation,
+  ) -> bool {
+    if arr.fill.is_some() {
+      // The new `[fill N elements with v]` form is rank-1 only and needs an
+      // integer count; the element value is validated below the same way as a
+      // legacy fill.
+      if let Some(count_expr) = &arr.fill_count {
+        // The count is a `u64` (the descriptor's count width), so infer a bare
+        // literal in that context instead of leaving it "unknown".
+        let count_type = self.expr_type_with_context(count_expr, Some("u64"));
+        let is_integer = matches!(
+          count_type.as_str(),
+          "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+        );
+        if !is_integer {
+          self.add_error(
+            format!("array fill count must be an integer, got '{count_type}'"),
+            &arr.location,
+          );
+        }
+        if rank > 1 {
+          self.add_error(
+            "fill initialises a rank-1 array; a multi-dimensional array needs a nested list",
+            &arr.location,
+          );
+        }
+      }
+      return false;
+    }
+
+    if rank == 1 {
+      if arr
+        .elements
+        .iter()
+        .any(|element| matches!(element, Expr::ArrayLiteral(_)))
+      {
+        self.add_error(
+          format!("{type_str} initialiser must be a flat list of elements; got a nested list"),
+          &arr.location,
+        );
+        return true;
+      }
+      return false;
+    }
+
+    // Nesting: every level above the innermost must be a list. A shallow
+    // literal cannot say what each row's (or plane's) extent is, so it is a
+    // compile error at the declaration, not an IR-generation failure.
+    if let Some((depth, elements)) = Self::first_flat_level(&arr.elements, rank) {
+      let expected = if rank == 2 {
+        "rows".to_string()
+      } else {
+        format!("{rank} levels")
+      };
+      let at_depth = if depth == 1 {
+        String::new()
+      } else {
+        format!(" at depth {depth}")
+      };
+      self.add_error(
+        format!(
+          "{type_str} initialiser must be a nested list of {expected}; \
+           got a flat list of {elements} elements{at_depth}"
+        ),
+        &arr.location,
+      );
+      return true;
+    }
+
+    if Self::has_ragged_rows(&arr.elements, rank as usize) {
+      self.add_error(
+        format!(
+          "rectangular array initialiser has rows of differing lengths; \
+           use a jagged type (`{jagged_hint}`) for ragged data"
+        ),
+        location,
+      );
+      return true;
+    }
+
+    // A literal nested deeper than the rank describes one array per element,
+    // which is the jagged shape, not extra dimensions of this value.
+    let depth = Self::literal_nesting_depth(&arr.elements);
+    if depth > rank as usize {
+      self.add_error(
+        format!(
+          "{type_str} initialiser nests {depth} levels deep, but the type has only {rank} dimensions"
+        ),
+        location,
+      );
+      return true;
+    }
+    false
+  }
+
+  /// Depth of the deepest array-literal nesting below `values`, counting the
+  /// list `values` itself as one level.
+  fn literal_nesting_depth(values: &[Expr]) -> usize {
+    let children = values
+      .iter()
+      .map(|value| match value {
+        Expr::ArrayLiteral(arr) if arr.fill.is_none() => Self::literal_nesting_depth(&arr.elements),
+        _ => 0,
+      })
+      .fold(0usize, usize::max);
+    1 + children
+  }
+
+  /// Validate a dynamic-array initialiser's nesting, including the jagged form.
+  ///
+  /// Each declared array layer is checked with the rectangular rules, then —
+  /// when the element type is itself an array — every nested literal is checked
+  /// against that element type in turn, so ragged rows are accepted exactly
+  /// where the element type is a jagged array (LDP-0003 §2.1.7).
+  fn validate_nested_array_literals(
+    &mut self,
+    declared_type: &TypeName,
+    value: &Expr,
+    location: &SourceLocation,
+  ) {
+    self.validate_rectangular_initializer_shape(declared_type, value, location);
+
+    // Only a rank-1 outer layer can nest a jagged element; a rank-prefixed
+    // (rectangular) type's element is a scalar, so this recurrence ends there.
+    let Some(element) = &declared_type.array_element else {
+      return;
+    };
+    if declared_type.rank != 1 || !element.is_array() {
+      return;
+    }
+    let Expr::ArrayLiteral(arr) = value else {
+      return;
+    };
+    if arr.fill.is_some() {
+      return;
+    }
+    let element = element.clone();
+    let type_str = TypeInference::type_name_to_string(declared_type);
+    let element_type = TypeInference::type_name_to_string(&element);
+    for item in &arr.elements {
+      if matches!(item, Expr::ArrayLiteral(_)) {
+        self.validate_nested_array_literals(&element, item, location);
+        continue;
+      }
+      // A non-literal element is fine when it already names an array value
+      // (an existing row is deep-copied); anything else is a flat element in a
+      // position that needs a row.
+      let item_type = self.expr_type(item);
+      if !TypeInference::types_compatible(&element_type, &item_type) {
+        let item_location = self.expr_location(item);
+        self.add_error(
+          format!(
+            "{type_str} initialiser must be a nested list of rows; \
+             got an element of type '{item_type}' where '{element_type}' is expected"
+          ),
+          &item_location,
+        );
+      }
+    }
+  }
+
+  /// The first depth below the outermost list at which a list was expected but
+  /// a scalar was found, together with the number of elements at that level.
+  /// `None` means the literal nests as deep as `rank` requires.
+  fn first_flat_level(values: &[Expr], rank: u64) -> Option<(u64, usize)> {
+    let mut level: Vec<&Expr> = values.iter().collect();
+    for depth in 1..rank {
+      let mut next: Vec<&Expr> = Vec::new();
+      for value in &level {
+        match value {
+          Expr::ArrayLiteral(arr) => next.extend(arr.elements.iter()),
+          _ => return Some((depth, level.len())),
+        }
+      }
+      level = next;
+    }
+    None
+  }
+
+  /// True when any row at a depth below `rank` differs in length from its siblings.
+  /// `values` are the top-level elements of a rectangular array literal.
+  fn has_ragged_rows(values: &[Expr], rank: usize) -> bool {
+    if rank <= 1 {
+      return false;
+    }
+    let mut expected: Option<usize> = None;
+    for value in values {
+      let Expr::ArrayLiteral(arr) = value else {
+        continue;
+      };
+      if arr.fill.is_some() {
+        continue;
+      }
+      match expected {
+        Some(len) if len != arr.elements.len() => return true,
+        None => expected = Some(arr.elements.len()),
+        _ => {}
+      }
+    }
+    values.iter().any(|value| match value {
+      Expr::ArrayLiteral(arr) if arr.fill.is_none() => {
+        Self::has_ragged_rows(&arr.elements, rank - 1)
+      }
+      _ => false,
+    })
+  }
+
+  /// Build the jagged spelling of a rectangular type, for a diagnostic suggestion.
+  /// `2D array of i32` becomes `array of array of i32`; rank 1 is unchanged.
+  fn jagged_spelling(declared_type: &TypeName) -> String {
+    let mut result = match declared_type.array_element.as_ref() {
+      Some(element) => TypeInference::type_name_to_string(element),
+      None => TypeInference::base_type_to_string(&declared_type.base_type),
+    };
+    for _ in 0..declared_type.rank.max(1) {
+      result = format!("array of {result}");
+    }
+    result
+  }
+
+  /// True when `expr` is an array literal, looking through grouping.
+  ///
+  /// Such a literal has no element type of its own, and an output, log, or debug
+  /// statement supplies no context, so it must not reach code generation: it
+  /// would either print a meaningless value or produce an internal compiler
+  /// error (LDP-0003 Z1.02).
+  fn is_array_literal_operand(expr: &Expr) -> bool {
+    match expr {
+      Expr::ArrayLiteral(_) => true,
+      Expr::Grouped(inner) => Self::is_array_literal_operand(inner),
+      _ => false,
+    }
+  }
+
+  /// Report an array literal where a typed array operand is required.
+  ///
+  /// Returns whether it reported, so the caller can skip its remaining checks.
+  fn reject_array_literal_operand(
+    &mut self,
+    expr: &Expr,
+    location: &SourceLocation,
+    context: &str,
+  ) -> bool {
+    if !Self::is_array_literal_operand(expr) {
+      return false;
+    }
+    self.add_error(
+      format!(
+        "`{context}` needs a typed array operand: an array literal has no element type \
+         of its own. Bind it to a declared variable first, for example \
+         `var xs as array of i32 = []`, then `{context} xs` (LDP-0003 Z1.02)"
+      ),
+      location,
+    );
+    true
+  }
+
   /// Helper: Analyze output expression (stdout/stderr/log).
   ///
   /// Output statements require a concrete, self-typing expression. A bare
   /// numeric literal has no type without an explicit cast, so it is rejected
   /// here (mirroring `visit_var_def`) rather than reaching IR generation, where
-  /// it would otherwise produce an internal compiler error.
+  /// it would otherwise produce an internal compiler error. An array literal has
+  /// the same defect one level up — no element type — so `write [0]` and
+  /// `write []` are rejected the same way `debug` rejects them.
   fn visit_output_expr(&mut self, expr: &Expr, location: &SourceLocation, context: &str) {
     self.visit_expr(expr);
+    if self.reject_array_literal_operand(expr, location, context) {
+      return;
+    }
     if is_bare_numeric_literal(expr) {
       self.add_error(
         format!(
@@ -3151,6 +5281,7 @@ impl<'a> SemanticAnalyzer<'a> {
     // Branch definitions for definite-assignment across case/default bodies.
     let mut switch_branch_defs: Vec<BranchDefs> = Vec::new();
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
 
     for case in &switch_stmt.cases {
       let SwitchPattern::Enum {
@@ -3304,6 +5435,11 @@ impl<'a> SemanticAnalyzer<'a> {
     switch_branch_defs.push(self.end_branch());
 
     self.join_branch_defs(switch_branch_defs);
+    // Each case is a path; include the entry state so a non-exhaustive switch
+    // (already an error) cannot invent a move on an unmatched path.
+    let mut flow_exits = self.flow_take_construct_exits();
+    flow_exits.push(flow_entry.clone());
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
   }
 
@@ -3316,6 +5452,7 @@ impl<'a> SemanticAnalyzer<'a> {
     let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut switch_branch_defs: Vec<BranchDefs> = Vec::new();
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
 
     // For bool, the value space is {true, false}; track coverage for exhaustiveness.
     let is_bool = scrutinee_type == "bool";
@@ -3443,6 +5580,11 @@ impl<'a> SemanticAnalyzer<'a> {
     switch_branch_defs.push(self.end_branch());
 
     self.join_branch_defs(switch_branch_defs);
+    // Each case is a path; include the entry state so a non-exhaustive switch
+    // (already an error) cannot invent a move on an unmatched path.
+    let mut flow_exits = self.flow_take_construct_exits();
+    flow_exits.push(flow_entry.clone());
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
   }
 }
@@ -3484,6 +5626,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
       self.visit_stmt(stmt);
     }
+
+    // Check borrows of long-lived storage now that every write in this module
+    // has been visited (LDP-0003 §3.1.4, §8.1.2).
+    self.check_shared_storage_borrows();
+
+    // Seed copies (`var copy as array of T = seed`) need the whole module's
+    // mutation set too: the write that disqualifies a seed may sit in a
+    // function visited after the declaration (LDP-0003 §2.1.6).
+    self.resolve_pending_seed_initializers();
 
     // Emit warnings for unused symbols
     self.emit_unused_warnings();
@@ -3673,6 +5824,18 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
     self.symbols.enter_test_case_scope(scope_key);
 
+    // Tracking for a test case's own frame: no variable is moved-from yet, no
+    // path has left it, and no reference freezes an origin (LDP-0003 §3.1.2,
+    // §3.1.4).
+    self.local_owned_vars.clear();
+    self.frozen_roots.clear();
+    self.frozen_paths.clear();
+    self.ref_params.clear();
+    self.stack_lowerable_names.clear();
+    self.flow = FlowState::default();
+    self.flow_entry_stack.clear();
+    self.flow_exits_stack.clear();
+
     // Save scope symbols to check for unused case-local variables.
     let scope_start = self.scope_symbols.len();
     for stmt in &test_case.body {
@@ -3805,18 +5968,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       resolver_ref.resolve_module_path(use_stmt.origin.node, &use_stmt.path, &current_file);
     let canonical_target = match target_path.canonicalize() {
       Ok(canonical) => canonical,
-      Err(e) => {
-        // Canonicalization failed - log warning but use original path
-        eprintln!(
-          "WARNING: Failed to canonicalize module path '{}' at {}:{}: {}. \
-           Using non-canonical path which may cause module identity issues.",
-          target_path.display(),
-          use_stmt.location.line,
-          use_stmt.location.col,
-          e
-        );
-        target_path.clone()
-      }
+      Err(e) => ice!(
+        "failed to canonicalize module path '{}' resolved from '{}': {} — the module graph \
+         is built from existing files",
+        target_path.display(),
+        use_stmt.location.source_file,
+        e
+      ),
     };
     let target_id = ModuleId::new(canonical_target);
 
@@ -3851,13 +6009,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           match exports.get(name) {
             Some(symbol) => self.import_one(name, symbol, &name_span.span),
             None => {
-              self.add_error(
-                format!(
+              // A C-ABI export is deliberately absent from the Lale module API
+              // (LDP-0003 §3.3): say so instead of a blanket "not exported".
+              let message = match self
+                .symbols
+                .lookup_function_qualified_name_and_linkage(name)
+              {
+                Ok(Some((_, linkage))) if linkage == "export_c" => format!(
+                  "'{name}' is a C-ABI export, not a Lale module export: a C caller uses its \
+                   plain symbol name, and `use` cannot import it; add an `export fn` wrapper \
+                   for Lale callers (LDP-0003 §3.3)"
+                ),
+                _ => format!(
                   "Symbol '{}' is not exported from module '{}'",
                   name, target_id
                 ),
-                &name_span.span,
-              );
+              };
+              self.add_error(message, &name_span.span);
             }
           }
         }
@@ -3891,10 +6059,77 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Check each field's type for backend restrictions and array-notation rules.
     for field in &type_def.fields {
       self.visit_type_name(&field.field_type);
+      // `inline` is a field-only modifier and only meaningful on an array field
+      // (LDP-0003 §4.2.11): it stores the elements directly in the struct, with no descriptor.
+      if field.is_inline && !field.field_type.is_array() {
+        self.add_error(
+          "`inline` is only valid on an array field (e.g. `values as inline array of i32 of 3 elements`)",
+          &field.location,
+        );
+      }
+      if field.is_inline && field.field_type.is_reference() {
+        self.add_error(
+          "`inline` cannot be applied to a reference field; a reference is an 8-byte pointer \
+           (LDP-0003 §3.1.4)",
+          &field.location,
+        );
+      }
+      // A non-`inline` array field is an ABI descriptor owned by the struct's
+      // lifecycle (LDP-0003): construction, copy, destruction, and
+      // `ref to` all recurse through it. A reference field owns nothing, so it
+      // is an ordinary 8-byte pointer, and an `inline` field is the
+      // descriptorless fixed form (§3.2.1).
     }
 
     // Register the type in the type definition registry (not symbol table)
     let type_def_name = &type_def.name.node;
+
+    // Remember which fields are `inline` fixed arrays (and their extents), so an
+    // array view of one — which needs a synthesised descriptor — can be
+    // diagnosed where it is used, and its literal initialiser can be checked
+    // against the declared shape (LDP-0003 §3.2.1).
+    let mut inline_fields: std::collections::HashMap<String, Vec<u64>> =
+      std::collections::HashMap::new();
+    for field in type_def.fields.iter().filter(|field| field.is_inline) {
+      let mut extents = Vec::with_capacity(field.field_type.array_dimensions.len());
+      for dim in &field.field_type.array_dimensions {
+        match dim {
+          Expr::UintLiteral(lit) if lit.value > 0 => extents.push(lit.value),
+          Expr::IntLiteral(lit) if lit.value > 0 => extents.push(lit.value as u64),
+          Expr::UintLiteral(_) => {
+            // Keep the declared zero so the shape diagnostic reads `0`, not
+            // `?`; the extent itself is still rejected below (LDP-0003 §3.2.1).
+            extents.push(0);
+            self.add_error(
+              "an `inline` array extent must be a positive compile-time constant \
+               (LDP-0003 §3.2.1)",
+              &field.location,
+            );
+          }
+          Expr::IntLiteral(lit) => {
+            if lit.value == 0 {
+              extents.push(0);
+            }
+            self.add_error(
+              "an `inline` array extent must be a positive compile-time constant \
+               (LDP-0003 §3.2.1)",
+              &field.location,
+            );
+          }
+          _ => self.add_error(
+            "an `inline` array extent must be a positive compile-time constant \
+             (LDP-0003 §3.2.1)",
+            &field.location,
+          ),
+        }
+      }
+      inline_fields.insert(field.name.node.clone(), extents);
+    }
+    if !inline_fields.is_empty() {
+      self
+        .inline_array_fields
+        .insert(type_def_name.clone(), inline_fields);
+    }
 
     // Extract field information
     let fields: Vec<TypeFieldInfo> = type_def
@@ -3905,7 +6140,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         let field_type = TypeInference::type_name_to_string(&field.field_type);
         let field_unit = field.unit.as_ref().map(|u| u.raw.clone());
         let field_private = field.is_private;
-        (field_name, field_type, field_unit, field_private)
+        (
+          field_name,
+          field_type,
+          field_unit,
+          field_private,
+          field.is_inline,
+        )
       })
       .collect();
 
@@ -3949,8 +6190,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     for variant in &enum_def.variants {
       let variant_type_name = format!("{}__{}", enum_name, variant.name.node);
 
-      // Validate that all field types are known types
+      // Validate that all field types are known types, and run the same
+      // array/reference gating applied at every other type position. Enum variant
+      // fields are a type position too.
       for field in &variant.fields {
+        self.visit_type_name(&field.type_annotation);
         if let BaseType::Custom(type_name) = &field.type_annotation.base_type
           && !self.symbols.lookup_type(type_name).is_some()
         {
@@ -3972,7 +6216,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           let field_name = field.name.node.clone();
           let field_type = TypeInference::type_name_to_string(&field.type_annotation);
           let field_unit = field.unit.as_ref().map(|u| u.raw.clone());
-          (field_name, field_type, field_unit, false)
+          // An enum variant field is never an `inline` array; the field tuple
+          // carries the flag for every type so the store stays uniform.
+          (field_name, field_type, field_unit, false, false)
         })
         .collect();
 
@@ -4047,6 +6293,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// 3. Both have units → Must match, otherwise error
   /// 4. Both unitless → No unit
   fn visit_var_def(&mut self, def: &VarDefStmt) {
+    // A declaration with no initialiser states its whole value as a shape: a
+    // zero-product array with constant extents (LDP-0003 §2.1.11). It has no
+    // value expression to analyse, so it takes its own small path.
+    let Some(value_expr) = def.value.as_ref() else {
+      self.validate_shape_only_var_def(def);
+      return;
+    };
+
     // Set the current assignment type context for binary operation checking
     let assignment_type = def
       .type_annotation
@@ -4055,7 +6309,112 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let old_context = self.current_assignment_type.take();
     self.current_assignment_type = assignment_type.clone();
 
-    self.visit_expr(&def.value);
+    self.visit_expr(value_expr);
+
+    // A module-level `var` initialises to compile-time constant data
+    // (ARCHITECTURE §5.29, LDP-0003 §2.1.6): the value — and, for an array,
+    // every element — is baked into the program file, so module load performs no
+    // allocation. A value produced by a user function or a runtime operation has
+    // to be built by top-level code instead.
+    //
+    // A declaration nested in top-level control flow is not such a global: it
+    // runs in source order inside the synthetic `main`, so a per-iteration value
+    // is well defined (`loop … var vel = v * i …`). No other module's constant
+    // initialiser can read it either, because a non-constant global is not a
+    // constant seed.
+    if self.symbols.current_scope() == &VarScope::Global && self.sibling_defined_stack.is_empty() {
+      let type_str = match &def.type_annotation {
+        Some(annotation) => TypeInference::type_name_to_string(annotation),
+        None => self.expr_type(value_expr),
+      };
+      if Self::needs_constant_global_initializer(&type_str) {
+        if self.is_constant_initializer(value_expr, Some(&type_str)) {
+          // A plain array constant may seed a later global. An optional array
+          // is not a seed, but its payload is already a folded constant, so
+          // `value of` over it can fold too (LDP-0003 §2.1.6). `nothing` has no
+          // payload, and unwrapping it would abort at run time, so it does not
+          // qualify.
+          if is_array_type_str(&type_str) && !type_str.trim_end().ends_with('?') {
+            self.constant_array_globals.insert(def.name.node.clone());
+          } else if self.optional_payload_kind(&type_str) == OptionalPayloadKind::Aggregate
+            && !Self::is_nothing_expr(value_expr)
+          {
+            self
+              .constant_optional_aggregates
+              .insert(def.name.node.clone());
+          }
+        } else if self.defer_array_seed_initializer(
+          &def.name.node,
+          &type_str,
+          value_expr,
+          &def.location,
+        ) {
+          // The seed's mutation set is only complete after the whole module has
+          // been visited; `resolve_pending_seed_initializers` decides.
+        } else {
+          let subject = match value_expr {
+            Expr::ArrayLiteral(_) => "part of the array initialiser".to_string(),
+            other => format!("'{}'", ExpressionAnalyzer::expr_to_string(other)),
+          };
+          self.add_error(
+            format!(
+              "a module-level `var` needs a compile-time constant initialiser; {subject} is \
+               computed when the program runs. Move the setup into top-level code \
+               (ARCHITECTURE §5.29, LDP-0003 §2.1.6)"
+            ),
+            &def.location,
+          );
+        }
+      }
+      // An exported global can be written by another module, so it is not a
+      // usable constant seed.
+      if def.is_export {
+        self.mutated_array_globals.insert(def.name.node.clone());
+      }
+    }
+
+    // Binding a reference freezes the origin's root for the rest of the
+    // function, and — for a sub-object origin — the referenced path
+    // (LDP-0003 §3.1.4, §8.1.2). A `ref to` initialiser always produces a
+    // reference, whether the declaration spells the type or infers it.
+    self.freeze_reference_binding(value_expr, &def.location);
+
+    // A reference may not be stored in long-lived storage — a module global or a
+    // suite variable shared by every case — because both outlive the frame that
+    // produced the origin (LDP-0003 §3.1.4, §8.1.2). A `type` or enum value can
+    // carry the reference in a field, so the rule is transitive; a declaration
+    // without a type annotation is checked through the initialiser's inferred
+    // type.
+    if let Some(storage) = self.declaration_storage() {
+      let storage_desc = storage.description();
+      if matches!(
+        def.type_annotation.as_ref().map(|t| &t.ownership),
+        Some(TypeOwnership::Ref { .. })
+      ) {
+        self.add_error(
+          format!(
+            "a reference cannot be stored in {storage_desc}; references never escape \
+             their function (LDP-0003 §3.1.4)"
+          ),
+          &def.location,
+        );
+      } else {
+        let type_str = match &def.type_annotation {
+          Some(annotation) => TypeInference::type_name_to_string(annotation),
+          None => self.expr_type(value_expr),
+        };
+        if let Some(path) = self.reference_path_in_type(&type_str) {
+          self.add_error(
+            format!(
+              "{} cannot be stored in {storage_desc}; references never escape their function \
+               (LDP-0003 §3.1.4)",
+              Self::reference_escape_subject(&type_str, &path)
+            ),
+            &def.location,
+          );
+        }
+      }
+    }
 
     // Restore the old context
     self.current_assignment_type = old_context;
@@ -4071,10 +6430,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     if let Some(declared_type) = &def.type_annotation {
       let declared_type_str = TypeInference::type_name_to_string(declared_type);
       // Use context-aware type inference: literals infer type from the declaration
-      let rhs_type = self.expr_type_with_context(&def.value, Some(&declared_type_str));
+      let rhs_type = self.expr_type_with_context(value_expr, Some(&declared_type_str));
 
       // Check if this is a fill literal (which returns [] from expr_type)
-      let is_fill_literal = if let Expr::ArrayLiteral(arr) = &def.value {
+      let is_fill_literal = if let Expr::ArrayLiteral(arr) = value_expr {
         arr.fill.is_some()
       } else {
         false
@@ -4083,7 +6442,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // Check if this is a `value at p unsafe bitcast` pattern
       // AST structure: ValueAt(UnsafeBitcast(Identifier))
       // For unsafe bitcast, the type is determined by the assignment context (bit reinterpretation)
-      let is_unsafe_bitcast_pattern = if let Expr::Unary(value_at_unary) = &def.value {
+      let is_unsafe_bitcast_pattern = if let Expr::Unary(value_at_unary) = value_expr {
         if matches!(value_at_unary.operator, UnaryOp::ValueAt) {
           if let Expr::Unary(unsafe_bitcast_unary) = &*value_at_unary.operand {
             matches!(unsafe_bitcast_unary.operator, UnaryOp::UnsafeBitcast)
@@ -4097,6 +6456,24 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         false
       };
 
+      // An owning array never converts implicitly from a reference: the two are
+      // distinct types and `copy of` is the explicit spelling (LDP-0003 §3.1.4).
+      let declared_owns_array = def
+        .type_annotation
+        .as_ref()
+        .is_some_and(|t| t.array_element.is_some() && !t.is_reference());
+      if declared_owns_array && TypeInference::type_string_contains_reference(&rhs_type) {
+        self.add_error(
+          format!(
+            "Type mismatch for '{}': declared type is '{}' (an owning array) but the \
+             initialiser is the reference '{}'; a reference is not implicitly converted to an \
+             owning array, use `copy of` (LDP-0003 §3.1.4)",
+            def.name.node, declared_type_str, rhs_type
+          ),
+          &def.location,
+        );
+      }
+
       // Check for actual type mismatches that require conversion
       // - Allow numeric literals/introspection to assign to any numeric type (inference)
       // - Allow widening conversions for binary arithmetic (e.g. i64 → f64)
@@ -4105,9 +6482,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // - Reject assigning numeric to non-numeric types
       // - Allow unsafe bitcast patterns (type determined by declaration context)
       // - Allow fill literals (type determined by annotation)
-      let is_numeric_literal = TypeChecker::is_numeric_literal_expr(&def.value);
-      let is_float_literal = TypeChecker::is_float_literal(&def.value);
-      let is_binary_arithmetic = TypeChecker::is_binary_arithmetic(&def.value);
+      let is_numeric_literal = TypeChecker::is_numeric_literal_expr(value_expr);
+      let is_float_literal = TypeChecker::is_float_literal(value_expr);
+      let is_binary_arithmetic = TypeChecker::is_binary_arithmetic(value_expr);
       let is_declared_numeric = matches!(
         declared_type_str.as_str(),
         "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
@@ -4138,11 +6515,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       } else if def
         .type_annotation
         .as_ref()
-        .is_some_and(|t| t.array_element.is_some())
+        .is_some_and(|t| t.array_element.is_some() && !t.is_reference())
       {
-        // The declared type is a dynamic array, which was already rejected above — either the
-        // forbidden nested spelling or "not implemented yet". The flattened declared type would
-        // make this comparison misleading, so no second error is reported.
+        // The declared type is an owning dynamic array. A literal's inferred
+        // spelling and the declared spelling may differ in shape notation even
+        // when the initialiser is valid (extents are values, not part of the
+        // type). The initialiser's shape and element types are checked
+        // separately, so no type-mismatch error is reported here. A reference
+        // declaration is excluded: references never convert implicitly from an
+        // owning value (LDP-0003 §3.1.4).
         true
       } else {
         // Any mismatch: reject (e.g., variable f64 to i32, string to int, etc.)
@@ -4152,29 +6533,33 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       if !types_ok {
         self.add_error(
           format!(
-            "Type mismatch for '{}': declared type is '{}' but initializer has type '{}'. Use explicit conversion: {} as {}",
-            def.name.node, declared_type_str, rhs_type,
-            ExpressionAnalyzer::expr_to_string(&def.value), declared_type_str
+            "Type mismatch for '{}': declared type is '{}' but initializer has type '{}'. {}",
+            def.name.node,
+            declared_type_str,
+            rhs_type,
+            mismatch_conversion_hint(value_expr, &declared_type_str, &rhs_type)
           ),
           &def.location,
         );
       }
 
       // Validate that the literal value fits in the declared type's range
-      self.validate_literal_range(&declared_type_str, &def.value, &def.location);
+      self.validate_literal_range(&declared_type_str, value_expr, &def.location);
 
       // If the RHS is a `value at p unsafe bitcast` pattern, validate bit-width and unit compatibility
       if is_unsafe_bitcast_pattern {
-        self.validate_unsafe_bitcast_compatibility(&declared_type_str, &def.value, &def.location);
+        self.validate_unsafe_bitcast_compatibility(&declared_type_str, value_expr, &def.location);
       }
 
       // Validate array initialization
-      self.validate_array_initialization(declared_type, &def.value, &def.location);
+      self.validate_array_initialization(declared_type, value_expr, &def.location);
+      // Check the literal's nesting, including the jagged element layers.
+      self.validate_nested_array_literals(declared_type, value_expr, &def.location);
     } else {
       // No type annotation: check that the RHS is not a bare numeric literal.
       // Bare literals have no type to infer from — the programmer must provide
       // context via `as type` on either the LHS or RHS.
-      if is_bare_numeric_literal(&def.value) {
+      if is_bare_numeric_literal(value_expr) {
         self.add_error(
           format!(
             "Cannot infer type for ‘{}’: literal has no type without context. Use ‘var {} as <type> = ...’ or ‘var {} = ... as <type>’",
@@ -4185,7 +6570,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
     }
 
-    let rhs_unit = self.expr_unit(&def.value);
+    let rhs_unit = self.expr_unit(value_expr);
     let declared_unit = ExprUnit::from_option(&def.unit);
 
     match (&declared_unit, &rhs_unit) {
@@ -4219,14 +6604,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Compute the inferred type if no type annotation was provided
     let inferred_type_str = if def.type_annotation.is_none() {
-      self.expr_type(&def.value)
+      self.expr_type(value_expr)
     } else {
       String::new() // Empty - will use declared type below
     };
 
     // Track the source type if this pointer is created from a `pointer to` expression
-    let pointer_source_type = if self.expr_type(&def.value) == "pointer" {
-      Self::extract_pointer_source_type(&def.value)
+    let pointer_source_type = if self.expr_type(value_expr) == "pointer" {
+      Self::extract_pointer_source_type(value_expr)
     } else {
       None
     };
@@ -4271,9 +6656,52 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       );
     }
 
+    // Record the declared shape when it is statically evident, so the
+    // element-wise array operators can reject a mismatch at compile time
+    // (LDP-0003 §3.7). A reference and an optional array have no operand shape
+    // of their own; anything not recorded is checked at run time instead.
+    if let Some(annotation) = &final_type_annotation
+      && annotation.array_element.is_some()
+      && !annotation.is_reference()
+      && !annotation.is_optional
+    {
+      let shape = if annotation.array_dimensions.is_empty() {
+        match value_expr {
+          Expr::ArrayLiteral(literal) => self.literal_array_shape(literal),
+          _ => None,
+        }
+      } else {
+        self.try_constant_array_extents(annotation)
+      };
+      self.record_array_shape(&def.name.node, shape);
+    }
+
+    // Record count-never-changes stack-lowering eligibility (LDP-0003 §6.1.3):
+    // a function-local dynamic array with a provably constant positive count.
+    // Escaping or mutating uses revoke the flag later in the function walk.
+    let stack_lowerable = matches!(self.symbols.current_scope(), VarScope::Function { .. })
+      && !self.in_test_case
+      && !def.is_export
+      && !def.is_import
+      && self.loop_depth == 0
+      && !self.is_sibling_join(&def.name.node)
+      && !TypeInference::type_string_contains_reference(&branch_ty)
+      && !TypeInference::is_optional_type(&branch_ty)
+      && TypeInference::dynamic_array_rank(&branch_ty)
+        .and_then(|rank| self.static_stack_lowerable_count(value_expr, rank))
+        .is_some();
+    self
+      .symbols
+      .set_stack_lowerable(&def.name.node, stack_lowerable);
+    if stack_lowerable {
+      self.stack_lowerable_names.insert(def.name.node.clone());
+    } else {
+      self.stack_lowerable_names.remove(&def.name.node);
+    }
+
     // Track pointer provenance for escape checking: a local pointer variable
     // initialized from `pointer to <local>`.
-    if let Some(source) = self.pointer_to_local_source(&def.value) {
+    if let Some(source) = self.pointer_to_local_source(value_expr) {
       self
         .local_pointer_vars
         .insert(def.name.node.clone(), source);
@@ -4292,12 +6720,29 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // later straight-line write re-establishes one).
     if def.is_export || def.is_import {
       self.symbols.mark_variable_shared(&def.name.node);
+    } else if def.is_loop_var || self.loop_depth > 0 {
+      // A loop variable takes a new value on every iteration, and a declaration
+      // inside a loop body is re-executed on every pass, so neither initial
+      // value is the variable's value at a use site inside the body.
+      self
+        .symbols
+        .update_variable_const_value(&def.name.node, None);
     } else if self.is_sibling_join(&def.name.node) {
       self
         .symbols
         .update_variable_const_value(&def.name.node, None);
     } else {
-      let const_value = self.expr_const_value(&def.value);
+      // Fold with the declared type so a shift, bitwise operation, power, or text
+      // concatenation is tracked exactly like the runtime would compute it. The
+      // fold traps on overflow and division by zero, which clears the constant
+      // rather than recording a value the program would never reach.
+      let declared = final_type_annotation
+        .as_ref()
+        .map(TypeInference::type_name_to_string);
+      let const_value = match self.expr_const_value_typed(value_expr, declared.as_deref()) {
+        EvalResult::Value(value) => Some(value),
+        EvalResult::Unknown | EvalResult::Trap => None,
+      };
       self
         .symbols
         .update_variable_const_value(&def.name.node, const_value);
@@ -4305,7 +6750,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Track allocate() assignments for missing-release detection.
     // If the initializer is allocate(...), record the variable for post-body checking.
-    if matches!(&def.value, Expr::Allocate(_)) {
+    if matches!(value_expr, Expr::Allocate(_)) {
       self
         .allocated_vars_in_scope
         .insert(def.name.node.clone(), def.location.clone());
@@ -4319,6 +6764,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         .optional_vars_in_scope
         .insert(def.name.node.clone(), def.name.span.clone());
     }
+
+    // A local whose value owns heap buffers is a move source for `return`
+    // (LDP-0003 §3.1.2). A definition also reinitialises the variable, so a
+    // previous move no longer applies.
+    if self.symbols.current_scope() != &VarScope::Global && self.type_owns_heap_data(&branch_ty) {
+      self
+        .local_owned_vars
+        .insert(def.name.node.clone(), def.location.clone());
+    }
+    self.flow.moved.remove(&def.name.node);
   }
 
   /// Register unsafe variable declaration.
@@ -4326,6 +6781,58 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Check type for backend restrictions
     if let Some(declared_type) = &decl.type_annotation {
       self.visit_type_name(declared_type);
+      // A dynamic array has no value to derive its count from, so the extent
+      // clause supplies the shape (LDP-0003 §2.1.11). `unsafe decl` is the form
+      // for storage whose elements are written before they are read.
+      let declared_str = TypeInference::type_name_to_string(declared_type);
+      if let Some(rank) = TypeInference::dynamic_array_rank(&declared_str) {
+        for extent in &declared_type.array_dimensions {
+          self.visit_expr(extent);
+        }
+        self.validate_stated_array_shape(
+          declared_type,
+          &declared_str,
+          rank,
+          &decl.location,
+          "an `unsafe decl` of a dynamic array",
+          false,
+        );
+        // `unsafe decl` requests uninitialised storage, so an element type whose
+        // destructor would follow garbage bytes is rejected (LDP-0003 §2.1.2).
+        if let Some(element) = TypeInference::dynamic_array_element_type(&declared_str)
+          && self.type_owns_heap_data(element)
+        {
+          self.add_error(
+            format!(
+              "`unsafe decl` of a dynamic array requires a cleanup-free element type; \
+               '{element}' owns a buffer and would be destroyed from uninitialised bytes \
+               (LDP-0003 §2.1.2)"
+            ),
+            &decl.location,
+          );
+        }
+      }
+      if let Some(storage) = self.declaration_storage() {
+        let storage_desc = storage.description();
+        if matches!(declared_type.ownership, TypeOwnership::Ref { .. }) {
+          self.add_error(
+            format!(
+              "a reference cannot be stored in {storage_desc}; references never escape \
+               their function (LDP-0003 §3.1.4)"
+            ),
+            &decl.location,
+          );
+        } else if let Some(path) = self.reference_path_in_type(&declared_str) {
+          self.add_error(
+            format!(
+              "{} cannot be stored in {storage_desc}; references never escape their function \
+               (LDP-0003 §3.1.4)",
+              Self::reference_escape_subject(&declared_str, &path)
+            ),
+            &decl.location,
+          );
+        }
+      }
     }
 
     self.register_variable_decl(
@@ -4347,7 +6854,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_expr(index);
     }
 
-    let target_name = assign.target.node.first().map(|s| s.as_str()).unwrap_or("");
+    let target_name = assign.target.node.first().map_or("", |s| s.as_str());
     if !self.symbols.is_variable_defined(target_name) {
       // Module-qualified assignment: `math.e = value`.
       let is_module_assign = assign.target.node.len() == 2
@@ -4366,13 +6873,227 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       return;
     }
 
+    // Count-never-changes stack lowering (LDP-0003 §6.1.3): a whole-variable
+    // write, or storing an array into a global/suite variable, a field, or an
+    // element, makes the storage ineligible. Element writes to the variable
+    // itself leave the count unchanged and stay eligible.
+    if assign.indices.is_empty() && assign.target.node.len() == 1 {
+      if self.symbols.shared_storage_of(target_name).is_some() {
+        if let Some(root) = Self::bare_identifier_root(&assign.value) {
+          self.block_stack_lowering(&root);
+        }
+      } else {
+        self.block_stack_lowering(target_name);
+      }
+    } else if let Some(root) = Self::bare_identifier_root(&assign.value) {
+      self.block_stack_lowering(&root);
+    }
+
+    // Writing through an index, a field, or a `ref` parameter is a use of the
+    // root binding: the reference or struct is the handle through which the
+    // write happens. A plain whole-variable assignment (`x = …`) is not a read
+    // and keeps the existing unused warning.
+    if !assign.indices.is_empty()
+      || assign.target.node.len() > 1
+      || self.ref_params.contains(target_name)
+    {
+      self.mark_symbol_used(target_name);
+      if let Ok(Some(symbol)) = self.symbols.lookup_var_symbol(target_name) {
+        self.mark_symbol_location_used(&symbol.source_location);
+      }
+    }
+
+    // A moved-from variable owns nothing, so writing an element or a field of
+    // it would touch freed storage. Assigning the whole variable reinitialises
+    // it, which is the documented way to make it usable again (LDP-0003
+    // §3.1.2).
+    if self.flow.moved.contains(target_name) {
+      if assign.indices.is_empty() && assign.target.node.len() == 1 {
+        self.flow.moved.remove(target_name);
+      } else {
+        self.add_error(
+          format!(
+            "Variable '{target_name}' was moved by an earlier `return`, so writing through it \
+             is a use-after-move. Assign it a new value first (design: LDP-0003 §3.1.2)"
+          ),
+          &assign.location,
+        );
+      }
+    }
+
+    // A whole-variable assignment replaces the descriptor, and the extents are
+    // runtime values, so the declared shape is no longer a fact about the value
+    // the later operators see (LDP-0003 §3.7).
+    if assign.indices.is_empty() && assign.target.node.len() == 1 {
+      self.invalidate_array_shape(target_name);
+    }
+
+    // Reference rules (LDP-0003 §3.1.4). A `readonly` reference denies writes
+    // *through* it; rebinding the reference variable itself is still allowed.
+    let target_declared_type = self.symbols.lookup_var_type(target_name);
+    if !assign.indices.is_empty()
+      && let Some((true, _)) = target_declared_type
+        .as_deref()
+        .and_then(TypeInference::strip_reference_prefix)
+    {
+      self.add_error(
+        "cannot write through a `readonly` reference (LDP-0003 §3.1.4)",
+        &assign.location,
+      );
+    }
+
+    // A writable reference — or a `ref` array parameter — grants element
+    // **mutation** only. Replacing an element that owns its own buffer would
+    // release a buffer the reference's copied descriptor still names, which is
+    // the element-level freeze (LDP-0003 §3.1.1, §3.1.5, §8.1.2). A `readonly`
+    // holder is already rejected above, so only writable sources are checked.
+    if !assign.indices.is_empty() {
+      let reference_source: Option<&str> = match target_declared_type
+        .as_deref()
+        .and_then(TypeInference::strip_reference_prefix)
+      {
+        Some((false, inner)) => Some(inner),
+        Some((true, _)) => None,
+        None if self.ref_params.contains(target_name) => target_declared_type.as_deref(),
+        None => None,
+      };
+      if let Some(source) = reference_source {
+        let element_type = Self::element_type_after_indices(source, assign.indices.len());
+        if self.type_owns_heap_data(&element_type) {
+          self.add_error(
+            "cannot replace an owned-buffer element through a reference; a reference grants \
+             element mutation only (LDP-0003 §3.1.1, §3.1.5)",
+            &assign.location,
+          );
+        }
+      }
+    }
+
+    // A whole `inline` array field assignment (`s.values = other`) copies the
+    // value's elements into the field's own bytes, shape-checked against the
+    // declared extents; a statically known mismatch is rejected here and a
+    // runtime extent mismatch is checked in code generation before the field is
+    // touched (LDP-0003 §3.2.1, §3.2.3).
+    if assign.indices.is_empty()
+      && let Some(extents) = self.inline_field_path_extents(&assign.target.node)
+      && let Some(field_name) = assign.target.node.last()
+      && let Expr::ArrayLiteral(literal) = &assign.value
+      && literal.fill.is_none()
+    {
+      let rendered = Self::render_extents(&extents);
+      match Self::array_literal_shape(literal) {
+        Some(shape) if shape == extents => {}
+        Some(shape) => {
+          let actual = Self::render_extents(&shape);
+          self.add_error(
+            format!(
+              "inline field '{field_name}' declares {rendered} elements, but the initialiser \
+               has shape {actual}"
+            ),
+            &assign.location,
+          );
+        }
+        None => {
+          self.add_error(
+            format!(
+              "inline field '{field_name}' declares {rendered} elements, but the initialiser \
+               is not a rectangular literal of that shape"
+            ),
+            &assign.location,
+          );
+        }
+      }
+    }
+
+    // A `ref` struct parameter grants field mutation only: replacing a field
+    // that owns its own buffer would release a buffer the caller's reference
+    // still names (LDP-0003 §3.1.1, §3.1.5). Scalar fields stay writable.
+    if assign.indices.is_empty()
+      && assign.target.node.len() >= 2
+      && self.ref_params.contains(target_name)
+      && let Some(field_type) = self.field_path_type(&assign.target.node)
+      && self.type_owns_heap_data(&field_type)
+    {
+      self.add_error(
+        "cannot replace an owned-buffer field through a `ref` parameter; a `ref` parameter \
+         grants field mutation only (LDP-0003 §3.1.1, §3.1.5)"
+          .to_string(),
+        &assign.location,
+      );
+    }
+
+    // Root freeze: while a reference to a root is live, reassigning the root as
+    // a whole would leave the reference's descriptor copy stale (LDP-0003
+    // §3.1.4, §8.1.2). Element writes stay allowed.
+    if assign.indices.is_empty()
+      && assign.target.node.len() == 1
+      && self.frozen_roots.contains_key(target_name)
+    {
+      self.add_error(
+        format!(
+          "cannot reassign '{target_name}' while a reference to it is live; the reference \
+           would dangle (LDP-0003 §3.1.4)"
+        ),
+        &assign.location,
+      );
+    }
+
+    // A `ref` parameter of an owning type aliases the caller's storage, so
+    // rebinding it would replace a descriptor the caller may still reference
+    // (LDP-0003 §8.1.2). Field/element writes stay allowed subject to the
+    // owned-buffer rules below; a scalar `ref` parameter keeps its inout
+    // semantics and may be rebound.
+    if assign.indices.is_empty()
+      && assign.target.node.len() == 1
+      && self.ref_params.contains(target_name)
+      && target_declared_type
+        .as_deref()
+        .is_some_and(|ty| self.type_owns_heap_data(ty))
+    {
+      self.add_error(
+        "a `ref` parameter of an owning type cannot be rebound; it aliases the caller's \
+         storage (LDP-0003 §8.1.2)"
+          .to_string(),
+        &assign.location,
+      );
+    }
+
+    // Record the write for the whole-module borrow check. A write into
+    // long-lived storage can invalidate a reference taken elsewhere in the
+    // module, which the per-function freeze below cannot see.
+    self.record_shared_mutation(&assign.target.node, &assign.indices, &assign.location);
+
+    // Element-level freeze: a live reference into a sub-object forbids
+    // overwriting that sub-object, while writes *through* the reference (a
+    // longer target path) stay allowed (LDP-0003 §3.1.4, §8.1.2).
+    self.check_frozen_path_write(&assign.target.node, &assign.indices, &assign.location);
+
+    // Binding a reference to an origin freezes that origin's root and, for a
+    // sub-object, the referenced path. A transient `ref to` (an argument or a
+    // `copy of` operand) is not a binding and does not freeze.
+    self.freeze_reference_binding(&assign.value, &assign.location);
+
     // Update constant tracking: reassignment sets the variable's constant value
     // to the new RHS (if that is a constant expression), or clears it otherwise.
     // A write inside a branch/loop body leaves the value unknown at the join, so
     // it conservatively clears the constant rather than re-establishing it.
     self.symbols.mark_variable_reassigned(target_name);
-    let const_value = if self.sibling_defined_stack.is_empty() {
-      self.expr_const_value(&assign.value)
+    if let Some(root) = assign.target.node.first() {
+      self.mutated_array_globals.insert(root.clone());
+    }
+    // Only a whole-variable assignment replaces the variable's value. An
+    // element or field write changes one part, so the whole value is no longer
+    // known (storing the field's value as the root's constant made an array look
+    // like a scalar constant).
+    let const_value = if assign.indices.is_empty()
+      && assign.target.node.len() == 1
+      && self.sibling_defined_stack.is_empty()
+    {
+      let declared = self.symbols.lookup_var_type(target_name);
+      match self.expr_const_value_typed(&assign.value, declared.as_deref()) {
+        EvalResult::Value(value) => Some(value),
+        EvalResult::Unknown | EvalResult::Trap => None,
+      }
     } else {
       None
     };
@@ -4403,9 +7124,30 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.on_exit_released_vars.remove(target_name);
     }
 
+    // Descriptor fields describe the buffer the value owns. Lale code may read
+    // them (FFI needs the address) but must not fabricate them by assignment
+    // (LDP-0003 §4.2.16).
+    if assign.target.node.len() >= 2
+      && let Some(field_name) = assign.target.node.last()
+      // An undefined target was already reported; there is no type to inspect.
+      && let Some(declared_type) = self.symbols.lookup_var_type(target_name)
+      && is_readonly_descriptor_field(&declared_type, field_name.as_str())
+    {
+      self.add_error(
+        format!(
+          "Cannot assign to read-only field '{}' of type '{}'",
+          field_name, declared_type
+        ),
+        &assign.location,
+      );
+      // The field is a fact about the buffer, not a slot; a type check against
+      // it would only add a confusing second diagnostic.
+      return;
+    }
+
     // Check private field access: obj.private_field = value from outside the defining module
     if assign.target.node.len() >= 2 {
-      let field_name = assign.target.node.last().map(|s| s.as_str()).unwrap_or("");
+      let field_name = assign.target.node.last().map_or("", |s| s.as_str());
       if let Some(type_info) = self.symbols.lookup_type(
         &self
           .symbols
@@ -4414,7 +7156,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           // or a prior error already reported.
           .unwrap_or_default(),
       ) {
-        for (tf_name, _tf_type, _tf_unit, is_private) in &type_info.fields {
+        for (tf_name, _tf_type, _tf_unit, is_private, _is_inline) in &type_info.fields {
           if tf_name == field_name && *is_private {
             let current_module = self
               .current_module_path
@@ -4462,17 +7204,99 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       .lookup_var_type(target_name)
       .unwrap_or_else(|| "unknown".to_string());
 
-    // If there are indices, extract the element type instead of the whole array type
-    let target_type = if !assign.indices.is_empty() {
-      // Array element assignment: extract element type from array type
-      // e.g., "i32[3]" -> "i32", "f64[2][3]" -> "f64"
-      Self::extract_element_type(&var_type)
+    // A whole-array assignment from a literal follows the same shape rules as a
+    // declaration (LDP-0003 §4.2.12): a rectangular type needs nested lists of
+    // equal length, not a flat list or ragged rows. A jagged element type
+    // accepts the nested form by design.
+    let mut array_shape_invalid = false;
+    if assign.indices.is_empty()
+      && assign.target.node.len() == 1
+      && let Some(rank) = TypeInference::dynamic_array_rank(&var_type)
+      && let Some(element) = TypeInference::dynamic_array_element_type(&var_type)
+      && TypeInference::dynamic_array_rank(element).is_none()
+      && let Expr::ArrayLiteral(arr) = &assign.value
+    {
+      let mut jagged = element.to_string();
+      for _ in 0..rank {
+        jagged = format!("array of {jagged}");
+      }
+      array_shape_invalid =
+        self.validate_rectangular_literal_shape(&var_type, rank, &jagged, arr, &assign.location);
+    }
+
+    // The indexed storage is the field for `obj.field[...]` (or a nested field
+    // path such as `o.inner.items[...]`), and the variable itself otherwise. A
+    // reference-typed field reads as its target array.
+    let assignment_base_type = if assign.target.node.len() >= 2 {
+      self
+        .field_path_type(&assign.target.node)
+        .unwrap_or_else(|| var_type.clone())
     } else {
-      // Simple assignment: use the variable's type as-is
-      var_type
+      var_type.clone()
+    };
+    let target_type = if !assign.indices.is_empty() {
+      // Array element assignment: extract the type reached by the indices.
+      // e.g., the jagged `array of array of i32` reaches `i32` for two indices
+      // (LDP-0003 §2.1.7).
+      let reached = Self::element_type_after_indices(&assignment_base_type, assign.indices.len());
+      // A partial index designates a stored value, not an element. Indexing a
+      // rank-1 outer layer fully reaches a *stored* inner descriptor (the jagged
+      // or nested form), so `rows[1] = row` is a whole-sub-array assignment
+      // (LDP-0003 §2.1.8, §8.1.2). A partial index into a rectangular layer is
+      // a borrowed row view, not stored descriptor storage, so it stays
+      // rejected.
+      if TypeInference::dynamic_array_rank(&reached).is_some()
+        && let Some(outer_rank) = TypeInference::dynamic_array_rank(&assignment_base_type)
+        && (assign.indices.len() as u64) < outer_rank
+      {
+        self.add_error(
+          "assigning to a rectangular sub-array view is not supported; assign the whole array \
+           or its elements (LDP-0003 §2.1.8)",
+          &assign.location,
+        );
+      }
+      reached
+    } else {
+      // Simple assignment (or a whole-field assignment): use the storage's type
+      assignment_base_type.clone()
     };
 
+    // A whole-sub-array literal follows the same shape rules as a declaration
+    // (LDP-0003 §4.2.12): the stored inner array's type decides flat vs nested.
+    if !assign.indices.is_empty()
+      && let Expr::ArrayLiteral(_) = &assign.value
+      && let Some(outer_rank) = TypeInference::dynamic_array_rank(&assignment_base_type)
+      && (assign.indices.len() as u64) >= outer_rank
+      && TypeInference::dynamic_array_rank(&target_type).is_some()
+    {
+      let declared = SqliteSymbolManager::reconstruct_type_name(&target_type);
+      self.validate_nested_array_literals(&declared, &assign.value, &assign.location);
+    }
+
     let value_type = self.expr_type(&assign.value);
+
+    // Writing into long-lived storage — a module global or a suite variable
+    // shared by every case — must not introduce a reference: it outlives the
+    // frame that produced the origin (LDP-0003 §3.1.4). The target type is
+    // checked as well, because the storage decides what the next read would
+    // interpret; a local of the same name shadows the storage and is not
+    // affected.
+    if let Some(storage) = self.symbols.shared_storage_of(target_name) {
+      let storage_desc = storage.description();
+      for candidate in [&value_type, &target_type] {
+        if let Some(path) = self.reference_path_in_type(candidate) {
+          self.add_error(
+            format!(
+              "{} cannot be stored in {storage_desc}; references never escape their function \
+               (LDP-0003 §3.1.4)",
+              Self::reference_escape_subject(candidate, &path)
+            ),
+            &assign.location,
+          );
+          break;
+        }
+      }
+    }
 
     let is_numeric_literal = TypeChecker::is_numeric_literal_expr(&assign.value);
     let is_float_literal = TypeChecker::is_float_literal(&assign.value);
@@ -4482,8 +7306,20 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
     );
     let is_target_float = matches!(target_type.as_str(), "f16" | "f32" | "f64");
+    // An array literal's inferred spelling differs from the declared one only
+    // in shape notation, while the extents are values; its shape and element
+    // types are validated separately (mirrors `visit_var_def`).
+    let is_array_literal_into_array = matches!(&assign.value, Expr::ArrayLiteral(_))
+      && TypeInference::dynamic_array_rank(&target_type).is_some()
+      && !TypeInference::type_string_contains_reference(&target_type);
+    // `nothing` is the absent value of every optional, so it is assignable to a
+    // `T?` target even though its own type renders as `unknown`.
+    let is_nothing_into_optional =
+      matches!(&assign.value, Expr::NothingExpr) && TypeInference::is_optional_type(&target_type);
 
-    let types_ok = if TypeInference::types_compatible(&target_type, &value_type) {
+    let types_ok = if is_nothing_into_optional {
+      true
+    } else if TypeInference::types_compatible(&target_type, &value_type) {
       // Exact match or allowed compatibility (arrays, etc.)
       true
     } else if is_target_numeric
@@ -4500,12 +7336,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       false
     };
 
-    if !types_ok {
+    if !types_ok && !array_shape_invalid && !is_array_literal_into_array {
       self.add_error(
         format!(
-          "Type mismatch in assignment to '{}': variable has type '{}' but value has type '{}'. Use explicit conversion: {} as {}",
-          target_name, target_type, value_type,
-          ExpressionAnalyzer::expr_to_string(&assign.value), target_type
+          "Type mismatch in assignment to '{}': variable has type '{}' but value has type '{}'. {}",
+          target_name,
+          target_type,
+          value_type,
+          mismatch_conversion_hint(&assign.value, &target_type, &value_type)
         ),
         &assign.location,
       );
@@ -4537,9 +7375,319 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
   }
 
+  /// Analyze a `grow` statement (LDP-0003 §2.1.8).
+  ///
+  /// The target must be an owning binding; the amount is `u64 in <elements>`;
+  /// the initialiser supplies exactly the added elements (or `nothing`, which
+  /// skips the grow). Static shape checks report the mismatches that need no
+  /// runtime extent, and code generation checks the rest before committing.
+  fn visit_grow(&mut self, grow: &GrowStmt) {
+    self.visit_expr(&grow.value);
+    // A resize makes the target a runtime value; a global seeded from it can no
+    // longer be folded (LDP-0003 §2.1.6).
+    if let Some(root) = grow.target.node.first() {
+      self.block_stack_lowering(root);
+      self.symbols.mark_variable_reassigned(root);
+      self.mutated_array_globals.insert(root.clone());
+    }
+    // A `grow` initialiser consumes the optional: an absent value skips the grow
+    // (LDP-0003 §2.1.8), so passing one here *is* handling the absent case and
+    // must not be reported as an unchecked optional.
+    self.record_optional_check(&grow.value);
+    self.visit_expr(&grow.amount);
+    for index in &grow.indices {
+      self.visit_expr(index);
+    }
+
+    // Capture the target's statically known shape before the resize forgets it.
+    // A module-level array is skipped: another function may have resized it, and
+    // the per-function shape snapshot would then be stale, so those targets stay
+    // on the runtime check (A-1).
+    let target_shape = if grow.indices.is_empty()
+      && grow.target.node.len() == 1
+      && let Some(name) = grow.target.node.first()
+    {
+      let is_global = match self.symbols.get_all_symbol_tables() {
+        Ok(tables) => tables
+          .get(&VarScope::Global)
+          .is_some_and(|table| table.contains_key(name)),
+        Err(error) => {
+          // The static shape check is an optimisation; the runtime check still
+          // applies. An unreadable table skips it rather than guessing that
+          // the target is local.
+          self.add_error(
+            format!("internal symbol-table failure while checking a literal `grow` value: {error}"),
+            &grow.location,
+          );
+          true
+        }
+      };
+      if is_global {
+        None
+      } else {
+        self.array_var_extents.get(name).cloned().flatten()
+      }
+    } else {
+      None
+    };
+
+    // A resize changes an extent, so a previously recorded static shape no
+    // longer describes the value (LDP-0003 §3.7).
+    if grow.indices.is_empty()
+      && grow.target.node.len() == 1
+      && let Some(name) = grow.target.node.first()
+    {
+      self.invalidate_array_shape(name);
+    }
+
+    let Some(target_type) = self.check_resize_target(&grow.target, &grow.indices, &grow.location)
+    else {
+      return;
+    };
+    let Some(rank) = TypeInference::dynamic_array_rank(&target_type) else {
+      return;
+    };
+
+    if grow.amount_from_value {
+      // Value form (`grow xs by <array>`): the value's own element count *is* the
+      // amount, so there is no amount expression to check. For a rectangular target
+      // the added extent comes from the value's shape along the grown dimension
+      // (LDP-0003 §2.1.8). A literal is typed by the grow's own context and
+      // `nothing` skips the grow, so neither needs a resolved type; any other
+      // value must be an array, because a value that carries no count — a scalar
+      // or a scalar literal — cannot supply the amount. Lale has no
+      // amount-without-value form, so `grow xs by 3` is a static error rather than
+      // an IR failure.
+      let mut operand = &grow.value;
+      while let Expr::Grouped(inner) = operand {
+        operand = inner;
+      }
+      if !matches!(operand, Expr::ArrayLiteral(_) | Expr::NothingExpr) {
+        let value_type = self.expr_type_with_context(&grow.value, Some(&target_type));
+        let inner = TypeInference::optional_inner_type(&value_type);
+        let is_array = TypeInference::dynamic_array_rank(inner).is_some();
+        let is_scalar_literal = matches!(
+          &grow.value,
+          Expr::IntLiteral(_)
+            | Expr::UintLiteral(_)
+            | Expr::FloatLiteral(_)
+            | Expr::HexLiteral(_)
+            | Expr::BoolLiteral(_)
+            | Expr::CharLiteral(_)
+            | Expr::StringLiteral(_)
+        );
+        if !is_array && (is_scalar_literal || inner != "unknown") {
+          let location = self.expr_location(&grow.value);
+          let described = if is_scalar_literal {
+            "a scalar literal".to_string()
+          } else {
+            format!("'{value_type}'")
+          };
+          self.add_error(
+            format!(
+              "`grow` takes the added elements as a value: expected an array, got {described}. \
+               Lale has no amount-without-value form; write \
+               `grow xs by k elements filled with v` (LDP-0003 §2.1.8)"
+            ),
+            &location,
+          );
+          return;
+        }
+      }
+    } else {
+      self.check_resize_amount(&grow.amount, &grow.location);
+      // A statically zero fill has no element to fill, so `filled with` can
+      // never run. A runtime zero stays a no-op and does not evaluate the fill
+      // (LDP-0003 §2.1.8; §8.2.1 D3).
+      if Self::literal_count(&grow.amount) == Some(0) {
+        self.add_error(
+          "nothing to fill: a statically zero `grow` adds no element, so `filled with` can \
+           never run; remove the resize or supply a nonzero count (LDP-0003 §2.1.8)",
+          &grow.location,
+        );
+      }
+    }
+    // A rectangular grow may supply a rank-(r-1) singleton slice when `k == 1`
+    // (LDP-0003 §2.1.8). The runtime check enforces the value of `k`; the type
+    // check accepts both spellings.
+    let slice_type = if grow.dimension.is_some() && rank > 1 {
+      TypeInference::dynamic_array_element_type(&target_type)
+        .map(|element| TypeInference::render_array_type((rank - 1) as usize, element))
+    } else {
+      None
+    };
+    self.check_resize_init_type(
+      &grow.value,
+      &target_type,
+      slice_type.as_deref(),
+      &grow.location,
+    );
+
+    match grow.dimension {
+      None => {
+        if rank != 1 {
+          self.add_error(
+            format!(
+              "a rank-{rank} array is resized with `grow dimension d of … by k`; \
+               the plain form is for rank-1 arrays (LDP-0003 §2.1.8)"
+            ),
+            &grow.location,
+          );
+          return;
+        }
+        let target_type_name = SqliteSymbolManager::reconstruct_type_name(&target_type);
+        self.validate_nested_array_literals(&target_type_name, &grow.value, &grow.location);
+        self.check_rank_one_grow_shape(&grow.amount, &grow.value, &grow.location);
+      }
+      Some(dimension) => {
+        if rank == 1 {
+          self.add_error(
+            "a rank-1 array keeps `grow xs by k`; `dimension` is for rectangular arrays \
+             (LDP-0003 §2.1.8)"
+              .to_string(),
+            &grow.location,
+          );
+          return;
+        }
+        if dimension < 1 || dimension as u64 > rank {
+          self.add_error(
+            format!("dimension {dimension} is outside 1..{rank} for a rank-{rank} array"),
+            &grow.location,
+          );
+          return;
+        }
+        self.check_rectangular_grow_shape(
+          dimension as u64,
+          rank,
+          &grow.amount,
+          &grow.value,
+          &grow.location,
+        );
+        if grow.amount_from_value {
+          self.check_rectangular_grow_value_shape(
+            dimension as u64,
+            rank,
+            &grow.value,
+            target_shape.as_deref(),
+            &grow.location,
+          );
+        }
+      }
+    }
+  }
+
+  /// Analyze a `shrink` statement (LDP-0003 §2.1.8).
+  fn visit_shrink(&mut self, shrink: &ShrinkStmt) {
+    self.visit_expr(&shrink.amount);
+    // A resize makes the target a runtime value; a global seeded from it can no
+    // longer be folded (LDP-0003 §2.1.6).
+    if let Some(root) = shrink.target.node.first() {
+      self.block_stack_lowering(root);
+      self.symbols.mark_variable_reassigned(root);
+      self.mutated_array_globals.insert(root.clone());
+    }
+    for index in &shrink.indices {
+      self.visit_expr(index);
+    }
+
+    // A resize changes an extent, so a previously recorded static shape no
+    // longer describes the value (LDP-0003 §3.7).
+    if shrink.indices.is_empty()
+      && shrink.target.node.len() == 1
+      && let Some(name) = shrink.target.node.first()
+    {
+      self.invalidate_array_shape(name);
+    }
+
+    let Some(target_type) =
+      self.check_resize_target(&shrink.target, &shrink.indices, &shrink.location)
+    else {
+      return;
+    };
+    let Some(rank) = TypeInference::dynamic_array_rank(&target_type) else {
+      return;
+    };
+
+    self.check_resize_amount(&shrink.amount, &shrink.location);
+
+    match shrink.dimension {
+      None if rank != 1 => self.add_error(
+        format!(
+          "a rank-{rank} array is shrunk with `shrink dimension d of … by k`; \
+           the plain form is for rank-1 arrays (LDP-0003 §2.1.8)"
+        ),
+        &shrink.location,
+      ),
+      None => {}
+      Some(_) if rank == 1 => self.add_error(
+        "a rank-1 array keeps `shrink xs by k`; `dimension` is for rectangular arrays \
+         (LDP-0003 §2.1.8)"
+          .to_string(),
+        &shrink.location,
+      ),
+      Some(dimension) if dimension < 1 || dimension as u64 > rank => self.add_error(
+        format!("dimension {dimension} is outside 1..{rank} for a rank-{rank} array"),
+        &shrink.location,
+      ),
+      Some(_) => {}
+    }
+  }
+
   /// Analyze compound assignment statement.
   fn visit_compound_assign(&mut self, compound: &CompoundAssignStmt) {
     self.visit_expr(&compound.value);
+    // Stack lowering (LDP-0003 §6.1.3): a whole-variable compound write or a
+    // store into long-lived storage disqualifies the source variable.
+    if compound.indices.is_empty() && compound.target.node.len() == 1 {
+      if let Some(root) = compound.target.node.first() {
+        if self.symbols.shared_storage_of(root).is_some() {
+          if let Some(value_root) = Self::bare_identifier_root(&compound.value) {
+            self.block_stack_lowering(&value_root);
+          }
+        } else {
+          self.block_stack_lowering(root);
+        }
+      }
+    } else if let Some(root) = Self::bare_identifier_root(&compound.value) {
+      self.block_stack_lowering(&root);
+    }
+    if let Some(root) = compound.target.node.first() {
+      self.symbols.mark_variable_reassigned(root);
+      self.mutated_array_globals.insert(root.clone());
+    }
+
+    // A `readonly` reference denies writes through it, including compound
+    // updates (LDP-0003 §3.1.4).
+    if !compound.indices.is_empty()
+      && let Some(target_name) = compound.target.node.first()
+      && let Some((true, _)) = self
+        .symbols
+        .lookup_var_type(target_name)
+        .as_deref()
+        .and_then(TypeInference::strip_reference_prefix)
+    {
+      self.add_error(
+        "cannot write through a `readonly` reference (LDP-0003 §3.1.4)",
+        &compound.location,
+      );
+    }
+
+    // Element-level freeze: a compound write that overwrites a sub-object a live
+    // reference points at would dangle it (LDP-0003 §3.1.4, §8.1.2). Writes
+    // *inside* the referenced object (a longer target path) stay allowed.
+    self.record_shared_mutation(&compound.target.node, &compound.indices, &compound.location);
+    self.check_frozen_path_write(&compound.target.node, &compound.indices, &compound.location);
+
+    // Compound assignment through an indexed reference *field*
+    // (`obj.r[i] += 1`) is not lowered yet; reject it rather than silently
+    // ignoring the write.
+    if compound.target.node.len() == 2 && !compound.indices.is_empty() {
+      self.add_error(
+        "compound assignment through a reference field is not implemented yet; assign the \
+         element (LDP-0003)",
+        &compound.location,
+      );
+    }
 
     // Division-by-zero guard check for /= and %=
     if matches!(
@@ -4585,6 +7733,22 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       return;
     }
 
+    // Descriptor fields are read-only; compound assignment writes them too.
+    if compound.target.node.len() >= 2
+      && let Some(field_name) = compound.target.node.last()
+      // An undefined target was already reported; there is no type to inspect.
+      && let Some(declared_type) = self.symbols.lookup_var_type(target_name)
+      && is_readonly_descriptor_field(&declared_type, field_name.as_str())
+    {
+      self.add_error(
+        format!(
+          "Cannot assign to read-only field '{}' of type '{}'",
+          field_name, declared_type
+        ),
+        &compound.location,
+      );
+    }
+
     // Compound assignment changes the variable's value. `is_reassigned` is
     // sticky; the flow-sensitive `const_value` is updated to the folded result
     // when both the current value and the RHS are known constants (feeding the
@@ -4594,6 +7758,31 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self
       .symbols
       .update_variable_const_value(target_name, new_const);
+
+    // Compound assignment needs a scalar target. No compound operator is
+    // defined on a dynamic array (LDP-0003 §3.7 defers component-wise
+    // operations to the vector/matrix migration), and `xs += [...]` used to
+    // reach the runtime with a descriptor operand. Reject both a whole-array
+    // target and a partial index that stops on a stored inner array.
+    if let Some(declared_type) = self.symbols.lookup_var_type(target_name)
+      && TypeInference::dynamic_array_rank(&declared_type).is_some()
+    {
+      let reached = if compound.indices.is_empty() {
+        declared_type
+      } else {
+        Self::element_type_after_indices(&declared_type, compound.indices.len())
+      };
+      if TypeInference::dynamic_array_rank(&reached).is_some() {
+        self.add_error(
+          format!(
+            "no compound operator is defined on a dynamic array ('{reached}'); \
+             assign the whole value (for example `xs = xs + ys`) or update the elements \
+             individually (LDP-0003 §3.7)"
+          ),
+          &compound.location,
+        );
+      }
+    }
 
     let target_unit = self.symbols.lookup_var_unit(target_name);
     let value_unit = self.expr_unit(&compound.value);
@@ -4708,6 +7897,26 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Check return type for backend restrictions
     if let ReturnTypeKind::Type(return_type_name) = &fn_def.return_type.kind {
+      // A reference never escapes the function that creates or receives it
+      // (LDP-0003 §3.1.4, §8.1.2). A `type` or enum value can carry the
+      // reference in a field, so the rule is transitive.
+      let return_type_str = TypeInference::type_name_to_string(return_type_name);
+      if matches!(return_type_name.ownership, TypeOwnership::Ref { .. }) {
+        self.add_error(
+          "a reference cannot be returned; references never escape their function \
+           (LDP-0003 §3.1.4)",
+          &return_type_name.location,
+        );
+      } else if let Some(path) = self.reference_path_in_type(&return_type_str) {
+        self.add_error(
+          format!(
+            "{} cannot be returned; references never escape their function \
+             (LDP-0003 §3.1.4)",
+            Self::reference_escape_subject(&return_type_str, &path)
+          ),
+          &return_type_name.location,
+        );
+      }
       self.visit_type_name(return_type_name);
     }
 
@@ -4715,6 +7924,74 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     for param in &fn_def.parameters {
       self.reject_reserved_pi(&param.name.node, &param.name.span);
       self.visit_type_name(&param.type_annotation);
+    }
+
+    // A C-ABI export (`export C fn`) is a declaration to C: only types with a C
+    // layout may cross, and the symbol keeps its plain name (LDP-0003 §3.3,
+    // §4.2.5). Every form the proposal does not spell out is rejected rather
+    // than guessed. All parameters and the return are checked; one problem must
+    // not hide another.
+    if fn_def.is_c_abi {
+      for param in &fn_def.parameters {
+        if param.pass_mode.is_ref() {
+          self.add_error(
+            "a `ref` parameter has no C representation; declare a `pointer` parameter \
+             instead and document what it addresses (LDP-0003 §3.3.1)",
+            &param.location,
+          );
+        }
+        let type_str = TypeInference::type_name_to_string(&param.type_annotation);
+        if let Some(problem) = self.c_abi_type_problem(&type_str) {
+          self.add_error(
+            format!(
+              "parameter '{}' of a C-ABI export is not C-compatible: {problem}",
+              param.name.node
+            ),
+            &param.location,
+          );
+        }
+      }
+      if let ReturnTypeKind::Type(return_type_name) = &fn_def.return_type.kind {
+        let type_str = TypeInference::type_name_to_string(return_type_name);
+        if let Some(problem) = self.c_abi_type_problem(&type_str) {
+          self.add_error(
+            format!("the return type of a C-ABI export is not C-compatible: {problem}"),
+            &return_type_name.location,
+          );
+        }
+      }
+    }
+
+    // By-value dynamic-array parameters and returns are implemented; a `ref`
+    // parameter aliases the caller's descriptor and `copy` remains an explicit
+    // by-value acknowledgement (LDP-0003). `ref` on a value that is
+    // already a reference is meaningless.
+    for param in &fn_def.parameters {
+      if param.pass_mode.is_ref()
+        && matches!(param.type_annotation.ownership, TypeOwnership::Ref { .. })
+      {
+        self.add_error(
+          "`ref` on a reference value is not meaningful (LDP-0003 §4.2.12)",
+          &param.location,
+        );
+      }
+      // An optional array has no descriptor when it is absent, so there is no
+      // storage for a `ref` parameter to alias. The value form remains available
+      // (§8.2.1 D4).
+      if param.pass_mode.is_ref() {
+        let type_str = TypeInference::type_name_to_string(&param.type_annotation);
+        if TypeInference::is_optional_type(&type_str) {
+          let inner = TypeInference::optional_inner_type(&type_str);
+          if TypeInference::dynamic_array_rank(inner).is_some() {
+            self.add_error(
+              "a `ref` parameter cannot take an optional array: an absent optional has no \
+               descriptor to alias; pass the optional by value, or unwrap it first \
+               (LDP-0003 §2.1.2, §3.1.4)",
+              &param.location,
+            );
+          }
+        }
+      }
     }
 
     // Warn (once, at the definition site) about aggregate parameters that are
@@ -4730,17 +8007,46 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       let type_str = TypeInference::type_name_to_string(&param.type_annotation);
       let name = &param.name.node;
       let fn_name = &fn_def.name.node;
+      // Lead with the option that matches the parameter's type, so the advice
+      // can be followed directly. A count-carrying value (an array or `text`)
+      // has a read-only handle, `readonly ref of T`; a struct or enum does not,
+      // because references are defined only for count-carrying values
+      // (LDP-0003 §3.1.4). A `text` has no writable operations and cannot be
+      // rebound through `ref`, so `ref` buys nothing over `readonly ref` there.
+      let is_text = matches!(param.type_annotation.base_type, BaseType::Text);
+      let is_count_carrying = param.type_annotation.is_array() || is_text;
+      let read_only_advice = if is_count_carrying {
+        format!(
+          "If the function only reads it, take a read-only reference — no copy, and\n\
+           writes through the parameter are rejected:\n\
+               fn {fn_name}({name} as readonly ref of {type_str})      // call: {fn_name}(ref to {name})\n\n\
+           `readonly ref` denies writes through the handle; it does not make the data\n\
+           immutable, because the owner can still change it.\n\n"
+        )
+      } else {
+        "A struct or enum has no read-only handle: `readonly ref` is defined only for\n\
+         count-carrying values (arrays, `text`, `binary`), so it is either copied or\n\
+         aliased with `ref`.\n\n"
+          .to_string()
+      };
+      let alias_advice = if is_text {
+        String::new()
+      } else {
+        format!(
+          "If the function writes through it, `ref` aliases the caller's binding — no\n\
+           copy, and the write is visible to the caller (the callee cannot replace the\n\
+           binding):\n\
+               fn {fn_name}(ref {name} as {type_str})\n\n"
+        )
+      };
       let message = format!(
         "parameter '{name}' of type '{type_str}' is copied by value at every call.\n\n\
-           This performs a deep copy of the whole value (O(n) in its size), which may be\n\
-           slow for large arrays, structs, or strings.\n\n\
-           If this function only reads the parameter, pass it by reference instead:\n\
-               fn {fn_name}(ref {name} as {type_str})\n\n\
-           Be aware: a `ref` parameter is mutable — writing to it inside the function\n\
-           changes the caller's value after the function returns.\n\n\
-           If you deliberately want a copy (so the function cannot affect the caller's\n\
-           data), write `copy` to make the intent explicit and silence this warning:\n\
-               fn {fn_name}(copy {name} as {type_str})"
+         This performs a deep copy of the whole value (O(n) in its size), which may be\n\
+         slow for large arrays, structs, or strings.\n\n\
+         {read_only_advice}{alias_advice}\
+         To keep the copy deliberately (so the function cannot affect the caller's\n\
+         data), write `copy` to make the intent explicit and silence this warning:\n\
+             fn {fn_name}(copy {name} as {type_str})"
       );
       self.add_warning(message, &param.location);
     }
@@ -4756,11 +8062,103 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.mark_symbol_defined(&fn_def.name.node, fn_def.name.span.clone(), true);
     }
 
-    let linkage = if fn_def.is_export {
+    let linkage = if fn_def.is_c_abi {
+      Linkage::ExportC
+    } else if fn_def.is_export {
       Linkage::Export
     } else {
       Linkage::Internal
     };
+
+    // C has one flat name space: a C-ABI export's plain name is the C symbol and
+    // the IR function name, so it must be unique both in this module and across
+    // every module merged into the program (LDP-0003 §3.3). A Lale function
+    // whose mangled name happens to equal that plain name (a zero-parameter
+    // `fn foo()`) collides with it in the same way.
+    let param_type_texts: Vec<String> = fn_def
+      .parameters
+      .iter()
+      .map(|p| TypeInference::type_name_to_string(&p.type_annotation))
+      .collect();
+    let param_type_refs: Vec<&str> = param_type_texts.iter().map(String::as_str).collect();
+    let ir_name = if fn_def.is_c_abi {
+      fn_def.name.node.clone()
+    } else {
+      crate::semantic_analysis::QualifiedFunctionName::new(&fn_def.name.node, param_type_refs).0
+    };
+    if let Some((previous_name, previous_is_c)) = self.defined_ir_names.get(&ir_name) {
+      if fn_def.is_c_abi && *previous_is_c {
+        self.add_error(
+          format!(
+            "C-ABI export '{}' is already defined ('{}'); C has no name overloading, so a \
+             plain C symbol may be defined only once (LDP-0003 §3.3)",
+            fn_def.name.node, previous_name
+          ),
+          &fn_def.name.span,
+        );
+      } else if fn_def.is_c_abi {
+        self.add_error(
+          format!(
+            "C-ABI export '{}' collides with the function '{}', whose name mangles to the \
+             same symbol; rename one of them (LDP-0003 §3.3)",
+            fn_def.name.node, previous_name
+          ),
+          &fn_def.name.span,
+        );
+      } else if *previous_is_c {
+        self.add_error(
+          format!(
+            "function '{}' mangles to '{}', the plain C symbol of the C-ABI export '{}'; \
+             rename one of them (LDP-0003 §3.3)",
+            fn_def.name.node, ir_name, previous_name
+          ),
+          &fn_def.name.span,
+        );
+      }
+    }
+    self
+      .defined_ir_names
+      .insert(ir_name.clone(), (fn_def.name.node.clone(), fn_def.is_c_abi));
+
+    // The same check across modules, for the cases where a C-ABI export is
+    // involved on either side. (Same-module duplicates are above.)
+    match self
+      .symbols
+      .function_name_owner_elsewhere(&ir_name, self.symbols.get_module_path())
+    {
+      Ok(Some((owner_linkage, owner_name))) => {
+        if fn_def.is_c_abi && owner_linkage == "export_c" {
+          self.add_error(
+            format!(
+              "C-ABI export '{}' is already defined as a C symbol by another module ('{}'); \
+               C has one flat name space (LDP-0003 §3.3)",
+              fn_def.name.node, owner_name
+            ),
+            &fn_def.name.span,
+          );
+        } else if fn_def.is_c_abi {
+          self.add_error(
+            format!(
+              "C-ABI export '{}' collides with the function '{}' defined in another module; \
+               rename one of them (LDP-0003 §3.3)",
+              fn_def.name.node, owner_name
+            ),
+            &fn_def.name.span,
+          );
+        } else if owner_linkage == "export_c" {
+          self.add_error(
+            format!(
+              "function '{}' mangles to '{}', the plain C symbol of another module's C-ABI \
+               export '{}'; rename one of them (LDP-0003 §3.3)",
+              fn_def.name.node, ir_name, owner_name
+            ),
+            &fn_def.name.span,
+          );
+        }
+      }
+      Ok(None) => {}
+      Err(e) => self.add_error(e, &fn_def.name.span),
+    }
 
     // Register the function in the symbol database
     if let Err(e) = self.symbols.define_function(
@@ -4787,9 +8185,33 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // scope's branch-only variables so they don't leak into this function.
     let outer_branch_only_vars = std::mem::take(&mut self.branch_only_vars);
 
-    // Clear T? tracking for the new function scope
-    self.optional_vars_in_scope.clear();
-    self.checked_optional_vars.clear();
+    // Clear T? tracking for the new function scope. The outer state is saved
+    // and restored around the body: leaving the callee's `ref` parameters or
+    // frozen origins in place would check later module-level statements against
+    // a scope that no longer exists. `array_var_extents` below uses
+    // the same save/restore pattern.
+    let outer_optional_vars = std::mem::take(&mut self.optional_vars_in_scope);
+    let outer_checked_optional = std::mem::take(&mut self.checked_optional_vars);
+
+    // Clear ownership tracking for the new function scope: no variable is
+    // moved-from yet, no path has left the function, and no reference freezes an
+    // origin (LDP-0003 §3.1.2, §3.1.4).
+    let outer_local_owned = std::mem::take(&mut self.local_owned_vars);
+    let outer_frozen_roots = std::mem::take(&mut self.frozen_roots);
+    let outer_frozen_paths = std::mem::take(&mut self.frozen_paths);
+    let outer_ref_params = std::mem::take(&mut self.ref_params);
+    let outer_stack_lowerable = std::mem::take(&mut self.stack_lowerable_names);
+    let outer_flow = std::mem::take(&mut self.flow);
+    let outer_flow_entry = std::mem::take(&mut self.flow_entry_stack);
+    let outer_flow_exits = std::mem::take(&mut self.flow_exits_stack);
+
+    // Track `ref` parameters: they alias caller storage and may not be
+    // rebound, returned, or resized (LDP-0003 §8.1.2).
+    for param in &fn_def.parameters {
+      if param.pass_mode.is_ref() {
+        self.ref_params.insert(param.name.node.clone());
+      }
+    }
 
     // Track T? function parameters for unchecked-optional warnings
     for param in &fn_def.parameters {
@@ -4798,6 +8220,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         self
           .optional_vars_in_scope
           .insert(param.name.node.clone(), param.name.span.clone());
+      }
+      // A by-value parameter owns its copy, so returning it moves that copy to
+      // the caller (LDP-0003 §3.1.2). A scalar parameter owns nothing and is
+      // never moved-from.
+      if self.type_owns_heap_data(&param_type) {
+        self
+          .local_owned_vars
+          .insert(param.name.node.clone(), param.location.clone());
       }
     }
 
@@ -4816,9 +8246,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     self.current_return_type = Some(return_type);
 
+    // The static shape table is **function-local**: a local declaration may shadow a
+    // module-scope array of the same name, and a disagreement between two functions'
+    // locals must not poison either one. Module-scope shapes stay visible (the clone
+    // seeds the map), and the outer table is restored when the body ends
+    // (LDP-0003 §3.7).
+    let outer_array_shapes = self.array_var_extents.clone();
     for stmt in &fn_def.body {
       self.visit_stmt(stmt);
     }
+    self.array_var_extents = outer_array_shapes;
 
     // Warn about allocate() calls without matching release / on exit release
     self.emit_missing_release_warnings();
@@ -4851,6 +8288,20 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Restore the outer scope's branch-only variables.
     self.branch_only_vars = outer_branch_only_vars;
+
+    // Restore the per-function analysis state saved at entry. Module-level
+    // statements after this function must not see its `ref` parameters, frozen
+    // origins, owning locals, optional bindings, or control-flow state (R2).
+    self.optional_vars_in_scope = outer_optional_vars;
+    self.checked_optional_vars = outer_checked_optional;
+    self.local_owned_vars = outer_local_owned;
+    self.frozen_roots = outer_frozen_roots;
+    self.frozen_paths = outer_frozen_paths;
+    self.ref_params = outer_ref_params;
+    self.stack_lowerable_names = outer_stack_lowerable;
+    self.flow = outer_flow;
+    self.flow_entry_stack = outer_flow_entry;
+    self.flow_exits_stack = outer_flow_exits;
   }
 
   /// Function signature declarations introduce symbols (for imported functions).
@@ -4860,6 +8311,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   fn visit_fn_signature(&mut self, fn_signature: &FnSignatureStmt) {
     // Only process imported signatures; regular signatures are forward declarations
     if !fn_signature.is_import {
+      // The FFI return markers (`copy`, ownership `ref`, an extent clause) are
+      // import-only syntax (LDP-0003 §4.2.11). A forward declaration cannot
+      // promise a foreign buffer, and a Lale reference never escapes its
+      // function, so report the mismatch instead of ignoring it.
+      let carries_ffi_return = fn_signature.is_copy_return
+        || !fn_signature.return_extents.is_empty()
+        || matches!(
+          &fn_signature.return_type.kind,
+          ReturnTypeKind::Type(t) if matches!(t.ownership, TypeOwnership::Ref { .. })
+        );
+      if carries_ffi_return {
+        self.add_error(
+          "a `copy` return, a `ref` return type, and an extent clause are only valid on an \
+           `import fn signature` declaration (LDP-0003 §4.2.11)",
+          &fn_signature.return_type.location,
+        );
+      }
       return;
     }
 
@@ -4873,9 +8341,33 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_type_name(&param.type_annotation);
     }
 
+    // Resolve the FFI return contract first (LDP-0003 §3.3.2). Its diagnostics
+    // are authoritative for this declaration, so the generic "array return is
+    // not implemented" gate below must not fire on top of them.
+    let (ffi_return, ffi_errors) = crate::ffi::resolve_ffi_return(fn_signature);
+    let ffi_resolution_failed = !ffi_errors.is_empty();
+    for (message, location) in ffi_errors {
+      self.add_error(message, &location);
+    }
+    let has_contract = ffi_return.is_some();
+
     // Check return type for backend restrictions
     if let ReturnTypeKind::Type(return_type_name) = &fn_signature.return_type.kind {
       self.visit_type_name(return_type_name);
+      if !has_contract && !ffi_resolution_failed && return_type_name.is_array() {
+        // The type itself is valid; what is missing is ownership. A foreign
+        // function hands back a bare pointer, so the declaration must say
+        // whether Lale owns a copy or merely describes the library's buffer.
+        self.add_error(
+          "an imported array return must state its ownership: `returns ref of array of T of \
+           n elements` (non-owning) or `returns copy array of T of n elements` (Lale owns a \
+           deep copy; LDP-0003 §3.3.2)",
+          &return_type_name.location,
+        );
+      }
+    }
+    for param in &fn_signature.parameters {
+      self.reject_dynamic_array_in_position(&param.type_annotation, "dynamic array parameters");
     }
 
     let return_type = match &fn_signature.return_type.kind {
@@ -4928,6 +8420,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_expr(arg);
     }
     self.check_fn_call_param_units(fn_call);
+    self.check_inline_field_constructor_args(fn_call);
     self.invalidate_ref_passed_vars(fn_call);
 
     // Mark function as used (resolving a suite function name if present).
@@ -4958,6 +8451,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Track definite assignment: capture `var` definitions per branch, then
     // join them so a variable defined in only one branch is flagged branch-only.
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
     self.begin_branch();
     self.push_guard_frame(extract_facts(&if_stmt.condition.expr, then_polarity));
     self.push_ordering_guard_frame(extract_ordering_facts(
@@ -4972,6 +8466,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let then_defs = self.end_branch();
 
     for (cond, branch) in &if_stmt.else_if_branches {
+      // `else if` is rejected above; keep its body analysis independent of the
+      // then branch so a move there cannot leak into a sibling.
+      self.flow = flow_entry.clone();
       self.visit_condition(cond);
       let ei_polarity = !cond.negated;
       self.push_guard_frame(extract_facts(&cond.expr, ei_polarity));
@@ -4983,6 +8480,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.pop_ordering_guard_frame();
     }
 
+    self.flow = flow_entry.clone();
     self.begin_branch();
     if let Some(else_branch) = &if_stmt.else_branch {
       // For else-branch, we combine: facts from original condition being false,
@@ -5012,6 +8510,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let else_defs = self.end_branch();
 
     self.join_branch_defs(vec![then_defs, else_defs]);
+    // `if` always has an `else` branch, so the two exits are every path.
+    let flow_exits = self.flow_take_construct_exits();
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
   }
 
@@ -5039,6 +8540,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     let polarity = !when_stmt.condition.negated;
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
     self.begin_branch();
     self.push_guard_frame(extract_facts(&when_stmt.condition.expr, polarity));
     self.push_ordering_guard_frame(extract_ordering_facts(&when_stmt.condition.expr, polarity));
@@ -5051,6 +8553,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // `when` is one-sided: the body may not execute, so any `var` defined in it
     // is not definitely assigned afterwards.
     self.join_branch_defs(vec![body_defs, BranchDefs::default()]);
+    // The not-taken path is a live branch of the moved-from join as well.
+    let mut flow_exits = self.flow_take_construct_exits();
+    flow_exits.push(flow_entry.clone());
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
   }
 
@@ -5136,6 +8642,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let mut seen_guards: Vec<&Condition> = Vec::new();
     let mut branch_defs: Vec<BranchDefs> = Vec::new();
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
     for arm in &match_stmt.arms {
       if seen_guards
         .iter()
@@ -5167,6 +8674,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     branch_defs.push(self.end_branch());
 
     self.join_branch_defs(branch_defs);
+    // Every arm and the else arm is a path; include the entry state so an
+    // unmatched path (after an earlier error) cannot invent a move.
+    let mut flow_exits = self.flow_take_construct_exits();
+    flow_exits.push(flow_entry.clone());
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
   }
 
@@ -5225,12 +8737,20 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // with a non-positive range, etc.), so any `var` defined only in the body is
     // not definitely assigned after the loop.
     self.enter_construct();
+    let flow_entry = self.flow_snapshot();
     self.begin_branch();
+    self.loop_depth += 1;
     for stmt in &loop_stmt.body {
       self.visit_stmt(stmt);
     }
+    self.loop_depth -= 1;
     let body_defs = self.end_branch();
     self.join_branch_defs(vec![body_defs, BranchDefs::default()]);
+    // A `return` in the body moves on that path only; the loop may also run
+    // zero times, so the entry state is a live branch of the join.
+    let mut flow_exits = self.flow_take_construct_exits();
+    flow_exits.push(flow_entry.clone());
+    self.flow_join(&flow_entry, flow_exits);
     self.exit_construct();
 
     if let Some(cond) = &loop_stmt.post_condition {
@@ -5246,6 +8766,29 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       (Some(value), Some(expected_type)) => {
         // Return with a value - check type compatibility
         self.visit_expr(value);
+        // Returning a local moves its payload out of the frame, so a
+        // stack-lowered buffer would dangle (LDP-0003 §6.1.3).
+        if let Some(name) = Self::moved_identifier(value) {
+          self.block_stack_lowering(&name);
+        }
+
+        // A `ref` array parameter aliases the caller's storage; returning it
+        // would hand the caller's array to the return slot (LDP-0003 §3.1.4).
+        if let Some(name) = Self::moved_identifier(value)
+          && self.ref_params.contains(&name)
+          && self
+            .symbols
+            .lookup_var_type(&name)
+            .as_deref()
+            .is_some_and(|ty| TypeInference::dynamic_array_rank(ty).is_some())
+        {
+          self.add_error(
+            "a `ref` array parameter cannot be returned; it aliases the caller's array \
+             (LDP-0003 §3.1.4)"
+              .to_string(),
+            &ret.location,
+          );
+        }
 
         self.check_escaping_pointer_in_return(value, &ret.location);
 
@@ -5264,8 +8807,12 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           );
         }
 
-        // Type checking for return value
-        let value_type = self.expr_type(value);
+        // Type checking for return value. An array literal is typed by the
+        // declared return type, not by its own nesting (`return [[1.0, 2.0]]`
+        // from a `2D array of f64` function is the rectangular literal for that
+        // declaration, exactly as in `var m as 2D array of f64 = [[…]]`,
+        // LDP-0003 §4.2.13); see `returned_value_type`.
+        let value_type = self.returned_value_type(value, expected_type, &ret.location);
         let is_nothing_expr = matches!(value, Expr::NothingExpr);
         if value_type != "unknown" && expected_type != "nothing" {
           // If returning optional T?, the value can be concrete T (auto-wrapped)
@@ -5291,6 +8838,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       (Some(value), None) => {
         // No expected type (shouldn't happen in valid code)
         self.visit_expr(value);
+        if let Some(name) = Self::moved_identifier(value) {
+          self.block_stack_lowering(&name);
+        }
         self.check_escaping_pointer_in_return(value, &ret.location);
       }
       (None, Some(expected_type)) => {
@@ -5309,10 +8859,26 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         // No expected type and no return value - no checks needed
       }
     }
+
+    // A returned local hands its heap buffers to the caller, so the local is
+    // moved-from from here on: reading it again is a compile error until it is
+    // reinitialised (LDP-0003 §3.1.2). A parameter is caller-owned and a global
+    // is never moved-from, so only a recorded local moves. The return also ends
+    // this path.
+    if let Some(value) = &ret.value
+      && let Some(name) = Self::moved_identifier(value)
+      && self.local_owned_vars.contains_key(&name)
+    {
+      self.flow.moved.insert(name);
+    }
+    self.flow.terminated = true;
   }
 
   /// Exit program statement (no semantic analysis needed).
-  fn visit_exit_program(&mut self, _exit_program: &ExitProgramStmt) {}
+  fn visit_exit_program(&mut self, _exit_program: &ExitProgramStmt) {
+    // `exit program` ends this path, like a `return` (without moving anything).
+    self.flow.terminated = true;
+  }
 
   /// Exit loop statement (no semantic analysis needed).
   fn visit_exit_loop(&mut self, _exit_loop: &ExitLoopStmt) {}
@@ -5337,12 +8903,20 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   fn visit_debug(&mut self, debug: &DebugStmt) {
     self.visit_expr(&debug.value);
     self.check_expr_type_is_concrete(&debug.value, &debug.location, "debug");
+    // An array literal carries no declared element type of its own, so `debug`
+    // and the output statements share one diagnostic for it (LDP-0003 Z1.02).
+    // A typed array operand — a variable, a field read, a partial index, or a
+    // call result — is rendered like `write` renders it (V-12).
+    self.reject_array_literal_operand(&debug.value, &debug.location, "debug");
   }
 
   /// Stdin statement: validates the target is of type text.
   /// The variable is defined by a synthetic VarDefStmt injected by the AST builder.
   fn visit_stdin(&mut self, stdin: &StdinStmt) {
     let var_name = stdin.target.node.join(".");
+    // `read` reinitialises the target, so a previous move no longer applies
+    // (LDP-0003 §3.1.2).
+    self.flow.moved.remove(&var_name);
     if let Some(symbol) = self.symbols.lookup_var_symbol(&var_name).unwrap_or(None) {
       if symbol.data_type != "text" {
         self.add_error(
@@ -5650,8 +9224,25 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.visit_expr(&bin.right);
     self.check_binary_operand_types(bin);
 
-    // Division-by-zero guard check
-    if matches!(bin.operator, BinaryOp::Div | BinaryOp::Mod) && !self.is_guarded_nonzero(&bin.right)
+    // `o == nothing` / `o != nothing` is a presence check, so it satisfies the
+    // unchecked-optional warning just like `has value` / `has no value`.
+    if matches!(bin.operator, BinaryOp::Eq | BinaryOp::NotEq) {
+      if is_nothing_expression(&bin.left) {
+        self.record_optional_check(&bin.right);
+      } else if is_nothing_expression(&bin.right) {
+        self.record_optional_check(&bin.left);
+      }
+    }
+
+    // Division-by-zero guard check. An array divisor is checked element by
+    // element at run time (each element's scalar operation carries its own zero
+    // check, LDP-0003 §3.7), so the scalar "is the whole divisor provably
+    // non-zero" heuristic does not apply to an array operand.
+    let array_operand = TypeInference::dynamic_array_rank(&self.expr_type(&bin.left)).is_some()
+      || TypeInference::dynamic_array_rank(&self.expr_type(&bin.right)).is_some();
+    if !array_operand
+      && matches!(bin.operator, BinaryOp::Div | BinaryOp::Mod)
+      && !self.is_guarded_nonzero(&bin.right)
     {
       let op_name = if matches!(bin.operator, BinaryOp::Div) {
         "division"
@@ -5747,8 +9338,94 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // can no longer be treated as a compile-time constant for div-zero analysis.
       if let Some(name) = lvalue_root_name(&un.operand) {
         self.symbols.mark_variable_shared(&name);
+        self.block_stack_lowering(&name);
+        // Writes through the pointer mutate the origin, so it is no longer a
+        // compile-time constant seed (LDP-0003 §2.1.6).
+        self.mutated_array_globals.insert(name);
       }
       self.visit_expr(&un.operand);
+    } else if matches!(un.operator, UnaryOp::RefTo) {
+      // `ref to x`: the operand must be addressable, stored count-carrying
+      // storage (LDP-0003 §3.1.4). A temporary is rejected because it is
+      // released at the end of the expression and the reference would dangle.
+      self.visit_expr(&un.operand);
+      // A reference to long-lived storage must be provably stable across the
+      // whole module; the obligation is checked after the module is
+      // visited, because a write may sit in a later function.
+      self.record_shared_borrow(&un.operand, &un.location);
+      // Writes through the reference mutate the origin, so it is no longer a
+      // compile-time constant seed (LDP-0003 §2.1.6). The reference is a borrow,
+      // not an address escape, so it does not mark the origin `is_shared` (which
+      // would also make it un-borrowable).
+      if let Some(root) = lvalue_root_name(&un.operand) {
+        self.block_stack_lowering(&root);
+        self.symbols.mark_variable_reassigned(&root);
+        self.mutated_array_globals.insert(root);
+      }
+      // An `inline` field already reads as a reference over its own bytes, so
+      // `ref to s.values` is the explicit spelling of that same reference — it
+      // is not `ref of ref` (LDP-0003 §3.2.3). The view addresses the object's
+      // bytes, so the object itself must be stored: a temporary struct would
+      // leave the reference pointing at storage nobody owns.
+      if self.is_inline_field_access(&un.operand) {
+        let stored = match un.operand.as_ref() {
+          Expr::MemberAccess(access) => Self::is_stored_place(&access.object),
+          Expr::Grouped(inner) => match inner.as_ref() {
+            Expr::MemberAccess(access) => Self::is_stored_place(&access.object),
+            _ => false,
+          },
+          _ => false,
+        };
+        if !stored {
+          self.add_error(
+            "`ref to` requires an addressable stored value; a temporary cannot be \
+             referenced (LDP-0003 §3.1.4)",
+            &un.location,
+          );
+        }
+      } else {
+        let operand_type = self.expr_type(&un.operand);
+        let is_content = operand_type == "text" || operand_type == "binary";
+        if TypeInference::type_string_contains_reference(&operand_type) {
+          self.add_error(
+            "a reference cannot point at another reference (`ref of ref of T` is not \
+             allowed in Lale 1.0.0, LDP-0003 §3.1.4)",
+            &un.location,
+          );
+        } else if TypeInference::dynamic_array_rank(&operand_type).is_none() && !is_content {
+          self.add_error(
+            format!(
+              "`ref to` requires a count-carrying value (an array, `text`, or `binary`), got \
+               '{operand_type}' (LDP-0003 §3.1.4)"
+            ),
+            &un.location,
+          );
+        } else if !self.is_referenceable_storage(&un.operand) {
+          self.add_error(
+            "`ref to` requires an addressable stored value; a temporary cannot be \
+             referenced (LDP-0003 §3.1.4)",
+            &un.location,
+          );
+        }
+      }
+    } else if matches!(un.operator, UnaryOp::CopyOf) {
+      // `copy of x`: an owning deep copy from an owning value or a reference.
+      self.visit_expr(&un.operand);
+      let operand_type = self.expr_type(&un.operand);
+      let target = match TypeInference::strip_reference_prefix(&operand_type) {
+        Some((_, inner)) => inner,
+        None => &operand_type,
+      };
+      let is_content = target == "text" || target == "binary";
+      if TypeInference::dynamic_array_rank(target).is_none() && !is_content {
+        self.add_error(
+          format!(
+            "`copy of` requires an array, `text`, `binary`, or a reference to one, got \
+             '{operand_type}' (LDP-0003 §3.1.4)"
+          ),
+          &un.location,
+        );
+      }
     } else if matches!(un.operator, UnaryOp::ValueOf) {
       // `value of expr`: unwraps an optional type
       // The operand must be an optional type (T?).
@@ -5770,24 +9447,117 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       un.operator,
       UnaryOp::TypeOf | UnaryOp::SizeOf | UnaryOp::UnitOf
     ) {
-      // Query operators: valid on any expression
+      // Query operators: valid on any expression. A dynamic-array operand may
+      // be an rvalue now: code generation materialises its descriptor and
+      // releases it at the end of the statement (LDP-0003 §3.1.2).
       self.visit_expr(&un.operand);
-    } else if un.operator == UnaryOp::CountOf {
-      // `#count of` is only valid on arrays.
-      let operand_type = self.expr_type_with_context(&un.operand, None);
-      if !operand_type.contains('[') {
-        self.add_error(
-          format!(
-            "`#count of` requires an array, got: {}. Use `text.chars` or `text.bytes` for text length.",
-            operand_type
-          ),
-          &un.location,
-        );
+      if un.operator == UnaryOp::SizeOf {
+        // `size of` measures a *typed* value. An array literal has no element
+        // type, and a bare numeric literal has no numeric type, so there is no
+        // size to compute — the same defect `write` and `debug` already reject
+        // for an untyped array literal (LDP-0003 Z1.02). Code generation would
+        // otherwise fall back to a meaningless default.
+        if !self.reject_array_literal_operand(&un.operand, &un.location, "size of") {
+          let operand_type = self.expr_type(&un.operand);
+          if operand_type == "unknown" {
+            self.add_error(
+              "`size of` needs a typed operand: this expression has no type of its own. \
+               Use an explicit conversion (for example `1 as i32`) or bind the value to a \
+               declared variable first"
+                .to_string(),
+              &un.location,
+            );
+          }
+        }
       }
-      self.visit_expr(&un.operand);
+      if un.operator == UnaryOp::UnitOf {
+        // Fold the unit while the array-shape table is available: `determinant`
+        // raises the element unit to the square extent (LDP-0003 §3.7), and IR
+        // generation has no shape table (T-046). A variable keeps its recorded
+        // unit text — that is what `#unit of` has always reported, including the
+        // `1` a cancelled ratio carries — and every other expression folds
+        // through `UnitComputer`. A unitless or unknown operand yields the empty
+        // text.
+        let recorded = match &*un.operand {
+          Expr::Identifier(id) => {
+            let symbol = match self.symbols.lookup_var_symbol(id.name()) {
+              Ok(symbol) => symbol,
+              Err(error) => {
+                self.add_error(
+                  format!("internal symbol-table failure while folding `#unit of`: {error}"),
+                  &un.location,
+                );
+                None
+              }
+            };
+            symbol
+              .and_then(|symbol| symbol.physical_unit.clone())
+              .map(|unit| {
+                // A declared unit is stored with its brackets; an inferred
+                // dimensionless unit is stored as `1`. Report both in the
+                // canonical `<unit>` form.
+                if unit.is_empty() {
+                  String::new()
+                } else if unit.starts_with('<') {
+                  unit
+                } else {
+                  format!("<{unit}>")
+                }
+              })
+          }
+          _ => None,
+        };
+        let text = match recorded {
+          Some(text) => text,
+          None => match self.expr_unit(&un.operand) {
+            ExprUnit::Unit(unit) => format!("<{unit}>"),
+            ExprUnit::Unitless | ExprUnit::Unknown => String::new(),
+          },
+        };
+        self.symbols.record_unit_of_fold(&un.location, text);
+      }
     } else {
       // Other unary operators (Neg, Not, Invert, etc.)
       self.visit_expr(&un.operand);
+      // A component-wise unary operation follows the scalar operator's rules
+      // for the element type (LDP-0003 §3.7). The scalar path leaves many
+      // invalid combinations to run time; the array rule reports them here
+      // because the generated loop cannot see the element type.
+      let operand_type = self.expr_type(&un.operand);
+      if let Some(element) = TypeInference::dynamic_array_element_type(&operand_type) {
+        let supported = if TypeInference::dynamic_array_rank(element).is_some() {
+          false
+        } else {
+          match un.operator {
+            // Scalar negation is defined for signed integers and floats only:
+            // an unsigned element has no negative representation (the runtime's
+            // `Neg` rejects an unsigned operand).
+            UnaryOp::Neg => {
+              matches!(
+                element,
+                "i8" | "i16" | "i32" | "i64" | "f16" | "f32" | "f64"
+              )
+            }
+            UnaryOp::Not => element == "bool",
+            // `Bool` is excluded: the runtime's `BitNot` accepts integer
+            // operands only, and `not` is the boolean spelling.
+            UnaryOp::Invert => matches!(
+              element,
+              "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "byte"
+            ),
+            _ => false,
+          }
+        };
+        if !supported {
+          self.add_error(
+            format!(
+              "a component-wise unary operation needs an element type that supports it; \
+               '{operand_type}' has element type '{element}' (LDP-0003 §3.7)"
+            ),
+            &un.location,
+          );
+        }
+      }
     }
   }
 
@@ -5803,6 +9573,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.visit_expr(&conv.operand);
     // Check target type for backend restrictions
     self.visit_type_name(&conv.target_type);
+
+    // Converting to a dynamic array would have to produce an independent
+    // descriptor and payload; that is the by-value copy defined by LDP-0003.
+    if conv.target_type.array_element.is_some() {
+      self.add_error(
+        "conversions to a dynamic array type are not implemented yet (LDP-0003)",
+        &conv.location,
+      );
+      return;
+    }
 
     let target_type_str = TypeInference::type_name_to_string(&conv.target_type);
 
@@ -5901,6 +9681,20 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
 
     let name = id.name();
+
+    // A moved-from variable owns nothing: reading it would read freed storage.
+    // The source is only a `return` of a local, so only the linear use after it
+    // is reported here (LDP-0003 §3.1.2).
+    if self.flow.moved.contains(name) {
+      self.add_error(
+        format!(
+          "Variable '{name}' was moved by an earlier `return`, so it is moved-from here. \
+           Reading it is a compile error; assign it a new value before using it \
+           (design: LDP-0003 §3.1.2)"
+        ),
+        &id.location,
+      );
+    }
 
     // Check for post-branch access of arm-bound variables
     if self.branch_only_vars.contains_key(name) {
@@ -6021,6 +9815,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     for part in &lit.parts {
       if let StringPart::EmbeddedValue(expr) = part {
         self.visit_expr(expr);
+        self.reject_rvalue_dynamic_array_operand(expr, "interpolating");
       }
     }
   }
@@ -6029,6 +9824,12 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   fn visit_array_literal(&mut self, lit: &ArrayLiteral) {
     for elem in &lit.elements {
       self.visit_expr(elem);
+    }
+    if let Some(fill) = &lit.fill {
+      self.visit_expr(fill);
+    }
+    if let Some(count) = &lit.fill_count {
+      self.visit_expr(count);
     }
   }
 
@@ -6067,36 +9868,124 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             );
           }
         }
-        "vec2" => {
-          if fn_call.arguments.len() != 2 {
+        "transpose" => {
+          // A built-in array operation (LDP-0003 §3.7): one rank-2 operand.
+          if fn_call.arguments.len() != 1 {
             self.add_error(
               format!(
-                "vec2 constructor expects 2 arguments but got {}",
+                "transpose expects 1 argument (a 2D array) but got {}",
                 fn_call.arguments.len()
               ),
               &fn_call.location,
             );
+          } else {
+            let argument_type = self.expr_type(&fn_call.arguments[0]);
+            match TypeInference::dynamic_array_rank(&argument_type) {
+              Some(2) => {}
+              Some(rank) => {
+                // A bare nested literal gets the jagged rank-1 spelling, so the fix is
+                // to give it the rectangular type first (LDP-0003 §3.7).
+                let hint = if rank == 1 && argument_type.starts_with("array of array of") {
+                  ". Bind the nested literal to a 2D array variable first, e.g. \
+                   `var m as 2D array of i32 = [[1, 2], [3, 4]]`"
+                } else {
+                  ""
+                };
+                self.add_error(
+                  format!(
+                    "transpose requires a 2D array; '{argument_type}' has rank {rank}{hint} \
+                     (LDP-0003 §3.7)"
+                  ),
+                  &fn_call.location,
+                );
+              }
+              None => self.add_error(
+                format!(
+                  "transpose requires a 2D array; got '{argument_type}'. Bind an untyped \
+                   literal to a 2D array variable first (LDP-0003 §3.7)"
+                ),
+                &fn_call.location,
+              ),
+            }
           }
         }
-        "vec3" => {
-          if fn_call.arguments.len() != 3 {
+        "determinant" | "inverse" => {
+          // Built-in array operations (LDP-0003 §3.7): one square rank-2
+          // matrix with floating-point elements.
+          let operation = fn_name.as_str();
+          if fn_call.arguments.len() != 1 {
             self.add_error(
               format!(
-                "vec3 constructor expects 3 arguments but got {}",
+                "{operation} expects 1 argument (a square 2D array) but got {}",
                 fn_call.arguments.len()
               ),
               &fn_call.location,
             );
+          } else {
+            let argument = &fn_call.arguments[0];
+            let argument_type = self.expr_type(argument);
+            match TypeInference::dynamic_array_rank(&argument_type) {
+              Some(2) => {
+                // A rank-2 spelling always carries an element type; only a
+                // non-dynamic spelling returns `None`.
+                let element = match TypeInference::dynamic_array_element_type(&argument_type) {
+                  Some(element) => element,
+                  None => ice!(
+                    "rank-2 array type '{argument_type}' has no element type — \
+                     split_dynamic_array is inconsistent"
+                  ),
+                };
+                if !matches!(element, "f16" | "f32" | "f64") {
+                  self.add_error(
+                    format!(
+                      "{operation} requires a floating-point element type; '{argument_type}' \
+                       has elements of type '{element}'. Lale performs no implicit numeric \
+                       conversion (LDP-0003 §3.7)"
+                    ),
+                    &fn_call.location,
+                  );
+                } else {
+                  if let Some(shape) = self.static_array_shape(argument)
+                    && shape.len() == 2
+                    && shape[0] != shape[1]
+                  {
+                    self.add_error(
+                      format!(
+                        "{operation} requires a square matrix; '{argument_type}' is {} \
+                         (LDP-0003 §3.7)",
+                        render_shape(&shape)
+                      ),
+                      &fn_call.location,
+                    );
+                  }
+                  if operation == "determinant" {
+                    self.check_determinant_unit_rule(argument, &argument_type, &fn_call.location);
+                  }
+                }
+              }
+              Some(_rank) if Self::is_array_literal_expr(argument) => self.add_error(
+                format!(
+                  "{operation} requires a 2D array; got '{argument_type}'. Bind an untyped \
+                   literal to a 2D array variable first (LDP-0003 §3.7)"
+                ),
+                &fn_call.location,
+              ),
+              Some(rank) => self.add_error(
+                format!(
+                  "{operation} requires a 2D array; '{argument_type}' has rank {rank} \
+                   (LDP-0003 §3.7)"
+                ),
+                &fn_call.location,
+              ),
+              None => self.add_error(
+                format!(
+                  "{operation} requires a 2D array; got '{argument_type}'. Bind an untyped \
+                   literal to a 2D array variable first (LDP-0003 §3.7)"
+                ),
+                &fn_call.location,
+              ),
+            }
           }
-        }
-        "vec4" if fn_call.arguments.len() != 4 => {
-          self.add_error(
-            format!(
-              "vec4 constructor expects 4 arguments but got {}",
-              fn_call.arguments.len()
-            ),
-            &fn_call.location,
-          );
         }
         _ => {}
       }
@@ -6106,6 +9995,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_expr(arg);
     }
     self.check_fn_call_param_units(fn_call);
+    self.check_inline_field_constructor_args(fn_call);
     self.invalidate_ref_passed_vars(fn_call);
 
     // Validate module-qualified calls (`math.double`): the first path segment must
@@ -6171,11 +10061,93 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Check private field access for reads
     let object_type = self.expr_type(&acc.object);
+    // A reference reads through for its target's members (`r.bytes` on a
+    // `ref of text`, `r.capacity` on a `ref of array of T`; LDP-0003 §3.1.4).
+    let effective_type = match TypeInference::strip_reference_prefix(&object_type) {
+      Some((_readonly, inner)) => inner,
+      None => object_type.as_str(),
+    };
+
+    // Array introspection (LDP-0003 §2.1.3, §4.2.14). The rules live here, not
+    // only in `expr_type_with_context`, because a `write` operand or a call
+    // argument never asks for the member's type during analysis: without this
+    // check the mistake reached code generation as an internal compiler error
+    // or a runtime `ExtractField` failure. Both introspection members accept an
+    // rvalue array: its descriptor is materialised and released at the end of
+    // the statement (LDP-0003 §3.1.2).
+    if is_array_type_str(effective_type) {
+      match acc.member.node.as_str() {
+        "elements" | "dimensions" | "rank" => {}
+        // `.ptr` hands out the payload's address, so a write through it can
+        // change the value; the array is no longer a constant seed
+        // (LDP-0003 §2.1.6).
+        "ptr" => {
+          if let Some(root) = lvalue_root_name(&acc.object) {
+            self.block_stack_lowering(&root);
+            // A write through the payload pointer changes the value, so the
+            // declared initialiser is not the value at every use.
+            self.symbols.mark_variable_reassigned(&root);
+            self.mutated_array_globals.insert(root);
+          }
+        }
+        "capacity" if TypeInference::dynamic_array_rank(effective_type) == Some(1) => {}
+        "capacity" => self.add_error(
+          format!(
+            "'.capacity' is only defined on a rank-1 array; '{effective_type}' is \
+             rectangular and has no spare capacity (LDP-0003 §2.1.3)"
+          ),
+          &acc.location,
+        ),
+        other => self.add_error(
+          format!(
+            "Array type '{effective_type}' has no member '{other}'; arrays expose \
+             '.elements', '.dimensions', '.rank', '.ptr', and (rank 1) '.capacity'"
+          ),
+          &acc.location,
+        ),
+      }
+      return;
+    }
+
+    // The array properties are type-directed: `.elements` and `.dimensions`
+    // are properties of an array, not reserved words. A user type may declare
+    // a field of either name, and ordinary member access resolves it
+    // (LDP-0003 §2.1.11, "no reserved words"). `rank`, `capacity`, and `ptr`
+    // are likewise ordinary field names; only an undeclared one is a property
+    // misuse.
+    if effective_type != "unknown" {
+      let member = acc.member.node.as_str();
+      let declared = match effective_type {
+        "text" => matches!(member, "ptr" | "bytes" | "chars"),
+        "binary" => matches!(member, "ptr" | "bytes"),
+        other => self
+          .symbols
+          .lookup_type(other)
+          .is_some_and(|type_info| type_info.fields.iter().any(|(field, ..)| field == member)),
+      };
+      if !declared {
+        match member {
+          "ptr" => self.add_error(
+            format!(
+              "'.ptr' requires an array, `text`, `binary`, or a type with a 'ptr' field, \
+               got '{object_type}'"
+            ),
+            &acc.location,
+          ),
+          "elements" | "dimensions" | "rank" | "capacity" => self.add_error(
+            format!("'.{member}' requires an array, got '{object_type}'"),
+            &acc.location,
+          ),
+          _ => {}
+        }
+      }
+    }
+
     if object_type != "text"
       && object_type != "unknown"
       && let Some(type_info) = self.symbols.lookup_type(&object_type)
     {
-      for (tf_name, _tf_type, _tf_unit, is_private) in &type_info.fields {
+      for (tf_name, _tf_type, _tf_unit, is_private, _is_inline) in &type_info.fields {
         if tf_name == &acc.member.node && *is_private {
           let current_module = self
             .current_module_path
@@ -6205,8 +10177,33 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Try to get the array type to check bounds
     let array_type = self.expr_type(&idx.array);
 
-    for (dim_idx, index) in idx.indices.iter().enumerate() {
-      // Check for 1-based indexing violations: literal 0 or negative indices
+    // A dynamic array takes exactly one index per dimension. Fewer would yield a
+    // sub-array (a row), which is supported only where the element type is itself
+    // an array (the jagged form); more would index a scalar. Both are reported
+    // here so code generation never sees an arity it cannot honour.
+    if TypeInference::dynamic_array_rank(&array_type).is_some() {
+      let given = idx.indices.len() as u64;
+      let layers = Self::dynamic_array_layer_ranks(&array_type);
+      let depth: u64 = layers.iter().sum();
+      // A partial index is an lvalue designating the stored row or plane of a
+      // rectangular array (LDP-0003 §2.1.7), so every count from 1 to the full
+      // depth is valid; only indexing past the innermost scalar is an error.
+      if given > depth {
+        let innermost = Self::innermost_element_type(&array_type);
+        let noun = if depth == 1 { "index" } else { "indices" };
+        self.add_error(
+          format!(
+            "`[...]` was applied {given} times to '{array_type}': {depth} {noun} reach '{innermost}', which is not an array"
+          ),
+          &idx.location,
+        );
+      }
+    }
+
+    for index in &idx.indices {
+      // A literal 0 (or a negative literal) violates the 1-based indexing rule,
+      // which is statically known. Bounds against a live extent are a runtime
+      // check: an array type carries no extent (LDP-0003 §2.1.4).
       match index {
         Expr::IntLiteral(int_lit) => {
           if int_lit.value <= 0 {
@@ -6218,19 +10215,6 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
               &idx.location,
             );
           }
-
-          // Check upper bounds if we can extract dimension size from the array type
-          if let Some(dimension_size) = self.extract_dimension_from_type(&array_type, dim_idx)
-            && int_lit.value > dimension_size as i64
-          {
-            self.add_error(
-                format!(
-                  "Array index out of bounds: dimension {} has size {} but got literal {}. Valid range is 1..{}.",
-                  dim_idx + 1, dimension_size, int_lit.value, dimension_size
-                ),
-                &idx.location,
-              );
-          }
         }
         Expr::UintLiteral(uint_lit) if uint_lit.value == 0 => {
           // Unsigned literals: 0 is invalid (must be >= 1)
@@ -6239,22 +10223,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             &idx.location,
           );
         }
-        Expr::UintLiteral(uint_lit) => {
-          // Check upper bounds if we can extract dimension size from the array type
-          if let Some(dimension_size) = self.extract_dimension_from_type(&array_type, dim_idx)
-            && uint_lit.value > dimension_size as u64
-          {
-            self.add_error(
-                format!(
-                  "Array index out of bounds: dimension {} has size {} but got literal {}. Valid range is 1..{}.",
-                  dim_idx + 1, dimension_size, uint_lit.value, dimension_size
-                ),
-                &idx.location,
-              );
-          }
-        }
         _ => {}
       }
+
+      // The subscript must be an integer. A bare literal has no type of its own
+      // (`expr_type` returns "unknown") and is accepted here; its value is
+      // covered by the 1-based check above. A typed non-integer index would
+      // otherwise reach code generation and abort with an internal compiler
+      // error, so reject it with an ordinary located diagnostic (LDP-0003
+      // §2.1.4).
+      let index_type = self.expr_type(index);
+      if index_type != "unknown" && !Self::is_integer_type_name(&index_type) {
+        self.add_error(
+          format!("array index must have an integer type, not '{index_type}' (LDP-0003 §2.1.4)"),
+          &self.expr_location(index),
+        );
+      }
+
       self.visit_expr(index);
     }
   }
@@ -6294,44 +10279,80 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   }
 
   /// Type name validation: checks for backend-specific restrictions, and the language's
-  /// array-notation rules (doc/array_type.md §6).
+  /// array-notation rules (LDP-0003 §4.2.12).
   ///
-  /// Two array notations must never reach code generation: the nested spelling
-  /// `array of array of T` (forbidden — the multi-dimensional spelling is `ND array of T`), and
-  /// the dynamic array type itself, which is not implemented yet. The grammar accepts the nested
-  /// spelling on purpose, so that this diagnostic can name the fix instead of the parser reporting
-  /// an unexpected token.
+  /// A dynamic array (`array of T` or `ND array of T`) is implemented (LDP-0003):
+  /// it is a `2 + rank`-word descriptor whose payload is constructed from a
+  /// literal and indexed per dimension. The jagged form (`array of array of T`) is a
+  /// rank-1 array whose element carries its own descriptor and buffer, so it is
+  /// accepted as well (LDP-0003).
   fn visit_type_name(&mut self, type_name: &TypeName) {
-    let Some(element) = type_name.array_element.as_deref() else {
-      return;
-    };
-
-    // Depth 1 is `array of T`, depth 2 is `array of array of T`, and so on.
-    let mut depth = 1usize;
-    let mut leaf: &TypeName = element;
-    while let Some(next) = leaf.array_element.as_deref() {
-      depth += 1;
-      leaf = next;
+    // Ownership wrappers (LDP-0003 §3.1.4). `view of T` stays deferred; a
+    // reference is accepted when its source is a count-carrying type.
+    match type_name.ownership {
+      TypeOwnership::View { .. } => {
+        self.add_error(
+          "view types (`view of T`) are not implemented yet (design: LDP-0003 2.0.0)",
+          &type_name.location,
+        );
+        return;
+      }
+      TypeOwnership::Ref { .. } => {
+        self.validate_reference_source(type_name);
+        // The wrapped type still has to satisfy the array rules below.
+      }
+      TypeOwnership::Owned => {}
     }
 
-    if depth >= 2 {
-      let leaf_str = TypeInference::type_name_to_string(leaf);
-      let written = format!("{}{}", "array of ".repeat(depth), leaf_str);
+    if type_name.array_element.is_none() {
+      return;
+    }
+
+    // A reference may not appear in an array element, directly or through a
+    // struct field (LDP-0003 §2.1.9): copying the array would copy non-owning
+    // handles shallowly and alias the referenced data.
+    if let Some(element) = &type_name.array_element
+      && self.type_contains_reference(&TypeInference::type_name_to_string(element))
+    {
       self.add_error(
-        format!(
-          "an array's element type may not itself be an array (`{}`): write `{}D array of {}` \
-           for a {}-dimensional array",
-          written, depth, leaf_str, depth
-        ),
+        "an array element type cannot be a reference or contain one (`array of ref of T`, \
+         or a struct with a `ref` field; LDP-0003 §2.1.9, §3.1.4)",
+        &type_name.location,
+      );
+    }
+
+    // Optional dynamic arrays (`array of T?`) are accepted: the value is the
+    // generic optional packing around the array descriptor, used by `grow`'s
+    // optional initialiser and by optional-returning operations (LDP-0003
+    // §2.1.8, Annex B).
+
+    if type_name.rank == 0 {
+      self.add_error(
+        "an array's rank must be at least 1 (`0D array of T` is not a valid type)",
         &type_name.location,
       );
       return;
     }
 
-    self.add_error(
-      "dynamic array types (`array of T`) are not implemented yet (design: doc/array_type.md)",
-      &type_name.location,
-    );
+    if type_name.rank > 1 {
+      // Every rank has a descriptor layout and a row-major payload. A rank whose
+      // descriptor size does not fit the ABI's u32 size field has no layout, so
+      // reject it clearly rather than reaching code generation.
+      if crate::ir::dynamic_array_descriptor_fields(type_name.rank).is_none() {
+        self.add_error(
+          format!(
+            "a {}D array has no descriptor layout (the descriptor size must fit in 32 bits)",
+            type_name.rank
+          ),
+          &type_name.location,
+        );
+      }
+    }
+
+    // The jagged form nests a descriptor inside a descriptor; each inner array owns
+    // its own buffer, so construction, copying, and destruction recurse one level
+    // per nested descriptor (LDP-0003 §2.1.7). `ref` / `view` wrappers and
+    // optionals were already rejected above, before this point.
   }
 
   /// Parameter (analyzed via enter_function).
@@ -6362,6 +10383,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// The shadowing check is handled by visit_var_var on the synthetic VarDefStmt.
   fn visit_range(&mut self, range: &Range) {
     self.visit_type_name(&range.var_type);
+    // A loop variable is a counter, never a container. Code generation rejects
+    // array-typed loop variables, so report it here with a real diagnostic.
+    if range.var_type.is_array() {
+      self.add_error(
+        "a loop variable cannot have an array type (LDP-0003)",
+        &range.location,
+      );
+    }
     self.visit_expr(&range.from);
     self.visit_expr(&range.to);
     if let Some(step) = &range.step {
@@ -6403,15 +10432,23 @@ fn check_binary_operand_types_impl(analyzer: &mut SemanticAnalyzer, bin: &Binary
     .map(|ctx| analyzer.expr_type_with_context(&bin.right, Some(ctx)))
     .unwrap_or_else(|| analyzer.expr_type(&bin.right));
 
-  // Check for untyped literals in expressions (they return "unknown")
-  let left_is_untyped_literal = matches!(
-    &*bin.left,
-    Expr::IntLiteral(_) | Expr::UintLiteral(_) | Expr::FloatLiteral(_) | Expr::HexLiteral(_)
-  ) && left_type == "unknown";
-  let right_is_untyped_literal = matches!(
-    &*bin.right,
-    Expr::IntLiteral(_) | Expr::UintLiteral(_) | Expr::FloatLiteral(_) | Expr::HexLiteral(_)
-  ) && right_type == "unknown";
+  // Check for untyped literals in expressions (they return "unknown"). An
+  // array literal is untyped when its element type could not be inferred
+  // (`array of unknown`) or it lists no elements (`[]`): the other operand's
+  // array type supplies both (LDP-0003 §3.7).
+  let is_untyped_literal = |expr: &Expr, ty: &str| {
+    let scalar_literal = matches!(
+      expr,
+      Expr::IntLiteral(_) | Expr::UintLiteral(_) | Expr::FloatLiteral(_) | Expr::HexLiteral(_)
+    ) && ty == "unknown";
+    let array_literal =
+      matches!(expr, Expr::ArrayLiteral(_)) && (ty == "[]" || ty.contains("unknown"));
+    scalar_literal || array_literal
+  };
+  let left_is_untyped_literal = is_untyped_literal(&bin.left, &left_type);
+  let right_is_untyped_literal = is_untyped_literal(&bin.right, &right_type);
+  let left_is_array_literal = matches!(&*bin.left, Expr::ArrayLiteral(_));
+  let right_is_array_literal = matches!(&*bin.right, Expr::ArrayLiteral(_));
 
   // Both operands are untyped literals - reject (must have explicit types)
   if left_is_untyped_literal && right_is_untyped_literal {
@@ -6430,6 +10467,13 @@ fn check_binary_operand_types_impl(analyzer: &mut SemanticAnalyzer, bin: &Binary
   // If only one operand is an untyped literal, we can infer its type from the other operand
   // Try to do context-aware type inference
   if left_is_untyped_literal && right_type != "unknown" {
+    // An array literal takes the other operand's array type whole; a scalar
+    // literal takes its element type.
+    let context = if left_is_array_literal {
+      right_type.clone()
+    } else {
+      literal_inference_context(&right_type).to_string()
+    };
     // Special case: pointer arithmetic with literal offset
     // For `ptr + literal` or `ptr - literal`, the literal should infer as u64 (offset), not pointer
     if left_type == "unknown"
@@ -6442,12 +10486,17 @@ fn check_binary_operand_types_impl(analyzer: &mut SemanticAnalyzer, bin: &Binary
       return check_binary_type_compatibility(analyzer, bin, "u64", &right_type);
     }
     // Try to re-evaluate left with right's type as context
-    let inferred_left_type = analyzer.expr_type_with_context(&bin.left, Some(&right_type));
+    let inferred_left_type = analyzer.expr_type_with_context(&bin.left, Some(&context));
     if inferred_left_type != "unknown" {
       // Successfully inferred type from context, use it
       return check_binary_type_compatibility(analyzer, bin, &inferred_left_type, &right_type);
     }
   } else if right_is_untyped_literal && left_type != "unknown" {
+    let context = if right_is_array_literal {
+      left_type.clone()
+    } else {
+      literal_inference_context(&left_type).to_string()
+    };
     // Special case: pointer arithmetic with literal offset
     // For `ptr + literal` or `ptr - literal`, the literal should infer as u64 (offset), not pointer
     if right_type == "unknown"
@@ -6461,7 +10510,7 @@ fn check_binary_operand_types_impl(analyzer: &mut SemanticAnalyzer, bin: &Binary
       }
     }
     // Try to re-evaluate right with left's type as context
-    let inferred_right_type = analyzer.expr_type_with_context(&bin.right, Some(&left_type));
+    let inferred_right_type = analyzer.expr_type_with_context(&bin.right, Some(&context));
     if inferred_right_type != "unknown" {
       // Successfully inferred type from context, use it
       return check_binary_type_compatibility(analyzer, bin, &left_type, &inferred_right_type);
@@ -6485,6 +10534,15 @@ fn check_binary_operand_types_impl(analyzer: &mut SemanticAnalyzer, bin: &Binary
   check_binary_type_compatibility(analyzer, bin, &left_type, &right_type);
 }
 
+/// Whether `expr` is `nothing`, possibly parenthesised.
+fn is_nothing_expression(expr: &Expr) -> bool {
+  match expr {
+    Expr::NothingExpr => true,
+    Expr::Grouped(inner) => is_nothing_expression(inner),
+    _ => false,
+  }
+}
+
 /// Helper: Check binary operation type compatibility and report errors
 fn check_binary_type_compatibility(
   analyzer: &mut SemanticAnalyzer,
@@ -6492,49 +10550,82 @@ fn check_binary_type_compatibility(
   left_type: &str,
   right_type: &str,
 ) {
+  // `optional == nothing` / `optional != nothing` tests presence (LDP-0003
+  // §3.1.2). It is not an array operation even when the optional's payload is
+  // an array, and `nothing` has no meaning against a non-optional operand.
+  if matches!(bin.operator, BinaryOp::Eq | BinaryOp::NotEq) {
+    let left_nothing = is_nothing_expression(&bin.left);
+    let right_nothing = is_nothing_expression(&bin.right);
+    if left_nothing || right_nothing {
+      if left_nothing && right_nothing {
+        analyzer.add_error(
+          "`nothing` can only be compared with an optional value; both operands are `nothing`",
+          &bin.location,
+        );
+        return;
+      }
+      let (other_expr, other_type) = if left_nothing {
+        (&bin.right, right_type)
+      } else {
+        (&bin.left, left_type)
+      };
+      if TypeInference::is_optional_type(other_type) {
+        return;
+      }
+      analyzer.add_error(
+        format!(
+          "`nothing` can only be compared with an optional value (T?); '{}' has type '{}'",
+          ExpressionAnalyzer::expr_to_string(other_expr),
+          other_type
+        ),
+        &bin.location,
+      );
+      return;
+    }
+  }
+
+  // `⊘` is the array element-wise division. Two scalars use `/`.
+  if bin.operator == BinaryOp::HadamardDiv
+    && TypeInference::dynamic_array_rank(left_type).is_none()
+    && TypeInference::dynamic_array_rank(right_type).is_none()
+  {
+    analyzer.add_error(
+      "`⊘` is the array element-wise (Hadamard) division; use `/` to divide two scalars \
+       (LDP-0003 §3.7)",
+      &bin.location,
+    );
+    return;
+  }
+
+  // An array operand selects the array rules of LDP-0003 §3.7: element-wise
+  // arithmetic, scalar × array, and deep equality. Every other operator keeps a
+  // named rejection instead of reaching the runtime, where descriptor operands
+  // would fail with an operand-type error.
+  if TypeInference::dynamic_array_rank(left_type).is_some()
+    || TypeInference::dynamic_array_rank(right_type).is_some()
+  {
+    if let Err(msg) = check_array_binary_operation(analyzer, bin, left_type, right_type) {
+      analyzer.add_error(msg, &bin.location);
+    }
+    return;
+  }
+
   // Check for type mismatches
   if !UnitAnalyzer::check_binary_operand_types_ok(left_type, right_type, &bin.operator) {
     let msg = match bin.operator {
-      BinaryOp::Dot => {
-        let lv = left_type.starts_with("vec");
-        let rv = right_type.starts_with("vec");
-        if lv && rv {
-          format!(
-            "Type mismatch in dot product: '{}' and '{}' must be vectors of the same dimension and inner type",
-            left_type, right_type
-          )
-        } else if lv || rv {
-          format!(
-            "Cannot use dot operator between vector '{}' and scalar '{}'. Use * for scalar-vector multiplication",
-            left_type, right_type
-          )
-        } else {
-          format!(
-            "Type mismatch in dot product: '{}' and '{}' must be the same type",
-            left_type, right_type
-          )
-        }
-      }
-      BinaryOp::Cross => {
-        if left_type.starts_with("vec2") || right_type.starts_with("vec2") {
-          "Cross product is not defined for 2D vectors. Use explicit scalar computation: x1*y2 - y1*x2".to_string()
-        } else if left_type.starts_with("vec4") || right_type.starts_with("vec4") {
-          "Cross product is only defined for 3D vectors, not vec4".to_string()
-        } else if !left_type.starts_with("vec3") || !right_type.starts_with("vec3") {
-          format!(
-            "Cross product requires two vec3 operands, got '{}' and '{}'",
-            left_type, right_type
-          )
-        } else {
-          format!(
-            "Cross product operands must have the same inner type, got '{}' and '{}'",
-            left_type, right_type
-          )
-        }
-      }
-      BinaryOp::Mul if left_type.starts_with("vec") && right_type.starts_with("vec") => {
-        "Cannot multiply two vectors with '*'. Use 'dot' for dot product or 'cross' for cross product".to_string()
-      }
+      BinaryOp::Dot => format!(
+        "Type mismatch in dot product: '{}' and '{}' must be the same type. \
+         Two arrays use the array dot product (LDP-0003 §3.7); two scalars are \
+         multiplied element-wise",
+        left_type, right_type
+      ),
+      // An array operand never reaches this point (the array rules above
+      // return), so a cross product here has no array and therefore no meaning.
+      BinaryOp::Cross => format!(
+        "Cross product is defined for two rank-1 arrays of three elements, not \
+         for '{}' and '{}' (LDP-0003 §3.7)",
+        left_type, right_type
+      ),
       _ => {
         if left_type == "byte" || right_type == "byte" {
           format!(
@@ -6542,7 +10633,11 @@ fn check_binary_type_compatibility(
              It supports only bitwise operations (`bitwise and`, `bitwise or`, `bitwise xor`) \
              and equality. To use it as a number, convert it explicitly, e.g. `{} as u8`.",
             TypeChecker::operator_name(&bin.operator),
-            ExpressionAnalyzer::expr_to_string(if left_type == "byte" { &bin.left } else { &bin.right })
+            ExpressionAnalyzer::expr_to_string(if left_type == "byte" {
+              &bin.left
+            } else {
+              &bin.right
+            })
           )
         } else {
           format!(
@@ -6582,6 +10677,397 @@ fn check_binary_type_compatibility(
   }
 }
 
+/// The type a bare literal infers from the other operand: that operand's own
+/// type, or — when the operand is a dynamic array — its element type, so
+/// `2 * xs` checks the literal against the elements (LDP-0003 §3.7).
+fn literal_inference_context(other_type: &str) -> &str {
+  match TypeInference::dynamic_array_element_type(other_type) {
+    Some(element) => element,
+    // A non-array operand is its own element type.
+    None => other_type,
+  }
+}
+
+/// The array operator rules of LDP-0003 §3.7.
+///
+/// Two arrays of the same rank and element type combine element-wise for the
+/// arithmetic operators; `*` between two arrays is *not* an element-wise
+/// product (it is matrix multiplication, and only for the rank combinations
+/// §3.7 names); a scalar multiplies an array of any rank; `==` / `!=` compare
+/// deeply (§3.1.2). Every statically knowable precondition is checked here, and
+/// a failed check is a diagnostic; the extents that are not statically known
+/// are checked by the generated code at run time.
+fn check_array_binary_operation(
+  analyzer: &mut SemanticAnalyzer,
+  bin: &BinaryExpr,
+  left_type: &str,
+  right_type: &str,
+) -> Result<(), String> {
+  let operator = TypeChecker::operator_name(&bin.operator);
+  let left_rank = TypeInference::dynamic_array_rank(left_type);
+  let right_rank = TypeInference::dynamic_array_rank(right_type);
+
+  let (Some(left_rank), Some(right_rank)) = (left_rank, right_rank) else {
+    // Scalar on one side. `dot` and `cross` need two arrays; `*` is the only
+    // operator that pairs a scalar with an array.
+    let array_is_left = left_rank.is_some();
+    let array_type = if array_is_left { left_type } else { right_type };
+    let scalar_type = if array_is_left { right_type } else { left_type };
+    if matches!(bin.operator, BinaryOp::Dot | BinaryOp::Cross) {
+      return Err(format!(
+        "{operator} requires two rank-1 arrays; got '{array_type}' and '{scalar_type}' \
+         (LDP-0003 §3.7)"
+      ));
+    }
+    match bin.operator {
+      BinaryOp::Mul => {}
+      BinaryOp::HadamardDiv => {
+        return Err(format!(
+          "`⊘` is the element-wise (Hadamard) division of two arrays, not of an array and a \
+           scalar; got '{array_type}' and '{scalar_type}'. To scale every element, multiply by \
+           the reciprocal with `*` (LDP-0003 §3.7)"
+        ));
+      }
+      BinaryOp::Div => {
+        return Err(format!(
+          "`/` is not defined between an array ('{array_type}') and a scalar ('{scalar_type}'): \
+           use `*` with the reciprocal to scale every element, or `a ⊘ b` to divide two arrays \
+           (LDP-0003 §3.7)"
+        ));
+      }
+      _ => {
+        return Err(format!(
+          "{operator} is not defined between an array ('{array_type}') and a scalar \
+           ('{scalar_type}'); only `*` combines a scalar with an array (LDP-0003 §3.7)"
+        ));
+      }
+    }
+    let Some(element) = TypeInference::dynamic_array_element_type(array_type) else {
+      return Err(format!(
+        "{operator} needs an array operand, got '{array_type}' (LDP-0003 §3.7)"
+      ));
+    };
+    if TypeInference::dynamic_array_rank(element).is_some() {
+      return Err(jagged_array_error(operator, array_type));
+    }
+    if !scalar_operator_defined(element, bin.operator) {
+      return Err(format!(
+        "{operator} is not defined on the element type '{element}' of '{array_type}'; \
+         Lale performs no implicit numeric conversion (LDP-0003 §3.7)"
+      ));
+    }
+    if scalar_type != "unknown" && scalar_type != element {
+      return Err(format!(
+        "{operator} between a scalar and an array requires the scalar's type to equal the \
+         element type; got '{scalar_type}' and '{array_type}' (element type '{element}'). \
+         Convert the scalar explicitly with `as` (LDP-0003 §3.7)"
+      ));
+    }
+    return Ok(());
+  };
+
+  let left_element = TypeInference::dynamic_array_element_type(left_type).unwrap_or_default();
+  let right_element = TypeInference::dynamic_array_element_type(right_type).unwrap_or_default();
+
+  // A jagged array is a rank-1 array of arrays: its outer shape is not a
+  // rectangular shape, so it never satisfies a rectangular operand contract
+  // (LDP-0003 §3.7, §4.2.12).
+  if TypeInference::dynamic_array_rank(left_element).is_some() {
+    return Err(jagged_array_error(operator, left_type));
+  }
+  if TypeInference::dynamic_array_rank(right_element).is_some() {
+    return Err(jagged_array_error(operator, right_type));
+  }
+
+  // Dot and cross products take two rank-1 numeric arrays and multiply the
+  // units (§3.7). The dot product's length rule is the element-count equality;
+  // the cross product is defined for exactly three elements only.
+  if matches!(bin.operator, BinaryOp::Dot | BinaryOp::Cross) {
+    if left_rank != 1 || right_rank != 1 {
+      return Err(format!(
+        "{operator} requires rank-1 arrays (vectors); got '{left_type}' (rank {left_rank}) \
+         and '{right_type}' (rank {right_rank}). Matrix operations use `*` (LDP-0003 §3.7)"
+      ));
+    }
+    if left_element != right_element {
+      return Err(format!(
+        "{operator} requires the same element type on both sides; got '{left_element}' and \
+         '{right_element}' — the empty case does not waive the element-type check \
+         (LDP-0003 §3.7)"
+      ));
+    }
+    if !is_numeric_element_type(left_element) {
+      return Err(format!(
+        "{operator} requires a numeric element type; '{left_element}' is not numeric \
+         (LDP-0003 §3.7)"
+      ));
+    }
+    if bin.operator == BinaryOp::Cross {
+      // Length 3, checked statically when known (the empty case does not exempt
+      // a vector from the rule) and at run time otherwise.
+      for (side, expr) in [("left", &bin.left), ("right", &bin.right)] {
+        if let Some(shape) = analyzer.static_array_shape(expr)
+          && shape.first() != Some(&3)
+        {
+          return Err(format!(
+            "cross product requires exactly 3 elements on both sides; the {side} operand has \
+             {} (LDP-0003 §3.7)",
+            shape.first().copied().unwrap_or(0)
+          ));
+        }
+      }
+    } else if let Some(left_shape) = analyzer.static_array_shape(&bin.left)
+      && let Some(right_shape) = analyzer.static_array_shape(&bin.right)
+      && left_shape != right_shape
+    {
+      return Err(format!(
+        "dot product requires equal element counts; the operands have {} and {} \
+         (LDP-0003 §3.7)",
+        render_shape(&left_shape),
+        render_shape(&right_shape)
+      ));
+    }
+    return Ok(());
+  }
+
+  // `/` between two arrays has no matrix meaning and no element-wise meaning:
+  // Lale has no matrix division, and the element-wise division is `⊘`.
+  if bin.operator == BinaryOp::Div {
+    // Quote the element-wise quotient with the operands in place so the `⊘`
+    // glyph can be copied straight from the diagnostic (it is hard to type).
+    let left = ExpressionAnalyzer::expr_to_string(&bin.left);
+    let right = ExpressionAnalyzer::expr_to_string(&bin.right);
+    let quotient = if left == "expression" || right == "expression" {
+      "a ⊘ b".to_string()
+    } else {
+      format!("{left} ⊘ {right}")
+    };
+    return Err(format!(
+      "`/` is not defined between two arrays: Lale has no matrix division. Use `{quotient}` for \
+       element-wise (Hadamard) division; for a square, invertible matrix compute `inverse` and \
+       multiply explicitly (LDP-0003 §3.7)"
+    ));
+  }
+
+  // `*` between two arrays is matrix multiplication, never an element-wise
+  // product; the rank combinations decide whether it is defined at all. The
+  // inner extents must agree: matrix `m × n` times matrix `n × p`, and matrix
+  // `m × n` times a length-`n` vector (LDP-0003 §3.7).
+  if bin.operator == BinaryOp::Mul {
+    if left_rank == 1 {
+      return Err(if right_rank == 1 {
+        "`*` between two rank-1 arrays (vectors) is not defined; use `dot` for the dot \
+         product or `cross` for the cross product (LDP-0003 §3.7)"
+          .to_string()
+      } else {
+        "`vector * matrix` is not defined: a rank-1 left operand of `*` has no implicit \
+         row-vector meaning. Use `dot`, `cross`, or an explicit `transpose` (LDP-0003 §3.7)"
+          .to_string()
+      });
+    }
+    if left_rank != 2 || !matches!(right_rank, 1 | 2) {
+      return Err(format!(
+        "`*` between two arrays is matrix multiplication: a rank-2 array times a rank-2 \
+         array or a rank-1 array; got rank {left_rank} and rank {right_rank} \
+         (LDP-0003 §3.7)"
+      ));
+    }
+    if left_element != right_element {
+      return Err(format!(
+        "matrix multiplication requires the same element type on both sides; got \
+         '{left_element}' and '{right_element}' (LDP-0003 §3.7)"
+      ));
+    }
+    if !is_numeric_element_type(left_element) {
+      return Err(format!(
+        "matrix multiplication requires a numeric element type; '{left_element}' is not \
+         numeric (LDP-0003 §3.7)"
+      ));
+    }
+    // The inner extents must agree even when one of them is zero: zero is a
+    // valid extent, not a wildcard (M1.03).
+    if let Some(left_shape) = analyzer.static_array_shape(&bin.left)
+      && let Some(right_shape) = analyzer.static_array_shape(&bin.right)
+      && let (Some(inner), Some(outer)) = (left_shape.get(1), right_shape.first())
+      && inner != outer
+    {
+      return Err(format!(
+        "matrix multiplication requires the left column extent to equal the right row \
+         extent; '{left_type}' is {} and '{right_type}' is {} (LDP-0003 §3.7)",
+        render_shape(&left_shape),
+        render_shape(&right_shape)
+      ));
+    }
+    return Ok(());
+  }
+
+  // Deep equality compares the counts, then the elements with their own `==`
+  // (LDP-0003 §3.1.2). Different element types are a static error.
+  if matches!(bin.operator, BinaryOp::Eq | BinaryOp::NotEq) {
+    if left_rank != right_rank {
+      return Err(format!(
+        "{operator} requires operands of the same rank; '{left_type}' has rank {left_rank} \
+         and '{right_type}' has rank {right_rank} (LDP-0003 §3.7)"
+      ));
+    }
+    if left_element != right_element {
+      return Err(format!(
+        "{operator} requires the same element type on both sides; got '{left_type}' and \
+         '{right_type}' (LDP-0003 §3.7)"
+      ));
+    }
+    if !type_supports_equality(left_element) {
+      return Err(format!(
+        "array {operator} needs an element type with a defined `==`; '{left_element}' has \
+         none, so compare the elements explicitly (LDP-0003 §3.1.2)"
+      ));
+    }
+    return Ok(());
+  }
+
+  // The remaining element-wise operators: same rank, identical element type,
+  // and the scalar operator must be defined on that element type.
+  if !matches!(
+    bin.operator,
+    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mod | BinaryOp::HadamardDiv
+  ) {
+    return Err(format!(
+      "{operator} is not defined on a dynamic array ('{left_type}'); the array operators \
+       are element-wise `+`, `-`, `%`, `⊘`, scalar `*`, and `==` / `!=` (LDP-0003 §3.7)"
+    ));
+  }
+  if left_rank != right_rank {
+    return Err(format!(
+      "element-wise {operator} requires operands of the same rank; '{left_type}' has rank \
+       {left_rank} and '{right_type}' has rank {right_rank} (LDP-0003 §3.7)"
+    ));
+  }
+  if left_element != right_element {
+    return Err(format!(
+      "element-wise {operator} requires the same element type; got '{left_element}' and \
+       '{right_element}' (LDP-0003 §3.7)"
+    ));
+  }
+  if !scalar_operator_defined(left_element, bin.operator) {
+    return Err(format!(
+      "{operator} is not defined on the element type '{left_element}'; Lale performs no \
+       implicit numeric conversion (LDP-0003 §3.7)"
+    ));
+  }
+
+  // Mismatched shapes are rejected when both are statically known; otherwise
+  // the generated code compares the extents at run time.
+  if let Some(left_shape) = analyzer.static_array_shape(&bin.left)
+    && let Some(right_shape) = analyzer.static_array_shape(&bin.right)
+    && left_shape != right_shape
+  {
+    return Err(format!(
+      "element-wise {operator} requires identical dimensions; '{left_type}' is {} and \
+       '{right_type}' is {} (the identical-dimensions rule, LDP-0003 §3.7)",
+      render_shape(&left_shape),
+      render_shape(&right_shape)
+    ));
+  }
+
+  Ok(())
+}
+
+/// The rectangular spelling a jagged operand would need, e.g.
+/// `array of array of i32` → `2D array of i32`.
+fn rectangular_spelling(type_str: &str) -> String {
+  let mut rank = 0usize;
+  let mut current = type_str.to_string();
+  while let Some(step) = TypeInference::dynamic_array_rank(&current) {
+    let Some(element) = TypeInference::dynamic_array_element_type(&current) else {
+      break;
+    };
+    if element == current {
+      break;
+    }
+    rank += step as usize;
+    current = element.to_string();
+  }
+  TypeInference::render_array_type(rank, &current)
+}
+
+/// The diagnostic for a jagged operand, naming the rectangular form and the fix
+/// (LDP-0003 §3.7, §4.2.12).
+fn jagged_array_error(operator: &str, operand_type: &str) -> String {
+  let rectangular = rectangular_spelling(operand_type);
+  format!(
+    "rectangular array expected for {operator}: '{operand_type}' is jagged, not \
+     '{rectangular}'; the array operations apply to rectangular arrays only, so declare the \
+     operand as `{rectangular}` (e.g. `var m as {rectangular} = [[1, 2], [3, 4]]`) \
+     (LDP-0003 §3.7)"
+  )
+}
+
+/// Render a shape as `2×3` for a diagnostic.
+fn render_shape(shape: &[u64]) -> String {
+  shape
+    .iter()
+    .map(|extent| extent.to_string())
+    .collect::<Vec<_>>()
+    .join("×")
+}
+
+/// Whether the scalar operator `op` is defined on `ty` for the element-wise
+/// array rules (LDP-0003 §3.7).
+///
+/// The scalar path leaves some invalid combinations to run time; the array rule
+/// cannot, because the element type is not visible in the generated loop, so it
+/// names the supported element types explicitly.
+fn scalar_operator_defined(ty: &str, op: BinaryOp) -> bool {
+  match op {
+    BinaryOp::Add
+    | BinaryOp::Sub
+    | BinaryOp::Mul
+    | BinaryOp::Div
+    | BinaryOp::HadamardDiv
+    | BinaryOp::Mod => is_numeric_element_type(ty),
+    BinaryOp::Eq | BinaryOp::NotEq => type_supports_equality(ty),
+    _ => false,
+  }
+}
+
+/// Whether an array element type participates in the numeric operations
+/// (dot, cross, element-wise arithmetic, scalar multiplication). Lale performs no
+/// implicit numeric conversion, so an operand type is either exactly one of
+/// these or it is rejected (LDP-0003 §3.7).
+fn is_numeric_element_type(ty: &str) -> bool {
+  matches!(
+    ty,
+    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
+  )
+}
+
+/// Whether the scalar `==` is defined on `ty` for the deep-equality contract
+/// (LDP-0003 §3.1.2): the numeric types, `bool`, `char`, `byte`, `pointer`, and
+/// `text` compare by value or by content. An aggregate without a defined `==`
+/// makes the array comparison a static error rather than a silent pointer
+/// comparison.
+fn type_supports_equality(ty: &str) -> bool {
+  matches!(
+    ty,
+    "i8"
+      | "i16"
+      | "i32"
+      | "i64"
+      | "u8"
+      | "u16"
+      | "u32"
+      | "u64"
+      | "f16"
+      | "f32"
+      | "f64"
+      | "bool"
+      | "char"
+      | "byte"
+      | "pointer"
+      | "text"
+  )
+}
+
 /// The smallest signed integer type that can represent every value of the given
 /// unsigned type. Returns `None` for `u64`, which has no wider signed type in
 /// Lale (there is no `i128`).
@@ -6612,6 +11098,1144 @@ fn is_widening_numeric_conversion(source: &str, target: &str) -> bool {
 
 // Implement check_binary_operand_types as a method on SemanticAnalyzer
 impl<'a> SemanticAnalyzer<'a> {
+  /// Validate a resize target and return the dynamic-array type it denotes.
+  ///
+  /// A resize needs an **owning** binding: a reference (including a `ref`
+  /// parameter) cannot resize the caller's array, a moved-from variable owns
+  /// nothing, and a live reference freezes the path. An indexed target walks
+  /// whole array layers, so a jagged row (`rows[1]`) is a target while a
+  /// rectangular partial index (`m[2]`) is a stored sub-array, not an owning
+  /// binding, and is rejected.
+  fn check_resize_target(
+    &mut self,
+    target: &Spanned<Vec<String>>,
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) -> Option<String> {
+    let root = target.node.first()?.clone();
+    if !self.symbols.is_variable_defined(&root) {
+      self.add_error(
+        format!("resize target '{root}' is not a variable"),
+        location,
+      );
+      return None;
+    }
+
+    let declared_type = self.symbols.lookup_var_type(&root)?;
+    if let Some((readonly, _)) = TypeInference::strip_reference_prefix(&declared_type) {
+      let capability = if readonly { "readonly " } else { "" };
+      self.add_error(
+        format!(
+          "a `{capability}ref of` value cannot be resized: `grow` / `shrink` need an owning \
+           binding (LDP-0003 §2.1.8)"
+        ),
+        location,
+      );
+      return None;
+    }
+    if self.ref_params.contains(&root) {
+      self.add_error(
+        "a `ref` parameter cannot resize the caller's array; pass an owning binding or a \
+         `ref` and resize at the call site (LDP-0003 §2.1.8)"
+          .to_string(),
+        location,
+      );
+      return None;
+    }
+    if self.flow.moved.contains(&root) {
+      self.add_error(
+        format!(
+          "variable '{root}' was moved by an earlier `return`, so resizing it is a \
+           use-after-move (LDP-0003 §3.1.2)"
+        ),
+        location,
+      );
+      return None;
+    }
+
+    // An `inline` field is the struct's own bytes fixed by the declared extents;
+    // it has no descriptor, a pointer, or a capacity to resize (LDP-0003 §3.2.1).
+    if self.inline_field_path_extents(&target.node).is_some() {
+      self.add_error(
+        format!(
+          "'{}' is an `inline` field: its bytes are fixed by the declared extents and it has \
+           no descriptor to resize (LDP-0003 §3.2.1)",
+          target.node.join(".")
+        ),
+        location,
+      );
+      return None;
+    }
+
+    if target.node.len() == 1 && indices.is_empty() && self.frozen_roots.contains_key(&root) {
+      self.add_error(
+        format!(
+          "cannot resize '{root}' while a reference to it is live; the reference \
+           would dangle (LDP-0003 §3.1.4)"
+        ),
+        location,
+      );
+      return None;
+    }
+    self.check_frozen_path_write(&target.node, indices, location);
+    self.record_shared_mutation(&target.node, indices, location);
+
+    let base_type = if target.node.len() > 1 {
+      match self.field_path_type(&target.node) {
+        Some(field_type) => field_type,
+        None => {
+          self.add_error(
+            format!("cannot resolve resize target '{}'", target.node.join(".")),
+            location,
+          );
+          return None;
+        }
+      }
+    } else {
+      declared_type
+    };
+
+    // Walk whole array layers with the index chain. Consuming fewer indices
+    // than a layer's rank is a rectangular partial index, which is a stored
+    // sub-array, not an owning binding (LDP-0003 §2.1.7).
+    let mut current = base_type;
+    let mut remaining = indices.len();
+    while remaining > 0 {
+      let Some(rank) = TypeInference::dynamic_array_rank(&current) else {
+        self.add_error(
+          format!(
+            "resize target '{}' is indexed past its innermost array",
+            target.node.join(".")
+          ),
+          location,
+        );
+        return None;
+      };
+      if remaining < rank as usize {
+        self.add_error(
+          format!(
+            "'{}' is a stored sub-array of the rectangular block, not an owning binding; \
+             resize the whole array with `… dimension d of …` (LDP-0003 §2.1.7, §2.1.8)",
+            target.node.join(".")
+          ),
+          location,
+        );
+        return None;
+      }
+      let element = TypeInference::dynamic_array_element_type(&current)?;
+      current = element.to_string();
+      remaining -= rank as usize;
+    }
+
+    if TypeInference::dynamic_array_rank(&current).is_none() {
+      self.add_error(
+        format!(
+          "resizing requires an owning dynamic array, but '{}' has type '{current}'",
+          target.node.join(".")
+        ),
+        location,
+      );
+      return None;
+    }
+    Some(current)
+  }
+
+  /// Check the amount: a `u64` count in `<elements>`, never negative.
+  fn check_resize_amount(&mut self, amount: &Expr, location: &SourceLocation) {
+    if Self::is_negative_amount(amount) {
+      self.add_error(
+        "a resize amount cannot be negative; the amount is `u64 in <elements>` \
+         (LDP-0003 §2.1.8)"
+          .to_string(),
+        location,
+      );
+      return;
+    }
+    let amount_type = self.expr_type_with_context(amount, Some("u64"));
+    if amount_type != "u64" && amount_type != "unknown" {
+      self.add_error(
+        format!(
+          "the resize amount must be `u64 in <elements>`; got '{amount_type}'. \
+           Widen it explicitly: `(n as u64)` (LDP-0003 §2.1.8)"
+        ),
+        location,
+      );
+    }
+    let amount_unit = self.expr_unit(amount);
+    let expected = ExprUnit::from_string("elements");
+    if !amount_unit.is_unitless() && !ExprUnit::same_unit(&expected, &amount_unit) {
+      self.add_error(
+        format!(
+          "the resize amount is a count, but the expression has unit {}; expected \
+           <elements> (LDP-0003 §2.1.8)",
+          amount_unit.display()
+        ),
+        location,
+      );
+    }
+  }
+
+  /// Statically check a rectangular grow's **value-form** initialiser against
+  /// the target's known shape.
+  ///
+  /// The value supplies the added extent along the grown dimension, so only the
+  /// other dimensions can mismatch. A rank-`(r-1)` value is the singleton-slice
+  /// form and adds one row or plane (LDP-0003 §2.1.8); its dimensions map around
+  /// the grown one. The runtime check covers every case that is not statically
+  /// known.
+  fn check_rectangular_grow_value_shape(
+    &mut self,
+    dimension: u64,
+    rank: u64,
+    value: &Expr,
+    target_shape: Option<&[u64]>,
+    location: &SourceLocation,
+  ) {
+    let Some(target) = target_shape else {
+      return;
+    };
+    let mut operand = value;
+    while let Expr::Grouped(inner) = operand {
+      operand = inner;
+    }
+    let Expr::ArrayLiteral(literal) = operand else {
+      return;
+    };
+    if literal.fill.is_some() {
+      return;
+    }
+    let Some(shape) = Self::array_literal_shape(literal) else {
+      // A ragged literal is reported by the rectangular-literal checks.
+      return;
+    };
+    let dimension_index = (dimension - 1) as usize;
+    let slice = shape.len() + 1 == rank as usize;
+    if !slice && shape.len() != rank as usize {
+      self.add_error(
+        format!(
+          "the initialiser for growing dimension {dimension} must have rank {rank} or be a \
+           rank-{} slice, got rank {} (LDP-0003 §2.1.8)",
+          rank - 1,
+          shape.len()
+        ),
+        location,
+      );
+      return;
+    }
+    for (index, extent) in shape.iter().enumerate() {
+      // The value's own dimension for the grown extent supplies the amount and is
+      // therefore unconstrained; a slice has no such dimension at all.
+      let target_index = if slice && index >= dimension_index {
+        index + 1
+      } else {
+        index
+      };
+      if target_index == dimension_index {
+        continue;
+      }
+      let Some(expected) = target.get(target_index) else {
+        continue;
+      };
+      if extent != expected {
+        self.add_error(
+          format!(
+            "the initialiser's extent along dimension {} is {extent}, but the target's \
+             extent is {expected} (LDP-0003 §2.1.8)",
+            target_index + 1
+          ),
+          location,
+        );
+        return;
+      }
+    }
+  }
+
+  /// The initialiser must be the target array's type, an optional one (`nothing`
+  /// skips the grow), or — for a rectangular grow with `k == 1` — the
+  /// rank-`(r-1)` singleton slice (LDP-0003 §2.1.8). A literal is typed by
+  /// context and its element types are checked by the ordinary expression
+  /// visitor.
+  fn check_resize_init_type(
+    &mut self,
+    value: &Expr,
+    target_type: &str,
+    slice_type: Option<&str>,
+    location: &SourceLocation,
+  ) {
+    // `nothing` skips the grow; a literal is typed by its context and its
+    // element types are checked by the ordinary expression visitor.
+    if matches!(value, Expr::NothingExpr | Expr::ArrayLiteral(_)) {
+      return;
+    }
+    let actual = self.expr_type_with_context(value, Some(target_type));
+    let actual_inner = TypeInference::optional_inner_type(&actual);
+    let acceptable = actual == target_type
+      || actual == "unknown"
+      || actual_inner == target_type
+      || slice_type.is_some_and(|slice| actual == slice || actual_inner == slice);
+    if !acceptable {
+      let expected = match slice_type {
+        Some(slice) => format!(
+          "'{target_type}', '{target_type}?', or the singleton-slice form \
+           '{slice}' / '{slice}?'"
+        ),
+        None => format!("'{target_type}' or '{target_type}?'"),
+      };
+      self.add_error(
+        format!("`grow` initialiser type mismatch: expected {expected}, got '{actual}'"),
+        location,
+      );
+    }
+  }
+
+  /// Statically check a rank-1 grow's initialiser against a literal amount.
+  fn check_rank_one_grow_shape(&mut self, amount: &Expr, value: &Expr, location: &SourceLocation) {
+    let Some(added) = Self::literal_count(amount) else {
+      return;
+    };
+    // A zero amount is a no-op: the initialiser is neither evaluated nor
+    // shape-checked (LDP-0003 §2.1.8).
+    if added == 0 {
+      return;
+    }
+    let Expr::ArrayLiteral(literal) = value else {
+      return;
+    };
+    if let (Some(count_expr), Some(_)) = (&literal.fill_count, &literal.fill) {
+      if let Some(stated) = Self::literal_count(count_expr)
+        && stated != added
+      {
+        self.add_error(
+          format!(
+            "`grow … by {added}` needs exactly {added} new elements, but the fill states \
+             {stated}"
+          ),
+          location,
+        );
+      }
+      return;
+    }
+    if literal.fill.is_some() {
+      self.add_error(
+        "`[fill with …]` cannot initialise a grow; use `[fill N elements with …]` \
+         (LDP-0003 §2.1.13)"
+          .to_string(),
+        location,
+      );
+      return;
+    }
+    let actual = literal.elements.len() as u64;
+    if actual != added {
+      self.add_error(
+        format!(
+          "`grow … by {added}` needs {added} new elements, but the initialiser has \
+           {actual}"
+        ),
+        location,
+      );
+    }
+  }
+
+  /// Statically check a rectangular grow's initialiser shape against a literal
+  /// amount: extent `k` along the grown dimension, and rank `r` (or the rank-
+  /// `(r-1)` slice form when `k == 1`). Other extents are runtime values.
+  fn check_rectangular_grow_shape(
+    &mut self,
+    dimension: u64,
+    rank: u64,
+    amount: &Expr,
+    value: &Expr,
+    location: &SourceLocation,
+  ) {
+    let Some(added) = Self::literal_count(amount) else {
+      return;
+    };
+    // A zero amount is a no-op: the initialiser is neither evaluated nor
+    // shape-checked (LDP-0003 §2.1.8).
+    if added == 0 {
+      return;
+    }
+    let Expr::ArrayLiteral(literal) = value else {
+      return;
+    };
+    if literal.fill.is_some() {
+      // A fill is typed by context, so its shape comes from the new block.
+      return;
+    }
+    let Some(shape) = Self::array_literal_shape(literal) else {
+      self.add_error(
+        format!("the initialiser for growing dimension {dimension} must be a rectangular block"),
+        location,
+      );
+      return;
+    };
+    let dimension_index = (dimension - 1) as usize;
+    let full_rank_matches =
+      shape.len() == rank as usize && shape.get(dimension_index) == Some(&added);
+    let slice_matches = added == 1 && shape.len() == rank as usize - 1;
+    if !full_rank_matches && !slice_matches {
+      let expected = if added == 1 {
+        format!(
+          "rank {rank} with extent 1 along dimension {dimension}, or a rank-{} slice",
+          rank - 1
+        )
+      } else {
+        format!("rank {rank} with extent {added} along dimension {dimension}")
+      };
+      self.add_error(
+        format!(
+          "the initialiser has shape {}, but growing dimension {dimension} by {added} \
+           needs {expected}",
+          Self::render_extents(&shape)
+        ),
+        location,
+      );
+    }
+  }
+
+  /// A non-negative integer literal, if the expression is one.
+  fn literal_count(expr: &Expr) -> Option<u64> {
+    match expr {
+      Expr::IntLiteral(lit) if lit.value >= 0 => Some(lit.value as u64),
+      Expr::UintLiteral(lit) => Some(lit.value),
+      Expr::Grouped(inner) => Self::literal_count(inner),
+      _ => None,
+    }
+  }
+
+  /// True when a resize amount is syntactically negative.
+  fn is_negative_amount(expr: &Expr) -> bool {
+    match expr {
+      Expr::IntLiteral(lit) => lit.value < 0,
+      Expr::Unary(unary) if matches!(unary.operator, UnaryOp::Neg) => {
+        matches!(&*unary.operand, Expr::IntLiteral(_) | Expr::UintLiteral(_))
+      }
+      Expr::Grouped(inner) => Self::is_negative_amount(inner),
+      _ => false,
+    }
+  }
+
+  /// The declared extents when `path` denotes an `inline` array field of a struct
+  /// variable, walking intermediate field types. `None` otherwise.
+  ///
+  /// Used to reject a whole-field assignment (`s.values = ...`), which needs the
+  /// synthesised array view (LDP-0003).
+  fn inline_field_path_extents(&self, path: &[String]) -> Option<Vec<u64>> {
+    let (root, rest) = path.split_first()?;
+    if rest.is_empty() {
+      return None;
+    }
+    let mut current_type = self.symbols.lookup_var_type(root)?;
+    for (index, segment) in rest.iter().enumerate() {
+      let type_name = match current_type.rsplit_once('.') {
+        Some((_, simple)) => simple.to_string(),
+        None => current_type.clone(),
+      };
+      if index + 1 == rest.len() {
+        return self
+          .inline_array_fields
+          .get(&type_name)?
+          .get(segment)
+          .cloned();
+      }
+      let type_info = self.symbols.lookup_type(&type_name)?;
+      current_type = type_info
+        .fields
+        .iter()
+        .find(|(name, ..)| name == segment)
+        .map(|(_, ty, ..)| ty.clone())?;
+    }
+    None
+  }
+
+  /// The declared type of the field path `path` (root variable plus field names),
+  /// when every segment resolves through a `type` definition.
+  fn field_path_type(&self, path: &[String]) -> Option<String> {
+    let (root, rest) = path.split_first()?;
+    if rest.is_empty() {
+      return None;
+    }
+    let mut current_type = self.symbols.lookup_var_type(root)?;
+    for segment in rest {
+      let type_name = match current_type.rsplit_once('.') {
+        Some((_, simple)) => simple.to_string(),
+        None => current_type.clone(),
+      };
+      let type_info = self.symbols.lookup_type(&type_name)?;
+      current_type = type_info
+        .fields
+        .iter()
+        .find(|(name, ..)| name == segment)
+        .map(|(_, ty, ..)| ty.clone())?;
+    }
+    Some(current_type)
+  }
+
+  /// Validate the arguments of a type-constructor call against the type's
+  /// `inline` fields.
+  ///
+  /// An `inline` field has no descriptor: its element bytes *are* the field's
+  /// storage, so the argument must be an array literal whose shape matches the
+  /// declared extents. Anything else — an owning array's descriptor, another
+  /// inline field, a call result — would be read as raw element bytes, so it is
+  /// rejected (LDP-0003 §3.2.1).
+  fn check_inline_field_constructor_args(&mut self, fn_call: &FnCall) {
+    let Some(type_name) = fn_call.target.node.last() else {
+      return;
+    };
+    if self.symbols.lookup_type(type_name).is_none() {
+      return;
+    }
+    let Some(fields) = self.inline_array_fields.get(type_name).cloned() else {
+      return;
+    };
+    let Some(type_info) = self.symbols.lookup_type(type_name) else {
+      return;
+    };
+    for (index, (field_name, _field_type, _unit, _private, _is_inline)) in
+      type_info.fields.iter().enumerate()
+    {
+      let Some(extents) = fields.get(field_name) else {
+        continue;
+      };
+      let Some(argument) = fn_call.arguments.get(index) else {
+        continue;
+      };
+      let shape = match argument {
+        Expr::ArrayLiteral(lit) => Self::array_literal_shape(lit),
+        Expr::Grouped(inner) => match inner.as_ref() {
+          Expr::ArrayLiteral(lit) => Self::array_literal_shape(lit),
+          _ => None,
+        },
+        _ => None,
+      };
+      let rendered = Self::render_extents(extents);
+      let location = match argument {
+        Expr::Grouped(inner) => self.expr_location(inner),
+        other => self.expr_location(other),
+      };
+      match shape {
+        Some(actual) if actual == *extents => {}
+        Some(actual) => {
+          let actual_rendered = Self::render_extents(&actual);
+          self.add_error(
+            format!(
+              "inline field '{field_name}' of '{type_name}' declares {rendered} elements, but the \
+               initialiser has shape {actual_rendered}"
+            ),
+            &location,
+          );
+        }
+        None => {
+          let is_literal = match argument {
+            Expr::ArrayLiteral(_) => true,
+            Expr::Grouped(inner) => matches!(inner.as_ref(), Expr::ArrayLiteral(_)),
+            _ => false,
+          };
+          let detail = if is_literal {
+            "the initialiser is not a rectangular literal of that shape"
+          } else {
+            "the initialiser is not an array literal; passing an array value needs the \
+             synthesised view (LDP-0003)"
+          };
+          self.add_error(
+            format!(
+              "inline field '{field_name}' of '{type_name}' declares {rendered} elements, but \
+               {detail}"
+            ),
+            &location,
+          );
+        }
+      }
+    }
+  }
+
+  /// True for the source spellings of Lale's integer types.
+  /// True for an integer subscript type (LDP-0003 §2.1.4). `byte` is a raw
+  /// octet, deliberately not a number, so it is not an integer type.
+  fn is_integer_type_name(name: &str) -> bool {
+    matches!(
+      name,
+      "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+    )
+  }
+
+  /// Render extents in the source's own words: `3`, or `2 by 3`.
+  fn render_extents(extents: &[u64]) -> String {
+    if extents.is_empty() {
+      "?".to_string()
+    } else {
+      extents
+        .iter()
+        .map(|extent| extent.to_string())
+        .collect::<Vec<_>>()
+        .join(" by ")
+    }
+  }
+
+  /// The rectangular extents of an array literal, outermost first.
+  ///
+  /// Returns `None` when the literal is not rectangular (a row of a different
+  /// length, or a non-literal at a nesting level that needs one) or uses the
+  /// fill form, whose extent comes from the resolved type rather than the
+  /// literal.
+  fn array_literal_shape(lit: &ArrayLiteral) -> Option<Vec<u64>> {
+    if lit.fill.is_some() {
+      return None;
+    }
+    let mut shape = vec![lit.elements.len() as u64];
+    let mut nested: Option<Vec<u64>> = None;
+    for element in &lit.elements {
+      let Expr::ArrayLiteral(inner) = element else {
+        // A mix of nested and scalar elements is not rectangular.
+        if nested.is_some() {
+          return None;
+        }
+        continue;
+      };
+      let inner_shape = Self::array_literal_shape(inner)?;
+      match &nested {
+        Some(existing) if *existing != inner_shape => return None,
+        Some(_) => {}
+        None => nested = Some(inner_shape),
+      }
+    }
+    if let Some(inner) = nested {
+      shape.extend(inner);
+    }
+    Some(shape)
+  }
+
+  /// Rendered type of `object_type`'s field `field`, when the object is a user
+  /// type that declares it. Used to type an indexed field target such as
+  /// `obj.values[i]` (LDP-0003 §2.1.7).
+  fn field_type_of(&self, object_type: &str, field: &str) -> Option<String> {
+    self.symbols.lookup_type(object_type).and_then(|info| {
+      info
+        .fields
+        .iter()
+        .find(|(name, _, _, _, _)| name == field)
+        .map(|(_, ty, _, _, _)| ty.clone())
+    })
+  }
+
+  /// The declared type string of an `inline` array field of `object_type`.
+  ///
+  /// `None` when the field is not declared `inline` (or does not exist). An
+  /// inline field reads as a **reference** over its own bytes, so its type in
+  /// expression position is `ref of <declared>` (LDP-0003 §3.2.2).
+  fn inline_field_type(&self, object_type: &str, field: &str) -> Option<String> {
+    let inline_fields = self.inline_array_fields.get(object_type).or_else(|| {
+      object_type
+        .rsplit('.')
+        .next()
+        .and_then(|simple| self.inline_array_fields.get(simple))
+    })?;
+    if !inline_fields.contains_key(field) {
+      return None;
+    }
+    self.field_type_of(object_type, field)
+  }
+
+  /// True when `expr` is a place rooted at stored storage: an identifier, or a
+  /// field/member/index chain over one. Rooting at a call result or a literal
+  /// makes it a temporary, which no reference may name (LDP-0003 §3.1.4).
+  fn is_stored_place(expr: &Expr) -> bool {
+    match expr {
+      Expr::Identifier(_) => true,
+      Expr::Grouped(inner) => Self::is_stored_place(inner),
+      Expr::MemberAccess(access) => Self::is_stored_place(&access.object),
+      Expr::ArrayIndex(index) => Self::is_stored_place(&index.array),
+      _ => false,
+    }
+  }
+
+  /// True when `expr` is a read of an `inline` array field.
+  fn is_inline_field_access(&mut self, expr: &Expr) -> bool {
+    match expr {
+      Expr::MemberAccess(acc) => {
+        let object_type = self.expr_type(&acc.object);
+        self
+          .inline_field_type(&object_type, &acc.member.node)
+          .is_some()
+      }
+      Expr::Grouped(inner) => self.is_inline_field_access(inner),
+      _ => false,
+    }
+  }
+
+  /// Freeze the origin of a **bound** `ref to` (LDP-0003 §3.1.4, §8.1.2).
+  ///
+  /// The value being bound may carry the reference inside a `type` value —
+  /// `Holder(ref to xs)` — so the walk descends into constructor arguments,
+  /// member/index chains, and array literals. Two marks are recorded per origin:
+  /// the root, which may not be reassigned as a whole, and — when the origin is a
+  /// sub-object — its field/index path, whose overwrite would leave the reference
+  /// dangling.
+  ///
+  /// A **transient** reference does not set the mark (§3.1.4): the operand of
+  /// `copy of` is consumed to build an owned copy, and an ordinary call argument
+  /// is consumed by the call, so the walk stops at both.
+  fn freeze_reference_binding(&mut self, value: &Expr, location: &SourceLocation) {
+    self.freeze_stored_references(value, location);
+  }
+
+  /// Recursive worker for [`Self::freeze_reference_binding`].
+  fn freeze_stored_references(&mut self, value: &Expr, location: &SourceLocation) {
+    match value {
+      Expr::Unary(unary) => match unary.operator {
+        UnaryOp::RefTo => self.freeze_reference_origin(&unary.operand, location),
+        UnaryOp::CopyOf => {}
+        _ => {}
+      },
+      Expr::Grouped(inner) => self.freeze_stored_references(inner, location),
+      Expr::FnCallExpr(call) => {
+        // A constructor stores its arguments in the value it builds; an ordinary
+        // call consumes a transient reference for the duration of the call.
+        if self.is_value_constructor(call) {
+          for argument in &call.arguments {
+            self.freeze_stored_references(argument, location);
+          }
+        }
+      }
+      Expr::MemberAccess(access) => self.freeze_stored_references(&access.object, location),
+      Expr::ArrayIndex(index) => self.freeze_stored_references(&index.array, location),
+      Expr::ArrayLiteral(array) => {
+        for element in &array.elements {
+          self.freeze_stored_references(element, location);
+        }
+        if let Some(fill) = &array.fill {
+          self.freeze_stored_references(fill, location);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  /// True when a call builds a value from its arguments — a `type` constructor or
+  /// an enum variant constructor. A reference argument to such a call is stored
+  /// in the result, so it is a binding subject to the freeze (LDP-0003 §3.1.4).
+  fn is_value_constructor(&self, call: &FnCall) -> bool {
+    let name = match call.target.node.last() {
+      Some(name) => name.as_str(),
+      None => return false,
+    };
+    if self.symbols.lookup_type(name).is_some() {
+      return true;
+    }
+    // Enum variant constructors are registered as functions whose result is the
+    // enum; the result carries a reference when a variant does.
+    let resolved = self.resolve_fn_name(name);
+    match self.symbols.lookup_function_return_type(&resolved) {
+      Ok(Some(return_type)) => self.type_contains_reference(&return_type),
+      Ok(None) => false,
+      Err(e) => ice!(
+        "constructor check: return-type lookup failed for '{}': {}",
+        name,
+        e
+      ),
+    }
+  }
+
+  /// Record the two freeze marks for one `ref to` origin.
+  fn freeze_reference_origin(&mut self, origin: &Expr, location: &SourceLocation) {
+    if let Some(root) = lvalue_root_name(origin) {
+      self
+        .frozen_roots
+        .entry(root)
+        .or_insert_with(|| location.clone());
+    }
+    if let Some(path) = FrozenPath::of_origin(origin)
+      && path.is_subobject()
+      && !self.frozen_paths.contains(&path)
+    {
+      self.frozen_paths.push(path);
+    }
+  }
+
+  /// Reject a write that overwrites a sub-object a live reference points at.
+  ///
+  /// The check is conservative and one-way: any binding earlier in the function
+  /// freezes the rest of it, and an unknown (runtime) index matches every
+  /// element of its root. A **longer** target path writes inside the referenced
+  /// object, which the reference permits (LDP-0003 §3.1.4, §8.1.2).
+  fn check_frozen_path_write(
+    &mut self,
+    target_node: &[String],
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) {
+    let Some(root) = target_node.first() else {
+      return;
+    };
+    let target = FrozenPath {
+      root: root.clone(),
+      fields: target_node[1..].to_vec(),
+      indices: indices.iter().map(constant_index_value).collect(),
+    };
+    // Whole-variable reassignment is the root freeze; it reports on its own.
+    if !target.is_subobject() {
+      return;
+    }
+    if !self
+      .frozen_paths
+      .iter()
+      .any(|frozen| frozen.is_overwritten_by(&target))
+    {
+      return;
+    }
+    self.add_error(
+      format!(
+        "cannot reassign '{}' while a reference to it is live; the reference would dangle \
+         (LDP-0003 §3.1.4)",
+        Self::render_assignment_path(target_node, indices)
+      ),
+      location,
+    );
+  }
+
+  /// Render an assignment target the way the source wrote it: `p.name`,
+  /// `xs[2]`, `rows[i][2]`.
+  fn render_assignment_path(target_node: &[String], indices: &[Expr]) -> String {
+    let mut text = target_node.join(".");
+    for index in indices {
+      text.push('[');
+      text.push_str(&ExpressionAnalyzer::expr_to_string(index));
+      text.push(']');
+    }
+    text
+  }
+
+  /// The concrete storage identity of a resolved [`SharedStorage`]. A suite's
+  /// identity carries its name, so two suites never share a mutation set
+  /// (`ARCHITECTURE.md §4.5.7c`).
+  fn shared_storage_id(&self, storage: SharedStorage) -> SharedStorageId {
+    match storage {
+      SharedStorage::Global => SharedStorageId::Global,
+      SharedStorage::Suite => {
+        let suite = match &self.current_suite_name {
+          Some(name) => name.clone(),
+          None => ice!("suite storage resolved outside a test suite"),
+        };
+        SharedStorageId::Suite(suite)
+      }
+    }
+  }
+
+  /// Record a write into long-lived storage (LDP-0003 §3.1.4, §8.1.2).
+  ///
+  /// The write is checked only at the end of the module, because the borrow it
+  /// might invalidate may appear in a function visited earlier. Element writes
+  /// are recorded too: a borrow of the element itself must see them, while a
+  /// borrow of an ancestor ignores a descendant path under the prefix rule.
+  fn record_shared_mutation(
+    &mut self,
+    target_node: &[String],
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) {
+    let Some(root) = target_node.first() else {
+      return;
+    };
+    let Some(storage) = self.symbols.shared_storage_of(root) else {
+      return;
+    };
+    let path = FrozenPath {
+      root: root.clone(),
+      fields: target_node[1..].to_vec(),
+      indices: indices.iter().map(constant_index_value).collect(),
+    };
+    let storage = self.shared_storage_id(storage);
+    self.shared_mutations.push(SharedMutation {
+      storage,
+      path,
+      location: location.clone(),
+    });
+  }
+
+  /// Record a `ref to` whose root is long-lived storage.
+  fn record_shared_borrow(&mut self, origin: &Expr, location: &SourceLocation) {
+    let Some(path) = FrozenPath::of_origin(origin) else {
+      return;
+    };
+    let display = ExpressionAnalyzer::expr_to_string(origin);
+    // A module-qualified origin (`ref to math.values`) names an imported global.
+    // The module alias is not a variable, so the shared-storage resolver cannot
+    // see it; reject it here, because an imported global is never borrowable.
+    if let Some(member) = path.fields.first()
+      && self.is_module_imported_variable(&path.root, member)
+    {
+      self.shared_borrows.push(SharedBorrow {
+        storage: SharedStorageId::Global,
+        path,
+        display,
+        linkage: Linkage::Import,
+        location: location.clone(),
+      });
+      return;
+    }
+    let Some(storage) = self.symbols.shared_storage_of(&path.root) else {
+      return;
+    };
+    let linkage = match self.symbols.lookup_var_symbol(&path.root) {
+      Ok(Some(symbol)) => symbol.linkage,
+      Ok(None) => {
+        ice!(
+          "shared borrow: '{}' resolved as shared storage but has no symbol",
+          path.root
+        )
+      }
+      Err(e) => ice!(
+        "shared borrow: symbol lookup failed for '{}': {}",
+        path.root,
+        e
+      ),
+    };
+    let storage = self.shared_storage_id(storage);
+    self.shared_borrows.push(SharedBorrow {
+      storage,
+      path,
+      display,
+      linkage,
+      location: location.clone(),
+    });
+  }
+
+  /// True when `root.member` names a variable exported by another module — that
+  /// is, an imported global reached through a module-qualified path.
+  ///
+  /// The module alias is not a variable, so neither the shared-storage resolver
+  /// nor the ordinary field path sees this case. Exported and imported globals
+  /// are categorically un-borrowable (LDP-0003 §3.1.4, §8.1.2).
+  fn is_module_imported_variable(&self, root: &str, member: &str) -> bool {
+    // A type or a value of that name means this is ordinary member access.
+    if self.symbols.lookup_type(root).is_some() || self.symbols.is_variable_defined(root) {
+      return false;
+    }
+    let module_filename = format!("{root}.lale");
+    match self.symbols.get_exports(&module_filename) {
+      Ok(exports) => exports
+        .get(member)
+        .is_some_and(|symbol| matches!(symbol.kind, SymbolKind::Variable)),
+      Err(_) => false,
+    }
+  }
+
+  /// Check every `ref to` into long-lived storage once the module's writes are
+  /// known (LDP-0003 §3.1.4, §8.1.2).
+  ///
+  /// Three conditions make a long-lived origin borrowable: internal linkage, no
+  /// exposure the compiler cannot see through (`is_shared`), and no write that
+  /// replaces the borrowed path or an ancestor of it anywhere in the module.
+  /// Exported and imported globals are categorically un-borrowable, so no other
+  /// module can invalidate a borrow that passes this check.
+  fn check_shared_storage_borrows(&mut self) {
+    let borrows = std::mem::take(&mut self.shared_borrows);
+    for borrow in borrows {
+      let name = &borrow.display;
+      let noun = borrow.storage.noun();
+      if borrow.linkage != Linkage::Internal {
+        self.add_error(
+          format!(
+            "a reference cannot be taken to '{name}': the {noun} is exported or imported, so no \
+             module can prove its storage stable (LDP-0003 §3.1.4, §8.1.2)"
+          ),
+          &borrow.location,
+        );
+        continue;
+      }
+      if self
+        .symbols
+        .shared_storage_is_shared(&borrow.storage, &borrow.path.root)
+      {
+        self.add_error(
+          format!(
+            "a reference cannot be taken to '{name}': its address is taken or it is passed by \
+             reference, so a callee may replace its storage (LDP-0003 §3.1.4, §8.1.2)"
+          ),
+          &borrow.location,
+        );
+        continue;
+      }
+      if let Some(mutation) = self
+        .shared_mutations
+        .iter()
+        .find(|m| m.storage == borrow.storage && borrow.path.is_overwritten_by(&m.path))
+      {
+        self.add_error(
+          format!(
+            "a reference cannot be taken to '{name}': it is written at {}:{}, so the reference \
+             would dangle (LDP-0003 §3.1.4, §8.1.2)",
+            mutation.location.source_file, mutation.location.line
+          ),
+          &borrow.location,
+        );
+      }
+    }
+  }
+
+  /// Validate the source type of a `ref of T` wrapper (LDP-0003 §3.1.4).
+  ///
+  /// 1.0.0 accepts a reference to a dynamic array, `text`, or `binary`.
+  /// `ref of ref of T` and non-count-carrying sources are rejected with a
+  /// specific diagnostic.
+  fn validate_reference_source(&mut self, type_name: &TypeName) {
+    if type_name.reference_nesting > 0 {
+      self.add_error(
+        "`ref of ref of T` is not allowed in Lale 1.0.0 (`ref`'s source type must be \
+         a count-carrying type, LDP-0003 §3.1.4)",
+        &type_name.location,
+      );
+      return;
+    }
+    if type_name.is_optional {
+      // An optional array is not a count-carrying value at runtime: it may hold
+      // no descriptor at all, so a reference has nothing stable to point at.
+      self.add_error(
+        "a reference's source type must be a count-carrying type, not an optional \
+         (`ref of array of T?` is not allowed; LDP-0003 §3.1.4)",
+        &type_name.location,
+      );
+      return;
+    }
+    let is_text = matches!(type_name.base_type, BaseType::Text);
+    let is_binary = matches!(&type_name.base_type, BaseType::Custom(name) if name == "binary");
+    if type_name.array_element.is_none() && !is_text && !is_binary {
+      self.add_error(
+        "a reference's source type must be a count-carrying type: an array, `text`, or \
+         `binary` (LDP-0003 §3.1.4)",
+        &type_name.location,
+      );
+    }
+  }
+
+  /// The long-lived storage class for a declaration in the current scope, or
+  /// `None` when the declaration is function-local.
+  ///
+  /// `test suite` variables are shared by every case and outlive each case, so
+  /// the reference-escape rules treat them like globals: a reference stored
+  /// there would outlive the frame that produced its origin (LDP-0003 §3.1.4, which
+  /// defines the suite scope as the suite's global scope).
+  fn declaration_storage(&self) -> Option<SharedStorage> {
+    match self.symbols.current_scope() {
+      VarScope::Global => Some(SharedStorage::Global),
+      VarScope::Suite { .. } => Some(SharedStorage::Suite),
+      VarScope::Function { .. } => None,
+    }
+  }
+
+  /// Where a type can carry a reference, spelled as a field path; the empty
+  /// string means the type itself is a reference. Returns `None` when no
+  /// reference can be reached.
+  ///
+  /// The walk is transitive through optional payloads, array elements, vector
+  /// elements, and named `type` / enum fields (LDP-0003 §3.1.4: “The check is
+  /// transitive through `type` values”).
+  fn reference_path_in_type(&self, type_str: &str) -> Option<String> {
+    self.reference_path_in(type_str, &mut Vec::new())
+  }
+
+  /// True when a value of the rendered type can carry a reference anywhere.
+  fn type_contains_reference(&self, type_str: &str) -> bool {
+    self.reference_path_in_type(type_str).is_some()
+  }
+
+  fn reference_path_in(&self, type_str: &str, stack: &mut Vec<String>) -> Option<String> {
+    let ty = type_str.trim();
+    if ty.is_empty() || ty == "unknown" || ty == "nothing" {
+      return None;
+    }
+    if TypeInference::type_string_contains_reference(ty) {
+      return Some(String::new());
+    }
+    if let Some(inner) = ty.strip_suffix('?') {
+      return self.reference_path_in(inner, stack);
+    }
+    if let Some(element) = TypeInference::dynamic_array_element_type(ty) {
+      return self.reference_path_in(element, stack);
+    }
+    // Fixed-array spelling `T[N]` / `T[N][M]` (inline fields and legacy strings).
+    if ty.ends_with(']')
+      && let Some(open) = ty.find('[')
+    {
+      return self.reference_path_in(&ty[..open], stack);
+    }
+    // A named `type` or enum: any field of any variant may carry a reference.
+    let simple = match ty.rsplit_once('.') {
+      Some((_, simple)) => simple,
+      None => ty,
+    };
+    if stack.iter().any(|name| name == ty || name == simple) {
+      // A by-value recursive type is rejected elsewhere; do not loop here.
+      return None;
+    }
+    stack.push(simple.to_string());
+    let mut path = None;
+    for name in [ty, simple] {
+      if let Some(def) = self.symbols.lookup_type(name) {
+        for (field, field_ty, _, _, _) in &def.fields {
+          if let Some(rest) = self.reference_path_in(field_ty, stack) {
+            path = Some(join_field_path(name, field, &rest));
+            break;
+          }
+        }
+      }
+      if path.is_none() {
+        'variants: for (variant_type, variant_name) in self.symbols.get_enum_variants(name) {
+          if let Some(def) = self.symbols.lookup_type(&variant_type) {
+            for (field, field_ty, _, _, _) in &def.fields {
+              if let Some(rest) = self.reference_path_in(field_ty, stack) {
+                // Variant types are stored as `Enum__Variant`; the diagnostic
+                // names the variant the way source code does: `Enum.Variant`.
+                let owner = format!("{name}.{variant_name}");
+                path = Some(join_field_path(&owner, field, &rest));
+                break 'variants;
+              }
+            }
+          }
+        }
+      }
+      if path.is_some() {
+        break;
+      }
+    }
+    stack.pop();
+    path
+  }
+
+  /// Subject of a reference-escape diagnostic: plain wording for a direct
+  /// reference, or the field path that carries one inside an aggregate.
+  fn reference_escape_subject(type_str: &str, path: &str) -> String {
+    if path.is_empty() {
+      "a reference".to_string()
+    } else {
+      format!("a value of type '{type_str}' that carries a reference (at '{path}')")
+    }
+  }
+
+  /// Reject a dynamic-array type in a position that LDP-0003 does not implement.
+  ///
+  /// Rank-1 dynamic arrays are constructible from a literal as locals and as globals.
+  /// Every other type position (parameters, returns, and data-carrying fields) still
+  /// needs an ABI the backends do not implement yet, so it is reported here rather than
+  /// reaching code generation and being silently miscompiled.
+  fn reject_dynamic_array_in_position(&mut self, type_name: &TypeName, position: &str) {
+    if type_name.array_element.is_some() {
+      self.add_error(
+        format!("{position} are not implemented yet (LDP-0003)"),
+        &type_name.location,
+      );
+    }
+  }
+
+  /// Why a canonical type spelling cannot cross a C-ABI export boundary, or
+  /// `None` when it can (LDP-0003 §3.3, §4.2.5). The rule lives in
+  /// [`crate::semantic_analysis::c_abi`], so IR generation applies the same one
+  /// to a module whose diagnostics are not the root module's.
+  fn c_abi_type_problem(&self, type_str: &str) -> Option<String> {
+    crate::semantic_analysis::c_abi::c_abi_type_problem(self.symbols, type_str)
+  }
+
   fn check_binary_operand_types(&mut self, bin: &BinaryExpr) {
     check_binary_operand_types_impl(self, bin);
   }
@@ -6745,53 +12369,42 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// Extract the size of a specific dimension from a type string.
-  /// For example, from "i32[5]" or "f64[3][3]", extract the dimension size at position `dimension_index`.
-  /// Returns None if the dimension size cannot be determined (e.g., non-literal dimensions).
-  fn extract_dimension_from_type(&self, type_str: &str, dimension_index: usize) -> Option<usize> {
-    // Parse type strings like "i32[5]" or "f64[3][3]"
-    // Extract all [N] groups and return the one at dimension_index
-
-    let mut dimensions = Vec::new();
-    let chars = type_str.chars().peekable();
-    let mut in_bracket = false;
-    let mut current_num = String::new();
-
-    for ch in chars {
-      match ch {
-        '[' => {
-          in_bracket = true;
-          current_num.clear();
-        }
-        ']' => {
-          if in_bracket && !current_num.is_empty() {
-            if let Ok(size) = current_num.parse::<usize>() {
-              dimensions.push(size);
-            }
-            current_num.clear();
-          }
-          in_bracket = false;
-        }
-        _ if in_bracket && ch.is_ascii_digit() => {
-          current_num.push(ch);
-        }
-        _ => {} // Skip other characters
+  /// The array-layer ranks a dynamic-array type nests, outermost first.
+  ///
+  /// A rectangular type is one layer of its rank (`2D array of i32` → `[2]`),
+  /// while a jagged type adds one layer per nested element
+  /// (`array of array of i32` → `[1, 1]`, LDP-0003 §2.1.7). An empty result means
+  /// the spelling is not a dynamic array.
+  fn dynamic_array_layer_ranks(type_str: &str) -> Vec<u64> {
+    let mut ranks = Vec::new();
+    let mut current = type_str;
+    while let Some(rank) = TypeInference::dynamic_array_rank(current) {
+      ranks.push(rank);
+      match TypeInference::dynamic_array_element_type(current) {
+        Some(element) => current = element,
+        None => break,
       }
     }
-
-    dimensions.get(dimension_index).copied()
+    ranks
   }
 
-  /// Extract the element type from an array type string.
-  /// Examples: "i32[5]" -> "i32", "f64[3][4]" -> "f64"
-  fn extract_element_type(type_str: &str) -> String {
-    // Find the first '[' and return everything before it
-    if let Some(bracket_pos) = type_str.find('[') {
-      type_str[..bracket_pos].to_string()
-    } else {
-      // Not an array type, return as-is
-      type_str.to_string()
+  /// The non-array type a fully indexed dynamic array yields.
+  fn innermost_element_type(type_str: &str) -> String {
+    let mut current = type_str.to_string();
+    while let Some(element) = TypeInference::dynamic_array_element_type(&current) {
+      current = element.to_string();
     }
+    current
+  }
+
+  /// Element type reached by `indices` indices into `type_str`.
+  ///
+  /// A rank-`r` layer consumes `r` indices; a partial index yields the
+  /// rank-reduced array view. A jagged `array of array of i32` indexed twice
+  /// yields `i32` (LDP-0003 §2.1.7). Extents are values, so a partially indexed
+  /// array yields the remaining array type.
+  fn element_type_after_indices(type_str: &str, indices: usize) -> String {
+    TypeInference::index_result_type(type_str, indices)
   }
 
   /// Evaluate a compile-time condition expression.
@@ -7166,7 +12779,11 @@ impl<'a> SemanticAnalyzer<'a> {
               return_unit: fn_def.return_unit.clone(),
               body: fn_def.body.clone(),
             },
-            Linkage::Export,
+            if fn_def.is_c_abi {
+              Linkage::ExportC
+            } else {
+              Linkage::Export
+            },
           ) {
             self.add_error(
               format!("Failed to register function '{}': {}", fn_def.name.node, e),
@@ -7691,17 +13308,19 @@ pub fn analyze_ast_with_options(program: &Program, options: CompilerOptions) -> 
     "text",
     SourceLocation::dummy(),
     vec![
-      ("ptr".to_string(), "pointer".to_string(), None, false),
+      ("ptr".to_string(), "pointer".to_string(), None, false, false),
       (
         "bytes".to_string(),
         "u64".to_string(),
         Some("<bytes>".to_string()),
+        false,
         false,
       ),
       (
         "chars".to_string(),
         "u64".to_string(),
         Some("<chars>".to_string()),
+        false,
         false,
       ),
     ],
@@ -7712,11 +13331,12 @@ pub fn analyze_ast_with_options(program: &Program, options: CompilerOptions) -> 
     "binary",
     SourceLocation::dummy(),
     vec![
-      ("ptr".to_string(), "pointer".to_string(), None, false),
+      ("ptr".to_string(), "pointer".to_string(), None, false, false),
       (
         "bytes".to_string(),
         "u64".to_string(),
         Some("<bytes>".to_string()),
+        false,
         false,
       ),
     ],
@@ -7898,17 +13518,19 @@ pub fn analyze_ast_with_stdlib(program: &Program) -> OwnedAnalyzer {
     "text",
     SourceLocation::dummy(),
     vec![
-      ("ptr".to_string(), "pointer".to_string(), None, false),
+      ("ptr".to_string(), "pointer".to_string(), None, false, false),
       (
         "bytes".to_string(),
         "u64".to_string(),
         Some("<bytes>".to_string()),
+        false,
         false,
       ),
       (
         "chars".to_string(),
         "u64".to_string(),
         Some("<chars>".to_string()),
+        false,
         false,
       ),
     ],
@@ -7919,11 +13541,12 @@ pub fn analyze_ast_with_stdlib(program: &Program) -> OwnedAnalyzer {
     "binary",
     SourceLocation::dummy(),
     vec![
-      ("ptr".to_string(), "pointer".to_string(), None, false),
+      ("ptr".to_string(), "pointer".to_string(), None, false, false),
       (
         "bytes".to_string(),
         "u64".to_string(),
         Some("<bytes>".to_string()),
+        false,
         false,
       ),
     ],
@@ -8028,10 +13651,13 @@ mod tests {
       operand: Box::new(inner),
       target_type: TypeName {
         base_type,
-        inner_type: None,
         array_element: None,
+        rank: 0,
         array_dimensions: Vec::new(),
+        fill_value: None,
         is_optional: false,
+        ownership: TypeOwnership::Owned,
+        reference_nesting: 0,
         location: SourceLocation::dummy(),
       },
       location: SourceLocation::dummy(),
@@ -8742,6 +14368,20 @@ mod tests {
       analyzer.expr_const_value_typed(&expr, None),
       EvalResult::Unknown
     );
+  }
+
+  #[test]
+  fn test_readonly_descriptor_fields_cover_text_and_binary() {
+    assert!(is_readonly_descriptor_field("text", "ptr"));
+    assert!(is_readonly_descriptor_field("text", "bytes"));
+    assert!(is_readonly_descriptor_field("text", "chars"));
+    assert!(is_readonly_descriptor_field("binary", "ptr"));
+    assert!(is_readonly_descriptor_field("binary", "bytes"));
+    // IR spellings carry a '%' prefix.
+    assert!(is_readonly_descriptor_field("%text", "ptr"));
+    // Not a descriptor field, or not a descriptor-bearing type.
+    assert!(!is_readonly_descriptor_field("text", "length"));
+    assert!(!is_readonly_descriptor_field("Point", "ptr"));
   }
 
   #[test]

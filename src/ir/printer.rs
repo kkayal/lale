@@ -7,6 +7,7 @@ use super::function::{ExternFunc, Function, Linkage};
 use super::instructions::{Instruction, RenderPart};
 use super::module::{Constant, Global, Module, StructDef};
 use super::values::BlockId;
+use crate::types::NormalizedUnit;
 
 /// Pretty-print an IR module to a string.
 pub fn print_module(module: &Module) -> String {
@@ -143,20 +144,41 @@ impl IrPrinter {
     let fields: Vec<String> = s
       .fields
       .iter()
-      .map(|(name, ty)| format!("{}: {}", name, ty))
+      .enumerate()
+      .map(
+        |(index, (name, ty))| match s.field_units.get(index).and_then(Option::as_ref) {
+          // `field_units` stores the unit text as written, which may use the
+          // bracketed form (`<bytes>`). Print the canonical form so the result
+          // is a single token the parser can read back.
+          Some(unit) => format!("{}: {} <{}>", name, ty, NormalizedUnit::parse(unit)),
+          None => format!("{}: {}", name, ty),
+        },
+      )
       .collect();
-    self.line(&format!("%{} = type {{ {} }}", s.name, fields.join(", ")));
+    self.line(&format!(
+      "%{} = type{} {{ {} }}",
+      s.name,
+      if s.word_aligned { " word-aligned" } else { "" },
+      fields.join(", ")
+    ));
   }
 
   fn print_extern_func(&mut self, ext: &ExternFunc) {
     let params: Vec<String> = ext.params.iter().map(|t| format!("{}", t)).collect();
     let variadic = if ext.variadic { ", ..." } else { "" };
+    // The contract is printed only when present, so existing externs keep their
+    // exact historical spelling (and therefore their round-trip hashes).
+    let contract = match &ext.ffi_return {
+      Some(spec) => format!(" [{}]", spec.render()),
+      None => String::new(),
+    };
     self.line(&format!(
-      "declare @{}({}{}) -> {}",
+      "declare @{}({}{}) -> {}{}",
       ext.name,
       params.join(", "),
       variadic,
-      ext.return_type
+      ext.return_type,
+      contract
     ));
   }
 
@@ -172,14 +194,16 @@ impl IrPrinter {
       None => String::new(),
     };
 
+    // The unit precedes the initialiser so that it lands in a token the parser
+    // reads. Emitting it as a trailing `; unit:` comment loses it on reload.
     let unit = match &global.unit {
-      Some(u) => format!(" ; unit: <{}>", u),
+      Some(u) => format!(" <{}>", u),
       None => String::new(),
     };
 
     self.line(&format!(
       "{}@{}: {}{}{}",
-      linkage, global.name, global.ty, init, unit
+      linkage, global.name, global.ty, unit, init
     ));
   }
 
@@ -187,7 +211,10 @@ impl IrPrinter {
     match c {
       Constant::Int(v) => format!("{}", v),
       Constant::Uint(v) => format!("{}u", v),
-      Constant::Float(v) => format!("{}", v),
+      // `{:?}` keeps the value a float on the way back: an integral float prints
+      // as `2.0` instead of `2`, and `inf` / `NaN` are spellings `f64` parsing
+      // accepts, so a deserialised global keeps its element type.
+      Constant::Float(v) => format!("{:?}", v),
       Constant::Bool(v) => format!("{}", v),
       Constant::String(s) => format!("\"{}\"", s.escape_default()),
       Constant::Null => "null".to_string(),
@@ -202,6 +229,22 @@ impl IrPrinter {
           .map(|(n, v)| format!("{}: {}", n, Self::format_constant(v)))
           .collect();
         format!("{{ {} }}", items.join(", "))
+      }
+      Constant::Variant {
+        variant_type,
+        fields,
+      } => {
+        let items: Vec<String> = fields
+          .iter()
+          .map(|(n, v)| format!("{}: {}", n, Self::format_constant(v)))
+          .collect();
+        format!("variant {} {{ {} }}", variant_type, items.join(", "))
+      }
+      // `optional none` / `optional some <const>` keeps an absent optional
+      // distinguishable from a null pointer.
+      Constant::Optional(None) => "optional none".to_string(),
+      Constant::Optional(Some(value)) => {
+        format!("optional some {}", Self::format_constant(value))
       }
     }
   }
@@ -380,12 +423,16 @@ impl IrPrinter {
       Instruction::Pow { dst, base, exp } => {
         format!("{} = pow {}, {}", dst, base, exp)
       }
-      Instruction::Cross { dst, lhs, rhs } => {
-        format!("{} = cross {}, {}", dst, lhs, rhs)
-      }
-
       Instruction::Dot { dst, lhs, rhs } => {
         format!("{} = dot {}, {}", dst, lhs, rhs)
+      }
+
+      Instruction::Determinant { dst, src, element } => {
+        format!("{} = determinant {}, {}", dst, src, element)
+      }
+
+      Instruction::Inverse { dst, src, element } => {
+        format!("{} = inverse {}, {}", dst, src, element)
       }
 
       // Bitwise
@@ -485,6 +532,9 @@ impl IrPrinter {
       }
       Instruction::ZeroCheck { operand, parts } => {
         format!("zerocheck {}, {}", operand, format_parts(parts))
+      }
+      Instruction::FailUnless { condition, parts } => {
+        format!("failunless {}, {}", condition, format_parts(parts))
       }
       Instruction::TestBegin { suite, case } => {
         format!("testbegin \"{}\" \"{}\"", suite, case)
@@ -644,6 +694,12 @@ impl IrPrinter {
       Instruction::DeepCopy { dst, src } => {
         format!("{} = deepcopy {}", dst, src)
       }
+      Instruction::Move { dst, src } => {
+        format!("{} = move {}", dst, src)
+      }
+      Instruction::Destroy { value, ty } => {
+        format!("destroy {}, {}", value, ty)
+      }
 
       // Struct ops
       Instruction::BuildStruct {
@@ -660,31 +716,16 @@ impl IrPrinter {
         )
       }
 
-      Instruction::BuildVec2 {
-        dst,
-        elements: [x, y],
-      } => {
-        format!("{} = buildvec2 {}, {}", dst, x, y)
-      }
-      Instruction::BuildVec3 {
-        dst,
-        elements: [x, y, z],
-      } => {
-        format!("{} = buildvec3 {}, {}, {}", dst, x, y, z)
-      }
-      Instruction::BuildVec4 {
-        dst,
-        elements: [x, y, z, w],
-      } => {
-        format!("{} = buildvec4 {}, {}, {}, {}", dst, x, y, z, w)
-      }
-      Instruction::ExtractVecElement {
+      Instruction::ExtractArrayElement {
         dst,
         src,
         index,
-        inner_ty,
+        element_ty,
       } => {
-        format!("{} = extractvecelem {}, {}, {}", dst, src, index, inner_ty)
+        format!(
+          "{} = extractarrayelem {}, {}, {}",
+          dst, src, index, element_ty
+        )
       }
       Instruction::ExtractField {
         dst,

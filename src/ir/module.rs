@@ -29,6 +29,25 @@ pub enum Constant {
   Array(Vec<Constant>),
   /// Struct literal
   Struct(Vec<(String, Constant)>),
+  /// A compile-time enum value (LDP-0003 §2.1.6).
+  ///
+  /// An enum's storage is a flat block of 8-byte words: word 0 is the
+  /// discriminant and the payload follows. The value names the *variant's*
+  /// struct type (for example `Thing__Named`) so the materialiser can lay it
+  /// out with the variant's own field offsets; storing that value into an
+  /// enum-typed slot copies exactly those words.
+  Variant {
+    /// The variant's struct type, for example `Thing__Named`.
+    variant_type: String,
+    /// Field values by name, including `__discriminant`.
+    fields: Vec<(String, Constant)>,
+  },
+  /// A compile-time optional (`T?`, LDP-0003 §2.1.6).
+  ///
+  /// `Some` carries the payload; `None` is `nothing`. The IR lays an optional out
+  /// as `{ is_present: bool, value: T }`, so materialisation builds a
+  /// `Value::Optional` and the normal store writes the tag and the payload.
+  Optional(Option<Box<Constant>>),
   /// Zero-initialized (all bytes zero)
   Zero,
 }
@@ -85,6 +104,14 @@ pub struct StructDef {
   pub fields: Vec<(String, IrType)>,
   /// Physical unit of each field (parallel to `fields`; `None` if unitless).
   pub field_units: Vec<Option<String>>,
+  /// Place every field on an eight-byte boundary, ignoring its natural
+  /// alignment.
+  ///
+  /// An enum variant struct sets this: the enum's register value is a fixed slot
+  /// of eight-byte words, so a payload field must start on a word boundary or the
+  /// slot cannot represent it (T-044). Ordinary structs keep their natural
+  /// (AAPCS64) layout.
+  pub word_aligned: bool,
 }
 
 impl StructDef {
@@ -94,6 +121,7 @@ impl StructDef {
       name: name.into(),
       fields: Vec::new(),
       field_units: Vec::new(),
+      word_aligned: false,
     }
   }
 
@@ -101,6 +129,15 @@ impl StructDef {
   pub fn add_field(&mut self, name: impl Into<String>, ty: IrType) {
     self.fields.push((name.into(), ty));
     self.field_units.push(None);
+  }
+
+  /// Add a field with an optional physical unit.
+  ///
+  /// `field_units` is parallel to `fields`, so every field must append exactly
+  /// one entry to each. Callers that have no unit use [`Self::add_field`].
+  pub fn add_field_with_unit(&mut self, name: impl Into<String>, ty: IrType, unit: Option<String>) {
+    self.fields.push((name.into(), ty));
+    self.field_units.push(unit);
   }
 
   /// Get the index of a field by name.
@@ -112,37 +149,10 @@ impl StructDef {
   pub fn field_type(&self, name: &str) -> Option<&IrType> {
     self.fields.iter().find(|(n, _)| n == name).map(|(_, t)| t)
   }
-  /// Get the byte offset of a field by name.
-  /// Returns `None` if the field is not found, or if any preceding field
-  /// has an unknown size (e.g., nested structs requiring layout context).
-  pub fn field_offset_by_name(&self, field_name: &str) -> Option<u64> {
-    let mut offset = 0u64;
-    for (name, field_type) in &self.fields {
-      if name == field_name {
-        return Some(offset);
-      }
-      offset += field_type.size_bytes()? as u64;
-    }
-    None
-  }
-
-  /// Get the byte offset of a field by index (0-based).
-  /// Returns `None` if the index is out of bounds, or if any preceding field
-  /// has an unknown size (e.g., nested structs requiring layout context).
-  pub fn field_offset_by_index(&self, index: usize) -> Option<u64> {
-    let mut offset = 0u64;
-    for (i, (_, field_type)) in self.fields.iter().enumerate() {
-      if i == index {
-        return Some(offset);
-      }
-      offset += field_type.size_bytes()? as u64;
-    }
-    None
-  }
 }
 
 /// The top-level IR module.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Module {
   /// Module name
   pub name: String,
@@ -335,6 +345,11 @@ impl Module {
     self.extern_funcs.push(func);
   }
 
+  /// Mutably borrow an external function declaration by name.
+  pub fn extern_func_mut(&mut self, name: &str) -> Option<&mut ExternFunc> {
+    self.extern_funcs.iter_mut().find(|func| func.name == name)
+  }
+
   /// Check if an external function exists.
   pub fn has_extern_func(&self, name: &str) -> bool {
     self.extern_funcs.iter().any(|f| f.name == name)
@@ -465,9 +480,225 @@ impl Module {
   }
 }
 
+/// Computed ABI layout of a struct: per-field byte offsets, total size, and
+/// natural alignment (LDP-0003 §4.2.3 / §4.2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructLayout {
+  /// Byte offset of each field, parallel to `StructDef::fields`.
+  pub offsets: Vec<u64>,
+  /// Total size in bytes, including trailing padding to the alignment.
+  pub size: u64,
+  /// Natural alignment in bytes.
+  pub align: u64,
+}
+
+/// Round `value` up to the next multiple of `align` (a power of two).
+pub(crate) fn align_up(value: u64, align: u64) -> u64 {
+  if align <= 1 {
+    value
+  } else {
+    (value + align - 1) & !(align - 1)
+  }
+}
+
+impl Module {
+  /// Compute the ABI layout of the named struct: field offsets (with padding),
+  /// total size, and alignment, recursively through nested structs.
+  pub fn struct_layout(&self, name: &str) -> Option<StructLayout> {
+    self.struct_layout_inner(name, &mut Vec::new())
+  }
+
+  fn struct_layout_inner(&self, name: &str, stack: &mut Vec<String>) -> Option<StructLayout> {
+    // Guard against a by-value recursive struct definition.
+    if stack.iter().any(|n| n == name) {
+      return None;
+    }
+    let def = self.struct_def(name)?;
+    stack.push(name.to_string());
+    let mut offsets = Vec::with_capacity(def.fields.len());
+    let mut offset = 0u64;
+    let mut align = 1u64;
+    for (_, field_type) in &def.fields {
+      let natural_align = self.type_align_inner(field_type, stack)?;
+      // An enum variant payload field starts on a word boundary, so the enum's
+      // eight-byte-word slot can represent it (T-044).
+      let field_align = if def.word_aligned {
+        natural_align.max(8)
+      } else {
+        natural_align
+      };
+      align = align.max(field_align);
+      offset = align_up(offset, field_align);
+      offsets.push(offset);
+      offset = offset.checked_add(self.type_size_inner(field_type, stack)?)?;
+    }
+    stack.pop();
+    Some(StructLayout {
+      offsets,
+      size: align_up(offset, align),
+      align,
+    })
+  }
+
+  /// Size in bytes of an IR type using the ABI layout (module-aware for structs).
+  pub fn type_size(&self, ty: &IrType) -> Option<u64> {
+    self.type_size_inner(ty, &mut Vec::new())
+  }
+
+  /// Natural alignment in bytes of an IR type using the ABI layout.
+  pub fn type_align(&self, ty: &IrType) -> Option<u64> {
+    self.type_align_inner(ty, &mut Vec::new())
+  }
+
+  /// Byte offset of the payload (field 1) of `{ is_present: bool, value: T }`.
+  ///
+  /// `bool` occupies 1 byte, so the payload begins at `align_up(1, align(T))`.
+  pub fn optional_payload_offset(&self, inner: &IrType) -> Option<u64> {
+    let align = self.type_align_inner(inner, &mut Vec::new())?;
+    Some(align_up(1, align))
+  }
+
+  fn type_size_inner(&self, ty: &IrType, stack: &mut Vec<String>) -> Option<u64> {
+    Some(match ty {
+      IrType::Void => 0,
+      IrType::Bool | IrType::I8 | IrType::U8 | IrType::Byte => 1,
+      IrType::I16 | IrType::U16 | IrType::F16 => 2,
+      IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
+      IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
+      // A reference is an 8-byte pointer to a descriptor copy (LDP-0003 §3.1.4).
+      IrType::Reference { .. } => 8,
+      // `{ is_present: bool, value: T }` with AAPCS64 packing (§2): `bool` is
+      // 1 byte, `value` is aligned to `T`, and the whole optional is rounded
+      // up to `T`'s alignment.
+      IrType::Optional(inner) => {
+        let inner_align = self.type_align_inner(inner, stack)?;
+        let inner_size = self.type_size_inner(inner, stack)?;
+        let payload_offset = align_up(1, inner_align);
+        align_up(payload_offset + inner_size, inner_align)
+      }
+      IrType::DynamicArray { rank, .. } => crate::ir::dynamic_array_descriptor_size(*rank)? as u64,
+      IrType::Array { element, size } => self.type_size_inner(element, stack)? * *size,
+      IrType::Struct { name } => self.struct_layout_inner(name, stack)?.size,
+    })
+  }
+
+  fn type_align_inner(&self, ty: &IrType, stack: &mut Vec<String>) -> Option<u64> {
+    Some(match ty {
+      IrType::Void | IrType::Bool | IrType::I8 | IrType::U8 | IrType::Byte => 1,
+      IrType::I16 | IrType::U16 | IrType::F16 => 2,
+      IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
+      IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
+      IrType::Reference { .. } => 8,
+      IrType::Optional(inner) => self.type_align_inner(inner, stack)?,
+      IrType::DynamicArray { .. } => 8,
+      IrType::Array { element, .. } => self.type_align_inner(element, stack)?,
+      IrType::Struct { name } => self.struct_layout_inner(name, stack)?.align,
+    })
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn test_struct_layout_alignment_and_padding() {
+    let mut module = Module::new("t");
+    let mut s = StructDef::new("Inner");
+    s.add_field("a", IrType::I8);
+    s.add_field("b", IrType::I64);
+    module.add_struct(s);
+    let layout = module.struct_layout("Inner").expect("layout");
+    assert_eq!(layout.offsets, vec![0, 8]);
+    assert_eq!(layout.size, 16);
+    assert_eq!(layout.align, 8);
+  }
+
+  #[test]
+  fn test_struct_layout_inline_array_field() {
+    let mut module = Module::new("t");
+    let mut s = StructDef::new("S");
+    s.add_field("tag", IrType::I8);
+    s.add_field("vals", IrType::array(IrType::I32, 3));
+    module.add_struct(s);
+    let layout = module.struct_layout("S").expect("layout");
+    assert_eq!(layout.offsets, vec![0, 4]);
+    assert_eq!(layout.size, 16);
+    assert_eq!(layout.align, 4);
+  }
+
+  #[test]
+  fn test_struct_layout_dynamic_array_field_rank_one() {
+    let mut module = Module::new("t");
+    let mut s = StructDef::new("S");
+    s.add_field("tag", IrType::I8);
+    s.add_field("items", IrType::dynamic_array(IrType::I32, 1));
+    s.add_field("tail", IrType::I8);
+    module.add_struct(s);
+    let layout = module.struct_layout("S").expect("layout");
+    // i8 @0; a descriptor aligns to 8 and occupies its four words (32 bytes);
+    // the trailing i8 lands at 40 and the struct rounds up to 8.
+    assert_eq!(layout.offsets, vec![0, 8, 40]);
+    assert_eq!(layout.size, 48);
+    assert_eq!(layout.align, 8);
+  }
+
+  #[test]
+  fn test_struct_layout_dynamic_array_field_rectangular_rank() {
+    let mut module = Module::new("t");
+    let mut s = StructDef::new("S");
+    s.add_field("grid", IrType::dynamic_array(IrType::I32, 2));
+    s.add_field("cube", IrType::dynamic_array(IrType::F64, 3));
+    module.add_struct(s);
+    let layout = module.struct_layout("S").expect("layout");
+    // A rectangular rank `r` descriptor is `2 + rank` words: rank 2 is four
+    // words (32 bytes) and rank 3 is five (40 bytes).
+    assert_eq!(layout.offsets, vec![0, 32]);
+    assert_eq!(layout.size, 72);
+    assert_eq!(layout.align, 8);
+  }
+
+  #[test]
+  fn test_optional_layout_is_aapcs64_packed() {
+    let module = Module::new("t");
+
+    // bool @0, i32 @4 → size 8, align 4, payload offset 4.
+    assert_eq!(module.type_size(&IrType::optional(IrType::I32)), Some(8));
+    assert_eq!(module.type_align(&IrType::optional(IrType::I32)), Some(4));
+    assert_eq!(module.optional_payload_offset(&IrType::I32), Some(4));
+
+    // 8-byte payloads keep the old offset of 8 and stay 16 bytes.
+    assert_eq!(module.type_size(&IrType::optional(IrType::I64)), Some(16));
+    assert_eq!(module.type_align(&IrType::optional(IrType::I64)), Some(8));
+    assert_eq!(module.optional_payload_offset(&IrType::I64), Some(8));
+
+    // 1-byte payloads need no padding.
+    assert_eq!(module.type_size(&IrType::optional(IrType::I8)), Some(2));
+    assert_eq!(module.type_align(&IrType::optional(IrType::I8)), Some(1));
+    assert_eq!(module.optional_payload_offset(&IrType::I8), Some(1));
+
+    // 2-byte payloads: bool @0, u16 @2 → size 4.
+    assert_eq!(module.type_size(&IrType::optional(IrType::U16)), Some(4));
+    assert_eq!(module.optional_payload_offset(&IrType::U16), Some(2));
+
+    // bool payload: { bool, bool } = 2 bytes.
+    assert_eq!(module.type_size(&IrType::optional(IrType::Bool)), Some(2));
+    assert_eq!(module.optional_payload_offset(&IrType::Bool), Some(1));
+  }
+
+  #[test]
+  fn test_optional_field_in_struct_uses_packed_layout() {
+    let mut module = Module::new("t");
+    let mut s = StructDef::new("S");
+    s.add_field("tag", IrType::I8);
+    s.add_field("maybe", IrType::optional(IrType::I32));
+    module.add_struct(s);
+    let layout = module.struct_layout("S").expect("layout");
+    // i8 @0, then `i32?` (align 4, size 8) at offset 4 → total 12, align 4.
+    assert_eq!(layout.offsets, vec![0, 4]);
+    assert_eq!(layout.size, 12);
+    assert_eq!(layout.align, 4);
+  }
 
   #[test]
   fn test_new_module() {

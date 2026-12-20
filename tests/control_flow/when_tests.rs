@@ -881,7 +881,8 @@ fn test_func() returns i32
     return 0
 end fn
 
-var result as i32 = test_func()
+var result as i32 = 0
+result = test_func()
 write result
 "#;
     let (stdout, stderr, success) = run_lale(code);
@@ -903,7 +904,8 @@ fn test_func() returns i32
     return 99
 end fn
 
-var result as i32 = test_func()
+var result as i32 = 0
+result = test_func()
 write result
 "#;
     let (stdout, stderr, success) = run_lale(code);
@@ -926,7 +928,8 @@ fn abs_val(x as i32) returns i32
     return 0 - (x as i32)
 end fn
 
-var result as i32 = abs_val(-5 as i32)
+var result as i32 = 0
+result = abs_val(-5 as i32)
 write result
 "#;
     let (stdout, stderr, success) = run_lale(code);
@@ -948,7 +951,8 @@ fn abs_val(x as i32) returns i32
     return 0 - (x as i32)
 end fn
 
-var result as i32 = abs_val(7 as i32)
+var result as i32 = 0
+result = abs_val(7 as i32)
 write result
 "#;
     let (stdout, stderr, success) = run_lale(code);

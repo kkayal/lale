@@ -2,6 +2,8 @@
 
 mod alpha_rule_tests;
 mod definite_assignment_tests;
+mod function_state_isolation_tests;
+mod global_borrow_eligibility_tests;
 mod memory_safety_tests;
 mod scope_validation_tests;
 mod semantic_error_coverage_tests;

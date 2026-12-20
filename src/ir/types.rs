@@ -45,16 +45,120 @@ pub enum IrType {
   Ptr(Box<IrType>),
   /// Fixed-size array
   Array { element: Box<IrType>, size: u64 },
+  /// Dynamic (runtime-sized) array descriptor (LDP-0003 §4.2.4 / §4.2.6). Rank 1
+  /// is the 32-byte `{ ptr, rank, count, capacity }` descriptor; rank `r > 1` is
+  /// `{ ptr, rank, count_1 … count_r }` with no capacity. The element payload
+  /// lives in a separate buffer owned by the descriptor.
+  DynamicArray { element: Box<IrType>, rank: u64 },
   /// User-defined struct (type)
   Struct { name: String },
-  /// 2-component vector with inner element type
-  Vec2(Box<IrType>),
-  /// 3-component vector with inner element type
-  Vec3(Box<IrType>),
-  /// 4-component vector with inner element type
-  Vec4(Box<IrType>),
   /// Optional type (T?)
   Optional(Box<IrType>),
+  /// Non-owning reference value (LDP-0003 §3.1.4): an 8-byte pointer to a
+  /// materialised copy of the target's descriptor. It owns nothing, so a
+  /// destructor is a no-op and a shallow copy is the whole copy.
+  Reference { target: Box<IrType> },
+}
+
+/// Size in bytes of a dynamic-array descriptor for the given rank (LDP-0003
+/// §4.2.4). Rank 1 is `{ ptr, rank, count, capacity }` (4 words, 32 bytes); rank
+/// `r > 1` is `{ ptr, rank, count_1 … count_r }` (`2 + r` words, no capacity).
+/// Returns `None` for rank 0 or a descriptor whose byte size does not fit `u32`.
+pub fn dynamic_array_descriptor_size(rank: u64) -> Option<u32> {
+  if rank == 0 {
+    return None;
+  }
+  let words = if rank == 1 { 4 } else { 2 + rank };
+  let bytes = 8u64.checked_mul(words)?;
+  if bytes > u32::MAX as u64 {
+    return None;
+  }
+  Some(bytes as u32)
+}
+
+/// Name of the helper struct that carries an optional value `T?`.
+///
+/// The IR prints a struct name verbatim after `%`, so the name may not contain
+/// the tokenizer's punctuation. A composite inner type would otherwise leak its
+/// spelling into the name — a descriptor such as `2D array<f64>` would produce
+/// `%optional_2D array<f64>`, which broke struct-definition parsing and
+/// therefore `--roundtrip`. The inner type is rendered, its `%` prefixes are
+/// dropped (so `%Pair` stays `Pair`), and the result goes through the shared
+/// name sanitiser.
+///
+/// The definition (`ensure_optional_struct` in IR generation), the layout lookup
+/// (`optional_payload_offset` in the interpreter), and
+/// `is_optional_struct_type` all derive the name from this one function, so they
+/// cannot disagree. The `optional_` prefix is part of that contract.
+pub fn optional_struct_name(inner: &IrType) -> String {
+  let rendered = inner.to_string().replace('%', "");
+  format!(
+    "optional_{}",
+    crate::semantic_analysis::QualifiedFunctionName::sanitize_type_component(&rendered)
+  )
+}
+
+/// One field of a dynamic-array descriptor (LDP-0003 §4.2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescriptorField {
+  /// Field name as written in the ABI: `ptr`, `rank`, `count`, `capacity`,
+  /// or `count_<i>` for a rectangular descriptor.
+  pub name: String,
+  /// Byte offset from the start of the descriptor.
+  pub offset: u64,
+  /// Field width in bytes.
+  pub size: u64,
+}
+
+/// The ABI layout of a dynamic-array descriptor, field by field.
+///
+/// Every descriptor field is one 8-byte word, so a descriptor is 8-byte aligned
+/// whatever its rank, and the field table always agrees with
+/// [`dynamic_array_descriptor_size`]. Rank 1 carries `capacity`; a rectangular
+/// descriptor carries one `count_<i>` per dimension and no capacity, because a
+/// rectangular array is always compact (LDP-0003 §4.2.4).
+///
+/// Returns `None` for rank 0.
+pub fn dynamic_array_descriptor_fields(rank: u64) -> Option<Vec<DescriptorField>> {
+  // Reject a rank whose descriptor size cannot be represented, so callers see
+  // one answer for "this rank is unusable" from both helpers.
+  dynamic_array_descriptor_size(rank)?;
+
+  let mut fields = vec![
+    DescriptorField {
+      name: "ptr".to_string(),
+      offset: 0,
+      size: 8,
+    },
+    DescriptorField {
+      name: "rank".to_string(),
+      offset: 8,
+      size: 8,
+    },
+  ];
+
+  if rank == 1 {
+    fields.push(DescriptorField {
+      name: "count".to_string(),
+      offset: 16,
+      size: 8,
+    });
+    fields.push(DescriptorField {
+      name: "capacity".to_string(),
+      offset: 24,
+      size: 8,
+    });
+  } else {
+    for dimension in 1..=rank {
+      fields.push(DescriptorField {
+        name: format!("count_{dimension}"),
+        offset: 8 + 8 * dimension,
+        size: 8,
+      });
+    }
+  }
+
+  Some(fields)
 }
 
 impl IrType {
@@ -109,13 +213,12 @@ impl IrType {
       IrType::I16 | IrType::U16 | IrType::F16 => Some(16),
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => Some(32),
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => Some(64),
+      IrType::Reference { .. } => Some(64),
       IrType::Void => Some(0),
       IrType::Array { .. }
+      | IrType::DynamicArray { .. }
       | IrType::Struct { .. }
-      | IrType::Optional(_)
-      | IrType::Vec2(_)
-      | IrType::Vec3(_)
-      | IrType::Vec4(_) => None,
+      | IrType::Optional(_) => None,
     }
   }
 
@@ -129,15 +232,14 @@ impl IrType {
       IrType::I16 | IrType::U16 | IrType::F16 => Some(2),
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => Some(4),
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => Some(8),
+      IrType::Reference { .. } => Some(8),
       IrType::Array { element, size } => element.size_bytes().map(|s| s * (*size as u32)),
+      IrType::DynamicArray { rank, .. } => dynamic_array_descriptor_size(*rank),
       IrType::Struct { .. } => None, // requires struct layout from Module
       IrType::Optional(inner) => {
         // 1 byte discriminant + inner type size
         inner.size_bytes().map(|s| 1 + s)
       }
-      IrType::Vec2(inner) => inner.size_bytes().map(|s| 2 * s),
-      IrType::Vec3(inner) => inner.size_bytes().map(|s| 3 * s),
-      IrType::Vec4(inner) => inner.size_bytes().map(|s| 4 * s),
     }
   }
 
@@ -160,6 +262,14 @@ impl IrType {
     }
   }
 
+  /// Create a dynamic (runtime-sized) array descriptor type (LDP-0003).
+  pub fn dynamic_array(element: IrType, rank: u64) -> Self {
+    IrType::DynamicArray {
+      element: Box::new(element),
+      rank,
+    }
+  }
+
   /// Create a struct type reference.
   pub fn struct_ref(name: impl Into<String>) -> Self {
     IrType::Struct { name: name.into() }
@@ -170,19 +280,26 @@ impl IrType {
     IrType::Optional(Box::new(inner))
   }
 
-  /// Create a 2-component vector type.
-  pub fn vec2(inner: IrType) -> Self {
-    IrType::Vec2(Box::new(inner))
+  /// Create a non-owning reference to the given target type.
+  pub fn reference(target: IrType) -> Self {
+    IrType::Reference {
+      target: Box::new(target),
+    }
   }
 
-  /// Create a 3-component vector type.
-  pub fn vec3(inner: IrType) -> Self {
-    IrType::Vec3(Box::new(inner))
-  }
-
-  /// Create a 4-component vector type.
-  pub fn vec4(inner: IrType) -> Self {
-    IrType::Vec4(Box::new(inner))
+  /// The dynamic-array element and rank a value of this type reads as.
+  ///
+  /// A reference to a dynamic array reads through to its target, because the
+  /// reference value is a pointer to a descriptor copy (LDP-0003 §3.1.4).
+  pub fn dynamic_array_element_and_rank(&self) -> Option<(&IrType, u64)> {
+    match self {
+      IrType::DynamicArray { element, rank } => Some((element, *rank)),
+      IrType::Reference { target } => match target.as_ref() {
+        IrType::DynamicArray { element, rank } => Some((element, *rank)),
+        _ => None,
+      },
+      _ => None,
+    }
   }
 }
 
@@ -212,11 +329,16 @@ impl fmt::Display for IrType {
         }
       }
       IrType::Array { element, size } => write!(f, "[{} x {}]", size, element),
+      IrType::DynamicArray { element, rank } => {
+        if *rank <= 1 {
+          write!(f, "array<{}>", element)
+        } else {
+          write!(f, "{rank}D array<{}>", element)
+        }
+      }
       IrType::Struct { name } => write!(f, "%{}", name),
       IrType::Optional(inner) => write!(f, "{}?", inner),
-      IrType::Vec2(inner) => write!(f, "vec2<{}>", inner),
-      IrType::Vec3(inner) => write!(f, "vec3<{}>", inner),
-      IrType::Vec4(inner) => write!(f, "vec4<{}>", inner),
+      IrType::Reference { target } => write!(f, "ref<{}>", target),
     }
   }
 }
@@ -224,6 +346,64 @@ impl fmt::Display for IrType {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// The descriptor field table is the ABI contract (LDP-0003 §4.2.4): rank 1
+  /// carries `capacity`, a rectangular rank carries one `count_<i>` per
+  /// dimension and no capacity, and every field is one 8-byte word.
+  #[test]
+  fn descriptor_fields_match_the_abi_table() {
+    let rank_one = dynamic_array_descriptor_fields(1).expect("rank 1 has a layout");
+    assert_eq!(
+      rank_one
+        .iter()
+        .map(|field| (field.name.as_str(), field.offset, field.size))
+        .collect::<Vec<_>>(),
+      vec![
+        ("ptr", 0, 8),
+        ("rank", 8, 8),
+        ("count", 16, 8),
+        ("capacity", 24, 8),
+      ]
+    );
+
+    let rank_two = dynamic_array_descriptor_fields(2).expect("rank 2 has a layout");
+    assert_eq!(
+      rank_two
+        .iter()
+        .map(|field| (field.name.as_str(), field.offset))
+        .collect::<Vec<_>>(),
+      vec![("ptr", 0), ("rank", 8), ("count_1", 16), ("count_2", 24)]
+    );
+    assert!(
+      rank_two.iter().all(|field| field.name != "capacity"),
+      "a rectangular descriptor has no capacity"
+    );
+  }
+
+  /// Every rank's field table must tile the descriptor exactly: no gaps, no
+  /// overlaps, and the same total size the size helper reports.
+  #[test]
+  fn descriptor_fields_tile_the_descriptor() {
+    for rank in 1..=16 {
+      let fields = dynamic_array_descriptor_fields(rank).expect("layout");
+      let mut expected_offset = 0u64;
+      for field in &fields {
+        assert_eq!(field.offset, expected_offset, "rank {rank} field table");
+        assert_eq!(field.size, 8, "rank {rank} fields are one word each");
+        expected_offset += field.size;
+      }
+      assert_eq!(
+        expected_offset,
+        dynamic_array_descriptor_size(rank).expect("size") as u64,
+        "rank {rank} size must agree with the field table"
+      );
+    }
+  }
+
+  #[test]
+  fn descriptor_fields_reject_rank_zero() {
+    assert!(dynamic_array_descriptor_fields(0).is_none());
+  }
 
   #[test]
   fn test_integer_classification() {
@@ -256,6 +436,66 @@ mod tests {
     assert_eq!(format!("{}", IrType::struct_ref("Point")), "%Point");
     assert_eq!(format!("{}", IrType::optional(IrType::I32)), "i32?");
     assert_eq!(format!("{}", IrType::optional(IrType::F64)), "f64?");
+  }
+
+  #[test]
+  fn test_dynamic_array_display() {
+    assert_eq!(
+      format!("{}", IrType::dynamic_array(IrType::I32, 1)),
+      "array<i32>"
+    );
+    assert_eq!(
+      format!("{}", IrType::dynamic_array(IrType::I32, 2)),
+      "2D array<i32>"
+    );
+    assert_eq!(
+      format!("{}", IrType::dynamic_array(IrType::F64, 3)),
+      "3D array<f64>"
+    );
+  }
+
+  /// The optional helper-struct name is embedded in printed IR, so it must not
+  /// contain characters the IR tokenizer treats as punctuation. `2D array<f64>?`
+  /// would otherwise print as `%optional_2D array<f64>?`, which cannot be
+  /// re-read as a struct name.
+  #[test]
+  fn optional_struct_name_is_ir_safe() {
+    let name = optional_struct_name(&IrType::dynamic_array(IrType::F64, 2));
+    assert_eq!(name, "optional_2D_array_f64_");
+    for forbidden in [
+      '<', '>', '?', ' ', '=', ':', ',', '(', ')', '{', '}', '[', ']', ';', '"', '%',
+    ] {
+      assert!(
+        !name.contains(forbidden),
+        "optional struct name '{name}' must not contain '{forbidden}'"
+      );
+    }
+    // The `optional_` prefix is how `is_optional_struct_type` recognises the
+    // struct, so it must survive sanitising.
+    assert!(name.starts_with("optional_"));
+    // Distinct inner types must not collide after sanitising.
+    assert_ne!(
+      name,
+      optional_struct_name(&IrType::dynamic_array(IrType::I32, 1))
+    );
+    assert_ne!(name, optional_struct_name(&IrType::I32));
+  }
+
+  #[test]
+  fn test_dynamic_array_descriptor_size() {
+    // Rank 1: { ptr, rank, count, capacity } = 4 words = 32 bytes.
+    assert_eq!(dynamic_array_descriptor_size(1), Some(32));
+    // Rank 2: { ptr, rank, count_1, count_2 } = 4 words = 32 bytes.
+    assert_eq!(dynamic_array_descriptor_size(2), Some(32));
+    // Rank 3: { ptr, rank, count_1..count_3 } = 5 words = 40 bytes.
+    assert_eq!(dynamic_array_descriptor_size(3), Some(40));
+    assert_eq!(IrType::dynamic_array(IrType::I32, 1).size_bytes(), Some(32));
+    assert_eq!(IrType::dynamic_array(IrType::F64, 3).size_bytes(), Some(40));
+    // The descriptor size is independent of the element type.
+    assert_eq!(
+      IrType::dynamic_array(IrType::Byte, 1).size_bytes(),
+      Some(32)
+    );
   }
 
   #[test]

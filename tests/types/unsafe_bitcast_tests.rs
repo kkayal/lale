@@ -67,9 +67,13 @@ mod semantic_tests {
   #[test]
   fn test_unsafe_bitcast_f32_to_u32_unitless() {
     let code = r#"
-var bar as f32 = 42.0
-var p as pointer = pointer to bar
-var bits as u32 = unsafe value at p unsafe bitcast
+fn check() returns nothing
+    var bar as f32 = 42.0
+    var p as pointer = pointer to bar
+    var bits as u32 = unsafe value at p unsafe bitcast
+end fn
+
+check()
 "#;
     let analyzer = analyze_code(code);
     assert!(
@@ -82,9 +86,13 @@ var bits as u32 = unsafe value at p unsafe bitcast
   #[test]
   fn test_unsafe_bitcast_i32_to_f32_unitless() {
     let code = r#"
-var x as i32 = 42
-var p as pointer = pointer to x
-var y as f32 = unsafe value at p unsafe bitcast
+fn check() returns nothing
+    var x as i32 = 42
+    var p as pointer = pointer to x
+    var y as f32 = unsafe value at p unsafe bitcast
+end fn
+
+check()
 "#;
     let analyzer = analyze_code(code);
     assert!(
@@ -97,9 +105,13 @@ var y as f32 = unsafe value at p unsafe bitcast
   #[test]
   fn test_unsafe_bitcast_u64_to_f64_unitless() {
     let code = r#"
-var x as u64 = 12345
-var p as pointer = pointer to x
-var y as f64 = unsafe value at p unsafe bitcast
+fn check() returns nothing
+    var x as u64 = 12345
+    var p as pointer = pointer to x
+    var y as f64 = unsafe value at p unsafe bitcast
+end fn
+
+check()
 "#;
     let analyzer = analyze_code(code);
     assert!(
@@ -230,9 +242,13 @@ var y as i32 = unsafe value at p unsafe bitcast
     // Note: In Lale, if you assign a value with a unit to a variable without a declared unit,
     // the unit is inferred (carried over). To use unsafe bitcast, you must start with a unitless value.
     let code = r#"
-var raw as f32 = 5.0
-var p as pointer = pointer to raw
-var bits as u32 = unsafe value at p unsafe bitcast
+fn check() returns nothing
+    var raw as f32 = 5.0
+    var p as pointer = pointer to raw
+    var bits as u32 = unsafe value at p unsafe bitcast
+end fn
+
+check()
 "#;
     let analyzer = analyze_code(code);
     assert!(
@@ -247,9 +263,13 @@ var bits as u32 = unsafe value at p unsafe bitcast
   #[test]
   fn test_unsafe_bitcast_u8_to_i8_same_width() {
     let code = r#"
-var x as u8 = 255
-var p as pointer = pointer to x
-var y as i8 = unsafe value at p unsafe bitcast
+fn check() returns nothing
+    var x as u8 = 255
+    var p as pointer = pointer to x
+    var y as i8 = unsafe value at p unsafe bitcast
+end fn
+
+check()
 "#;
     let analyzer = analyze_code(code);
     assert!(

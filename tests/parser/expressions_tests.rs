@@ -94,7 +94,7 @@ fn test_expression_type_of() {
 
 #[test]
 fn test_expression_size_of() {
-  let result = LaleParser::parse(Rule::expression, "#size of x");
+  let result = LaleParser::parse(Rule::expression, "size of x");
   assert!(result.is_ok());
 }
 
@@ -524,6 +524,24 @@ fn test_expression_vector_cross_product() {
 fn test_expression_vector_cross_product_unicode() {
   let result = LaleParser::parse(Rule::expression, "a ⨯ b");
   assert!(result.is_ok(), "unicode cross operator should parse");
+}
+
+// ==================== HADAMARD DIVISION ====================
+
+#[test]
+fn test_expression_hadamard_division() {
+  let result = LaleParser::parse(Rule::expression, "a ⊘ b");
+  assert!(
+    result.is_ok(),
+    "unicode Hadamard division operator should parse"
+  );
+}
+
+#[test]
+fn test_expression_hadamard_division_precedence() {
+  // ⊘ has the same precedence as multiplication
+  let result = LaleParser::parse(Rule::expression, "a ⊘ b + c");
+  assert!(result.is_ok(), "⊘ before addition should parse");
 }
 
 // ==================== MIXED VECTOR EXPRESSIONS ====================
@@ -989,7 +1007,8 @@ mod superscript_e2e_tests {
     let source = r#"
 var m as f64 = 10.0
 var v as f64 = 5.0
-var E as f64 = 0.5 * m * v²
+var E as f64 = 0.0
+E = 0.5 * m * v²
 write E
 "#;
     let (success, stdout, stderr) = run_lale_program(source);
@@ -1010,7 +1029,8 @@ write E
   fn test_kinetic_energy_superscript_with_dot_operator() {
     // E = 0.5⋅m⋅v² — textbook notation with dot operator, no spaces
     // m = 10.0, v = 5.0 → E = 0.5 * 10 * 25 = 125
-    let source = "var m as f64 = 10.0\nvar v as f64 = 5.0\nvar E as f64 = 0.5⋅m⋅v²\nwrite E\n";
+    let source =
+      "var m as f64 = 10.0\nvar v as f64 = 5.0\nvar E as f64 = 0.0\nE = 0.5⋅m⋅v²\nwrite E\n";
     let (success, stdout, stderr) = run_lale_program(source);
     assert!(
       success,
@@ -1029,7 +1049,7 @@ write E
   fn test_dot_operator_with_superscript_no_spaces() {
     // a⋅b² — dot operator with superscript, no spaces
     // a = 3.0, b = 2.0 → 3.0 * 4.0 = 12.0
-    let source = "var a as f64 = 3.0\nvar b as f64 = 2.0\nvar r as f64 = a⋅b²\nwrite r\n";
+    let source = "var a as f64 = 3.0\nvar b as f64 = 2.0\nvar r as f64 = 0.0\nr = a⋅b²\nwrite r\n";
     let (success, stdout, stderr) = run_lale_program(source);
     assert!(success, "a⋅b² should compile. stderr: {}", stderr);
     assert!(
@@ -1044,7 +1064,7 @@ write E
   fn test_dot_operator_chained_with_superscript() {
     // a⋅b⋅c² — chained dot operators with superscript
     // a=2, b=3, c=4 → 2 * 3 * 16 = 96
-    let source = "var a as f64 = 2.0\nvar b as f64 = 3.0\nvar c as f64 = 4.0\nvar r as f64 = a⋅b⋅c²\nwrite r\n";
+    let source = "var a as f64 = 2.0\nvar b as f64 = 3.0\nvar c as f64 = 4.0\nvar r as f64 = 0.0\nr = a⋅b⋅c²\nwrite r\n";
     let (success, stdout, stderr) = run_lale_program(source);
     assert!(success, "a⋅b⋅c² should compile. stderr: {}", stderr);
     assert!(
@@ -1061,7 +1081,8 @@ write E
     let source = r#"
 var m as f64 = 2.0
 var v as f64 = 3.0
-var E as f64 = m * v² / 2.0
+var E as f64 = 0.0
+E = m * v² / 2.0
 write E
 "#;
     let (success, stdout, stderr) = run_lale_program(source);
@@ -1084,7 +1105,8 @@ write E
     // x⁻¹ = 1/x
     let source = r#"
 var x as f64 = 2.0
-var inv as f64 = x⁻¹
+var inv as f64 = 0.0
+inv = x⁻¹
 write inv
 "#;
     let (success, stdout, stderr) = run_lale_program(source);
@@ -1106,7 +1128,8 @@ write inv
 fn square(x as f64) returns f64
   return x * x
 end fn
-var result as f64 = square(3.0)²
+var result as f64 = 0.0
+result = square(3.0)²
 write result
 "#;
     let (success, stdout, stderr) = run_lale_program(source);
@@ -1157,18 +1180,19 @@ mod vector_e2e_tests {
   }
 
   #[test]
-  fn test_vec3_dot_product_execution() {
+  fn test_dot_product_execution() {
     // a · b = 10·2 + 0·3 + 0·0 = 20
     let source = r#"
-var a as vec3 of f64 = vec3(10.0, 0.0, 0.0)
-var b as vec3 of f64 = vec3(2.0, 3.0, 0.0)
-var d as f64 = a dot b
+var a as array of f64 = [10.0, 0.0, 0.0]
+var b as array of f64 = [2.0, 3.0, 0.0]
+var d as f64 = 0.0
+d = a dot b
 write d
 "#;
     let (success, stdout, stderr) = run_lale_program(source);
     assert!(
       success,
-      "vec3 dot product should compile and run. stderr: {}",
+      "the dot product should compile and run. stderr: {}",
       stderr
     );
     assert_eq!(
@@ -1181,25 +1205,29 @@ write d
   }
 
   #[test]
-  fn test_vec3_cross_product_execution() {
+  fn test_cross_product_execution() {
     // a × b = (10,0,0) × (2,3,0) = (0, 0, 30)
     // The cross product is perpendicular to both operands, so dotting it
     // against a and b yields 0; its squared length is 30² = 900.
     let source = r#"
-var a as vec3 of f64 = vec3(10.0, 0.0, 0.0)
-var b as vec3 of f64 = vec3(2.0, 3.0, 0.0)
-var c as vec3 of f64 = a cross b
-var c_dot_a as f64 = c dot a
-var c_dot_b as f64 = c dot b
-var c_dot_c as f64 = c dot c
-write c_dot_a
-write c_dot_b
-write c_dot_c
+fn check() returns nothing
+    var a as array of f64 = [10.0, 0.0, 0.0]
+    var b as array of f64 = [2.0, 3.0, 0.0]
+    var c as array of f64 = a cross b
+    var c_dot_a as f64 = c dot a
+    var c_dot_b as f64 = c dot b
+    var c_dot_c as f64 = c dot c
+    write c_dot_a
+    write c_dot_b
+    write c_dot_c
+end fn
+
+check()
 "#;
     let (success, stdout, stderr) = run_lale_program(source);
     assert!(
       success,
-      "vec3 cross product should compile and run. stderr: {}",
+      "the cross product should compile and run. stderr: {}",
       stderr
     );
     let lines: Vec<&str> = stdout.lines().collect();

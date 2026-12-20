@@ -42,6 +42,7 @@ This document describes the internal architecture of the Lale compiler for devel
      - [4.5.7d Definite Assignment Across Branches](#457d-definite-assignment-across-branches)
      - [4.5.8 SQLite‑Backed Symbol Table](#458-sqlitebacked-symbol-table)
      - [4.5.9 Database Infrastructure for Path Names](#459-database-infrastructure-for-path-names)
+     - [4.5.10 Array Operators](#4510-array-operators)
    - 4.6 [Module System](#46-module-system)
      - [`use` vs. `import`](#use-vs-import)
      - [Module Resolution](#module-resolution)
@@ -71,6 +72,7 @@ This document describes the internal architecture of the Lale compiler for devel
      - [Stack Frame Reclamation](#stack-frame-reclamation)
      - [Bounds Checking](#bounds-checking)
      - [FFI](#ffi)
+     - [Imported Return Contracts](#imported-return-contracts)
      - [Key Instructions](#key-instructions)
      - [Test Execution](#test-execution)
      - [Write System and String Handling](#write-system-and-string-handling)
@@ -81,6 +83,8 @@ This document describes the internal architecture of the Lale compiler for devel
    - 4.9 [Future AOT Backends](#49-future-aot-backends)
    - 4.10 [Validation Tool](#410-validation-tool)
      - [Validation Stages](#validation-stages)
+   - 4.11 [Compiler Out-of-Memory Handling](#411-compiler-out-of-memory-handling)
+   - 4.12 [Count-Never-Changes Stack Lowering](#412-count-never-changes-stack-lowering)
 5. [Language Design Decisions](#5-language-design-decisions)
    - 5.1 [UTF‑8 Everywhere](#51-utf8-everywhere)
    - 5.2 [Inferred Properties: No `const` or `mutability` Keywords (SSA-Based)](#52-inferred-properties-no-const-or-mutability-keywords-ssa-based)
@@ -106,7 +110,7 @@ This document describes the internal architecture of the Lale compiler for devel
    - 5.17 [Optional Types](#517-optional-types)
    - 5.18 [Error Stack](#518-error-stack)
    - 5.19 [Alert Statement](#519-alert-statement)
-   - 5.20 [Vector Types and Dot/Cross Product](#520-vector-types-and-dotcross-product)
+   - 5.20 [Vectors and Matrices Are Arrays](#520-vectors-and-matrices-are-arrays)
    - 5.21 [`×` (U+00D7 MULTIPLICATION SIGN) Excluded from Grammar](#521-u00d7-multiplication-sign-excluded-from-grammar)
    - 5.22 [Superscript Digits as Power Operators](#522-superscript-digits-as-power-operators)
    - 5.23 [Field Encapsulation via `private`](#523-field-encapsulation-via-private)
@@ -147,7 +151,7 @@ The entire pipeline treats UTF‑8 as a first‑class citizen. The grammar suppo
 - **No hidden control flow** – exception handling is absent; all errors are explicit.
 - **No hidden coercions** – Boolean conditions must be Boolean.
 
-  **One documented exception:** `text` and `binary` are the two types where the compiler manages heap memory automatically. String embedding (`"x = {x}"`), type-to-string conversions, and concatenation all allocate behind the scenes. The compiler tracks every `text` value and frees its data at the correct point — the user never writes `release` for a string. This is a deliberate compromise: these types are part of the grammar and the compiler takes full responsibility. For raw pointer allocations, use `allocate` / `release`. See [§5.14a](#514a-the-text-type).
+  **One documented exception:** `text`, `binary`, and dynamic arrays (`array of T`) are the types where the compiler manages heap memory automatically. String embedding (`"x = {x}"`), type-to-string conversions, and concatenation all allocate behind the scenes; a dynamic array owns its element buffer (heap by default, static for a global constant, and a frame slot under the best-effort stack lowering of [§4.12](#412-count-never-changes-stack-lowering)). The compiler tracks every such value and frees its data at the correct point — the user never writes `release` for a string or an array. This is a deliberate compromise: these types are part of the grammar and the compiler takes full responsibility. For raw pointer allocations, use `allocate` / `release`. See [§5.14a](#514a-the-text-type) and LDP-0003 §6.1.1.
 
 **3. Memory Safety without GC (garbage collection) or Lifetime Annotations**
 A simple, per‑function escape rule replaces lifetimes: “References to local variables must not escape the function.” Pointers to globals are safe because they outlive the current scope; pointers passed as parameters are _assumed_ to outlive the call, but this is not verified across a call boundary. This rule is enforced at compile time.
@@ -871,7 +875,7 @@ fn outer() returns nothing
 end fn
 ```
 
-These restrictions simplify analysis and avoid lifetime tracking. Inside a test suite, module-level (global) variables are invisible; a case/suite-function falls back to the suite scope rather than the global scope, keeping the runtime two‑level model intact.
+These restrictions simplify analysis and avoid lifetime tracking. Inside a test suite, module-level (global) variables are invisible; a case/suite-function falls back to the suite scope rather than the global scope, keeping the runtime two-level model intact. For a suite, the two levels are therefore **suite scope + case-local**: the suite scope plays the role of the global scope. Each suite is a separate namespace, so suite-level variables and functions never resolve from another suite.
 
 #### 4.5.5 Memory Safety
 
@@ -897,6 +901,106 @@ The semantic analyzer detects escaping pointers and reports errors; raw `allocat
 ##### Why Only Raw Pointers
 
 Lale uses a single `pointer` primitive rather than typed pointers. The full design rationale is given in Section 5.14 (Raw Pointers Only). In brief: the semantic analyzer tracks the pointed‑to type via the `pointer_to_type` field, but the programmer works with an opaque pointer type that carries no type annotation, keeping the language simple while still allowing compile‑time validation of bit widths and semantics at dereference.
+
+##### Borrowing Long-Lived Storage (References)
+
+A **reference** (`ref of T`, LDP-0003 §3.1.4) is a non-owning handle that carries a
+copy of its origin's descriptor. Like a raw pointer, it never escapes the function
+that creates or receives it. Taking a reference to **long-lived storage** — a
+module global, or a test-suite variable, which plays the global role inside its
+suite (§4.5.7c) — needs a stronger proof: a write in _another_ function can replace
+the storage after the borrowing function's per-function freeze pass has finished.
+
+`ref to <origin>` is accepted only when all three conditions hold:
+
+1. **Internal linkage.** Exported and imported globals are never borrowable,
+   because no single module can prove their stability.
+2. **Never exposed.** The storage is never address-taken (`pointer to x`), never
+   passed as a `ref` argument, and never exported or imported. The symbol table's
+   `is_shared` flag records exactly this exposure: a callee reached through `ref`
+   may replace the storage, and the compiler does not analyse callee bodies
+   inter-procedurally.
+3. **Never replaced at or above the borrowed path.** A whole-module pass
+   collects every write into long-lived storage as it analyses the module; the
+   borrow is rejected when a recorded write path is the borrowed path or an
+   **ancestor** of it. A write to a _descendant_ is permitted.
+
+The path rule is deliberately **structural**, matching the reference freeze rule
+of LDP-0003 §3.1.4: writing an element neither moves the buffer nor changes the
+count, so it does not invalidate a reference to the enclosing array. Descendant
+writes matter only to a reference that names the written sub-object itself.
+
+**What the rule permits.** A borrow is legal when no recorded write replaces the
+borrowed object or one of its ancestors:
+
+| Borrow                      | Write         | Result                                              |
+| --------------------------- | ------------- | --------------------------------------------------- |
+| `ref to g`                  | `g = …`       | **rejected** (the whole variable is an ancestor)    |
+| `ref to g`                  | `g[1] = v`    | allowed (descendant write)                          |
+| `ref to g[1]`               | `g[1] = v`    | **rejected** (same path)                            |
+| `ref to g[1]`               | `g[2] = v`    | allowed (sibling)                                   |
+| `ref to s.name`             | `s = …`       | **rejected** (ancestor)                             |
+| `ref to s.name`             | `s.other = …` | allowed (sibling field)                             |
+| `ref to s.name`             | `s.name = …`  | **rejected** (same path)                            |
+| `ref to g[i]` (runtime `i`) | `g[2] = …`    | **rejected** (an unknown index matches any element) |
+
+**Which statements record a write.** Each statement that writes into long-lived
+storage contributes the path it can replace. A borrow is rejected when a recorded
+path is the borrowed path or a prefix of it; a longer recorded path writes
+_inside_ the borrowed object and is allowed.
+
+| Statement                      | Recorded path | Note                                        |
+| ------------------------------ | ------------- | ------------------------------------------- |
+| `g = v`, `g = nothing`         | `g`           | whole-variable replacement                  |
+| `grow g by n`, `shrink g by n` | `g`           | the descriptor moves or is rebuilt          |
+| `grow dimension d of g by n`   | `g`           | one descriptor covers the whole rectangle   |
+| `s.items = v`                  | `s.items`     | field replacement                           |
+| `g[1] = v`, `g[1] += v`        | `g[1]`        | element replacement                         |
+| `grow g[1] by n`               | `g[1]`        | jagged-row replacement                      |
+| `s.items[1] = v`               | `s.items[1]`  | element inside a field                      |
+| `g[i] = v` (runtime `i`)       | `g[?]`        | an unknown index matches any index          |
+| read, `copy of`, by-value call | —             | nothing is replaced                         |
+| `r[1] = v` through `ref to g`  | —             | element write through the copied descriptor |
+
+Two rows need their own explanation:
+
+- **An unknown index matches any index, in both directions.** `ref to g[i]` with a
+  runtime `i` is rejected when any write replaces a `g[<constant>]`, and a write
+  `g[i] = v` with a runtime `i` rejects a borrow of any `g[<constant>]`.
+- **A write through a reference is not a replacement.** `r` is a local copy of
+  the descriptor whose `ptr` addresses `g`'s payload, so `r[1] = v` changes an
+  element in place: it neither moves the buffer nor changes the count. The write
+  is recorded against the local `r`, not against `g`, so a borrow of `g` stays
+  valid.
+
+Exposure is separate from the path rule: passing `g` by `ref`, taking
+`pointer to g`, or exporting or importing it records no write, but it sets
+`is_shared`, which rejects every borrow rooted at `g` (condition 2 above),
+whatever this table permits.
+
+The analysis is **conservative** in ways that are documented rather than silent:
+
+- It is **order-free**: a write that happens before the borrow still disqualifies
+  the global, because the rule is “provably never replaced or resized”, not “not
+  replaced after this point” (LDP-0003 §8.1.2).
+- **Exposure disqualifies absolutely**: a global whose address is ever taken, or
+  that is ever passed by `ref`, is un-borrowable even when no write is visible.
+- The scan is **per module** and needs no cross-module pass: exported and
+  imported globals are rejected categorically, so no other module can invalidate
+  a borrow that survives the check.
+
+A reference carried inside a `type` value (`Holder(ref to xs)`) is a **binding**
+too. The freeze walk descends into constructor arguments and member/index chains,
+so the origin is frozen exactly as for a direct `ref to` binding. A **transient**
+reference — an ordinary call argument, or the operand of `copy of` — is consumed by
+the expression and does not freeze its origin.
+
+Implementation: `SemanticAnalyzer::record_shared_borrow` records each `ref to`,
+`record_shared_mutation` records each write into `SharedStorageId` storage, and
+`check_shared_storage_borrows` runs at the end of the module's visit (after all
+functions, so the write set is complete). `SharedStorageId` distinguishes the
+module scope from each named suite scope, keeping suites isolated
+(`§4.5.7c`).
 
 #### 4.5.6 Unit Analysis
 
@@ -1016,10 +1120,13 @@ branches happen to assign the same value). Tracking the exact point where a join
 was judged not worth the complexity.
 
 **Type coverage.** All scalar kinds are tracked — `Bool`, `Int`, `Uint`, `Float`, and `Text`.
-Aggregate values (structs, enums, arrays, optionals, vectors) are intentionally **not** tracked:
-no consumer needs aggregate constants today, and supporting them would require a recursive
-`ConstValue`, recursive literal folding, and a JSON-style encoding. This is a scoped, additive
-extension for if/when a consumer appears.
+Aggregate values (structs, enums, arrays, optionals) are intentionally **not** tracked in the
+flow-sensitive store: no consumer needs an aggregate's value there, and supporting it would require
+a recursive `ConstValue`, recursive literal folding, and a JSON-style encoding. This is a scoped,
+additive extension for if/when a consumer appears. (A module global's _static initialiser_ is a
+different mechanism — `IrGenerator` builds an `ir::module::Constant`, which does model arrays,
+structs, variants, and optionals — so an aggregate can be baked into the program without being
+tracked as a `ConstValue`.)
 
 The same store also backs the unsigned-subtraction underflow check (§6.1): when both operands of
 `u8..u64 − u8..u64` resolve to known constants, their values are compared at compile time instead
@@ -1060,17 +1167,30 @@ supports _typed_ binary folding, not just leaves. Two layers make this sound:
    `expr_type_with_context`, recursively evaluates the operands through itself, and dispatches to
    `const_eval`. For a comparison it folds with the **operand** type (the expression's own result
    type would be `bool`); for a bare literal it honours the caller's `ty_hint`. `Trap` propagates
-   from a subexpression, and `Unknown` is returned when any operand is unknown or the operator is
-   not a numeric fold (logical/bitwise/shift/pow/vector/string operations).
+   from a subexpression, and `Unknown` is returned when any operand is unknown or the operator has
+   no fold (the logical operators and array `dot`/`cross`). Beyond arithmetic and comparison the
+   core covers **shifts** (`fold_shift`), **bitwise** `and`/`or`/`xor` (`fold_bitwise`), **`invert`**
+   (`fold_bit_not`), **floating-point `^`** (`fold_pow`), and **text `~`** (`fold_concat`);
+   `operator_fold` maps an operator to the right one. An integer `^` deliberately stays `Unknown`:
+   the interpreter converts both operands to `f64` while `Pow` keeps the integer result type, so a
+   folded integer would disagree with the program.
 
 3. **`IrGenerator::eval_const` + dead-branch elimination** — the IR-generation consumer (in
    `src/ir_gen.rs`). `eval_const` is the IR-side counterpart of `expr_const_value_typed`: it folds
-   the same literal/arithmetic/comparison/logical operations, but resolves identifiers through
-   `lookup_effectively_constant_value` (a _program-wide_ constant — IR generation has no
-   flow-sensitive information) and only for module-globals. `fold_condition` reduces the guard of an
-   `if`/`when`/`match`/`loop` to a compile-time boolean: a proven `true`/`false` emits only the
-   live branch and drops the dead one's code entirely; `Unknown`/`Trap` emit both branches as
-   before. Only the _leading_ condition of each construct is folded today (see below).
+   the same literal/arithmetic/comparison/logical/bit-oriented operations, but resolves identifiers
+   through `lookup_effectively_constant_value` (a _program-wide_ constant — IR generation has no
+   flow-sensitive information) and only for module-globals. `eval_const_typed` additionally takes
+   the declared type as a hint, which is what lets `var x as i32 = 5 + 5` fold: neither operand has
+   a type of its own. `fold_condition` reduces the guard of an `if`/`when`/`match`/`loop` to a
+   compile-time boolean: a proven `true`/`false` emits only the live branch and drops the dead one's
+   code entirely; `Unknown`/`Trap` emit both branches as before. Only the _leading_ condition of
+   each construct is folded today (see below).
+
+   The same folder supplies a module global's **static initialiser** (§5.29, LDP-0003 §2.1.6),
+   including an element/field read out of a constant aggregate (`constant_aggregate`), `size of`
+   (`size_of_constant`), and `value of` over a constant optional. A read is folded only while its
+   binding is never written or aliased anywhere in the module
+   (`SqliteSymbolManager::is_effectively_constant_binding`).
 
 4. **`SemanticAnalyzer::fold_compound_assign_const` — compound-assignment folding** (in
    `src/semantic_analysis/analyzer.rs`). When `x += rhs` (also `-=`, `*=`, `/=`, `%=`) has a known
@@ -1088,7 +1208,7 @@ supports _typed_ binary folding, not just leaves. Two layers make this sound:
 
 **Still to be wired up.** The runtime `NaN` and `Inf` traps are done.
 Deeper chain folding — eliminating a later `match` arm once an earlier guard is proven
-`true`/`false` — is likewise deferred. Aggregate constants (structs/enums/arrays/optionals/vectors)
+`true`/`false` — is likewise deferred. Aggregate constants (structs/enums/arrays/optionals)
 are not tracked (see "Type coverage" above).
 
 **Guard matching (fallback).** When the constant proof does not apply, the analyzer falls back
@@ -1201,9 +1321,10 @@ Test suites are validated at module scope (`visit_test_suite` / `visit_test_case
   `variables.function_qualified_name` column (`VarScope::Suite { suite_name }`),
   so it is shared by every case and reachable from suite functions but invisible
   to non-test code and other suites. A suite-level `fn` is registered under the
-  mangled name `suite::fn` and analyzed with the suite scope as its fallback.
-  Both are entered/analyzed by `enter_suite_scope`/`visit_suite_fn_def` before the
-  cases.
+  mangled name `<suite>::<fn>` and analyzed with the suite scope as its fallback,
+  so suite functions are isolated in the same way: two suites may define the same
+  function name, and neither can resolve the other's. Both are entered/analyzed
+  by `enter_suite_scope`/`visit_suite_fn_def` before the cases.
 - **Invisible module globals** — module-level (global) variables are **not**
   visible from a suite or its cases: `is_variable_defined`/`lookup_var_symbol` for
   a suite/case scope never fall back to the global scope. Referencing a global is
@@ -1379,6 +1500,130 @@ CREATE TABLE metadata (
 
 Additional types (`QualifiedFunctionName`, `VariableKey`, `QualifiedTypeName`) and a `SymbolTableAdapter` trait have been implemented (240+ tests passing) to support path names in future phases.
 
+#### 4.5.10 Array Operators
+
+A dynamic array is the only container type. A rank-1 array is the vector
+representation and a rank-2 rectangular array the matrix representation, so the
+operations a reader would expect from specialised vector and matrix types are
+defined on array operands (LDP-0003 §3.7). The rules below are the
+semantic contracts; code generation for them is described in §4.7.10.
+
+**What is defined.**
+
+| Form                               | Operands                                                                              | Result                                                                                              |
+| ---------------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `a + b`, `a - b`, `a ⊘ b`, `a % b` | Two rectangular arrays, same rank and identical element type                          | Same shape; each element uses the scalar operator's type and unit rules                             |
+| `s * a`, `a * s`                   | A scalar and an array of any rank                                                     | Same shape as `a`; the scalar must have the element type                                            |
+| `u ⋅ v`, `u dot v`                 | Two rank-1 numeric arrays with equal element counts                                   | A scalar of the element type; the product of the operand units                                      |
+| `u ⨯ v`, `u cross v`               | Two rank-1 numeric arrays, exactly 3 elements each                                    | A rank-1 array of 3 elements; the units multiply                                                    |
+| `m * n` (rank 2 × 2)               | Two rank-2 numeric rectangular arrays; left columns = right rows                      | Rank 2, `(left rows) × (right columns)`; element units multiply                                     |
+| `m * v` (rank 2 × 1)               | A rank-2 numeric rectangular array and a rank-1 array; matrix columns = vector length | Rank 1, the matrix's row extent                                                                     |
+| `transpose(m)`                     | A rank-2 rectangular array                                                            | Rank 2 with the two extents swapped; element type and unit unchanged                                |
+| `determinant(m)`                   | A **square** rank-2 array of `f16`, `f32`, or `f64` elements                          | A scalar of the element type; the element unit raised to the square extent                          |
+| `inverse(m)`                       | A **square** rank-2 array of `f16`, `f32`, or `f64` elements                          | The optional matrix; present with the reciprocal, absent when singular; the reciprocal element unit |
+| `-a`, `not a`, `invert a`          | One array whose element type supports the scalar unary                                | Same shape                                                                                          |
+| `a == b`, `a != b`                 | Two arrays of the same rank and element type                                          | `bool`; deep comparison (see below)                                                                 |
+
+Everything else keeps a named diagnostic: `~`, the bitwise and shift
+operators, and `**` are not defined on arrays; plain `*` between two arrays is
+**matrix multiplication**, not an element-wise product, so the rank
+combination decides whether it is available (`vector * vector` and
+`vector * matrix` are rejected with the fix named).
+
+**Dot and cross products.** Both are rank-1 operations on numeric elements.
+The dot product's length rule is the element-count equality; it is checked
+statically when both counts are known and at run time otherwise. Its result is
+the additive identity of the element type when the count is zero, so two empty
+arrays give `0` in the product of the units — the unit comes from the operand
+types, not from any element. The cross product requires exactly three elements
+on both sides; a zero-length operand is a length error, not a special case. The
+product's units are the operand units multiplied, on the scalar result and on
+each result element respectively.
+
+**Matrix products.** Plain `*` between two arrays is matrix multiplication and
+nothing else: rank-2 × rank-2 is defined when the left column extent equals the
+right row extent, and rank-2 × rank-1 when the matrix's column extent equals the
+vector's length. A rank-1 left operand is rejected in both forms (no implicit
+row-vector operation), as is any rank-3 operand. A zero inner extent is a valid
+shape, so the result is the additive identity — the empty-sum convention — and
+only the _output_ extents decide whether a payload is allocated.
+
+**`transpose` is a built-in call, not an operator.** Lale has no infix spelling
+for it, and no generics to express it in the standard library, so the compiler
+recognises the name: semantic analysis requires exactly one rank-2 argument and
+IR generation emits the copy loop. The result is a fresh compact block (a
+row-major payload has no strides, so the extents cannot simply be swapped), the
+source is preserved, and an owning element type is deep-copied rather than
+aliased. The unit is unchanged. A bare nested literal has no element type of its
+own, so the argument must be a typed 2D array value.
+
+**`determinant` and `inverse` are built-in calls like `transpose`.** Both take
+exactly one **square** rank-2 array of `f16`, `f32`, or `f64` elements — an
+integer matrix has no implicit conversion, so the operand's declaration must be
+floating point (M2.04). A shape that is statically known to be non-square is a
+compile error; a runtime shape is checked before any element is read, and a
+failed check is a fatal runtime failure (Annex B).
+
+`determinant` returns the scalar whose value is the product of the pivots of
+the canonical elimination of LDP-0003 §3.7. `inverse` returns the **optional**
+matrix: present when every pivot is non-zero, absent when one is exactly zero
+(the singularity test). The elimination is the operation the IR instruction
+defines (§4.7.10), not an implementation detail a backend may choose: the pivot
+rule (lowest NaN row, otherwise largest magnitude, ties to the lowest row), the
+elimination order (ascending `k`, ascending `i`, ascending `j`), and the
+substitution order are all fixed, so every backend produces the same bits. Two
+consequences are worth stating because they are easy to get wrong:
+
+- **Zero pivot, not zero determinant, is singularity.** A matrix whose pivots
+  are tiny but non-zero is invertible even when the determinant underflows to
+  `0`, and a nearly singular matrix inverts instead of being rejected — there is
+  no epsilon tolerance.
+- **Non-finite entries do not trap.** The float non-finite trap of §4.7.10
+  applies to the scalar operators, not to this elimination: `+∞` and `NaN` are
+  legitimate pivot values, and the result is whatever IEEE 754 produces. Only an
+  exactly-zero pivot makes the inverse absent.
+
+The determinant's unit is the element unit raised to the square extent, so a
+`3 × 3` matrix of `<K>` has a `<K³>` determinant and its inverse carries `<1/K>`.
+A unit that is raised to a runtime extent is not a static Lale unit, so a
+unit-bearing operand with a runtime shape is rejected and the diagnostic names
+both fixes (make the elements dimensionless, or state the extent as a
+compile-time constant; M2.05). A zero-extent `0 × 0` matrix is square: its
+determinant is the empty product `1` and its inverse is a present `0 × 0`
+matrix (M1.10, M1.11).
+
+**Why element-wise operations are restricted to rectangular arrays.** A jagged
+`array of array of T` is a rank-1 array whose elements are themselves arrays;
+its outer shape is not a rectangular shape, so it cannot satisfy a contract
+that names per-dimension extents. Rejecting it statically (naming the
+rectangular spelling and the example fix) is the §3.7 rule.
+
+**Static shape checking.** Extents are values, not part of a type, so the
+type string alone cannot answer "are these shapes equal?". The analyzer keeps a
+side table of the declared extents of array variables: it records them when a
+declaration states constant extents or when the initialiser is a literal whose
+shape is evident, and it **forgets** them on any operation that can change an
+extent — a whole-variable assignment, a `grow`, or a `shrink` — and on a
+conflicting second declaration of the same name. A shape recorded as unknown
+is simply not used. This makes the check sound in one direction only: a
+reported mismatch is real, while a match may still need the runtime check.
+
+Whenever a shape is not statically known, code generation emits the runtime
+check before reading any element. A failed check is a fatal runtime failure
+(Annex B), never a partially computed result.
+
+**Deep equality.** `a == b` compares the counts first, then the elements
+pairwise with their own `==`; `!=` is its negation (LDP-0003 §3.1.2). A float
+element follows the ordinary float rule, a nested `text` element compares by
+content, and an element type without a defined `==` makes the array comparison
+a compile error rather than a silent pointer comparison. The operator rules are
+those of the scalar type: a `bool` element has no `+`, and an unsigned element
+has no unary `-`.
+
+**Units.** Because the rule is "the scalar operation applies per element", the
+existing unit rules already cover arrays: `+` and `-` require equal units and
+keep them, `/` divides them, and scalar `*` multiplies them.
+
 ### 4.6 Module System
 
 Lale’s module system enforces a **directed acyclic graph** (DAG) of imports – circular imports are forbidden.
@@ -1403,10 +1648,11 @@ enable the standard library to wrap C functions without hidden libc dependencies
 Lale has **two symbol-naming spaces**, aligned with the two ABIs
 (`doc/ABI_SPECIFICATION.md` §1–§4):
 
-| Axis                 | Naming                         | Overloading                      | Analogy               |
-| -------------------- | ------------------------------ | -------------------------------- | --------------------- |
-| Internal (Lale→Lale) | mangled (`name + "_" + types`) | intended — see `roadmap.md` §3.2 | C++ default (Itanium) |
-| FFI (`import fn`)    | plain C symbol name            | impossible — C has one `sqrt`    | C++ `extern "C"`      |
+| Axis                       | Naming                         | Overloading                      | Analogy               |
+| -------------------------- | ------------------------------ | -------------------------------- | --------------------- |
+| Internal (Lale→Lale)       | mangled (`name + "_" + types`) | intended — see `roadmap.md` §3.2 | C++ default (Itanium) |
+| FFI (`import fn`)          | plain C symbol name            | impossible — C has one `sqrt`    | C++ `extern "C"`      |
+| FFI export (`export C fn`) | plain C symbol name            | impossible — one flat name space | C++ `extern "C"`      |
 
 - **Internal functions** are mangled to keep distinct signatures distinct at link
   time. The current scheme is `qualified_name = simple_name + "_" +
@@ -1418,6 +1664,13 @@ param_types.join("_")` (no return type, no unit). It is an ad-hoc, incomplete
   resolved by the linker. C has no overloading, so the FFI boundary is inherently
   single-name: `import fn` is Lale's analogue of C++ `extern "C"`, and overloading
   cannot apply there.
+- **A C-ABI export** (`export C fn`, LDP-0003 §3.3) is the same name space in the
+  other direction: its IR function and its linker symbol are the **plain** name,
+  with no parameter suffix, and its signature may use C-compatible types only. It
+  is not part of the Lale module API — `use` does not import it — and because C
+  has one flat name space, a plain name must be unique across the whole program.
+  Its symbol-table key stays mangled, because that key also scopes its
+  parameters.
 
 This split is why C++-style overloading does **not** require abandoning C-style
 linking — it only requires upgrading the internal mangling to a complete,
@@ -1518,6 +1771,25 @@ travels with the `Global` entry (its `initializer` field), so merging modules ca
 the value without propagating top-level `Store` instructions. Non-constant setup is
 written explicitly as top-level code in the entry point. Tests use the dedicated
 `test_suite` / `test_case` keywords.
+
+**Global cleanup belongs to the entry point.** A non-root module's synthetic
+`main` — which carries its own global cleanup — is not merged into the root, so
+its epilogue never runs. The root module's epilogue is the single program-end
+cleanup: it destroys the dynamic-array payloads and frees the `text` / `binary`
+buffers of every global in the merged module, including globals merged from
+imported modules. `Import` placeholders are skipped and candidates are
+deduplicated by `GlobalId`. This is what lets an importing module resize or
+reassign an exported global without leaking the replacement payload (LDP-0003
+§2.1.6).
+
+**Every module is generated against the merged prelude.** A non-root module's IR
+is built with the module merged so far as its base and with the standard-library
+externs seeded into it (each added only when not already present), so a module
+that declares, say, an `array of text` global sees the `text` struct layout and
+`__lale_malloc_u64`. Static initialisation then goes through a single
+`init_value_at` path: the constant stored in `Global.initializer` is materialised
+by the ordinary store logic, which is also what lets a folded dynamic-array
+global allocate its payload in static storage.
 
 #### Circular Import Prevention
 
@@ -1645,9 +1917,10 @@ pub enum IrType {
     Char,
     Ptr(Box<IrType>),                 // Typed pointer with target type
     Array { element: Box<IrType>, size: u64 },
+    DynamicArray { element: Box<IrType>, rank: u64 },  // descriptor
     Struct { name: String },           // Struct name; field info stored in module
-    Vec2(Box<IrType>), Vec3(Box<IrType>), Vec4(Box<IrType>),
     Optional(Box<IrType>),
+    Reference { target: Box<IrType> }, // 8-byte pointer to a descriptor copy
 }
 ```
 
@@ -1730,12 +2003,15 @@ Instructions are grouped into categories. Every instruction produces zero or one
 `ValueId`. There are **no implicit conversions**; the IR generator must emit
 explicit conversion instructions where needed.
 
-##### Arithmetic, vectors, and bitwise
+##### Arithmetic and bitwise
 
 - Arithmetic: `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Pow`
 - Checked integer arithmetic: `CheckedAdd`, `CheckedSub`, `CheckedMul`, `CheckedNeg`
 - Pointer difference: `PtrDiff`
-- Vector ops: `Cross`, `Dot`, `BuildVec2`, `BuildVec3`, `BuildVec4`, `ExtractVecElement`
+- Scalar dot product: `Dot` (multiplication on numbers; array dot products are
+  generated as loops)
+- Matrix operations: `Determinant`, `Inverse` (the canonical elimination of
+  LDP-0003 §3.7 is the instruction's semantics; see §4.7.10)
 - Bitwise: `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `Shl`, `Shr`, `UShr`
 
 ##### Comparison & Logical
@@ -1754,6 +2030,9 @@ explicit conversion instructions where needed.
 - `GetFieldPtr` – pointer to a field by precomputed byte offset.
 - `StructFieldPtr` – pointer to a named field, resolved from the struct definition.
 - `PtrToInt`, `IntToPtr`
+- `ExtractArrayElement(dst, src, index, element_ty)` – load one element of an array value at a runtime index.
+- `Move(dst, src)` – transfer ownership of a value without copying.
+- `Destroy(value, ty)` – recursively release every heap-owned buffer the value reaches; static payloads are never released.
 - `BoundsCheck(index, length)` – trap via the runtime-error path (stderr + abort) on violation.
 - `ZeroCheck(operand)` – trap via the runtime-error path on zero (div/mod guard).
 
@@ -1806,7 +2085,7 @@ All explicit Lale conversions are encoded:
 
 - `Concat(lhs, rhs)` — string concatenation.
 - `TextCopy(src)` — deep-copy a `text`'s data without freeing the source.
-- `DeepCopy(src)` — recursively deep-copy an aggregate value (`text`, struct, enum, optional, vector).
+- `DeepCopy(src)` — recursively deep-copy an aggregate value (`text`, struct, enum, optional).
 - `BuildStruct`, `ExtractField`, `InsertField`, `StructFieldPtr`, `GetFieldPtr`.
 - `GlobalAddr(global)` — address of a global variable.
 - `Some`, `None`, `UnwrapOptional`.
@@ -1824,6 +2103,44 @@ All explicit Lale conversions are encoded:
 - `BoundsCheck(index, length)` – bounds check; writes a message to stderr and aborts on failure.
 - `ZeroCheck(operand)` – zero-division guard; writes a message to stderr and aborts on failure.
 
+##### Enums: one slot, read through the active variant
+
+An `enum` value is a **tagged union in a fixed-size slot**. The enum's own IR type
+is a struct of `1 + ceil(max variant payload bytes / 8)` `i64` words: the
+discriminant at offset 0, then a payload region large enough for the widest
+variant. Every variant type (`Shape__Named`) is a separate struct that places its
+discriminant at offset 0 and its fields from offset 8, so the same storage is a
+valid image of any variant.
+
+**Variant payload fields are word-aligned.** The variant struct carries a
+`word-aligned` layout flag (`StructDef::word_aligned`), so every payload field
+starts on an eight-byte boundary even when its natural alignment is smaller. That
+is what makes the slot's flat word list able to hold a sub-word field: without it,
+an `i8` after an `i32` would sit at offset 12 and a word-indexed read of the slot
+would not see it. Ordinary structs keep their natural (AAPCS64) layout; the flag is
+an internal property of variant structs and survives IR serialisation.
+
+Two rules follow, and both matter:
+
+- **Write through the variant, read through the variant.** A variant value is
+  stored as its own struct type (its fields land at their own ABI offsets), and a
+  payload is read back by loading the storage _as the variant type_ and then
+  extracting a field by its **variant field index**. Reading the enum's flat `i64`
+  words instead would line up only when every preceding field is exactly one word:
+  a `text` payload spans three words, so the field after it would be read from the
+  wrong slot.
+- **A slot is not a value.** Because the enum struct knows only `i64` words, its
+  ownership is a property of the _variants_. `type_owns_heap_data` and
+  `type_owns_dynamic_array` look through the variant structs, and the destructors
+  (`emit_register_value_destroy`, `clear_enum_value`) dispatch on the discriminant
+  before touching a payload.
+
+A `switch` arm's binding **borrows** the payload: the enum keeps ownership for
+the arm's whole life, so nothing is released when the arm ends. A consumer that
+would outlive the enum — a `return`, a variable binding, a constructor argument
+that names a place — copies at that site, the same rule an array element and a
+struct field follow (LDP-0003 §3.1.2).
+
 #### Stable Serialisation Format
 
 The canonical serialized form is **line-oriented** (LLVM-like) and matches
@@ -1834,12 +2151,13 @@ run to end of line; they are ignored by parsers.
 Example:
 
 ```text
-; ir-version: 1.0
+; ir-version: 2.0
 ; Module: example
 
 %text = type { ptr: Ptr, bytes: I64, chars: I64 }
 
 declare @puts(Ptr) -> I32
+declare @lib_ints(U64) -> Ptr [copy array 1 0]
 
 @answer: I64 = 42
 
@@ -1873,7 +2191,10 @@ struct_section:= ("; Struct definitions" NEWLINE)? struct_def*
 struct_def    := "%" name " = type { " field (", " field)* " }"
 field         := name ": " ir_type
 extern_section:= ("; External functions" NEWLINE)? extern_def*
-extern_def    := "declare @" name "(" params ")" "->" ir_type
+extern_def    := "declare @" name "(" params ")" "->" ir_type (" [" ffi_contract "]")?
+ffi_contract  := ffi_mode ("array " rank (" " index)* | "text " index | "binary " index)
+ffi_mode      := "ref" | "readonly ref" | "copy"
+index         := digit+   ; 0-based parameter position binding an extent
 global_section:= ("; Global variables" NEWLINE)? global_def*
 global_def    := linkage? "@" name ":" ir_type (" = " constant)? (" ; unit: <" unit ">")?
 function      := linkage? "func @" name "(" params ")" "->" ir_type unit? "{" block* "}"
@@ -1886,8 +2207,13 @@ Key points:
 - The first line is `; ir-version: <major>.<minor>`. A parser must reject an
   unsupported **major** version; a **minor** version bump is a backward-compatible
   addition.
+- The optional `[contract]` suffix on an `extern_def` records how a foreign
+  function's returned pointer becomes an array / `text` / `binary` descriptor
+  (LDP-0003 §3.3.2). Its indices are 0-based positions in the parameter list
+  whose runtime values carry the result's extents; the suffix is absent for every
+  scalar-returning extern.
 - `ir_type` is the `IrType` `Display` form, e.g. `i64`, `ptr`, `ptr<i32>`,
-  `[10 x i32]`, `%Point`, `f64?`, `vec3<f64>`.
+  `[10 x i32]`, `%Point`, `f64?`, `2D array<f64>`.
 - SSA values are written `%N`; block references are written `%block-name`.
 - Block labels are unique within a function. Nested lowering can produce duplicate
   block names in memory; the printer appends a numeric suffix (`when.body.1`,
@@ -1956,7 +2282,47 @@ To guarantee that backend independence is real and not just syntactic, the IR de
 - **No LLVM undefined behaviour (UB).** _Undefined behaviour_ means the language does not define what the program should do — anything could happen. Integer arithmetic traps on overflow by default: the IR emits `CheckedAdd`/`CheckedSub`/`CheckedMul`/`CheckedNeg` instructions that abort (write a message to stderr and abort the process) when a result does not fit its declared width. Under `--unchecked-overflow` the compiler emits the wrapping `Add`/`Sub`/`Mul`/`Neg` variants instead, whose semantics are two’s complement wrapping — the standard way signed integers are represented in binary — (like Rust’s `wrapping_add`, `wrapping_mul`, etc.). The choice is made at IR generation time, so every backend consumes identical IR in both modes. Shift by an amount greater than or equal to the bit width produces zero (or traps — we choose zero for consistency with the interpreter). Division by zero and remainder by zero always trap via the runtime-error path (stderr + abort). Floating‑point operations follow IEEE 754 (the standard that defines how floating-point numbers behave); the interpreter uses Rust’s `f32`/`f64` semantics, which are deterministic. A floating‑point result of `NaN` or `±Inf` traps (aborts) rather than propagating: `NaN` is IEEE 754’s silent‑error vector — every comparison with it returns false and it silently corrupts results — so Lale treats it as an error, mirroring the integer‑overflow trap. `±Inf` (overflow to infinity) traps for the same reason: it is a silent loss of precision.
 - **No LLVM memory attributes.** `Alloca`, `Load`, and `Store` have simple, classic semantics. There are no `noalias`, `readonly`, or `dereferenceable` annotations. The memory model (the rules for how reads and writes to memory behave) is defined solely by the interpreter's behaviour: loads and stores operate on real host heap memory (via `libc::malloc`) using the Lale _application binary interface (ABI)_ layout — the low-level convention for how data is laid out in memory and how code exchanges values — described in §4.8.
 - **`StructFieldPtr` instruction.** Instead of relying on LLVM’s `getelementptr` with indices, the IR provides `StructFieldPtr(struct_ptr, field_name)`. The byte offset is computed from the struct’s definition stored in the module. This completely hides backend‑specific struct layout. Backends can lower this using their own layout calculation, ensuring consistent behaviour regardless of ABI details.
+- **Array operators lower to ordinary instructions.** An element-wise array
+  operation, a scalar × array product, a component-wise unary operation, a dot
+  or cross product, and a deep array comparison are generated by the compiler,
+  not by a dedicated IR instruction: a loop walks the payload and applies the
+  _scalar_ instruction (`CheckedAdd`, `Div`, `Eq`, …) to each element, so checked
+  overflow, the division-by-zero trap, and the float non-finite policy are shared
+  with the scalar path by construction. The dot product accumulates in index
+  order (one rounding per multiply and per add), which is the operation order a
+  future AOT backend must reproduce bit-for-bit. The loops and the descriptor
+  construction use only `Load`/`Store`/`Branch`/`FailUnless`, so every backend
+  that implements the instruction set executes array operators identically. The
+  runtime extent checks are `FailUnless` instructions emitted before the first
+  element is read, which makes a shape mismatch a fatal failure rather than a
+  partial result (LDP-0003 §3.7).
+- **`Determinant` and `Inverse` are dedicated instructions.** The canonical
+  partial-pivoting elimination of LDP-0003 §3.7 is the operation the instruction
+  _defines_, not a compiler strategy: `Determinant { dst, src, element }` reads
+  the rank-2 descriptor at `src` and writes the scalar product of the pivots,
+  and `Inverse { dst, src, element }` writes the optional form of the rank-2
+  array (absent when a pivot is exactly zero). The pivot rule (lowest row
+  containing NaN wins; otherwise the largest magnitude, ties to the lowest row),
+  the update order (ascending `k`, then `i`, then `j`), and the forward/back
+  substitution order are fixed, and the arithmetic is plain round-to-nearest-even
+  `f64` with no fused multiply-add and no tolerance. A backend that implements
+  the instruction with a different elimination — partial pivoting by a different
+  rule, an epsilon test, or a library call — is not conforming, because the zero
+  pivot classification and the sign of the result depend on it. Unlike the
+  scalar float instructions, a non-finite intermediate is not trapped: §3.7
+  defines the result as whatever IEEE 754 produces.
 - **Future optimisation passes** must be proven correct against the IR’s own semantics, not LLVM’s. Any transformation that would be valid under LLVM’s UB rules but invalid under our deterministic rules must be rejected.
+
+**Pivot-log hook.** `lale run --dump-pivots` (hidden from `--help`) prints the
+full elimination trace of every `Determinant` / `Inverse` to stderr: one line
+per pivot selection (`pivot column=<c> row=<r> value=<v>`) and one per
+elimination update (`eliminate row=<i> column=<j> value=<v>`). Rows and columns
+are 1-based, matching the language and the acceptance matrix; values use the
+shortest round-trip float spelling (`2.0`, `0.5`, `NaN`, `inf`). A singular
+matrix's exactly-zero pivot is reported before the routine gives up, so the
+classification is visible as well as the arithmetic. This is a white-box test
+facility for P1.12, not part of the language contract; once an AOT backend
+exists, its trace is diffed against the interpreter's.
 
 These rules ensure that the interpreter is the single, golden reference. Any backend that matches its output for all inputs is correct. There is no “it’s UB so anything can happen” escape hatch.
 
@@ -1969,8 +2335,8 @@ The interpreter is the **primary and currently the only actively developed backe
 The interpreter uses a **split representation** to balance performance and fidelity:
 
 - **SSA registers** (`HashMap<ValueId, Value>`): tagged `Value` enums for zero‑cost arithmetic, comparisons, and logic. No serialisation overhead for the 95%+ of instructions that don't touch memory.
-- **The heap**: raw `[u8]` bytes allocated via `libc::malloc`, matching the AOT memory layout bit‑for‑bit. A `Value::Pointer(usize)` holds a real host address.
-- **The bridge**: `MemoryManager` serves as a typed‑value cache with regions at every real address. `Store` and `Load` write and read `Value` enums to lazily‑created regions. String data is stored to both real heap (raw bytes for zero‑copy FFI) and MemoryManager (`Value::Uint` per byte for internal readers). No dual‑mode reads, no `unsafe` fallbacks. The raw‑byte serialisation helpers (`v3_store`/`v3_load` via `to_le_bytes`/`from_le_bytes`) are written but deferred — blocked by the need for a metadata system that distinguishes raw‑byte addresses from `Value`‑enum addresses.
+- **The heap**: raw byte buffers allocated via `libc::malloc`, matching the AOT memory layout bit‑for‑bit. A `Value::Pointer(usize)` holds a real host address.
+- **The bridge**: `MemoryManager` serves as a typed‑value cache with regions at every real address. `Store` and `Load` write and read `Value` enums in those regions, addressing struct fields by the offsets in `Module::struct_layout`. String data is stored to both the real heap (raw bytes for zero‑copy FFI) and `MemoryManager` (`Value::Uint` per byte for internal readers). No dual‑mode reads, no `unsafe` fallbacks.
 
 #### Memory Layout: The Lale ABI
 
@@ -1979,28 +2345,46 @@ private **AAPCS64-based internal ABI**: little-endian, 8-byte pointers, 16-byte
 stack alignment, and AAPCS64 struct/optional packing. The FFI boundary uses the
 host platform C ABI.
 
-| Type                  | Layout                                    |
-| --------------------- | ----------------------------------------- |
-| `bool`                | 1 byte (0 = false, 1 = true)              |
-| `i8` / `u8`           | 1 byte                                    |
-| `i16` / `u16` / `f16` | 2 bytes, 2-byte aligned                   |
-| `i32` / `u32` / `f32` | 4 bytes, 4-byte aligned                   |
-| `i64` / `u64` / `f64` | 8 bytes, 8-byte aligned                   |
-| `char`                | 4 bytes, 4-byte aligned                   |
-| `pointer`             | 8 bytes, 8-byte aligned                   |
-| `f128` (future)       | 16 bytes, 16-byte aligned                 |
-| `T?` (optional)       | `{ is_present: bool, value: T }`          |
-| Struct                | AAPCS64 field layout                      |
-| Array `T[n]`          | `n * sizeof(T)` contiguous bytes          |
-| `vec2`/`vec3`/`vec4`  | `2`/`3`/`4` × `sizeof(T)`, aligned to `T` |
+| Type                  | Layout                           |
+| --------------------- | -------------------------------- |
+| `bool`                | 1 byte (0 = false, 1 = true)     |
+| `i8` / `u8`           | 1 byte                           |
+| `i16` / `u16` / `f16` | 2 bytes, 2-byte aligned          |
+| `i32` / `u32` / `f32` | 4 bytes, 4-byte aligned          |
+| `i64` / `u64` / `f64` | 8 bytes, 8-byte aligned          |
+| `char`                | 4 bytes, 4-byte aligned          |
+| `pointer`             | 8 bytes, 8-byte aligned          |
+| `f128` (future)       | 16 bytes, 16-byte aligned        |
+| `T?` (optional)       | `{ is_present: bool, value: T }` |
+| Struct                | AAPCS64 field layout             |
+| `inline array of T`   | `n * sizeof(T)` contiguous bytes |
+| `array of T`          | 32-byte descriptor (rank 1)      |
+| `rD array of T`       | `8 * (2 + r)`-byte descriptor    |
 
 #### Allocation and Leak Detection
 
 A thin `AllocLog` wrapper around `libc::malloc`/`free`:
 
-- `allocate N` → calls `malloc(N)`, logs `(address, size, file, line)`
+- `allocate N` → calls `malloc(N)`, logs `(address, size, file, line, storage)`
 - `release ptr` → calls `free(ptr)`, removes from log
 - Program exit: remaining entries in `AllocLog` are reported as leaks with source location
+
+Each entry records where the buffer lives (`Heap`, `Stack`, or `Static`). At a
+normal exit the distinction does not matter — frames have been reclaimed by
+then — but it does at an abort: the abandoned frame slots are not a program
+leak, while a residual heap buffer is.
+
+**Allocation-failure injection.** `lale run --alloc-fail-at N` (hidden from
+`--help`) makes the `N`-th `__lale_malloc_u64` call return a null pointer instead
+of allocating, the way a real allocator behaves under memory pressure. This
+exercises the compiler's checked allocation paths — the resize preconditions,
+the array-literal and `.dimensions` constructors, and the deep-copy loop — which
+otherwise only fail when the host is genuinely out of memory. While injection is
+armed, the runtime-error path reports the _heap_ buffers still allocated before
+aborting, so a test can verify that a failed operation released what it had
+already built (LDP-0003 Z3.17). The cap deliberately covers `__lale_malloc_u64`
+only: allocations the interpreter makes on its own behalf (for example inside a
+`DeepCopy` instruction) are not visible to it.
 
 #### Stack Frame Reclamation
 
@@ -2023,6 +2407,11 @@ on return:
   temporary — and frees each slot, skipping only allocas whose ownership was
   transferred (consumed `text` returns, the return slot itself).
 
+A stack-lowered array payload is such an alloca (§4.12): its descriptor's
+`Destroy` clears the `ptr` word, and `release_buffer` skips `Storage::Stack`, so
+its owning element destructors run without freeing the frame slot; the alloca
+pass above reclaims the slot.
+
 This replaces the earlier per-scope / per-return auto-free, which freed only the
 allocas emitted so far and therefore leaked variables declared after an early
 `return`. The interpreter and future AOT backends now share one mental model:
@@ -2040,16 +2429,75 @@ The FFI boundary uses the **host platform C ABI** (not the internal AAPCS64 ABI)
 The `call_extern` dispatcher keeps thin match arms for typed value extraction and
 marshal Lale-only types (`text`, `T?`) to C-compatible forms at the boundary.
 
+#### Imported Return Contracts
+
+An `import fn signature` may return an array, `text`, or `binary` through an
+**FFI return contract** (LDP-0003 §3.3.2, §4.2.5). The foreign symbol still
+returns a bare pointer; the contract says how the compiler turns that pointer into
+a Lale value and binds the result's count to one of the declared parameters.
+
+**Declaration and resolution.** `signature_return` in `lale.pest` accepts an
+optional `copy` before the type and an extent clause after it
+(`ffi_extent_clause`). `FnSignatureStmt` carries `is_copy_return`,
+`return_extents`, and `return_extent_word`. `resolve_ffi_return` (`src/ffi.rs`) is
+the single resolution used by semantic analysis and IR generation, so the two
+cannot disagree: it enforces one ownership mode, the extent placement (inside an
+array type, after `text` / `binary`), one extent per dimension, the noun
+(`elements` / `chars` / `bytes`), and that every extent is a bare `u64`
+parameter. The contract types live in `src/ir/ffi.rs`; the analyzer re-exports
+them, keeping the IR module free of AST dependencies.
+
+**Carrying and serialising the contract.** The resolved `FfiReturnSpec` is stored
+on the `ExternFunc` as `ffi_return`. The IR printer appends it as a trailing
+`[copy array 1 0]` / `[readonly ref text 1]` (IR format 2.0), and the IR
+parser reads it back, so `--roundtrip` preserves it. A contract-free extern keeps
+the historical `declare @name(params) -> ret` spelling. Generated code declares
+the text-scan hook lazily; `copy_module_to_target` copies a module's contracted
+externs and any extern its merged functions call (including that hook), so the
+root module declares every foreign symbol it names.
+
+**Call-site materialisation** (`materialize_ffi_return` in `src/ir_gen.rs`). After
+the foreign call yields a `ptr`, the compiler:
+
+1. checks `(NULL, n > 0)` with `ptr_to_int` + `failunless` before any dereference;
+2. builds the descriptor words from the pointer, the declared rank, and the
+   runtime extent arguments bound by the declaration (rank 1's `capacity` equals
+   its count);
+3. finishes according to the mode — `copy` deep-copies the payload (per element
+   when the element type owns heap data), while `ref` / `readonly ref` stores the
+   descriptor in a frame slot and yields `ref<T>` to that copy.
+
+**Zero rules.** A rank-1 `ref` keeps the returned pointer verbatim at any count,
+so `x.ptr` can be released by the library's own deallocator. Every other
+zero-product result selects a null `ptr` (`select_nonempty_pointer`): a
+rectangular empty shape has no word in which to keep a pointer, and an owning
+copy must not adopt the library's buffer. A stray non-null pointer at a
+rectangular zero-product shape is dropped, never freed (F1.03).
+
+**`text` returns.** A `text` descriptor needs `bytes` as well as `chars`, so the
+call site invokes the `__lale_text_scan_bytes` runtime hook
+(`doc/ABI_SPECIFICATION.md` §4). The hook counts `chars` code points, requires a
+NUL terminator at that byte, and performs no UTF-8 validation; `chars == 0`
+returns zero without dereferencing the pointer. The builtin
+`__lale_construct_text_in_place(ptr, bytes)` scans the other way — from a known
+byte length to `chars` — so it does not fit a declaration that supplies `chars`;
+this hook plus the ordinary `%text` descriptor is the implemented mechanism.
+
+**Units.** A declared foreign unit is checked like any other parameter unit. A
+unit-carrying argument passed to a unitless foreign parameter warns, naming the
+declaration fix; see `doc/ABI_SPECIFICATION.md` §4 and `doc/lale.md`
+§ C Foreign Function Interface.
+
 #### Key Instructions
 
-| Instruction                                   | Behaviour                                                                                                                             |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `Alloca`                                      | `AllocLog` allocation (real heap via `libc::malloc`)                                                                                  |
-| `Store(ptr, Value::I32(n))`                   | Write `Value` enum to `MemoryManager` region at `ptr` (also writes raw bytes via `v3_store` for primitives when the bridge is active) |
-| `Load(ptr, I32)`                              | Read `Value` enum from `MemoryManager` region at `ptr`                                                                                |
-| `GetFieldPtr(base, struct_name, byte_offset)` | `ptr + byte_offset` from canonical layout                                                                                             |
-| `GetElementPtr(arr_ptr, indices…)`            | `ptr + (index − 1) * sizeof(element)` (1‑based)                                                                                       |
-| `BuildStruct`                                 | Packs SSA values into `Value::Struct`; serialisation to bytes happens in `Store`                                                      |
+| Instruction                                   | Behaviour                                                                                              |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `Alloca`                                      | `AllocLog` allocation (real heap via `libc::malloc`)                                                   |
+| `Store(ptr, Value::I32(n))`                   | Write the `Value` enum into the `MemoryManager` region at `ptr`; struct fields go to their ABI offsets |
+| `Load(ptr, I32)`                              | Read `Value` enum from `MemoryManager` region at `ptr`                                                 |
+| `GetFieldPtr(base, struct_name, byte_offset)` | `ptr + byte_offset` from canonical layout                                                              |
+| `GetElementPtr(arr_ptr, indices…)`            | `ptr + (index − 1) * sizeof(element)` (1‑based)                                                        |
+| `BuildStruct`                                 | Packs SSA values into `Value::Struct`; serialisation to bytes happens in `Store`                       |
 
 #### Test Execution
 
@@ -2184,7 +2632,7 @@ import fn signature write(fd as i32, buf as pointer, count as i64) returns i64
 The message is pre-formatted before the call. For example, an array bounds violation produces:
 
 ```text
-ERROR at main.lale:42:15: array index out of bounds (index=15, length=10)
+ERROR at main.lale:42:15: array index out of bounds (index=15, elements=10)
 ```
 
 The formatting (source location, error type, diagnostic values) is done at the call site — the hook receives a complete, ready-to-output string. The caller is responsible for terminating the program (typically via `__lale_exit`).
@@ -2266,6 +2714,133 @@ Orphaned handlers (code for removed constructs) are flagged as `⚠ ORPHAN` with
 
 ---
 
+### 4.11 Compiler Out-of-Memory Handling
+
+#### Decision
+
+A compiler allocation that cannot be served ends the run with a clear, fixed
+message and a **defined non-zero status** (currently `1`, the CLI's general
+error status), instead of Rust's default allocator abort. There is **no
+language or fold-size limit**: LDP-0003 §2.1.6 is unchanged, and no conforming
+module-level initialiser becomes illegal (LDP-0003 §2.1.6).
+
+```text
+out of memory while compiling; the compiler cannot continue
+out of memory while compiling (folding a module-level initialiser); the compiler cannot continue
+```
+
+#### How it works
+
+The `lale` binary installs a `#[global_allocator]` wrapper over `System`
+(`src/main.rs`). Every allocation request first calls
+`lale::compiler_oom::note_allocation`, and a null result from `System` calls
+`report_out_of_memory` instead of returning null to the caller (which would
+reach Rust's `handle_alloc_error`).
+
+Reporting runs **inside the allocator**, so it must not allocate: the message
+pieces are static byte strings written straight to stderr, and the process
+exits immediately. A second failure while reporting aborts rather than
+recursing.
+
+The phase label comes from a thread-local `PhaseGuard`: `dynamic_array_constant`
+enters `"folding a module-level initialiser"` and `constant_aggregate` enters
+`"reading a folded constant"`. A nested guard keeps the outer phase, so a read
+inside a fold reports the fold. The guard is a label only; it does not change
+what is folded or how.
+
+#### Test hook
+
+Two hidden environment variables, not listed in `--help`, make the failure
+testable without requesting gigabytes of memory:
+
+- `LALE_COMPILER_OOM_AT=<n>` — fail the _n_-th counted allocation after arming
+  (1-based; read at the start of `main`).
+- `LALE_COMPILER_OOM_PHASE=<substring>` — count only allocations made while the
+  active phase label contains the substring (for example `folding`).
+
+The subprocess tests in `tests/tooling/compiler_oom_tests.rs` assert the
+message, the fold phase label, and exit status `1`; they also verify that an
+unmatched phase filter and a disarmed injection leave the program unaffected.
+
+#### Limits
+
+- An OS `SIGKILL` (the OOM killer) cannot be intercepted.
+- Compilation is not resumed: there is no `try_reserve` audit or recoverable
+  compilation path. A located `file:line` diagnostic is not produced.
+- The hook covers the whole `lale` process's Rust allocations (compilation and
+  interpretation). It does not cover the interpreter's Lale-heap allocations,
+  which are managed by `MemoryManager`/`AllocLog` and report through the
+  runtime-error path.
+
+---
+
+### 4.12 Count-Never-Changes Stack Lowering
+
+#### Decision
+
+An array's default representation is a heap-allocated element buffer
+(LDP-0003 §2.1.1, §6.1.2). When a function-local array has a provably constant
+positive element count and its data pointer cannot escape the frame, the
+compiler may instead place the elements in a fixed-size **frame slot** — an
+`alloca` whose storage ends with the function call — and keep the descriptor
+(`{ ptr = slot address, rank, count, capacity = count }`) pointing at it. The
+observable value is identical to the heap form; only the storage changes.
+This lowering (LDP-0003 §6.1.3) is **best-effort and never a
+semantic promise**: any missed or doubtful case keeps the heap payload, so no
+program's meaning depends on it.
+
+#### Eligibility (fail closed)
+
+The semantic analyzer records a per-variable `stack_lowerable` flag in the
+`variables` SQLite table (`src/semantic_analysis/analyzer.rs`,
+`SqliteSymbolManager::set_stack_lowerable`). The flag starts true only for a
+function-local dynamic-array declaration whose count is statically known and
+positive (a literal, a static fill, or a `.dimensions` binding). It is cleared
+whenever the variable is resized (`grow` / `shrink`), whole-variable reassigned,
+passed as a `ref` argument, referenced (`ref to`), addressed (`pointer to`), has
+`.ptr` read, the array is stored into a field, element, global, or suite
+variable, or returned. An element write to the lowered array itself (`a[i] = v`,
+compound element writes) does **not** clear the flag: the count is unchanged,
+the slot stays, and owning elements are still destroyed exactly once at frame
+exit. Declarations inside a loop body, in a test case, or of an optional or
+reference type are not eligible, and a copy binding (`var b as array of T = a`)
+keeps the heap in this increment.
+
+IR generation (`IrGenerator::stack_lowering_plan`) requires the database flag
+**and** a positive constant count it can fold itself; if either check fails the
+array is built on the heap. This double gate is what makes the analysis fail
+closed: the analyzer may be more conservative than the flag, never less.
+
+#### IR and destruction
+
+The generator emits `alloca [N x T]` (named `stack_payload`) for the buffer,
+bitcasts it to a raw pointer, and stores that address in the descriptor's `ptr`
+word. No `__lale_malloc_u64` call is made for the payload, so the allocation
+count and `--alloc-fail-at` steps are unchanged for non-owning elements. A
+zero count keeps the null-pointer shape and needs no slot.
+
+For owning elements, the normal element-destructor loop still runs and destroys
+every element exactly once. The descriptor's `Destroy` clears the `ptr` word,
+but the interpreter's `release_buffer` does not release a `Storage::Stack`
+region: the frame owns the slot and reclaims it through the alloca pass
+(§4.8, Stack Frame Reclamation). The partial-copy cleanup frame likewise
+destroys the elements it already stored and skips freeing a stack payload.
+
+#### AOT readiness and tests
+
+The lowering lives entirely in the generated IR (an ordinary `Alloca` plus the
+descriptor stores), so a future AOT backend reuses it without a new
+instruction. The frame slot's footprint is `N × sizeof(T)`, the same as the heap
+payload; an AOT backend may cap the lowering on very large constant counts to
+avoid exhausting the native stack, since the lowering is best-effort and the
+heap remains the default. The regression suite is
+`tests/runtime/stack_lowering_tests.rs`: it asserts the frame slot and absent
+payload allocation for literals, static fills, and `.dimensions`, round-trip
+preservation, owning-element destruction, an element write that keeps the slot,
+and one de-optimisation fixture per escape route.
+
+---
+
 ## 5. Language Design Decisions
 
 This chapter consolidates the detailed rationales for every language design choice in Lale. A summary of these principles appears in [Chapter 1 – Overview and Design Principles](#1-overview-and-design-principles).
@@ -2302,6 +2877,22 @@ No explicit `const` keyword for constant declarations, and no `mutability` keywo
 - **No redundant keywords:** Since SSA already captures whether a value is immutable or mutable, explicit `const` or `mutability` keywords are redundant.
 
 By avoiding these annotations, the language is simpler without sacrificing optimization quality. Programmers focus on correctness and logic; the IR and backends handle the rest.
+
+#### Declared capabilities
+
+The “infer, don't declare” rule concerns the mutability of **variables**, which
+SSA makes inferable. A **reference or view whose capability is read-only** is a
+different axis: its read-only-ness is a property of the _handle_, recorded in
+the type, and there is no function body from which to infer it — an FFI
+signature, a struct field, a stored reference, or a separately compiled
+function's parameter. Lale therefore admits a single declared capability
+modifier, `readonly`, on a `ref of T` / `view of T` type.
+
+`readonly` denies _writes through the holder_; it is not an immutability
+guarantee. The referenced data may still change through the owner, another
+(writable) reference, or — at a C FFI boundary — the foreign side, which the
+compiler cannot constrain. It must not be treated as licence to optimise
+assuming the buffer is stable (only a deep copy gives that guarantee).
 
 ### 5.3 No Type Aliases
 
@@ -2485,19 +3076,17 @@ Lale uses 1‑based array indexing. The first element of an array is accessed vi
    - **Mathematica / Wolfram Language** — the leading symbolic mathematics system; 1‑based throughout.
    - **ALGOL 68, APL, AWK, COBOL, Lua, Pascal, Smalltalk** — a broad spectrum of languages spanning scientific, business, and systems programming that have successfully used 1‑based indexing without sacrificing performance or interoperability.
    - The fact that such a diverse set of languages — from high‑performance compiled languages (Fortran, Julia) to interactive environments (MATLAB, R, Mathematica) — all converged on 1‑based indexing is strong evidence that it is the natural choice for a language targeting scientific and mathematical users.
-3. **C Interoperability via Wrapper Layer:** Following Julia's model:
+3. **C Interoperability with Explicit Counts:** C pointers are 0‑based, so Lale does not translate indices automatically at the FFI boundary:
    - Standard Lale code is 1‑based: `arr[1]` is the first element.
-   - FFI boundary automatically adjusts indices when calling C functions.
-   - Wrapper functions handle index translation transparently.
-   - Low‑level code can use `unsafe` blocks to access 0‑based memory directly.
-   - Result: Scientific code is intuitive; C library interop is managed by the wrapper layer.
+   - An array crosses the FFI boundary as a raw `pointer` plus its element count (`xs.ptr`, `xs.elements`); index translation stays explicit in the calling code.
+   - Low‑level code reads and writes 0‑based memory directly through the raw pointer (`unsafe value at`).
 4. **Error Prevention in Science:** Off‑by‑one errors in numerical computation are costly. 1‑based indexing aligns with mathematical formulas, reducing transcription errors when implementing algorithms from papers.
 
 #### Example
 
 ```lale
 // Natural Lale: 1-based indexing
-var measurements as f64[10] = [1.5, 2.3, 3.1, ...]
+var measurements as array of f64 = [1.5, 2.3, 3.1, 4.7, 5.9, 6.2, 7.8, 8.4, 9.6, 10.5]
 write measurements[1]  // First measurement (not "zeroth")
 
 // For loops follow natural counting
@@ -2506,71 +3095,94 @@ loop var i as i32 from 1 to 10
 end loop
 ```
 
+#### Index Types
+
+Any integer width is a valid subscript — `u8`/`u16`/`u32`/`u64` and
+`i8`/`i16`/`i32`/`i64` — and the access widens the value to the comparison
+width (LDP-0003 §2.1.4). A non-integer subscript is rejected with a located
+semantic error (`array index must have an integer type, not 'f64'`). `byte` is
+a raw 8-bit octet, deliberately not a number, so it is not a subscript type.
+
 #### Impact
 
-Requires FFI wrapper functions for C library bindings, but eliminates off‑by‑one errors in mathematical code and aligns Lale with the scientific computing ecosystem.
+Eliminates off‑by‑one errors in mathematical code and aligns Lale with the scientific computing ecosystem. C interoperability passes a raw pointer and an explicit count rather than a wrapper layer that translates indices.
 
-### 5.10 Complete Array Initialization (No Partial Init)
+### 5.10 Array Initialisation and the Extent Clause
 
 #### Decision
 
-Arrays must be completely initialized. Partial initialization is not allowed. Only two safe patterns are supported:
+An array's live element count comes from its initialiser. Extents are values,
+not part of the type: `array of T` and `array of T of N elements` are the same
+type (LDP-0003 §2.1.1, §2.1.10). The bracketed fixed-size spellings were removed
+with the array implementation (§4.2.15).
 
-1. **Complete initialization with explicit elements:** All elements must be provided.
-2. **Uniform fill with `fill` keyword:** All elements filled with the same value.
+Two initialiser forms build the payload:
+
+1. an explicit element list: `[10, 20, 30]` builds a three-element array;
+2. a uniform fill clause: `of N elements filled with value` builds an N-element
+   array and evaluates `value` once.
+
+`[]` builds a zero-element array: a null `ptr` and no allocation.
+
+The fill is a declaration clause, not an expression: it has no brackets and
+cannot appear in expression position. A statically zero extent with `filled
+with` is rejected; a count that is zero only at run time does not evaluate the
+value.
 
 #### Rationale
 
-1. **Safety:** Partial initialization (e.g., `i32[10] = [1, 2, 3]`) leaves elements uninitialized with garbage values, creating subtle bugs.
-2. **Consistency with Unsafe Declaration:** Lale requires `unsafe` keyword for uninitialized primitives (`unsafe decl x as i32`). Array partial init would violate this safety principle.
-3. **Ergonomic Alternative:** The `[fill with value]` syntax provides clean syntax for the common case of uniform initialization without compromising safety.
-
-#### Grammar
-
-```pest
-a_literal = {
-    "[" ~ os_ln ~ "]" |
-    "[" ~ os_ln ~ "fill" ~ ms_ln ~ "with" ~ ms_ln ~ expression ~ os_ln ~ "]" |
-    "[" ~ os_ln ~ expression ~ (os_ln ~ "," ~ os_ln ~ expression)* ~ os_ln ~ "]"
-}
-```
+1. **Safety:** there is no partially initialised array. Every element slot is
+   written by construction, so no element can observe a garbage value.
+2. **Consistency with `unsafe decl`:** an uninitialised value still requires the
+   `unsafe` keyword (`unsafe decl x as i32`).
+3. **Capabilities follow the data:** an array whose buffer can be reallocated
+   cannot carry its live size in the type; the descriptor records the count.
 
 #### Examples
 
 ```lale
-// ✅ Complete initialization - all 5 elements specified
-var arr as i32[5] = [10, 20, 30, 40, 50]
+// Explicit elements: three elements.
+var arr as array of i32 = [10, 20, 30]
 
-// ✅ Uniform fill - all 1000 elements initialized to 0
-var buffer as i32[1000] = [fill with 0]
+// Uniform fill: 1000 elements, each initialised to 0.
+var buffer as array of i32 of 1000 elements filled with 0
 
-// ✅ Unsafe declaration - programmer responsible for initialization
-unsafe decl temp as i32[256]
-
-// ❌ Partial initialization - ERROR
-var bad as i32[10] = [1, 2, 3]
+// Empty: zero elements, no payload allocation.
+var empty as array of i32 = []
 
 // ❌ Incompatible element type
-var bad2 as i32[10] = [fill with "x"]
+var bad as array of i32 of 10 elements filled with "x"
+
+// ❌ The count is stated twice: an extent clause and a value list
+var twice as array of i32 of 5 elements = [1, 2, 3, 4, 5]
 ```
 
-#### Type Checking for Fill Syntax
+#### Type Checking for the Fill Form
 
 The validation enforces:
 
-1. Element type must be compatible with array base type.
-2. Numeric literal flexibility applies: `u32` literals can initialize `i32[n]`.
-3. Array dimensions come from the type annotation, not the literal.
+1. The element value must be compatible with the declared element type.
+2. Numeric literal flexibility applies: a `u32` literal can initialise an
+   `array of i32` element.
+3. The count must be an integer. A statically zero extent with `filled with` is
+   a compile error; a count that is zero only at run time does not evaluate the
+   value.
 
 #### Implementation
 
-- Parser detects fill pattern: "fill with" keyword followed by single expression.
-- Type cannot be inferred from fill literal alone; must use type annotation.
-- Semantic validation in `validate_array_initialization()` enforces type compatibility.
+- The parser records the literal's elements and, for the uniform form, the
+  extent clause plus the fill value; the builder lowers both to the same
+  initialiser node.
+- `initialize_dynamic_array_from_literal` in `src/ir_gen.rs` allocates
+  `count × sizeof(T)` bytes, stores each element, and writes the descriptor words
+  (`ptr`, `rank`, the count word(s), and a rank-1 `capacity`).
+- Semantic analysis reports a flat/nested shape mismatch and an over-nested
+  rectangular literal before code generation.
 
 #### Impact
 
-No arbitrary uninitialized array elements; programs either fully initialize or explicitly use `unsafe`.
+No uninitialised array elements exist, and an initialiser can be copied back as
+source unambiguously.
 
 ### 5.11 No Exception Handling
 
@@ -2604,7 +3216,7 @@ Lale intentionally does not include exception handling (`try`/`catch` or similar
 
 ```lale
 // Array bounds check: writes a message to stderr and aborts if index is out of bounds
-var arr as i32[10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+var arr as array of i32 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 write arr[5]    // OK: in bounds
 // write arr[11]  // ERROR: writes a message to stderr and aborts
 
@@ -2631,33 +3243,48 @@ All error paths go through the runtime-error path (see Section 4.8), which emits
 
 #### Decision
 
-Bounds checking follows the same model as all memory safety checks: **debug mode only**. Release builds use raw dereference — out‑of‑bounds access produces an OS segfault, matching future AOT behaviour exactly.
+Bounds checking is **always on**, in debug and release builds alike: an out-of-range index aborts with a diagnostic instead of reading stray memory (LDP-0003 §2.1.4). The check is part of the language's memory-safety guarantee, not a debug aid.
 
 #### Bounds Check Logic
 
-Since Lale uses 1‑based indexing, valid indices are in the range `[1, length]` (inclusive). The runtime verifies: `if !(index >= 1 && index <= length) { call write a message to stderr and abort }`.
+Since Lale uses 1‑based indexing, valid indices are in the range `[1, elements]` (inclusive). The runtime verifies: `if !(index >= 1 && index <= count) { call write a message to stderr and abort }`.
 
 #### Checked Dimensions
 
-Multi‑dimensional arrays are checked per‑dimension. For `matrix as i32[5][5]`, accessing `matrix[i][j]` checks both `i ∈ [1, 5]` and `j ∈ [1, 5]`.
+Multi‑dimensional arrays are checked per‑dimension against the descriptor's own
+count word. For `matrix as 2D array of i32`, accessing `matrix[i][j]` checks
+`i` against `count_1` and `j` against `count_2`. A jagged
+`array of array of i32` checks each row's own count at its level.
 
 #### Error Message Format
 
+Rank 1:
+
 ```text
-ERROR at <filename>:<line>:<column>: array index out of bounds (index=<value>, length=<size>)
+ERROR at <filename>:<line>:<column>: array index out of bounds (index=<value>, elements=<count>)
 ```
+
+Rank 2 and above — the whole index list and all extents:
+
+```text
+ERROR at <filename>:<line>:<column>: array index out of bounds (index=[<i1>, <i2>, …], dimensions=[<n1>, <n2>, …])
+```
+
+For example, a `3 × 4` matrix accessed at `[4, 1]` reports
+`index=[4, 1], dimensions=[3, 4]`; a `3 × 0` matrix at `[1, 1]` reports
+`index=[1, 1], dimensions=[3, 0]` (LDP-0003 §2.1.4).
 
 The error includes:
 
 - **Filename:** Source filename (basename only, e.g., `program.lale`).
 - **Location:** Line and column (1‑based).
-- **Details:** The attempted index value and array size.
+- **Details:** The attempted index (or index list) and the live element count (or all extents).
 
 #### Implementation
 
-- Array indexing emits a dedicated `BoundsCheck(index, length)` IR instruction (see §4.7); the interpreter writes a message to stderr and aborts when `index >= length`.
-- Compile‑time bounds checking for literal indices remains unchanged (static analysis).
-- Release builds skip all checks — performance is identical to AOT-produced code.
+- Array indexing emits a dedicated `BoundsCheck` IR instruction (see §4.7) whose rendered message carries the index or index list; the interpreter aborts when an index is outside `1..=count`.
+- A literal index below 1 is rejected at compile time (it violates the 1-based rule). A limit against a live extent is a runtime check, because the extent is a value.
+- Release builds keep every check; no build flag disables them.
 
 #### Customization
 
@@ -2744,9 +3371,17 @@ The escape rule (Section 4.5.5) is enforced on a per‑function, syntactic basis
 
 Lale provides `allocate(size)` and `release ptr` as language keywords for explicit heap management of raw pointers. The `on exit` construct defers a statement (typically `release`) to run at every function exit point — before every `return` and at end-of-function, in registration order. Together, these three primitives give the programmer full control over dynamic memory without a garbage collector. See [§5.14a](#514a-the-text-type) for leak detection.
 
+#### Why "reference", not "borrow"
+
+Other languages call non-owning access _borrowing_ — temporarily taking something that belongs to someone else. The metaphor is vivid, but it is a **possession** word used for a **permission** idea, and it misdescribes Lale's semantics.
+
+Picture the everyday case: a physical book. When a book is lent, it leaves the owner's hands — the owner cannot read it while it is out. But a _shared_ reference does no such thing: several readers — **including the owner** — keep reading, and only writing is excluded. And even an _exclusive_ reference does not transfer the book: the owner still owns it and gets it back.
+
+So the accurate picture is not "the book is gone" but "**my rights to it are temporarily reduced**": many readers and no writer, or one writer and no other reader. Lale therefore names the concept **reference** (`ref of T`, `ref to x`), and keeps _borrow_ — if it is used at all — for explaining the idea, never as the name of the thing. Where a holder is denied writes, Lale says **`readonly`**, naming the permission that is withheld rather than a property of the data.
+
 ### 5.14a The `text` Type
 
-Lale's built‑in string type is a **fat pointer**: a struct `{ ptr: pointer, bytes: u64, chars: u64 }` that carries both a data address and a byte count. It is one of two compiler-managed heap types (the other is `binary`) — the user never writes `release` for a string.
+Lale's built‑in string type is a **fat pointer**: a struct `{ ptr: pointer, bytes: u64, chars: u64 }` that carries both a data address and a byte count. It is one of the compiler-managed heap types (with `binary` and dynamic arrays, `array of T`) — the user never writes `release` for a string.
 
 #### Definition
 
@@ -2764,7 +3399,7 @@ There is no Rust-side pre-registration of `text`. In the production pipeline, bu
 
 #### What Makes `text` Special
 
-`text` is one of two types that use heap memory (the other is `binary`). All other types—primitives (`i32`, `f64`), composites (`type Point … end type`), arrays—live entirely on the stack or in registers. `text` and `binary` allocate and free heap memory via `allocate`/`release`, and the compiler handles all of it silently:
+`text` is one of the compiler-managed types that own heap memory (`binary` and dynamic arrays, `array of T`, are the others). Primitives (`i32`, `f64`) and composites (`type Point … end type`) live in value storage — the stack, registers, or a global slot — and an `inline array` field lives inline in its struct. A dynamic array's descriptor lives in value storage while its element buffer is owned and managed by the compiler (heap by default, static for a global constant, frame-local under the best-effort stack lowering of §4.12; LDP-0003 §6.1.1). `text`, `binary`, and dynamic arrays allocate and free heap memory via `allocate`/`release`, and the compiler handles all of it silently:
 
 | Concern                 | How the compiler handles it                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -2790,7 +3425,7 @@ The deferred statement runs once in the function epilogue — which every return
 
 #### Decision
 
-`text` and `binary` are the two types where the compiler manages heap memory automatically. The user never writes `release` for a string — the compiler tracks every `text` value and inserts deallocation at the correct point. This is an intentional, documented compromise: the `text` type is part of the grammar and the language definition, and the compiler takes full responsibility for its correct memory management.
+`text`, `binary`, and dynamic arrays (`array of T`) are the types where the compiler manages heap memory automatically. The user never writes `release` for a string — the compiler tracks every `text` value and inserts deallocation at the correct point. This is an intentional, documented compromise: the `text` type is part of the grammar and the language definition, and the compiler takes full responsibility for its correct memory management.
 
 #### Why This Breaks "Explicit Over Implicit"
 
@@ -2848,7 +3483,7 @@ The `text` type is a struct `{ ptr: pointer, bytes: u64, chars: u64 }` — a "fa
 
 Every Lale `text` is null‑terminated: the byte immediately following the data (at offset `bytes` from `ptr`) is always `\0`. This means `s.ptr` can be passed directly to C functions expecting `const char*` — for example, `write(fd, s.ptr, s.bytes)` or `fopen(s.ptr, "r")`. The `bytes` field remains authoritative for Lale code (never scanned for the terminator).
 
-This is a one‑way bridge: `s.ptr` is C‑compatible, but a bare `char*` from C is not a Lale `text`. Lale always needs the length. The `__lale_construct_text_in_place` function wraps a known pointer+length into a `text` for FFI interop.
+This is a one‑way bridge: `s.ptr` is C‑compatible, but a bare `char*` from C is not a Lale `text`. Lale always needs the length. Wrap a known pointer and length with the `text(ptr, bytes, chars)` constructor, or declare an FFI return contract (`returns ref of text of n chars` / `returns copy text of n chars`) and let the compiler build the descriptor (see §4.8 "Imported Return Contracts").
 
 #### What It Costs
 
@@ -2868,24 +3503,40 @@ parameter passing (previously a **reference**): both now have value semantics �
 a slice is a copy, and a parameter is a copy. `ref` is written once, at the
 parameter declaration, never at the call site.
 
-#### The Three Modes
+#### The modes
 
-| Modifier | Meaning                                                        | Compiler warning         |
-| -------- | -------------------------------------------------------------- | ------------------------ |
-| _(none)_ | copy (by value)                                                | only for aggregate types |
-| `ref`    | mutable reference — the callee may change the caller's value   | none                     |
-| `copy`   | explicit copy — acknowledges the copy and silences the warning | none                     |
+| Form                                         | Meaning                                                        | Compiler warning         |
+| -------------------------------------------- | -------------------------------------------------------------- | ------------------------ |
+| _(none)_                                     | copy (by value)                                                | only for aggregate types |
+| `ref`                                        | mutable reference — the callee may change the caller's value   | none                     |
+| `copy`                                       | explicit copy — acknowledges the copy and silences the warning | none                     |
+| `readonly ref of T` (a type, not a modifier) | read-only reference — the callee cannot write through it       | none                     |
 
 ```lale
-fn f(x as i32)              // copy (primitive) — no warning
-fn g(data as Point)         // copy (struct)  — warns
-fn g(copy data as Point)    // copy (struct)  — no warning
-fn h(ref data as Point)     // reference      — no warning
+fn f(x as i32)                            // copy (primitive) — no warning
+fn g(data as Point)                       // copy (struct)  — warns
+fn g(copy data as Point)                  // copy (struct)  — no warning
+fn h(ref data as Point)                   // reference      — no warning
+fn k(xs as readonly ref of array of i32)  // read-only ref  — no warning; call k(ref to xs)
 ```
 
 `copy` still means "copy": its role changed from _opt into copying_ (the old
 by-reference default) to _explicitly acknowledge the copy_. Code that wrote
 `copy` keeps its meaning.
+
+`readonly ref of T` is written in the **type** position rather than the modifier
+position, because a reference's read-only capability cannot be inferred — it
+must be declared (see “Read-only references” below).
+
+#### What may be passed to a `ref` parameter
+
+A `ref` parameter aliases the caller's storage, so the argument must be an
+addressable storage place: a local or global variable, a field, an array
+element, a forwarded `ref` parameter, a string literal (whose bytes live in
+static storage), or an explicit `copy of x` scratch copy. A call result, an
+array literal, `value of …`, and any other temporary are rejected with a located
+diagnostic. The rule applies to every parameter type, not only arrays (LDP-0003
+§3.1.4, §8.2.1 D1).
 
 #### What "copy" means, by type
 
@@ -2896,7 +3547,6 @@ by-reference default) to _explicitly acknowledge the copy_. Code that wrote
 | `text`                                        | deep copy — allocate a fresh buffer, copy the UTF-8 bytes, new `{ptr, bytes, chars}`; auto-freed |
 | array                                         | deep copy — allocate and copy every element (recursively for nested arrays)                      |
 | struct                                        | deep copy — recursively copy every field                                                         |
-| `vec2`/`vec3`/`vec4`                          | copy every element — bitwise for primitive elements (O(1)); deep for `text`/struct elements      |
 | enum                                          | copy the discriminant and payload (deep-copy aggregate payload)                                  |
 | `T?` (optional)                               | copy the inner `T` (deep if aggregate); `nothing` copies to `nothing`                            |
 
@@ -2946,29 +3596,50 @@ there is no deep copy to warn about. The remaining distinction, for completeness
 
 When an **aggregate** parameter (`text`, array, struct, or enum) is declared with
 no modifier, the compiler emits one warning **at the function definition** — not
-at every call site:
+at every call site. The advice is matched to the parameter's type, so every
+form it prints is one the language accepts. For an array parameter:
 
 ```text
-warning: parameter 'data' of type 'Point' is copied by value at every call.
+warning: parameter 'xs' of type 'array of i32' is copied by value at every call.
 
-  This performs a deep copy of the whole value (O(n) in its size), which may be
-  slow for large arrays, structs, or strings.
+This performs a deep copy of the whole value (O(n) in its size), which may be
+slow for large arrays, structs, or strings.
 
-  If this function only reads the parameter, pass it by reference instead:
-      fn f(ref data as Point)
+If the function only reads it, take a read-only reference — no copy, and
+writes through the parameter are rejected:
+fn total(xs as readonly ref of array of i32)      // call: total(ref to xs)
 
-  Be aware: a `ref` parameter is mutable — writing to it inside the function
-  changes the caller's value after the function returns.
+`readonly ref` denies writes through the handle; it does not make the data
+immutable, because the owner can still change it.
 
-  If you deliberately want a copy (so the function cannot affect the caller's
-  data), write `copy` to make the intent explicit and silence this warning:
-      fn f(copy data as Point)
+If the function writes through it, `ref` aliases the caller's binding — no
+copy, and the write is visible to the caller (the callee cannot replace the
+binding):
+fn total(ref xs as array of i32)
+
+To keep the copy deliberately (so the function cannot affect the caller's
+data), write `copy` to make the intent explicit and silence this warning:
+fn total(copy xs as array of i32)
 ```
 
-`pointer` is intentionally excluded (see the pointer exception above). Vectors
-of primitives (`vec3 of f64`) are fixed-size and cheap, so they are also not
-warned; a vector with aggregate elements (`vec2 of text`) behaves like a struct
-and is warned.
+A rectangular parameter keeps its rank spelling in the suggestion —
+`readonly ref of 2D array of i32` — and the advertised call form,
+`total(ref to xs)`, is the one the compiler accepts.
+
+Two type-dependent differences:
+
+- **A struct or enum** has no read-only handle: `readonly ref` is defined only
+  for count-carrying values (arrays, `text`, `binary`; LDP-0003 §3.1.4). The
+  warning says so instead of offering one, and `ref` is the only zero-copy form
+  it suggests — for `fn show(p as Point)` the suggestion is
+  `fn show(ref p as Point)`.
+- **A `text`** has no writable operations, and a `ref` parameter of an owning
+  type cannot be rebound, so the `ref` block is omitted entirely:
+  `readonly ref of text` is the only zero-copy form that buys anything.
+
+`pointer` is intentionally excluded (see the pointer exception above). There is
+no cheap fixed-size aggregate to exempt any more: every array copies its payload
+when passed by value, so the warning applies to every array parameter.
 
 #### Migration from the old rule
 
@@ -2977,17 +3648,27 @@ and is warned.
 - Code that relied on the old implicit by-reference mutation must add `ref`;
   code that already wrote `copy` is unaffected.
 
-#### Deferred to 2.0.0 — read-only reference
+#### Read-only references
 
-A read-only reference ("cheap **and** immutable") is deliberately deferred to
-2.0.0. The definition-site warning above advises `ref` for read-only
-performance, but a `ref` parameter is always mutable — there is no way to
-promise read-only access. Rather than add a `const ref` keyword (rejected in
-§5.2: constness is inferred from SSA, not declared), a future read-only
-reference is **compiler-inferred**: a `ref` parameter that is never written is
-treated as read-only, for optimization and possibly a lint. Enforcement is a
-separate open question; adding it later is additive and non-breaking. See
-`doc/roadmap.md` §3.3 item 8 for the open questions.
+A read-only reference is **declared** with the `readonly` capability modifier
+(§5.2's “Declared capabilities”), because a reference's capability is a property
+of the handle and cannot be inferred: an FFI signature, a struct field, a stored
+reference, or a separately compiled function's parameter has no body to infer
+from. `readonly ref of T` is a **type**, so a parameter declares it as its type
+and the caller passes a reference — `fn f(xs as readonly ref of array of i32)`
+is called as `f(ref to xs)`.
+
+`readonly` denies writes through the holder. It is not an immutability
+guarantee: the owner, another writable reference, or the foreign side at a C
+boundary may still change the data, so the compiler does not optimise on the
+assumption that the buffer is stable. Only a deep copy gives that guarantee.
+
+Independently, the compiler may still **infer** that a `ref` parameter is never
+written and treat it as read-only for optimization and possibly a lint — an
+optimization, not a language guarantee, and one that does not need the
+`readonly` spelling. Enforcement of the inferred form is a separate open
+question; adding it later is additive and non-breaking. See `doc/roadmap.md`
+§3.3 item 8.
 
 ### 5.14e The `binary` Type and the `byte` Type
 
@@ -3102,6 +3783,7 @@ end if
 - `value of expr` unwraps a present optional; unwrapping an absent optional is a runtime error (the interpreter writes a message to stderr and aborts). Like Rust's `unwrap()` on `None`, this is a programmer error — the contract is that the caller must check `has value` first.
 - No `some()` or `none` keywords appear in user code — producing and consuming optionals uses existing language constructs
 - **The `?` operator** (`expr?`) propagates `nothing` upward: if `expr` is absent, the enclosing function returns `nothing`. At the top level, it prints an error and exits. Only valid in functions returning `T?` or at the top level. In debug mode, propagation prints full diagnostics; in release mode, a brief message.
+- **Assignment wraps too** — initialisation and assignment follow the same rule: a non-optional value assigned to an optional target is stored as a present optional (`o = 5 as i32` makes `o` present with `5`); `nothing` clears, and an optional right-hand side is stored as it stands. This applies to a local or imported variable, a `ref` parameter, a struct field (including a nested field path), and an array element (LDP-0003 §2.1.2, §8.2.1 D9).
 
 #### Implementation
 
@@ -3183,68 +3865,102 @@ handles disambiguation with the error-stack operation `alert error messages`.
 
 ---
 
-### 5.20 Vector Types and Dot/Cross Product
+### 5.20 Vectors and Matrices Are Arrays
 
 #### Decision
 
-Lale supports primitive vector types (`vec2 of T`, `vec3 of T`, `vec4 of T`) with built‑in dot product (`⋅` or `dot`) and cross product (`⨯` or `cross`) operators. Semantic rules validate correct usage at compile time.
+Lale has **no dedicated vector or matrix types**. A rank-1 array is the vector
+representation and a rank-2 rectangular array is the matrix representation; the
+dot product (`·`, `dot`), the cross product (`⨯`, `cross`), Hadamard division
+(`⊘`), matrix multiplication, `transpose`, `determinant`, and `inverse` are
+defined on array operands (LDP-0003 §3.7). The former `vec2 of T` / `vec3 of T` / `vec4 of T`
+types, their `vecN(...)` constructors, and the matching IR type/instruction set
+were removed once the array operators were complete (LDP-0003 §3.7).
+
+#### The `X of T` constructor family
+
+`of` is part of a **two-word type constructor** — `array of T`, `ref of T`, and
+`view of T` — and each constructor takes a **type** as its argument. Chained
+forms therefore nest to the right by construction (`ref of array of i32` is
+`ref of (array of i32)`), so no associativity rule is needed. (`view of T`
+belongs to the 2.0.0 view layer and is only parsed today; see
+`doc/roadmap.md` §3.3 item 10.)
 
 #### Rationale
 
-1. **Unique selling point** — No language combines built‑in vector types, first‑class physical units, and dot/cross product operators. Lale is the first.
-2. **Physical units on vectors** — The existing unit analysis extends naturally: `force ⋅ displacement` produces a scalar with multiplied units, `r ⨯ F` produces a vector with the same unit multiplication.
-3. **Compile‑time safety** — The type system prevents invalid operations:
+1. **One container, one set of rules.** A vector and a matrix are the same
+   runtime object seen at different ranks, so a separate type family duplicated
+   the descriptor, the memory management, and every operation for no benefit.
+2. **Lengths are values, not types.** §2.1.10 of the proposal makes an array's
+   extent a runtime value; a `vec3` baked a length into the type, which conflicts
+   with `grow`, `shrink`, and function parameters of varying length.
+3. **Physical units extend naturally.** `force ⋅ displacement` produces a scalar
+   with the multiplied unit and `r ⨯ F` a rank-1 array with the same unit
+   multiplication, because the scalar operation's unit rule applies per element.
+4. **Compile-time safety is preserved.** The array contracts check rank, element
+   type, and (where known) shape at compile time, and the same rules at run time
+   otherwise:
 
-| Operation | Signature                           | Compile check                                                    |
-| --------- | ----------------------------------- | ---------------------------------------------------------------- |
-| u ⋅ v`    | `vecN of T ⋅ vecN of T → T`         | Both must be same N and inner type T. Valid for all N.           |
-| `s ⋅ t`   | `T ⋅ T → T` (scalar dot)            | Both scalars of same type T. Equivalent to `s * t`.              |
-| `u ⨯ v`   | `vec3 of T ⨯ vec3 of T → vec3 of T` | Both must be `vec3 of T`. Rejected for `vec2`/`vec4`/non‑vector. |
-| `s * v`   | `T * vecN of T → vecN of T`         | Scalar–vector multiplication uses `*`, not `⋅`.                  |
-
-1. **Scalar-to-vector assignment rejected** — `var foo as vec3 of f64 = 500` is a compile error. No implicit splatting. Use `vec3(500, 500, 500)` or `[500, 500, 500]`.
-2. **No operator conflicts** — `⋅` is used inside angle brackets for unit syntax (`<kg⋅m/s²>`) and `⨯` is used in expressions for cross product. The PEG parser distinguishes productions naturally by enclosing context. `⨯` is not valid in unit syntax (cross product of units is meaningless).
-3. **Consistent with Lale's style** — Lale uses English keywords for operators (`bitwise and`). `dot`/`cross` keywords are available alongside `⋅`/`⨯` Unicode operators.
+| Operation   | Signature                                       | Compile / run-time check                                                 |
+| ----------- | ----------------------------------------------- | ------------------------------------------------------------------------ |
+| `u dot v`   | Two rank-1 numeric arrays, equal element counts | Same element type; equal lengths (static when known, else runtime)       |
+| `u ⋅ v`     | The same operation, Unicode spelling            | Identical                                                                |
+| `u cross v` | Two rank-1 numeric arrays, exactly 3 elements   | Same element type; length 3 (static when known, else runtime)            |
+| `m * n`     | Rank-2 × rank-2, or rank-2 × rank-1             | Inner extents agree; `vector * matrix` is rejected                       |
+| `s * a`     | A scalar and an array of any rank               | The scalar must have the element type                                    |
+| `a ⊘ b`     | Two arrays of the same rank and shape           | Element-wise (Hadamard) division; zero divisor traps; `/` is scalar-only |
 
 #### Important Distinction
 
-The dedicated cross-product symbol `⨯` (VECTOR OR CROSS PRODUCT, U+2A2F) is valid only in expressions (cross product on vec3). It is **not** valid in unit syntax — cross product of scalar units is meaningless. The generic multiplication sign `×` (MULTIPLICATION SIGN, U+00D7) is **completely excluded from the Lale grammar**. For unit multiplication, use `⋅` (U+22C5 DOT OPERATOR) or `*` (ASCII asterisk).
+The cross-product symbol `⨯` (VECTOR OR CROSS PRODUCT, U+2A2F) is valid only in
+expressions. It is **not** valid in unit syntax — a cross product of scalar units
+is meaningless. The generic multiplication sign `×` (U+00D7) is **completely
+excluded from the Lale grammar**; units multiply with `⋅` (U+22C5 DOT OPERATOR) or
+`*` (ASCII asterisk).
 
-Similarly, the `*` operator is rejected when both operands are vectors (there is no "plain multiplication" between vectors; use `dot` or `cross`).
+Plain `*` between two rank-1 arrays is rejected: there is no component-wise
+product spelling and no implicit row-vector operation. Use `dot` or `cross`, or
+`transpose(m) * v` for a row-vector product.
+
+Plain `/` between two arrays is rejected as well. Lale has no matrix division,
+and the element-wise quotient has its own spelling, `⊘` (Hadamard division).
+Dividing an array by a scalar is written as `a * (1 / s)`.
 
 #### Dot Glyph Clarification
 
-The middle dot `·` (U+00B7) is a generic punctuation character, not a mathematical operator. It is excluded from both expressions and unit syntax, following the same principle as `×` exclusion. Use `⋅` (U+22C5 DOT OPERATOR) for all dot‑product and unit‑multiplication notation.
+The middle dot `·` (U+00B7) is a generic punctuation character, not a
+mathematical operator. It is excluded from both expressions and unit syntax,
+following the same principle as the `×` exclusion. Use `⋅` (U+22C5 DOT OPERATOR)
+for all dot-product and unit-multiplication notation.
 
-#### Grammar Design
+#### Grammar
 
 ```pest
-vector_kind = { "vec2" | "vec3" | "vec4" }
-vector_type = { vector_kind ~ ms_ln ~ "of" ~ ms_ln ~ type_name }
-
-type_name = {
-  vector_type |   // "vec3 of f64" — must precede identifier (no reserved keywords)
-  ("[" ~ os ~ ... ~ "]" ~ optional_marker?) |
-  ((u8 | i8 | ... | single_identifier) ~ arr_index? ~ optional_marker?)
+// Array types only: array of T, 2D array of T, 3D array of T, ...
+array_type = { array_type_core ~ optional_marker? }
+array_type_core = {
+  (rank ~ ms_ln)? ~ array_word ~ ms_ln ~ "of" ~ ms_ln ~ array_element_type ~ extent_clause?
 }
 ```
 
-The `vector_type` rule is recursive via `type_name`, enabling `vec3 of vec3 of f32` (a 3×3 matrix). The `of` keyword separates _storage_ composition from _physical_ dimensions (`in <unit>`):
+The element type is a full `type_name`, so the jagged spelling nests
+(`array of array of T`) while the rank prefix keeps the rectangular spelling
+distinct (§2.1.12 of the proposal). `of` separates a type constructor from its
+element type; `in <unit>` states the physical unit:
 
 ```lale
-var position as vec3 of f64 in <m> = vec3(1.0, 2.0, 3.0)
-//           ^^^^^^^^^^^ type        ^^^^^ unit
-//           "of" = what it's made of (storage)
-//                                "in" = what it represents (physics)
+var position as array of f64 in <m> = [1.0, 2.0, 3.0]
+//                          ^^^^^^ unit
+//              "of" = what it's made of (storage)
 ```
-
-**2D cross product — rejected**: `⨯` on `vec2 of T` is a compile error. Rationale: correctness over convenience.
 
 #### Implementation
 
-✅ Implemented (August 2026): grammar (`vector_kind`), type system (`IrType::Vec2/Vec3/Vec4`), Pratt infix operators (`dot`/`⋅`, `cross`/`⨯`), semantic and unit validation, IR instructions (`Dot`, `Cross`, `BuildVec*`, `ExtractVecElement`), and the interpreter.
-
-Remaining: nested vectors / matrices — the grammar accepts `vecN of vecM of T`, but `TypeName.inner_type` stores only one nesting level.
+Implemented (LDP-0003 §3.7): the array operators (§4.5.10), their code
+generation (§4.7.10), the `Determinant` / `Inverse` instructions, and the
+removal of the vector grammar rules, `BaseType::Vec2/3/4`, `TypeName.inner_type`,
+`IrType::Vec2/3/4`, `Cross`, `BuildVec*`, `ExtractVecElement`, and
+`Value::Vec2/3/4`. `examples/complex.lale` uses arrays for its vector section.
 
 ### 5.21 `×` (U+00D7 MULTIPLICATION SIGN) Excluded from Grammar
 
@@ -3627,7 +4343,7 @@ This section catalogs the semantic errors emitted by the analyzer. The analysis 
 
 **Allowed:** Exact type matches (`i32 + i32`), power with float base and integer exponent (`f64 ^ i32` for LLVM powi).
 
-For `var` definitions and assignments, a numeric _literal_ or _introspection_ result (`#size of`, `#count of`) infers to any numeric type, and a binary arithmetic result may be assigned to a _wider_ numeric type (e.g. `i64` → `f64`). Narrowing and same-width signed↔unsigned assignments (`u64` → `i64`, `u64` → `u8`) are rejected and require `unsafe bitcast`.
+For `var` definitions and assignments, a numeric _literal_ or _introspection_ result (`size of`, `.elements`) infers to any numeric type, and a binary arithmetic result may be assigned to a _wider_ numeric type (e.g. `i64` → `f64`). Narrowing and same-width signed↔unsigned assignments (`u64` → `i64`, `u64` → `u8`) are rejected and require `unsafe bitcast`.
 
 **Rejected:** Cross‑category operations (`"string" + 5`), non‑boolean conditions (`if x` where x is i32).
 

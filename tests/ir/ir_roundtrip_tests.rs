@@ -2,6 +2,7 @@ use lale::ir::{
   BasicBlock, BlockId, Constant, ExternFunc, FuncRef, Instruction, IrType, Linkage, Module,
   RenderPart, StructDef, ValueId, parse_module, print_module,
 };
+use lale::types::NormalizedUnit;
 
 fn build_broad_module() -> Module {
   let mut m = Module::new_empty("roundtrip");
@@ -163,6 +164,14 @@ fn build_broad_module() -> Module {
       dst: ValueId::new(23),
       src: ValueId::new(17),
     },
+    Instruction::Move {
+      dst: ValueId::new(70),
+      src: ValueId::new(17),
+    },
+    Instruction::Destroy {
+      value: ValueId::new(70),
+      ty: IrType::I64,
+    },
     Instruction::BuildStruct {
       dst: ValueId::new(24),
       struct_name: "Point".to_string(),
@@ -197,16 +206,6 @@ fn build_broad_module() -> Module {
       dst: ValueId::new(29),
       base: ValueId::new(14),
       indices: vec![ValueId::new(0)],
-    },
-    Instruction::BuildVec2 {
-      dst: ValueId::new(30),
-      elements: [ValueId::new(18), ValueId::new(18)],
-    },
-    Instruction::ExtractVecElement {
-      dst: ValueId::new(31),
-      src: ValueId::new(30),
-      index: 0,
-      inner_ty: IrType::F64,
     },
     Instruction::Some {
       dst: ValueId::new(32),
@@ -258,15 +257,10 @@ fn build_broad_module() -> Module {
       base: ValueId::new(0),
       exp: ValueId::new(1),
     },
-    Instruction::Cross {
-      dst: ValueId::new(41),
-      lhs: ValueId::new(30),
-      rhs: ValueId::new(30),
-    },
     Instruction::Dot {
       dst: ValueId::new(42),
-      lhs: ValueId::new(30),
-      rhs: ValueId::new(30),
+      lhs: ValueId::new(18),
+      rhs: ValueId::new(18),
     },
     Instruction::PtrDiff {
       dst: ValueId::new(43),
@@ -420,7 +414,7 @@ fn build_broad_module() -> Module {
       parts: vec![
         RenderPart::Text("ERROR at main.lale:70:3: out of bounds (index=".to_string()),
         RenderPart::Value(ValueId::new(0)),
-        RenderPart::Text(", length=".to_string()),
+        RenderPart::Text(", elements=".to_string()),
         RenderPart::Value(ValueId::new(1)),
         RenderPart::Text(")".to_string()),
       ],
@@ -496,4 +490,124 @@ fn parses_globals_and_structs() {
   let text = print_module(&m);
   let parsed = parse_module(&text).expect("parse");
   assert_eq!(print_module(&parsed), text);
+}
+
+/// An optional composite value type (`2D array<f64>?`) must survive
+/// print/parse: after a closing `>` the `?` is a separate token, which the type
+/// parser has to accept on any base type. The helper struct's name must be
+/// tokenizable too (no `<`, `>` or `?`).
+#[test]
+fn optional_composite_value_type_round_trips() {
+  let inner = IrType::dynamic_array(IrType::F64, 2);
+  let opt_type = IrType::optional(inner.clone());
+  let mut m = Module::new_empty("opt_array");
+
+  let mut helper = StructDef::new(lale::ir::optional_struct_name(&inner));
+  helper.add_field("is_present", IrType::Bool);
+  helper.add_field("value", inner.clone());
+  m.add_struct(helper);
+
+  let fid = m.add_function("f", opt_type.clone(), Linkage::Export);
+  let func = m.function_mut(fid).expect("function exists");
+
+  let entry = BlockId::new(0);
+  let mut entry_block = BasicBlock::new(entry, "entry");
+  entry_block.instructions = vec![
+    Instruction::Alloca {
+      dst: ValueId::new(0),
+      ty: opt_type.clone(),
+    },
+    Instruction::None {
+      dst: ValueId::new(1),
+    },
+    Instruction::Store {
+      val: ValueId::new(1),
+      ptr: ValueId::new(0),
+      ty: opt_type.clone(),
+    },
+    Instruction::Load {
+      dst: ValueId::new(2),
+      ptr: ValueId::new(0),
+      ty: opt_type.clone(),
+    },
+    Instruction::Some {
+      dst: ValueId::new(3),
+      value: ValueId::new(2),
+    },
+    Instruction::Ret {
+      val: ValueId::new(3),
+    },
+  ];
+  func.blocks = vec![entry_block];
+  func.entry_block = entry;
+
+  let text = print_module(&m);
+  assert!(
+    text.contains("2D array<f64>?"),
+    "the optional composite spelling must be printed:\n{text}"
+  );
+  let parsed = parse_module(&text).expect("parse printed module with an optional array");
+  assert_eq!(
+    parsed.function_by_name("f").map(|f| f.return_type.clone()),
+    Some(opt_type),
+    "the optional composite return type must survive the round trip"
+  );
+  assert_eq!(print_module(&parsed), text);
+}
+
+/// Physical units must survive a print/parse round trip on both carriers:
+/// struct fields and globals. The printer previously dropped the former and
+/// wrote the latter as a trailing comment the parser never read back.
+#[test]
+fn units_round_trip_for_struct_fields_and_globals() {
+  let mut m = Module::new_empty("units");
+
+  let mut measurement = StructDef::new("Measurement");
+  measurement.add_field_with_unit("elapsed", IrType::U64, Some("s".to_string()));
+  measurement.add_field_with_unit("distance", IrType::F64, Some("m/s".to_string()));
+  measurement.add_field("count", IrType::I64);
+  m.add_struct(measurement);
+
+  let gid = m.add_global("timeout", IrType::U64, Linkage::Internal);
+  let global = m.global_mut(gid).expect("global");
+  global.unit = Some(NormalizedUnit::parse("ms"));
+  global.initializer = Some(Constant::Uint(5));
+
+  let text = print_module(&m);
+  assert!(
+    text.contains("elapsed: u64 <s>, distance: f64 <m/s>, count: i64"),
+    "struct field units must be printed:\n{}",
+    text
+  );
+  assert!(
+    text.contains("@timeout: u64 <ms> = 5u"),
+    "global unit must be printed before the initialiser:\n{}",
+    text
+  );
+  assert!(
+    !text.contains("; unit:"),
+    "units must not be emitted as an unparseable comment:\n{}",
+    text
+  );
+
+  let parsed = parse_module(&text).expect("parse printed module with units");
+  let parsed_struct = parsed.struct_def("Measurement").expect("struct present");
+  assert_eq!(
+    parsed_struct.field_units,
+    vec![Some("s".to_string()), Some("m/s".to_string()), None],
+    "struct field units must survive the round trip"
+  );
+  assert_eq!(
+    parsed
+      .global_by_name("timeout")
+      .and_then(|g| g.unit.clone())
+      .map(|u| u.to_string()),
+    Some("ms".to_string()),
+    "global unit must survive the round trip"
+  );
+  assert_eq!(
+    print_module(&parsed),
+    text,
+    "a module carrying units must still print idempotently"
+  );
 }

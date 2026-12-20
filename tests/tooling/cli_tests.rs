@@ -131,6 +131,55 @@ fn test_file_with_piped_stdin_works() {
 // ==================== PRIVATE FIELD TESTS ====================
 
 #[test]
+fn test_ref_to_imported_global_cross_module_rejected() {
+  // `ref to math.values` names an imported global through a module-qualified
+  // path. Imported globals are never borrowable (LDP-0003 §3.1.4, §8.1.2).
+  let dir = tempfile::tempdir().expect("Failed to create temp dir");
+
+  let math_file = dir.path().join("math.lale");
+  std::fs::write(
+    &math_file,
+    "export var values as array of i32 = [1, 2, 3]\n",
+  )
+  .expect("Failed to write math.lale");
+
+  let main_file = dir.path().join("main.lale");
+  std::fs::write(
+    &main_file,
+    r#"
+use all from local.math
+
+fn peek() returns i32
+    var r as ref of array of i32 = ref to math.values
+    return r[2]
+end fn
+
+var ignored as i32 = peek()
+"#,
+  )
+  .expect("Failed to write main.lale");
+
+  let output = Command::new(env!("CARGO_BIN_EXE_lale"))
+    .args(["run", main_file.to_str().unwrap()])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .output()
+    .expect("Failed to run lale");
+
+  assert!(
+    !output.status.success(),
+    "Should fail when borrowing an imported global. stdout: {}",
+    String::from_utf8_lossy(&output.stdout)
+  );
+  let stderr = String::from_utf8_lossy(&output.stderr);
+  assert!(
+    stderr.contains("a reference cannot be taken to 'math.values'"),
+    "Error should name the module-qualified origin, got: {}",
+    stderr
+  );
+}
+
+#[test]
 fn test_private_field_read_cross_module_rejected() {
   // Test that accessing a private field from outside the defining module
   // produces a compile error.

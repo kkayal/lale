@@ -71,7 +71,7 @@ end type
 fn test_type_with_array_field() {
   let code = r#"
 type Matrix
-    data as f64[3][3]
+    data as inline array of f64 of 3 by 3 elements
     rows as i32
 end type
 "#;
@@ -254,7 +254,7 @@ end type
 fn test_type_field_unit_with_array() {
   let code = r#"
 type DataSeries
-    samples as f64[10] in <V>
+    samples as inline array of f64 of 10 elements in <V>
 end type
 "#;
   let result = parse_program(code);

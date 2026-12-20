@@ -283,3 +283,283 @@ fn test_enum_typecheck_ok() {
     String::from_utf8_lossy(&out.stderr)
   );
 }
+
+// ==================== PAYLOAD OWNERSHIP (T-044) ====================
+
+#[test]
+fn test_variant_constructor_copies_a_text_place() {
+  // A constructor builds its result from the value it receives. When the
+  // argument is a place (a variable), the place keeps its own buffer, so the
+  // constructed value must own a copy. Moving instead would leave both the
+  // variable and the enum releasing one allocation.
+  let code = r#"
+enum Label
+    Named(text)
+end enum
+
+var name as text = "kept"
+var label as Label = Named(name)
+write "source: {name}"
+debug label
+"#;
+  let out = run_lale(code);
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  let stderr = String::from_utf8_lossy(&out.stderr);
+  assert!(out.status.success(), "Stderr: {}", stderr);
+  assert!(
+    stdout.contains("source: kept"),
+    "The source variable must stay valid, got: {}",
+    stdout
+  );
+  assert!(
+    stderr.contains("Named(kept)"),
+    "The constructed value must own its text, stderr: {}",
+    stderr
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "Neither value may leak, stderr: {}",
+    stderr
+  );
+}
+
+#[test]
+fn test_enum_text_payload_is_released_once() {
+  let code = r#"
+enum Shape
+    Circle(f64)
+    Named(text)
+end enum
+
+fn make(copy name as text) returns Shape
+    return Named(name)
+end fn
+
+var a as Shape = make("first")
+var b as Shape = a
+write "done"
+"#;
+  let out = run_lale(code);
+  assert!(
+    out.status.success(),
+    "Stderr: {}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+  assert!(
+    !String::from_utf8_lossy(&out.stderr).contains("HEAP LEAK"),
+    "Enum text payloads must be released exactly once, stderr: {}",
+    String::from_utf8_lossy(&out.stderr)
+  );
+}
+
+// ==================== ARRAY-VARIANT PAYLOADS (T-044) ====================
+
+/// Compiles and runs the code after an IR serialise/deserialise round trip.
+fn run_lale_roundtrip(code: &str) -> std::process::Output {
+  use std::io::Write;
+  let mut child = Command::new(env!("CARGO_BIN_EXE_lale"))
+    .args(["run", "--roundtrip", "-"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .expect("spawn lale");
+  child
+    .stdin
+    .take()
+    .unwrap()
+    .write_all(code.as_bytes())
+    .unwrap();
+  child.wait_with_output().expect("wait")
+}
+
+#[test]
+fn test_array_payload_roundtrip() {
+  let code = r#"
+enum Payload
+    Empty
+    Numbers(array of i32)
+    Tagged(text, array of i32)
+end enum
+
+fn make(copy tag as text) returns Payload
+    var xs as array of i32 = [10, 20, 30]
+    return Tagged(tag, xs)
+end fn
+
+fn describe(copy p as Payload) returns nothing
+    switch p
+        case Empty: write "empty"
+        case Numbers(xs): write "numbers {xs.elements}: {xs[1]}"
+        case Tagged(t, xs): write "tagged {t} {xs.elements}: {xs[1]}"
+    end switch
+end fn
+
+var made as Payload = make("from fn")
+describe(made)
+
+var local as Payload = Tagged("local", [1, 2, 3])
+describe(local)
+
+var copied as Payload = local
+describe(copied)
+"#;
+  let out = run_lale(code);
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  let stderr = String::from_utf8_lossy(&out.stderr);
+  assert!(out.status.success(), "Stderr: {}", stderr);
+  assert_eq!(
+    stdout.matches("tagged from fn 3: 10").count(),
+    1,
+    "A payload built inside a callee must survive the return, got: {}",
+    stdout
+  );
+  assert_eq!(
+    stdout.matches("tagged local 3: 1").count(),
+    2,
+    "A payload must survive a copy, got: {}",
+    stdout
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "Array payloads must be released exactly once, stderr: {}",
+    stderr
+  );
+
+  let roundtrip = run_lale_roundtrip(code);
+  assert!(
+    roundtrip.status.success(),
+    "Round trip failed, stderr: {}",
+    String::from_utf8_lossy(&roundtrip.stderr)
+  );
+  assert_eq!(
+    String::from_utf8_lossy(&roundtrip.stdout),
+    stdout,
+    "A round-tripped IR module must behave the same"
+  );
+}
+
+#[test]
+fn test_array_payload_is_copied_on_binding() {
+  // `Numbers(src)` builds the payload from `src`'s value, so changing `src`
+  // afterwards must not change the enum.
+  let code = r#"
+enum Payload
+    Empty
+    Numbers(array of i32)
+end enum
+
+var src as array of i32 = [7, 8, 9]
+var holds as Payload = Numbers(src)
+src[1] = 99
+switch holds
+    case Empty: write "empty"
+    case Numbers(xs): write "{xs[1]} {xs[2]} {xs[3]}"
+end switch
+"#;
+  let out = run_lale(code);
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  let stderr = String::from_utf8_lossy(&out.stderr);
+  assert!(out.status.success(), "Stderr: {}", stderr);
+  assert!(
+    stdout.contains("7 8 9"),
+    "The payload must be an independent copy, got: {}",
+    stdout
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "Source and payload must each be released once, stderr: {}",
+    stderr
+  );
+}
+
+#[test]
+fn test_returning_an_enum_local_moves_its_array_payload() {
+  let code = r#"
+enum Payload
+    Empty
+    Numbers(array of i32)
+end enum
+
+fn make() returns Payload
+    var x as Payload = Numbers([1, 2, 3])
+    return x
+end fn
+
+var g as Payload = make()
+switch g
+    case Empty: write "empty"
+    case Numbers(xs): write "{xs.elements}: {xs[1]} {xs[2]} {xs[3]}"
+end switch
+"#;
+  let out = run_lale(code);
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  let stderr = String::from_utf8_lossy(&out.stderr);
+  assert!(out.status.success(), "Stderr: {}", stderr);
+  assert!(
+    stdout.contains("3: 1 2 3"),
+    "A returned enum local hands its payload to the caller, got: {}",
+    stdout
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "The payload must be released once, by the caller, stderr: {}",
+    stderr
+  );
+}
+
+#[test]
+fn test_sub_word_payload_fields_keep_their_value() {
+  // A variant struct places its payload fields on eight-byte boundaries, so a
+  // field narrower than a word still has a slot of its own: the enum's register
+  // value is indexed by word, and an `i8` at offset 12 would be invisible (T-044).
+  let code = r#"
+enum Numbers
+    Nothing
+    Pair(i32, i8)
+    Triple(i8, i32, text)
+    Wide(text, i64, i8)
+end enum
+
+fn describe(copy n as Numbers) returns text
+    switch n
+        case Nothing: return "nothing"
+        case Pair(a, b): return "pair {a} {b}"
+        case Triple(a, b, c): return "triple {a} {b} {c}"
+        case Wide(c, d, e): return "wide {c} {d} {e}"
+    end switch
+    return "?"
+end fn
+
+write describe(Numbers.Pair(1000, 3))
+write describe(Triple(7, 42, "tag"))
+write describe(Wide("wide", 99, 5))
+
+var stored as Numbers = Pair(11, 2)
+write describe(stored)
+var copied as Numbers = stored
+write describe(copied)
+"#;
+  let out = run_lale(code);
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  let stderr = String::from_utf8_lossy(&out.stderr);
+  assert!(out.status.success(), "Stderr: {}", stderr);
+  assert_eq!(
+    stdout.trim(),
+    "pair 1000 3\ntriple 7 42 tag\nwide wide 99 5\npair 11 2\npair 11 2",
+    "Every payload field must read back its value, stderr: {}",
+    stderr
+  );
+
+  let roundtrip = run_lale_roundtrip(code);
+  assert!(
+    roundtrip.status.success(),
+    "Round trip failed, stderr: {}",
+    String::from_utf8_lossy(&roundtrip.stderr)
+  );
+  assert_eq!(
+    String::from_utf8_lossy(&roundtrip.stdout),
+    stdout,
+    "The word-aligned layout marker must survive IR serialisation"
+  );
+}

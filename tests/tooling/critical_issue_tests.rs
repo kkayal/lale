@@ -42,7 +42,8 @@ fn test_string_concat_basic() {
   let code = r#"
 var a as text = "hello"
 var b as text = "world"
-var result as text = a ~ b
+var result as text = ""
+result = a ~ b
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -59,7 +60,8 @@ fn test_string_concat_empty_left() {
   let code = r#"
 var a as text = ""
 var b as text = "world"
-var result as text = a ~ b
+var result as text = ""
+result = a ~ b
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -75,7 +77,8 @@ fn test_string_concat_empty_right() {
   let code = r#"
 var a as text = "hello"
 var b as text = ""
-var result as text = a ~ b
+var result as text = ""
+result = a ~ b
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -91,7 +94,8 @@ fn test_string_concat_both_empty() {
   let code = r#"
 var a as text = ""
 var b as text = ""
-var result as text = a ~ b
+var result as text = ""
+result = a ~ b
 write "{result}"
 "#;
   let (success, _output) = run_lale_interpreter(code);
@@ -104,7 +108,8 @@ fn test_string_concat_three_parts() {
 var a as text = "one"
 var b as text = "two"
 var c as text = "three"
-var result as text = a ~ b ~ c
+var result as text = ""
+result = a ~ b ~ c
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -123,7 +128,8 @@ fn concat_strings(s1 as text, s2 as text) returns text
   return concat_result
 end fn
 
-var result as text = concat_strings("hello", "world")
+var result as text = ""
+result = concat_strings("hello", "world")
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -142,7 +148,8 @@ fn second_half() returns text
   return "world"
 end fn
 
-var result as text = first_half() ~ second_half()
+var result as text = ""
+result = first_half() ~ second_half()
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -156,7 +163,8 @@ write "{result}"
 #[test]
 fn test_string_concat_literals_in_expression() {
   let code = r#"
-var result as text = "prefix_" ~ "suffix"
+var result as text = ""
+result = "prefix_" ~ "suffix"
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -174,7 +182,8 @@ var s1 as text = "a"
 var s2 as text = "b"
 var s3 as text = "c"
 var s4 as text = "d"
-var result as text = s1 ~ s2 ~ s3 ~ s4
+var result as text = ""
+result = s1 ~ s2 ~ s3 ~ s4
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -188,7 +197,8 @@ write "{result}"
 #[test]
 fn test_string_concat_with_special_chars() {
   let code = r#"
-var result as text = "hello!" ~ "!!!world???"
+var result as text = ""
+result = "hello!" ~ "!!!world???"
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -208,7 +218,8 @@ fn test_string_concat_longer_strings() {
   let code = r#"
 var a as text = "The quick brown fox jumps over the lazy dog"
 var b as text = " and then keeps running"
-var result as text = a ~ b
+var result as text = ""
+result = a ~ b
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -234,7 +245,8 @@ fn double_it(x as i32) returns i32
   return x * 2
 end fn
 
-var result as i32 = double_it(5)
+var result as i32 = 0
+result = double_it(5)
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -252,7 +264,8 @@ fn add(a as i32, b as i32) returns i32
   return a + b
 end fn
 
-var result as i32 = add(3, 5)
+var result as i32 = 0
+result = add(3, 5)
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -270,7 +283,8 @@ fn sum_three(a as i32, b as i32, c as i32) returns i32
   return a + b + c
 end fn
 
-var result as i32 = sum_three(1, 2, 3)
+var result as i32 = 0
+result = sum_three(1, 2, 3)
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -288,7 +302,8 @@ fn multiply(x as i32, y as i32) returns i32
   return x * y
 end fn
 
-var result as i32 = multiply(6, 7)
+var result as i32 = 0
+result = multiply(6, 7)
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -306,7 +321,8 @@ fn double_float(x as f64) returns f64
   return x * 2.0
 end fn
 
-var result as f64 = double_float(3.5)
+var result as f64 = 0
+result = double_float(3.5)
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -322,7 +338,8 @@ fn greet(name as text) returns text
   return greeting
 end fn
 
-var result as text = greet("World")
+var result as text = ""
+result = greet("World")
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -345,8 +362,10 @@ fn multiply(x as i32, y as i32) returns i32
   return x * y
 end fn
 
-var temp as i32 = add(2, 3)
-var result as i32 = multiply(temp, 4)
+var temp as i32 = 0
+temp = add(2, 3)
+var result as i32 = 0
+result = multiply(temp, 4)
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -364,7 +383,8 @@ fn use_param_twice(x as i32) returns i32
   return x + x
 end fn
 
-var result as i32 = use_param_twice(5)
+var result as i32 = 0
+result = use_param_twice(5)
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -383,7 +403,8 @@ fn is_positive(x as i32) returns bool
   return check
 end fn
 
-var result as bool = is_positive(5)
+var result as bool = false
+result = is_positive(5)
 if result
   write "parameter_passed"
 else
@@ -405,7 +426,8 @@ fn add_one(x as i32) returns i32
   return x + 1
 end fn
 
-var result as i32 = add_one(0)
+var result as i32 = 0
+result = add_one(0)
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -426,7 +448,8 @@ fn negate(x as i32) returns i32
   return negated
 end fn
 
-var result as i32 = negate(5)
+var result as i32 = 0
+result = negate(5)
 write "negation_completed"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -445,8 +468,10 @@ fn double_it(x as i32) returns i32
   return x * 2
 end fn
 
-var result1 as i32 = double_it(3)
-var result2 as i32 = double_it(5)
+var result1 as i32 = 0
+result1 = double_it(3)
+var result2 as i32 = 0
+result2 = double_it(5)
 write "{result1}"
 write "{result2}"
 "#;
@@ -463,7 +488,8 @@ fn add(a as i32, b as i32) returns i32
   return a + b
 end fn
 
-var result as i32 = add(1000000, 2000000)
+var result as i32 = 0
+result = add(1000000, 2000000)
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -481,7 +507,8 @@ fn complex(a as i32, b as i32, c as i32) returns i32
   return a * b + c
 end fn
 
-var result as i32 = complex(2, 3, 4)
+var result as i32 = 0
+result = complex(2, 3, 4)
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -504,7 +531,8 @@ fn combine(s1 as text, s2 as text) returns text
   return combined
 end fn
 
-var result as text = combine("part1", "part2")
+var result as text = ""
+result = combine("part1", "part2")
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -524,7 +552,8 @@ fn concat_with_number(s as text, n as i32) returns text
   return combined
 end fn
 
-var result as text = concat_with_number("number: ", 42)
+var result as text = ""
+result = concat_with_number("number: ", 42)
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);
@@ -549,9 +578,12 @@ fn get_second_part(suffix as text) returns text
   return result
 end fn
 
-var part1 as text = get_first_part("hello")
-var part2 as text = get_second_part("world")
-var result as text = part1 ~ part2
+var part1 as text = ""
+part1 = get_first_part("hello")
+var part2 as text = ""
+part2 = get_second_part("world")
+var result as text = ""
+result = part1 ~ part2
 write "{result}"
 "#;
   let (success, output) = run_lale_interpreter(code);

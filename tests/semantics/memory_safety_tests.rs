@@ -561,6 +561,87 @@ end fn
   );
 }
 
+// ==================== STORE POINTER-TO-LOCAL IN SUITE VARIABLE ====================
+//
+// A test suite substitutes suite scope for global scope (ARCHITECTURE.md
+// §4.5.7c), so a suite variable is long-lived storage exactly like a global.
+
+#[test]
+fn test_assign_pointer_to_local_to_suite_variable_is_error() {
+  let code = r#"
+test suite S
+    var slot as pointer = allocate(8 as u64)
+
+    test case capture
+        var x as i32 = 42
+        slot = pointer to x
+        assert true
+    end test case
+end test suite
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    !analyzer.is_valid(),
+    "Should reject storing pointer-to-local in a suite variable"
+  );
+  assert!(
+    has_error_containing(
+      &analyzer,
+      "Cannot assign pointer to local variable 'x' to test-suite variable 'slot'"
+    ),
+    "Error should name the suite variable. Errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_assign_pointer_variable_to_suite_variable_is_error() {
+  let code = r#"
+test suite S
+    var slot as pointer = allocate(8 as u64)
+
+    test case capture
+        var x as i32 = 42
+        var p as pointer = pointer to x
+        slot = p
+        assert true
+    end test case
+end test suite
+"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(
+    has_error_containing(
+      &analyzer,
+      "Cannot assign pointer to local variable 'x' (via pointer 'p') to test-suite variable 'slot'"
+    ),
+    "Error should name the suite variable and the pointer. Errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_assign_pointer_to_a_suite_variable_is_ok() {
+  // A suite variable is long-lived storage, so pointing at it is safe.
+  let code = r#"
+test suite S
+    var origin as i32 = 7
+    var slot as pointer = pointer to origin
+
+    test case read
+        var p as pointer = pointer to origin
+        assert p == slot
+    end test case
+end test suite
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "Storing a pointer to a suite variable should be allowed. Errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
 // ==================== POINTER-VARIABLE PROVENANCE TESTS ====================
 
 fn has_warning_containing(

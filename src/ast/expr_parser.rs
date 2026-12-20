@@ -151,6 +151,7 @@ pub fn build_expression(pair: Pair<Rule>) -> Result<Expr, String> {
         Rule::multiplication => match op.as_str() {
           "*" => BinaryOp::Mul,
           "/" | "÷" => BinaryOp::Div,
+          "⊘" => BinaryOp::HadamardDiv,
           "%" => BinaryOp::Mod,
           "⋅" | "dot" => BinaryOp::Dot,
           "⨯" | "cross" => BinaryOp::Cross,
@@ -311,9 +312,10 @@ fn build_unary_op(pair: Pair<Rule>) -> Result<UnaryOp, String> {
       Rule::invert_op => return Ok(UnaryOp::Invert),
       Rule::type_op => return Ok(UnaryOp::TypeOf),
       Rule::size_op => return Ok(UnaryOp::SizeOf),
-      Rule::count_op => return Ok(UnaryOp::CountOf),
       Rule::unit_op => return Ok(UnaryOp::UnitOf),
       Rule::ptr_op => return Ok(UnaryOp::PointerTo),
+      Rule::ref_to_op => return Ok(UnaryOp::RefTo),
+      Rule::copy_of_op => return Ok(UnaryOp::CopyOf),
       Rule::val_at_op => return Ok(UnaryOp::ValueAt),
       Rule::unsafe_bitcast_op => return Ok(UnaryOp::UnsafeBitcast),
       Rule::value_of_op => return Ok(UnaryOp::ValueOf),
@@ -549,17 +551,26 @@ fn build_array_literal(pair: Pair<Rule>) -> Result<Expr, String> {
     }
   }
 
-  // Check if this is a fill literal: [fill with value]
-  let fill = if expressions.len() == 1 && raw_text.contains("fill") && raw_text.contains("with") {
-    Some(Box::new(expressions.remove(0)))
+  // Check if this is a fill literal. The new form `[fill N elements with v]`
+  // yields two expressions (count, value); the legacy `[fill with v]` yields one
+  // (value). The explicit count lets the new form state its own count instead of
+  // reading it from the type annotation (LDP-0003 §4.2.13).
+  let (fill, fill_count) = if raw_text.contains("fill") && expressions.len() == 2 {
+    let value = expressions.pop();
+    let count = expressions.pop();
+    (value, count)
+  } else if raw_text.contains("fill") && expressions.len() == 1 {
+    (expressions.pop(), None)
   } else {
     elements = expressions;
-    None
+    (None, None)
   };
 
   Ok(Expr::ArrayLiteral(ArrayLiteral {
     elements,
-    fill,
+    fill: fill.map(Box::new),
+    fill_count: fill_count.map(Box::new),
+    fill_dims: Vec::new(),
     location,
   }))
 }
@@ -606,26 +617,19 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
   let location = location_from_pair(&pair);
   let type_text = pair.as_str().to_string();
 
-  // The grammar accepts a bracket-prefix array spelling `[T]` (e.g. `[i32]`),
-  // but Lale arrays require an explicit size and the type system has no
-  // unsized/dynamic array form. Silently lowering `[i32]` to a scalar `i32`
-  // would be wrong, so reject it and point at the sized postfix form.
-  if type_text.trim_start().starts_with('[') {
-    return Err(format!(
-      "Array type `{}` is not supported: Lale arrays require an explicit size. \
-       Use the postfix form instead, e.g. `i32[5]` (or `i32[n]` for a named size).",
-      type_text.trim()
-    ));
-  }
-
   let mut base_type = BaseType::I32;
-  let mut inner_type: Option<Box<BaseType>> = None;
-  let mut array_dimensions = Vec::new();
-  let mut array_element: Option<Box<TypeName>> = None;
+  let array_dimensions = Vec::new();
+  let array_element: Option<Box<TypeName>> = None;
+  let rank: u64 = 0;
   let mut is_optional = false;
 
   for inner in pair.into_inner() {
     match inner.as_rule() {
+      Rule::ownership_type => {
+        // `ref of T` / `view of T` / `readonly ...` (LDP-0003 §4.2.11). The wrapper is
+        // recorded on the inner type's `ownership` field; only `Owned` is implemented today.
+        return build_ownership_type(inner, location.clone());
+      }
       Rule::u8 => base_type = BaseType::U8,
       Rule::i8 => base_type = BaseType::I8,
       Rule::u16 => base_type = BaseType::U16,
@@ -643,52 +647,17 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
       Rule::char => base_type = BaseType::Char,
       Rule::pointer => base_type = BaseType::Pointer,
       Rule::single_identifier => base_type = BaseType::Custom(inner.as_str().to_string()),
-      Rule::vector_type => {
-        for vinner in inner.into_inner() {
-          match vinner.as_rule() {
-            Rule::vector_kind => {
-              let kind = vinner.as_str();
-              base_type = match kind {
-                "vec2" => BaseType::Vec2,
-                "vec3" => BaseType::Vec3,
-                "vec4" => BaseType::Vec4,
-                _ => BaseType::Vec3,
-              };
-            }
-            Rule::type_name => {
-              let tn = build_type_name(vinner)?;
-              // A dynamic array as a vector's element type is not implemented either: carry the
-              // marker so that semantic analysis reports it rather than the array-ness being
-              // silently dropped.
-              if tn.array_element.is_some() {
-                array_element = tn.array_element.clone();
-              }
-              inner_type = Some(Box::new(tn.base_type));
-            }
-            _ => {}
-          }
-        }
-      }
-      Rule::arr_index => {
-        for arr_inner in inner.into_inner() {
-          if arr_inner.as_rule() == Rule::expression {
-            array_dimensions.push(build_expression(arr_inner)?);
-          }
-        }
-      }
       Rule::array_type => {
-        // `array of T` / `ND array of T` (doc/array_type.md). The element type is kept in
-        // `array_element`, which is what lets semantic analysis reject the nested spelling with
-        // a message that names the fix (§6). The remaining fields are flattened from the element
-        // type so the rest of the pipeline sees a usable type.
-        let mut element: Option<TypeName> = None;
+        // `array of T?`: the marker belongs to the **array**, not to the element
+        // (see the grammar note on `array_type_core`).
+        let mut core: Option<Pair<Rule>> = None;
         for part in inner.into_inner() {
-          if part.as_rule() == Rule::type_name {
-            element = Some(build_type_name(part)?);
+          if part.as_rule() == Rule::array_type_core {
+            core = Some(part);
           }
         }
-        let element = match element {
-          Some(e) => e,
+        let core = match core {
+          Some(core) => core,
           None => {
             return Err(format!(
               "array type `{}` has no element type (expected `array of T`)",
@@ -696,11 +665,15 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
             ));
           }
         };
-        base_type = element.base_type.clone();
-        inner_type = element.inner_type.clone();
-        array_dimensions = element.array_dimensions.clone();
-        array_element = Some(Box::new(element));
+        let mut array = build_array_type(core)?;
+        array.is_optional = type_text.ends_with('?');
+        array.location = location;
+        return Ok(array);
       }
+      Rule::array_type_core => return build_array_type(inner),
+      // A nested array used as an element type (the jagged spelling). It has the
+      // same shape minus the extent clause, so the same builder applies.
+      Rule::nested_array_type => return build_array_type(inner),
       _ => {
         // optional_marker is silent — detected via pair text below
       }
@@ -714,12 +687,111 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
 
   Ok(TypeName {
     base_type,
-    inner_type,
     array_dimensions,
     array_element,
+    rank,
+    fill_value: None,
     is_optional,
+    ownership: TypeOwnership::Owned,
+    reference_nesting: 0,
     location,
   })
+}
+
+/// Build an `array of T` / `ND array of T` from its `array_type_core` pair.
+///
+/// The core carries the rank prefix, the element type, and the optional extent
+/// clause. The outer `array_type` adds the optional marker, which always binds to
+/// the array itself (see the grammar note on `array_type_core`).
+fn build_array_type(pair: Pair<Rule>) -> Result<TypeName, String> {
+  let location = location_from_pair(&pair);
+  let type_text = pair.as_str().to_string();
+  let mut element: Option<TypeName> = None;
+  let mut extents: Vec<Expr> = Vec::new();
+  let mut fill_value: Option<Box<Expr>> = None;
+  // A plain `array of T` is rank 1; an explicit `ND` prefix overrides this.
+  let mut rank: u64 = 1;
+  for part in pair.into_inner() {
+    match part.as_rule() {
+      Rule::type_name | Rule::array_element_type => element = Some(build_type_name(part)?),
+      Rule::rank => {
+        rank = match part.as_str().trim_end_matches('D').parse::<u64>() {
+          Ok(rank) => rank,
+          Err(e) => return Err(format!("invalid array rank '{}': {}", part.as_str(), e)),
+        };
+      }
+      Rule::extent_clause => {
+        // `of N elements` / `of N by M elements` — the per-dimension initial extents
+        // (optionally followed by `filled with v`; that clause is lowered in 8b).
+        for ext in part.into_inner() {
+          match ext.as_rule() {
+            Rule::expression => extents.push(build_expression(ext)?),
+            Rule::fill_tail => {
+              // `of N elements filled with v` — carried out of the type so the
+              // declaration or `grow` can lower it into the initialiser.
+              for tail in ext.into_inner() {
+                if tail.as_rule() == Rule::expression {
+                  fill_value = Some(Box::new(build_expression(tail)?));
+                }
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+      _ => {}
+    }
+  }
+  let element = match element {
+    Some(element) => element,
+    None => {
+      return Err(format!(
+        "array type `{}` has no element type (expected `array of T`)",
+        type_text
+      ));
+    }
+  };
+  Ok(TypeName {
+    base_type: element.base_type.clone(),
+    array_dimensions: extents,
+    array_element: Some(Box::new(element)),
+    rank,
+    fill_value,
+    is_optional: false,
+    ownership: TypeOwnership::Owned,
+    reference_nesting: 0,
+    location,
+  })
+}
+
+/// Build a `ref of T` / `view of T` type, recording the ownership wrapper on the inner type.
+fn build_ownership_type(pair: Pair<Rule>, location: SourceLocation) -> Result<TypeName, String> {
+  let mut readonly = false;
+  let mut is_view = false;
+  let mut inner: Option<TypeName> = None;
+  for part in pair.into_inner() {
+    match part.as_rule() {
+      Rule::readonly_word => readonly = true,
+      Rule::view_word => is_view = true,
+      Rule::ref_word => is_view = false,
+      Rule::type_name => inner = Some(build_type_name(part)?),
+      _ => {}
+    }
+  }
+  let mut type_name = inner.ok_or("ownership type requires an inner type (expected `ref of T`)")?;
+  // An ownership wrapper may not be applied to another one: `ref of ref of T`
+  // is a Lale 1.0.0 restriction (LDP-0003 §3.1.4). Record the nesting so
+  // semantic analysis can report it instead of the wrappers flattening away.
+  if type_name.is_reference() {
+    type_name.reference_nesting += 1;
+  }
+  type_name.ownership = if is_view {
+    TypeOwnership::View { readonly }
+  } else {
+    TypeOwnership::Ref { readonly }
+  };
+  type_name.location = location;
+  Ok(type_name)
 }
 
 /// Build a unit.

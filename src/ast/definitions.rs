@@ -55,6 +55,9 @@ pub enum Linkage {
   Import,
   /// Symbol is exported to other compilation units.
   Export,
+  /// Symbol is exported to **C** with the C ABI: its plain name is the C symbol
+  /// name, and it is not part of the Lale module API (LDP-0003 §3.3).
+  ExportC,
 }
 
 /// Visibility determines access control within the source code.
@@ -139,6 +142,10 @@ pub enum Stmt {
   UnsafeDecl(UnsafeDeclStmt),
   /// Assignment to existing variable: `x = 5`
   Assign(AssignStmt),
+  /// Grow an owning array: `grow xs by 2 = [7, 8]`
+  Grow(GrowStmt),
+  /// Shrink an owning array: `shrink xs by 3`
+  Shrink(ShrinkStmt),
   /// Compound assignment: `x += 5`
   CompoundAssign(CompoundAssignStmt),
   /// Assignment through pointer: `value at ptr = value`
@@ -373,6 +380,9 @@ pub struct EnumVariant {
 pub struct TypeField {
   /// Whether this field is private (only accessible within its defining module).
   pub is_private: bool,
+  /// Whether this is an `inline` field (`values as inline array of T ...`), which has no
+  /// descriptor and stores its elements directly in the struct (LDP-0003 §4.2.11).
+  pub is_inline: bool,
   /// The field name with its source location.
   pub name: Spanned<String>,
   /// The type of this field.
@@ -412,8 +422,11 @@ pub struct VarDefStmt {
   pub type_annotation: Option<TypeName>,
   /// Optional physical unit for dimensional analysis.
   pub unit: Option<Unit>,
-  /// The initialization expression.
-  pub value: Expr,
+  /// The initialization expression, or `None` for a declaration whose whole
+  /// value is its stated shape: a zero-product array with constant extents
+  /// (`var m as 2D array of i32 of 0 by 5 elements`, LDP-0003 §2.1.11). Every
+  /// other declaration needs one (complete initialisation, §2.1.2).
+  pub value: Option<Expr>,
   /// Location spanning the entire definition statement.
   pub location: SourceLocation,
   /// Comments attached to this statement.
@@ -428,7 +441,7 @@ pub struct VarDefStmt {
 /// # Example
 ///
 /// ```lale
-/// unsafe decl buffer as u8[1024]
+/// unsafe decl buffer as array of u8
 /// ```
 #[derive(Debug, Clone)]
 pub struct UnsafeDeclStmt {
@@ -443,6 +456,62 @@ pub struct UnsafeDeclStmt {
   /// Optional physical unit for dimensional analysis.
   pub unit: Option<Unit>,
   /// Location spanning the entire declaration statement.
+  pub location: SourceLocation,
+  /// Comments attached to this statement.
+  pub comments: AttachedComments,
+}
+
+/// `grow` statement: append elements to an owning array (LDP-0003 §2.1.8).
+///
+/// # Example
+///
+/// ```lale
+/// grow xs by 2 = [7, 8]
+/// grow dimension 2 of m by 1 = [9, 9]
+/// ```
+#[derive(Debug, Clone)]
+pub struct GrowStmt {
+  /// The resize target path (e.g. `["bag", "items"]` for `bag.items`).
+  pub target: Spanned<Vec<String>>,
+  /// Array indices on the target (e.g. `rows[1]`).
+  pub indices: Vec<Expr>,
+  /// `Some(d)` for `grow dimension d of …`; `None` for a rank-1 grow.
+  /// The builder keeps the source value; semantic analysis checks `1..=rank`.
+  pub dimension: Option<i64>,
+  /// The amount, typed `u64 in <elements>` by semantic analysis. In the value
+  /// form (`grow xs by [7, 8]`) this is the value expression itself and
+  /// `amount_from_value` is set.
+  pub amount: Expr,
+  /// True when the amount is derived from `value`'s element count — the value
+  /// form `grow xs by <array>`, which has no separate count (LDP-0003 §2.1.8).
+  pub amount_from_value: bool,
+  /// The initialiser for exactly the added elements; `nothing` skips the grow.
+  pub value: Expr,
+  /// Location spanning the entire statement.
+  pub location: SourceLocation,
+  /// Comments attached to this statement.
+  pub comments: AttachedComments,
+}
+
+/// `shrink` statement: drop the last elements of an owning array.
+///
+/// # Example
+///
+/// ```lale
+/// shrink xs by 3
+/// shrink dimension 2 of m by 2
+/// ```
+#[derive(Debug, Clone)]
+pub struct ShrinkStmt {
+  /// The resize target path.
+  pub target: Spanned<Vec<String>>,
+  /// Array indices on the target.
+  pub indices: Vec<Expr>,
+  /// `Some(d)` for `shrink dimension d of …`; `None` for a rank-1 shrink.
+  pub dimension: Option<i64>,
+  /// The amount, typed `u64 in <elements>` by semantic analysis.
+  pub amount: Expr,
+  /// Location spanning the entire statement.
   pub location: SourceLocation,
   /// Comments attached to this statement.
   pub comments: AttachedComments,
@@ -547,6 +616,10 @@ pub struct ValueAtAssignStmt {
 pub struct FnDefStmt {
   /// Whether this function is exported to other modules.
   pub is_export: bool,
+  /// Whether the `C` modifier follows `export` (`export C fn`): the function is
+  /// exported with the **C ABI** under its plain name, for a C caller
+  /// (LDP-0003 §3.3). Implies `is_export`.
+  pub is_c_abi: bool,
   /// The function name with its source location.
   pub name: Spanned<String>,
   /// Function parameters.
@@ -588,6 +661,16 @@ pub struct FnSignatureStmt {
   pub parameters: Vec<Parameter>,
   /// Return type specification.
   pub return_type: ReturnType,
+  /// `returns copy T` (LDP-0003 §4.2.11): the foreign side keeps the buffer, so
+  /// Lale makes and owns a deep copy. `ref` / `readonly ref` are part of the
+  /// type itself (`TypeOwnership`), so only `copy` needs a separate marker.
+  pub is_copy_return: bool,
+  /// The extent clause stated after the whole return type (`of n bytes`,
+  /// `of n chars`; LDP-0003 §3.3.2). Empty when the return type carries its own
+  /// extents (an array) or states none.
+  pub return_extents: Vec<Expr>,
+  /// The noun of that clause: `elements`, `bytes`, or `chars`.
+  pub return_extent_word: Option<String>,
   /// Optional physical unit for the return value.
   pub return_unit: Option<Unit>,
   /// Location spanning the entire function signature.
@@ -604,7 +687,7 @@ pub struct FnCall {
   pub target: Spanned<Vec<String>>,
   /// Function call arguments.
   pub arguments: Vec<Expr>,
-  /// Optional unit annotation (e.g., vec3(1,2,3)<m>).
+  /// Optional unit annotation (e.g., `sample(1, 2)<m>`).
   pub unit: Option<Unit>,
   /// Location spanning the entire function call.
   pub location: SourceLocation,
@@ -1179,39 +1262,75 @@ pub enum AttachedComment {
   Comment(CommentStmt),
 }
 
+/// Ownership wrapper on a type (LDP-0003 §4.2.11).
+///
+/// `Owned` is the ordinary owning type. `Ref` is `ref of T` (a non-owning reference),
+/// `View` is `view of T` (a deferred ranged view), and either may be `readonly`.
+/// Only `Owned` is implemented; the other forms parse so semantic analysis can report
+/// "not implemented yet" rather than a syntax error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TypeOwnership {
+  /// An ordinary owning type.
+  #[default]
+  Owned,
+  /// `ref of T` — a non-owning reference.
+  Ref {
+    /// `readonly ref of T`.
+    readonly: bool,
+  },
+  /// `view of T` — a ranged view (deferred to 2.0.0).
+  View {
+    /// `readonly view of T`.
+    readonly: bool,
+  },
+}
+
 /// Type name with optional array dimensions.
 #[derive(Debug, Clone)]
 /// A fully-qualified type in the Lale type system.
 ///
 /// Represents a type annotation as written in source code, including the base
-/// primitive or user-defined type, optional inner type for vectors (`vec3 of f64`
-/// stores `f64` in `inner_type`), array dimensions (`i32[5][3]` stores `[5, 3]`),
-/// and the optional marker (`T?` sets `is_optional`).
+/// primitive or user-defined type, the array element and rank
+/// (`2D array of i32` stores `i32` plus rank 2), and the optional marker (`T?`
+/// sets `is_optional`).
 ///
 /// # Examples
 ///
 /// ```text
-/// i32              -> base_type = I32, no inner, no dims, not optional
-/// vec3 of f64      -> base_type = Vec3, inner_type = F64, no dims, not optional
-/// i32[5]           -> base_type = I32, no inner, dims = [5], not optional
-/// f64?             -> base_type = F64, no inner, no dims, is_optional = true
-/// vec2 of i32[3]?  -> base_type = Vec2, inner_type = I32, dims = [3], optional
-/// array of i32     -> base_type = I32, array_element = Some(<`i32`>)
-/// 2D array of i32  -> base_type = I32, array_element = Some(<`array of i32`>)
+/// i32                 -> base_type = I32, no array element, not optional
+/// array of i32        -> base_type = I32, array_element = Some(<`i32`>), rank 1
+/// 2D array of i32     -> base_type = I32, array_element = Some(<`array of i32`>), rank 2
+/// array of array of i32 -> array_element = Some(<`array of i32`>), rank 1 (jagged)
+/// f64?                -> base_type = F64, is_optional = true
 /// ```
 pub struct TypeName {
   /// The base type.
   pub base_type: BaseType,
-  /// For Vec2/Vec3/Vec4 — the inner element type. None for other types.
-  pub inner_type: Option<Box<BaseType>>,
   /// For a dynamic array written `array of T` / `ND array of T` — the element type. `None` for
-  /// every other spelling. The grammar also accepts a nested element type (`array of array of T`);
-  /// semantic analysis rejects it (doc/array_type.md §6).
+  /// every other spelling. The grammar also accepts a nested element type (`array of array of T`),
+  /// which is the explicit **jagged** form (LDP-0003 §4.2.12).
   pub array_element: Option<Box<TypeName>>,
+  /// For a rectangular array `ND array of T` — the rank N (1 for `array of T`, 2 for
+  /// `2D array of T`, and so on). `0` for a non-array type. The jagged form
+  /// `array of array of T` is rank 1 with a nested `array_element`.
+  pub rank: u64,
   /// Array dimensions (each element is a dimension size expression).
   pub array_dimensions: Vec<Expr>,
+  /// Uniform-fill value carried out of an extent clause
+  /// (`as array of i32 of 10 elements filled with 0`, LDP-0003 §2.1.2).
+  /// The builder moves this into the declaration's initialiser and clears it;
+  /// semantic analysis rejects it in every other type position.
+  pub fill_value: Option<Box<Expr>>,
   /// Whether this is an optional type (`T?`).
   pub is_optional: bool,
+  /// Ownership wrapper: `Owned` for an ordinary type, `ref of T` / `view of T` otherwise
+  /// (LDP-0003 §4.2.11).
+  pub ownership: TypeOwnership,
+  /// How many times a `ref of` / `view of` wrapper was applied on top of another
+  /// ownership wrapper (`ref of ref of T` records 1). Lale 1.0.0 rejects nesting
+  /// (LDP-0003 §3.1.4), but the parser records it so semantic analysis can report
+  /// the restriction instead of silently flattening the wrapper.
+  pub reference_nesting: u32,
   /// Location of the type name.
   pub location: SourceLocation,
 }
@@ -1220,6 +1339,34 @@ impl TypeName {
   /// Returns true if this is a pointer type.
   pub fn is_pointer(&self) -> bool {
     matches!(self.base_type, BaseType::Pointer)
+  }
+
+  /// True when this type is a dynamic array — `array of T`, `ND array of T`, or the
+  /// nested jagged form `array of array of T` (LDP-0003 §4.2.12).
+  pub fn is_array(&self) -> bool {
+    self.array_element.is_some()
+  }
+
+  /// True for a non-owning reference type (`ref of T` / `view of T`).
+  pub fn is_reference(&self) -> bool {
+    !matches!(self.ownership, TypeOwnership::Owned)
+  }
+
+  /// True for the **jagged** form, where the element type is itself an array
+  /// (`array of array of T`, and any rank-prefixed array whose element is an array).
+  /// Ragged rows are permitted for this form.
+  pub fn is_jagged(&self) -> bool {
+    self
+      .array_element
+      .as_ref()
+      .is_some_and(|element| element.array_element.is_some())
+  }
+
+  /// True for a **rectangular** array: an array whose element is a scalar, so the whole
+  /// value is one contiguous block (`array of T` and `ND array of T`). Rectangular arrays
+  /// require equal row lengths; the jagged form does not (LDP-0003 §4.2.12).
+  pub fn is_rectangular(&self) -> bool {
+    self.array_element.is_some() && !self.is_jagged()
   }
 }
 
@@ -1242,14 +1389,9 @@ pub enum BaseType {
   Byte,
   Char,
   /// Raw pointer type.
+  /// Pointer type.
   Pointer,
-  /// 2‑component vector (inner type stored on TypeName for now).
-  Vec2,
-  /// 3‑component vector (inner type stored on TypeName for now).
-  Vec3,
-  /// 4‑component vector (inner type stored on TypeName for now).
-  Vec4,
-  /// Custom type (for future class support).
+  /// User-defined type name.
   Custom(String),
 }
 
@@ -1588,6 +1730,9 @@ pub enum BinaryOp {
   Sub,
   Mul,
   Div,
+  /// Element-wise (Hadamard) array division: `a ⊘ b` (LDP-0003 §3.7).
+  /// Scalars use `/`; `⊘` is defined only between two arrays of equal shape.
+  HadamardDiv,
   Mod,
   Pow,
   // Bitwise shifts
@@ -1626,12 +1771,14 @@ pub enum UnaryOp {
   TypeOf,
   /// Size query: `size of x`
   SizeOf,
-  /// Count query: `#count of x` (number of array elements)
-  CountOf,
   /// Unit query: `unit of x`
   UnitOf,
   /// Pointer creation: `pointer to x`
   PointerTo,
+  /// Reference creation: `ref to x` (LDP-0003 §3.1.4)
+  RefTo,
+  /// Owning copy: `copy of x` (LDP-0003 §3.1.4)
+  CopyOf,
   /// Dereference: `value at x`
   ValueAt,
   /// Unsafe bit reinterpretation: `unsafe bitcast value at x`
@@ -1772,9 +1919,16 @@ pub enum StringPart {
 pub struct ArrayLiteral {
   /// The array elements.
   pub elements: Vec<Expr>,
-  /// If Some, this is a fill literal: [fill with value]
-  /// The count is always inferred from the type annotation.
+  /// If Some, this is a fill literal. The element value, used by both the legacy
+  /// `[fill with v]` form and the new `[fill N elements with v]` form.
   pub fill: Option<Box<Expr>>,
+  /// Explicit element count for the rank-1 uniform fill (`of N elements filled with v`).
+  /// `None` when `fill_dims` is used (rank N) or when this is not a fill.
+  pub fill_count: Option<Box<Expr>>,
+  /// Per-dimension extents for a **rank-N** uniform fill
+  /// (`of 3 by 4 elements filled with v`). Empty for every other literal,
+  /// including a rank-1 fill, whose single extent is `fill_count`.
+  pub fill_dims: Vec<Expr>,
   /// Location of the array literal.
   pub location: SourceLocation,
 }

@@ -9,16 +9,20 @@
 // This file is named "complex" because it is the showcase example: it
 // deliberately exercises many language features at once — physical units,
 // Unicode identifiers, functions, a user-defined type, arrays, loops,
-// optional types, file I/O, vectors, enums, switch, bitwise operators, the
-// error stack, and the built-in test framework. Read traffic_light.lale
-// first, then come here.
+// optional types, file I/O, vector and matrix operations on arrays, enums,
+// switch, bitwise operators, the error stack, and the built-in test framework.
+// Read traffic_light.lale first, then come here.
 // ============================================================
 
 // Use (by importing) the functions openFile, writeFile, closeFile from the
 // file_io module of the standard library
 use openFile, writeFile, closeFile from std.file_io
 
-var start_time = __lale_read_uptime()
+// A module-level `var` must start from a compile-time constant, so a value
+// that depends on the machine — or on values computed above — is produced by
+// top-level code right after the declaration (LDP-0003 §2.1.6).
+var start_time as u64 in <ns> = 0
+start_time = __lale_read_uptime()
 
 // Log a message. It will appear with a log type, timestamp, location in code and function name
 // A release build will not show the source code related parts
@@ -39,7 +43,8 @@ var vy₀ as f64 in <m/s> = 15.0 <m/s>
 // Range R = 2·vx·vy/g, apex H = vy²/(2g).
 // Lale checks the units
 var expected_range as f64 in <m> = 2.0⋅vx₀⋅vy₀/g
-var expected_apex  as f64 in <m> = vy₀²/(2.0⋅g)
+var expected_apex  as f64 in <m> = 0.0 <m>
+expected_apex = vy₀²/(2.0⋅g)
 
 // Write some text to standard output and embed values
 write "Expected range: {expected_range} {#unit of expected_range}"
@@ -70,7 +75,7 @@ end type
 // Lale knows that all three elements of a sample are floating point and
 // interprets 0 as such and not as an integer. There is no implicit conversion
 // There is no need to write 0.0
-var samples as Sample[41] = [fill with Sample(0, 0, 0)]
+var samples as array of Sample of 41 elements filled with Sample(0, 0, 0)
 
 var Δt as f64 in <s> = 0.05 <s>
 var x as f64 in <m> = 0 <m> as f64 // both type and unit are checked
@@ -98,10 +103,14 @@ write "Simulated apex: {apex} {#unit of apex}"
 // Energy conservation: total mechanical energy is constant in flight.
 // At launch: PE = 0, so E = ½·m·(vx₀² + vy₀²).
 // At the apex the vertical speed is zero, so KE = kineticEnergy(mass, vx₀).
-var e_launch as f64 in <kg⋅m^2/s^2> = 0.5⋅mass⋅(vx₀² + vy₀²)
-var e_apex_ke as f64 in <kg⋅m^2/s^2> = kineticEnergy(mass, vx₀)
-var e_apex_pe as f64 in <kg⋅m^2/s^2> = potentialEnergy(mass, apex)
-var e_apex as f64 in <kg⋅m^2/s^2> = e_apex_ke + e_apex_pe
+var e_launch as f64 in <kg⋅m^2/s^2> = 0.0 <kg⋅m^2/s^2>
+var e_apex_ke as f64 in <kg⋅m^2/s^2> = 0.0 <kg⋅m^2/s^2>
+var e_apex_pe as f64 in <kg⋅m^2/s^2> = 0.0 <kg⋅m^2/s^2>
+var e_apex as f64 in <kg⋅m^2/s^2> = 0.0 <kg⋅m^2/s^2>
+e_launch = 0.5⋅mass⋅(vx₀² + vy₀²)
+e_apex_ke = kineticEnergy(mass, vx₀)
+e_apex_pe = potentialEnergy(mass, apex)
+e_apex = e_apex_ke + e_apex_pe
 write "Energy at launch: {e_launch} {#unit of e_launch}"
 write "Energy at apex:   {e_apex} {#unit of e_apex}"
 
@@ -150,14 +159,19 @@ match
     else: warn "Summary write failed"
 end match
 
-// Lale has built-in vector types. `vec3 of f64` is a 3-component vector of
-// 64-bit floats. Identifiers may use Unicode: the little arrow (⃗) is a
-// combining mark, so `p⃗` simply reads as "vector p". `cross` is the vector
-// cross product; crossing the launch direction with the vertical axis gives a
-// horizontal normal. `debug` prints to the error stream with type and unit.
-var p⃗ as vec3 of f64 in <m/s> = vec3(vx₀, 0.0, vy₀)
-var k⃗ as vec3 of f64 = vec3(0.0, 0.0, 1.0)
-var n⃗ as vec3 of f64 in <m/s> = p⃗ cross k⃗
+// Lale has no separate vector type: a **rank-1 array** is the vector, and a
+// **rank-2 array** is the matrix. Identifiers may use Unicode: the little arrow
+// (⃗) is a combining mark, so `p⃗` simply reads as "vector p". `cross` is the
+// cross product of two three-element arrays; crossing the launch direction with
+// the vertical axis gives a horizontal normal. `debug` prints to the error
+// stream with type and unit.
+//
+// A module-level array must start from a compile-time constant, so the normal
+// starts empty and top-level code computes it (LDP-0003 §2.1.6).
+var p⃗ as array of f64 in <m/s> = [vx₀, 0.0, vy₀]
+var k⃗ as array of f64 = [0.0, 0.0, 1.0]
+var n⃗ as array of f64 in <m/s> = []
+n⃗ = p⃗ cross k⃗
 debug p⃗
 debug n⃗
 
@@ -171,7 +185,8 @@ var outcome as Flight = Flight.landed
 // `5 bitwise and 1` keeps only the lowest bit and yields 1. We check that bit
 // to decide whether a sensor flag is set.
 var status_flags as u8 = 5
-var armed as u8 = status_flags bitwise and 1 as u8
+var armed as u8 = 0
+armed = status_flags bitwise and 1 as u8
 if armed == 1 as u8
     alert "status bit 0 is set"
 else
@@ -189,10 +204,12 @@ switch outcome
     case crashed: write "The projectile crashed."
 end switch
 
-var end_time = __lale_read_uptime() // u64 in <ns>
+var end_time as u64 in <ns> = 0
+end_time = __lale_read_uptime()
 
 when end_time >= start_time
-	var duration = end_time - start_time
+	var duration as u64 in <ns> = 0
+	duration = end_time - start_time
 	log "This program took {duration}{#unit of duration}"
 end when
 

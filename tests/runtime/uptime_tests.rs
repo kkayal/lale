@@ -36,8 +36,10 @@ fn run_lale(code: &str) -> (String, String, bool) {
 fn test_uptime_returns_non_negative_and_monotonic() {
   let (stdout, stderr, success) = run_lale(
     "use all from std.full\n\
-     var a as u64 in <ns> = __lale_read_uptime()\n\
-     var b as u64 in <ns> = __lale_read_uptime()\n\
+     var a as u64 in <ns> = 0\n\
+     a = __lale_read_uptime()\n\
+     var b as u64 in <ns> = 0\n\
+     b = __lale_read_uptime()\n\
      write a\n\
      write b\n",
   );
@@ -59,7 +61,8 @@ fn test_uptime_returns_non_negative_and_monotonic() {
 fn test_uptime_unit_mismatch_rejected() {
   let (_stdout, stderr, success) = run_lale(
     "use all from std.full\n\
-     var bad as u64 in <m> = __lale_read_uptime()\n",
+     var bad as u64 in <m> = 0\n\
+     bad = __lale_read_uptime()\n",
   );
   assert!(!success, "unit mismatch should be rejected");
   assert!(
@@ -74,8 +77,10 @@ fn test_uptime_guarded_subtraction() {
   // compiler accepts the unsigned difference.
   let (stdout, stderr, success) = run_lale(
     "use all from std.full\n\
-     var start as u64 in <ns> = __lale_read_uptime()\n\
-     var end as u64 in <ns> = __lale_read_uptime()\n\
+     var start as u64 in <ns> = 0\n\
+     start = __lale_read_uptime()\n\
+     var end as u64 in <ns> = 0\n\
+     end = __lale_read_uptime()\n\
      when end >= start\n\
          write end - start\n\
      end when\n",

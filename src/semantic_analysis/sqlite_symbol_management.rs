@@ -54,6 +54,62 @@ pub enum VarScope {
   Suite { suite_name: String },
 }
 
+/// Long-lived storage that outlives the function (or test case) that writes it.
+///
+/// The reference-escape rules treat both kinds alike: a reference stored there
+/// would outlive the frame that created its origin (LDP-0003 §3.1.4). Suite
+/// variables are an **implementation restriction** beyond the proposal's
+/// wording, which names globals only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SharedStorage {
+  /// A module-level global.
+  Global,
+  /// A `test suite` variable, shared by every case in the suite.
+  Suite,
+}
+
+impl SharedStorage {
+  /// The noun used in diagnostics: “a global”, “a test-suite variable”.
+  pub fn description(self) -> &'static str {
+    match self {
+      Self::Global => "a global",
+      Self::Suite => "a test-suite variable",
+    }
+  }
+
+  /// The noun without an article, for phrases such as “to global 'slot'”.
+  pub fn noun(self) -> &'static str {
+    match self {
+      Self::Global => "global",
+      Self::Suite => "test-suite variable",
+    }
+  }
+}
+
+/// A concrete long-lived storage location: the module scope, or one named test
+/// suite's scope.
+///
+/// `SharedStorage` names the *kind* of storage; this type also carries the suite
+/// name, so two suites' variables never collide (each suite is an isolated
+/// namespace, `ARCHITECTURE.md §4.5.7c`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SharedStorageId {
+  /// The module-level global scope.
+  Global,
+  /// The scope of the named test suite.
+  Suite(String),
+}
+
+impl SharedStorageId {
+  /// The noun used in diagnostics: “global”, “suite variable”.
+  pub fn noun(&self) -> &'static str {
+    match self {
+      Self::Global => "global",
+      Self::Suite(_) => "suite variable",
+    }
+  }
+}
+
 /// Information about a function for unit propagation.
 /// This is stored separately from Symbol to hold AST references needed during analysis.
 #[derive(Clone)]
@@ -64,7 +120,7 @@ pub struct FnInfo {
 }
 
 /// A single field in a type definition: (name, type, optional-unit, is_private).
-pub type TypeFieldInfo = (String, String, Option<String>, bool);
+pub type TypeFieldInfo = (String, String, Option<String>, bool, bool);
 
 /// Information about a type definition.
 #[derive(Clone)]
@@ -96,6 +152,15 @@ pub struct SqliteSymbolManager {
   /// to trace return expression units. Parameters and return_unit are persisted in the
   /// database and reconstructed on demand when the cache misses.
   fn_info_cache: HashMap<String, FnInfo>,
+  /// `#unit of` results folded by semantic analysis, keyed by the operator's
+  /// source location.
+  ///
+  /// `UnitComputer` needs the analyzer's array-shape table to resolve a
+  /// shape-dependent unit (`determinant` of a unit-bearing matrix), and IR
+  /// generation has no shape table. The analyzer therefore computes each
+  /// `#unit of` operand once and records the text here; IR generation reads it
+  /// instead of recomputing the unit (LDP-0003 §4.2.14).
+  unit_of_folds: std::cell::RefCell<HashMap<(String, usize, usize), String>>,
 }
 
 impl SqliteSymbolManager {
@@ -112,6 +177,7 @@ impl SqliteSymbolManager {
       current_module_path: String::new(),
       root_file_path: None,
       fn_info_cache: HashMap::new(),
+      unit_of_folds: std::cell::RefCell::new(HashMap::new()),
     };
 
     manager.init_schema();
@@ -244,6 +310,10 @@ CREATE TABLE IF NOT EXISTS variables (
   -- folding, and a JSON-style encoding. See ARCHITECTURE.md §4.5.7a.
   is_shared BOOLEAN NOT NULL DEFAULT FALSE,
   is_reassigned BOOLEAN NOT NULL DEFAULT FALSE,
+  -- Stack-lowering eligibility (LDP-0003 §6.1.3): TRUE only while a
+  -- function-local dynamic array has a statically constant positive count and
+  -- no reassignment, resize, or escaping use. Best-effort optimisation state.
+  stack_lowerable BOOLEAN NOT NULL DEFAULT FALSE,
   const_value TEXT,
   PRIMARY KEY (function_qualified_name, simple_name),
   FOREIGN KEY (function_qualified_name) REFERENCES functions(qualified_name),
@@ -292,6 +362,7 @@ CREATE TABLE IF NOT EXISTS type_def_fields (
   field_type TEXT NOT NULL,
   physical_unit TEXT,
   is_private BOOLEAN NOT NULL DEFAULT 0,
+  is_inline BOOLEAN NOT NULL DEFAULT 0,
   PRIMARY KEY (type_def_qualified_name, field_name),
   FOREIGN KEY (type_def_qualified_name) REFERENCES type_defs(qualified_name)
 );
@@ -366,9 +437,11 @@ CREATE TABLE IF NOT EXISTS metadata (
       "ALTER TABLE variables ADD COLUMN pass_mode TEXT NOT NULL DEFAULT 'copy'",
       "ALTER TABLE variables ADD COLUMN is_shared BOOLEAN NOT NULL DEFAULT FALSE",
       "ALTER TABLE variables ADD COLUMN is_reassigned BOOLEAN NOT NULL DEFAULT FALSE",
+      "ALTER TABLE variables ADD COLUMN stack_lowerable BOOLEAN NOT NULL DEFAULT FALSE",
       "ALTER TABLE variables ADD COLUMN const_value TEXT",
       "ALTER TABLE type_defs ADD COLUMN start_pos INTEGER DEFAULT 0",
       "ALTER TABLE type_defs ADD COLUMN end_pos INTEGER DEFAULT 0",
+      "ALTER TABLE type_def_fields ADD COLUMN is_inline BOOLEAN NOT NULL DEFAULT 0",
     ];
     for m in migrations {
       // Migrations are idempotent and best-effort: on a freshly created in-memory
@@ -384,6 +457,7 @@ CREATE TABLE IF NOT EXISTS metadata (
       Linkage::Internal => "internal",
       Linkage::Import => "import",
       Linkage::Export => "export",
+      Linkage::ExportC => "export_c",
     }
   }
 
@@ -392,6 +466,7 @@ CREATE TABLE IF NOT EXISTS metadata (
     match s {
       "import" => Linkage::Import,
       "export" => Linkage::Export,
+      "export_c" => Linkage::ExportC,
       _ => Linkage::Internal,
     }
   }
@@ -431,12 +506,12 @@ CREATE TABLE IF NOT EXISTS metadata (
   /// Construct a qualified function name from simple name and parameter types.
   /// Pattern: simple_name + "_" + param_types.join("_")
   /// If no parameters, just returns simple_name.
+  ///
+  /// Every embedded type component goes through the shared sanitiser, so the
+  /// symbol table's key matches the IR definition and call target.
   fn make_qualified_function_name(simple_name: &str, param_types: &[String]) -> String {
-    if param_types.is_empty() {
-      simple_name.to_string()
-    } else {
-      format!("{}_{}", simple_name, param_types.join("_"))
-    }
+    let refs: Vec<&str> = param_types.iter().map(String::as_str).collect();
+    crate::semantic_analysis::QualifiedFunctionName::new(simple_name, refs).0
   }
 
   /// Returns all symbol tables (global + function scopes).
@@ -912,17 +987,20 @@ CREATE TABLE IF NOT EXISTS metadata (
   }
 
   /// Returns the symbol table for a specific scope.
+  ///
+  /// A query failure is a database failure, not an empty scope: returning an
+  /// empty table would turn every symbol in it into “undefined”.
   pub fn get_symbol_table(&self, scope: VarScope) -> SymbolTable {
-    match scope {
-      VarScope::Global => self.get_symbols_for_scope("").unwrap_or_default(),
+    let key = match scope {
+      VarScope::Global => String::new(),
       VarScope::Function { scope_key } => {
-        let qualified_name =
-          Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types);
-        self
-          .get_symbols_for_scope(&qualified_name)
-          .unwrap_or_default()
+        Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types)
       }
-      VarScope::Suite { suite_name } => self.get_symbols_for_scope(&suite_name).unwrap_or_default(),
+      VarScope::Suite { suite_name } => suite_name,
+    };
+    match self.get_symbols_for_scope(&key) {
+      Ok(table) => table,
+      Err(e) => ice!("get_symbol_table('{}'): {}", key, e),
     }
   }
 
@@ -1218,9 +1296,11 @@ CREATE TABLE IF NOT EXISTS metadata (
           }
         };
 
-        // Allow replacing an import with an export
+        // Allow replacing an import with an export (either ABI)
         if let Some((existing_linkage, _, existing_module)) = existing {
-          if existing_linkage == Linkage::Import && linkage == Linkage::Export {
+          if existing_linkage == Linkage::Import
+            && matches!(linkage, Linkage::Export | Linkage::ExportC)
+          {
             // Replace the import with the export implementation
             let mut stmt = match self.conn.prepare_cached(
               "UPDATE functions SET
@@ -1329,10 +1409,10 @@ CREATE TABLE IF NOT EXISTS metadata (
               "SELECT line_number, col_number FROM variables \
                WHERE simple_name = ?1 AND is_global = 1 AND linkage = 'import' AND module_path = ?2"
             }
-            Linkage::Export | Linkage::Internal => {
+            Linkage::Export | Linkage::ExportC | Linkage::Internal => {
               "SELECT line_number, col_number FROM variables \
                WHERE simple_name = ?1 AND is_global = 1 \
-                 AND linkage IN ('export', 'internal') AND module_path = ?2"
+                 AND linkage IN ('export', 'export_c', 'internal') AND module_path = ?2"
             }
           };
 
@@ -1364,7 +1444,7 @@ CREATE TABLE IF NOT EXISTS metadata (
             match linkage {
               // Re-importing the same name from the same source is idempotent.
               Linkage::Import => return Ok(()),
-              Linkage::Export | Linkage::Internal => {
+              Linkage::Export | Linkage::ExportC | Linkage::Internal => {
                 return Err(format!(
                   "Variable '{}' is already defined at line {}, column {}",
                   name, existing_line, existing_col
@@ -1513,17 +1593,20 @@ CREATE TABLE IF NOT EXISTS metadata (
     // reconstructed on demand for cache misses.)
     self.fn_info_cache.insert(name.to_string(), fn_info.clone());
 
-    // Build qualified name from function name and parameter types
+    // Build qualified name from function name and parameter types. The shared
+    // constructor sanitises each type component, so the stored key matches the
+    // IR definition and the call target.
+    //
+    // A C-ABI export keeps this mangled key too: the key also scopes the
+    // function's parameters (`variables.function_qualified_name` references it),
+    // so it must not be the plain name. The *IR* function name is the plain one,
+    // chosen by the generator (LDP-0003 §3.3).
     let param_types: Vec<String> = fn_info
       .parameters
       .iter()
       .map(|p| TypeInference::type_name_to_string(&p.type_annotation))
       .collect();
-    let qualified_name = if param_types.is_empty() {
-      name.to_string()
-    } else {
-      format!("{}_{}", name, param_types.join("_"))
-    };
+    let qualified_name = Self::make_qualified_function_name(name, &param_types);
 
     // Insert into functions table directly with the qualified name
     let module_path = self.current_module_path.clone();
@@ -1651,24 +1734,60 @@ CREATE TABLE IF NOT EXISTS metadata (
     }
   }
 
+  /// The owner of an IR function name registered by **another** module, if any.
+  ///
+  /// The IR has one flat function name space. A function owns its DB
+  /// `qualified_name`, while a C-ABI export owns its **plain** name (its DB key
+  /// stays mangled, because that key also scopes its parameters). C has no
+  /// overloading, so a plain C symbol may be defined only once program-wide; a
+  /// zero-parameter `export fn foo()` mangles to the same string and collides
+  /// with it (LDP-0003 §3.3). Same-module duplicates are tracked by the
+  /// analyzer, which sees both declarations. Returns `(linkage, simple_name)`.
+  pub fn function_name_owner_elsewhere(
+    &self,
+    ir_name: &str,
+    module_path: &str,
+  ) -> Result<Option<(String, String)>, String> {
+    let mut stmt = self
+      .conn
+      .prepare_cached(
+        "SELECT linkage, simple_name FROM functions \
+         WHERE module_path != ?2 \
+           AND (qualified_name = ?1 OR (simple_name = ?1 AND linkage = 'export_c')) \
+         LIMIT 1",
+      )
+      .map_err(|e| format!("Failed to prepare function name collision lookup: {}", e))?;
+
+    match stmt.query_row(params![ir_name, module_path], |row| {
+      Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) {
+      Ok(owner) => Ok(Some(owner)),
+      Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+      Err(e) => Err(format!(
+        "Failed to query a name collision for '{}': {}",
+        ir_name, e
+      )),
+    }
+  }
+
   pub fn lookup_function(&self, name: &str) -> Option<FnInfo> {
     // Check cache first (contains full FnInfo with return_unit and parameters)
     if let Some(cached) = self.fn_info_cache.get(name) {
       return Some(cached.clone());
     }
-
     // Query the functions table to verify the function exists
     let mut stmt = match self
       .conn
       .prepare_cached("SELECT qualified_name FROM functions WHERE simple_name = ?1 LIMIT 1")
     {
       Ok(s) => s,
-      Err(_) => return None,
+      Err(e) => ice!("lookup_function prepare for '{}': {}", name, e),
     };
 
     let qualified_name: String = match stmt.query_row([name], |row| row.get(0)) {
       Ok(qn) => qn,
-      Err(_) => return None,
+      Err(rusqlite::Error::QueryReturnedNoRows) => return None,
+      Err(e) => ice!("lookup_function query for '{}': {}", name, e),
     };
 
     // Query return_unit from functions table
@@ -1687,7 +1806,11 @@ CREATE TABLE IF NOT EXISTS metadata (
           source_file: String::new(),
         },
       }),
-      Err(_) => None,
+      Err(e) => ice!(
+        "lookup_function return_unit for '{}': {}",
+        qualified_name,
+        e
+      ),
     };
 
     // Query parameters for this function from the variables table
@@ -1699,7 +1822,11 @@ CREATE TABLE IF NOT EXISTS metadata (
        ORDER BY param_index ASC",
     ) {
       Ok(s) => s,
-      Err(_) => return None,
+      Err(e) => ice!(
+        "lookup_function prepare parameters for '{}': {}",
+        qualified_name,
+        e
+      ),
     };
 
     let params_result = param_stmt.query_map([&qualified_name], |row| {
@@ -1757,15 +1884,19 @@ CREATE TABLE IF NOT EXISTS metadata (
               };
               parameters.push(parameter);
             }
-            Err(_) => {
-              // Ignore errors reading parameter row
-            }
+            Err(e) => ice!(
+              "lookup_function parameter row for '{}': {}",
+              qualified_name,
+              e
+            ),
           }
         }
       }
-      Err(_) => {
-        // Ignore errors querying parameters
-      }
+      Err(e) => ice!(
+        "lookup_function query parameters for '{}': {}",
+        qualified_name,
+        e
+      ),
     }
 
     // Return FnInfo with reconstructed parameters and return_unit
@@ -1795,42 +1926,37 @@ CREATE TABLE IF NOT EXISTS metadata (
   }
 
   /// Reconstruct a TypeName from a type string.
-  /// This is used when loading parameters from the database.
-  fn reconstruct_type_name(type_str: &str) -> TypeName {
-    let mut array_dimensions = Vec::new();
-
-    // Parse base type
-    let type_part = if let Some(bracket_pos) = type_str.find('[') {
-      let base = &type_str[..bracket_pos];
-      let array_part = &type_str[bracket_pos..];
-
-      // Parse array dimensions: e.g., "[3][4]" -> convert to Expr literals
-      for dim_str in array_part.split('[').skip(1) {
-        if let Some(end) = dim_str.find(']')
-          && let Ok(dim) = dim_str[..end].parse::<i64>()
-        {
-          // Create an Expr::IntLiteral for the dimension
-          let expr = Expr::IntLiteral(IntLiteral {
-            value: dim,
-            unit: None,
-            location: SourceLocation {
-              line: 0,
-              col: 0,
-              start_pos: 0,
-              end_pos: 0,
-              source_file: String::new(),
-            },
-          });
-          array_dimensions.push(expr);
-        }
-      }
-
-      base
-    } else {
-      type_str
+  /// This is used when loading parameters from the database. The array
+  /// spellings (`array of T` / `ND array of T`, including nested jagged forms)
+  /// are reconstructed recursively; extents are values and are not part of the
+  /// stored type.
+  pub(crate) fn reconstruct_type_name(type_str: &str) -> TypeName {
+    let location = SourceLocation {
+      line: 0,
+      col: 0,
+      start_pos: 0,
+      end_pos: 0,
+      source_file: String::new(),
     };
 
-    let base_type = match type_part {
+    if let Some(rank) = TypeInference::dynamic_array_rank(type_str)
+      && let Some(element) = TypeInference::dynamic_array_element_type(type_str)
+    {
+      let element = Box::new(Self::reconstruct_type_name(element));
+      return TypeName {
+        base_type: element.base_type.clone(),
+        array_element: Some(element),
+        rank,
+        array_dimensions: Vec::new(),
+        fill_value: None,
+        is_optional: false,
+        ownership: TypeOwnership::Owned,
+        reference_nesting: 0,
+        location,
+      };
+    }
+
+    let base_type = match type_str {
       "pointer" => BaseType::Pointer,
       "i8" => BaseType::I8,
       "i16" => BaseType::I16,
@@ -1851,17 +1977,14 @@ CREATE TABLE IF NOT EXISTS metadata (
 
     TypeName {
       base_type,
-      inner_type: None,
       array_element: None,
-      array_dimensions,
+      rank: 0,
+      array_dimensions: Vec::new(),
+      fill_value: None,
       is_optional: false,
-      location: SourceLocation {
-        line: 0,
-        col: 0,
-        start_pos: 0,
-        end_pos: 0,
-        source_file: String::new(),
-      },
+      ownership: TypeOwnership::Owned,
+      reference_nesting: 0,
+      location,
     }
   }
 
@@ -1895,14 +2018,14 @@ CREATE TABLE IF NOT EXISTS metadata (
     );
 
     // Insert type fields
-    for (field_idx, (field_name, field_type, field_unit, field_is_private)) in
+    for (field_idx, (field_name, field_type, field_unit, field_is_private, field_is_inline)) in
       fields.iter().enumerate()
     {
       // Best-effort: field persistence can fail for the same bootstrap reasons
       // as the type-definition insert above. Intentional discard.
       let _ = self.conn.execute(
-        "INSERT OR REPLACE INTO type_def_fields (type_def_qualified_name, field_index, field_name, field_type, physical_unit, is_private)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT OR REPLACE INTO type_def_fields (type_def_qualified_name, field_index, field_name, field_type, physical_unit, is_private, is_inline)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
           name,
           field_idx as i64,
@@ -1910,6 +2033,7 @@ CREATE TABLE IF NOT EXISTS metadata (
           field_type,
           field_unit,
           field_is_private,
+          field_is_inline,
         ],
       );
     }
@@ -1922,7 +2046,7 @@ CREATE TABLE IF NOT EXISTS metadata (
       "SELECT qualified_name, line_number, col_number, module_path, start_pos, end_pos FROM type_defs WHERE qualified_name = ?1 LIMIT 1",
     ) {
       Ok(s) => s,
-      Err(_) => return None,
+      Err(e) => ice!("lookup_type prepare for '{}': {}", name, e),
     };
 
     let found = stmt.query_row(params![name], |row| {
@@ -1935,26 +2059,31 @@ CREATE TABLE IF NOT EXISTS metadata (
       Ok((qual_name, line, col, module_path, start_pos, end_pos))
     });
 
-    if let Ok((qual_name, line, col, module_path, start_pos, end_pos)) = found {
-      // Query the type's fields (needed for MemberAccess type resolution)
-      // Empty field list is correct for types with no fields (opaque types, extern types).
-      let fields = self.lookup_type_fields(&qual_name).unwrap_or_default();
+    let (qual_name, line, col, module_path, start_pos, end_pos) = match found {
+      Ok(row) => row,
+      Err(rusqlite::Error::QueryReturnedNoRows) => return None,
+      Err(e) => ice!("lookup_type query for '{}': {}", name, e),
+    };
 
-      Some(TypeDefInfo {
-        name: qual_name,
-        location: SourceLocation {
-          line: line as usize,
-          col: col as usize,
-          start_pos: start_pos as usize,
-          end_pos: end_pos as usize,
-          source_file: "<unknown>".to_string(),
-        },
-        fields,
-        module_path,
-      })
-    } else {
-      None
-    }
+    // Query the type's fields (needed for MemberAccess type resolution).
+    // Empty field list is correct for types with no fields (opaque types, extern types).
+    let fields = match self.lookup_type_fields(&qual_name) {
+      Ok(fields) => fields,
+      Err(e) => ice!("lookup_type fields for '{}': {}", qual_name, e),
+    };
+
+    Some(TypeDefInfo {
+      name: qual_name,
+      location: SourceLocation {
+        line: line as usize,
+        col: col as usize,
+        start_pos: start_pos as usize,
+        end_pos: end_pos as usize,
+        source_file: "<unknown>".to_string(),
+      },
+      fields,
+      module_path,
+    })
   }
 
   /// Get all variant type names for an enum.
@@ -1966,20 +2095,26 @@ CREATE TABLE IF NOT EXISTS metadata (
       .prepare("SELECT qualified_name FROM type_defs WHERE qualified_name LIKE ?1")
     {
       Ok(s) => s,
-      Err(_) => return Vec::new(),
+      Err(e) => ice!("get_enum_variants prepare for '{}': {}", enum_name, e),
     };
 
-    let rows = stmt.query_map(params![pattern], |row| {
+    let rows = match stmt.query_map(params![pattern], |row| {
       let qname: String = row.get(0)?;
       Ok(qname)
-    });
+    }) {
+      Ok(rows) => rows,
+      Err(e) => ice!("get_enum_variants query for '{}': {}", enum_name, e),
+    };
 
+    let prefix = format!("{}__", enum_name);
     let mut variants = Vec::new();
-    if let Ok(mapped) = rows {
-      for row in mapped.flatten() {
-        if let Some(suffix) = row.strip_prefix(&format!("{}__", enum_name)) {
-          variants.push((row.clone(), suffix.to_string()));
-        }
+    for row in rows {
+      let row = match row {
+        Ok(row) => row,
+        Err(e) => ice!("get_enum_variants row for '{}': {}", enum_name, e),
+      };
+      if let Some(suffix) = row.strip_prefix(&prefix) {
+        variants.push((row.clone(), suffix.to_string()));
       }
     }
     variants
@@ -1988,7 +2123,7 @@ CREATE TABLE IF NOT EXISTS metadata (
   /// Query the fields of a type from the database.
   fn lookup_type_fields(&self, type_name: &str) -> Result<Vec<TypeFieldInfo>, String> {
     let mut stmt = self.conn.prepare_cached(
-      "SELECT field_name, field_type, physical_unit, is_private FROM type_def_fields WHERE type_def_qualified_name = ?1 ORDER BY field_index",
+      "SELECT field_name, field_type, physical_unit, is_private, is_inline FROM type_def_fields WHERE type_def_qualified_name = ?1 ORDER BY field_index",
     ).map_err(|e| format!("Failed to prepare lookup_type_fields for '{}': {}", type_name, e))?;
 
     let rows = stmt
@@ -1997,7 +2132,8 @@ CREATE TABLE IF NOT EXISTS metadata (
         let field_type: String = row.get(1)?;
         let physical_unit: Option<String> = row.get(2)?;
         let is_private: bool = row.get::<_, bool>(3)?;
-        Ok((field_name, field_type, physical_unit, is_private))
+        let is_inline: bool = row.get::<_, bool>(4)?;
+        Ok((field_name, field_type, physical_unit, is_private, is_inline))
       })
       .map_err(|e| format!("Failed to query type fields for '{}': {}", type_name, e))?;
 
@@ -2078,6 +2214,66 @@ CREATE TABLE IF NOT EXISTS metadata (
           }
         }
       }
+    }
+  }
+
+  /// True when a module global or suite variable has been exposed to code the
+  /// compiler cannot see through: its address taken, passed as a `ref`
+  /// argument, or exported / imported. The `is_shared` flag is the single source
+  /// of truth for that exposure (see the `variables` schema), so the
+  /// whole-module borrow check asks it rather than re-scanning calls.
+  pub fn shared_storage_is_shared(&self, storage: &SharedStorageId, name: &str) -> bool {
+    let sql = match storage {
+      SharedStorageId::Global => {
+        "SELECT is_shared FROM variables WHERE simple_name = ?1 AND is_global = 1 LIMIT 1"
+      }
+      SharedStorageId::Suite(_) => {
+        "SELECT is_shared FROM variables WHERE simple_name = ?1 \
+         AND function_qualified_name = ?2 AND is_global = 0 LIMIT 1"
+      }
+    };
+    let mut stmt = match self.conn.prepare_cached(sql) {
+      Ok(stmt) => stmt,
+      Err(e) => ice!("shared_storage_is_shared prepare: {}", e),
+    };
+    let row = match storage {
+      SharedStorageId::Global => stmt.query_row(params![name], |row| row.get::<_, bool>(0)),
+      SharedStorageId::Suite(suite) => {
+        stmt.query_row(params![name, suite], |row| row.get::<_, bool>(0))
+      }
+    };
+    match row {
+      Ok(is_shared) => is_shared,
+      Err(rusqlite::Error::QueryReturnedNoRows) => false,
+      Err(e) => ice!("shared_storage_is_shared query: {}", e),
+    }
+  }
+
+  /// The long-lived storage `name` resolves to, or `None` for a function-local
+  /// variable, parameter, `ref` parameter, or loop binding.
+  ///
+  /// Resolution order matches `lookup_var_symbol`: the nearest scope wins, so a
+  /// local shadowing a global name resolves to `None`. A suite variable is
+  /// recognised when the resolved storage key is the current suite's name, which
+  /// also covers a suite function reading a suite variable.
+  pub fn shared_storage_of(&self, name: &str) -> Option<SharedStorage> {
+    let (fqn, is_global) = match self.resolve_variable_key(name) {
+      Ok(Some(key)) => key,
+      Ok(None) => return None,
+      Err(e) => ice!("shared_storage_of: {}", e),
+    };
+    if is_global {
+      return Some(SharedStorage::Global);
+    }
+    let suite_name = match (&self.current_scope, &self.current_suite) {
+      (VarScope::Suite { suite_name }, _) => suite_name,
+      (VarScope::Function { .. }, Some(suite_name)) => suite_name,
+      _ => return None,
+    };
+    if fqn.as_deref() == Some(suite_name.as_str()) {
+      Some(SharedStorage::Suite)
+    } else {
+      None
     }
   }
 
@@ -2277,7 +2473,10 @@ CREATE TABLE IF NOT EXISTS metadata (
     }
     // Fall back: search all function scopes (needed during IR generation
     // where current_scope is Global but the expression contains parameters)
-    let all_tables = self.get_all_symbol_tables().unwrap_or_default();
+    let all_tables = match self.get_all_symbol_tables() {
+      Ok(tables) => tables,
+      Err(e) => ice!("lookup_var_unit get_all_symbol_tables: {}", e),
+    };
     for (scope, table) in &all_tables {
       if matches!(scope, VarScope::Function { .. })
         && let Some(symbol) = table.get(name)
@@ -2291,6 +2490,29 @@ CREATE TABLE IF NOT EXISTS metadata (
       }
     }
     ExprUnit::Unknown
+  }
+
+  /// Record the text a `#unit of` query folds to at `location`.
+  ///
+  /// Semantic analysis is the only pass with the array-shape table that
+  /// `determinant`'s unit rule needs, so it folds the query once and IR
+  /// generation reads the result instead of recomputing the unit
+  /// (LDP-0003 §4.2.14).
+  pub fn record_unit_of_fold(&self, location: &SourceLocation, text: String) {
+    self.unit_of_folds.borrow_mut().insert(
+      (location.source_file.clone(), location.line, location.col),
+      text,
+    );
+  }
+
+  /// The folded text of the `#unit of` query at `location`, when semantic
+  /// analysis recorded one.
+  pub fn lookup_unit_of_fold(&self, location: &SourceLocation) -> Option<String> {
+    self
+      .unit_of_folds
+      .borrow()
+      .get(&(location.source_file.clone(), location.line, location.col))
+      .cloned()
   }
 
   // ==================== Constant-value tracking ====================
@@ -2436,6 +2658,56 @@ CREATE TABLE IF NOT EXISTS metadata (
     }
   }
 
+  /// Record whether a function-local variable is eligible for the
+  /// count-never-changes stack lowering (LDP-0003 §6.1.3).
+  ///
+  /// Best-effort optimisation state: TRUE only while the variable has a
+  /// statically constant positive count and no escaping or resizing use. Any
+  /// doubt clears the flag, which keeps the buffer on the heap.
+  pub fn set_stack_lowerable(&mut self, name: &str, lowerable: bool) {
+    let (fqn, is_global) = match self.resolve_variable_key(name) {
+      Ok(Some(key)) => key,
+      Ok(None) => return,
+      Err(e) => ice!("set_stack_lowerable: {}", e),
+    };
+
+    let mut stmt = match self.conn.prepare_cached(
+      "UPDATE variables SET stack_lowerable = ?4 \
+       WHERE simple_name = ?1 AND function_qualified_name IS ?2 \
+         AND is_global = ?3",
+    ) {
+      Ok(s) => s,
+      Err(e) => ice!("set_stack_lowerable prepare: {}", e),
+    };
+    if let Err(e) = stmt.execute(params![name, fqn, is_global, lowerable]) {
+      ice!("set_stack_lowerable execute: {}", e);
+    }
+  }
+
+  /// Whether a function-local variable carries the stack-lowering eligibility
+  /// flag (LDP-0003 §6.1.3). Keyed by the function's qualified name so IR
+  /// generation can ask without depending on the analyzer's current scope.
+  pub fn function_variable_is_stack_lowerable(
+    &self,
+    function_qualified_name: &str,
+    name: &str,
+  ) -> bool {
+    let mut stmt = match self.conn.prepare_cached(
+      "SELECT stack_lowerable FROM variables \
+       WHERE function_qualified_name = ?1 AND simple_name = ?2 AND is_global = 0 \
+         LIMIT 1",
+    ) {
+      Ok(s) => s,
+      Err(e) => ice!("function_variable_is_stack_lowerable prepare: {}", e),
+    };
+
+    match stmt.query_row(params![function_qualified_name, name], |row| row.get(0)) {
+      Ok(flag) => flag,
+      Err(rusqlite::Error::QueryReturnedNoRows) => false,
+      Err(e) => ice!("function_variable_is_stack_lowerable query: {}", e),
+    }
+  }
+
   /// Mark a variable in the current scope as reassigned (`=` / `+=` etc.).
   ///
   /// This is sticky: once a variable has been reassigned, its final `const_value`
@@ -2488,6 +2760,37 @@ CREATE TABLE IF NOT EXISTS metadata (
       };
 
     const_value.as_deref().and_then(ConstValue::from_db)
+  }
+
+  /// Whether a variable is a *binding-level* constant: never reassigned and
+  /// never shared, regardless of whether its value has a scalar spelling.
+  ///
+  /// [`Self::lookup_effectively_constant_value`] answers the stronger question
+  /// "…and its value is a tracked scalar constant". A module-level array never
+  /// has such a spelling, yet its declared initialiser is its value at every use
+  /// while the binding is never written or aliased — which is what element,
+  /// field, and `size of` folding need (LDP-0003 §2.1.6).
+  pub fn is_effectively_constant_binding(&self, name: &str) -> bool {
+    let (fqn, is_global) = match self.resolve_variable_key(name) {
+      Ok(Some(key)) => key,
+      Ok(None) => return false,
+      Err(e) => ice!("is_effectively_constant_binding: {}", e),
+    };
+
+    let mut stmt = match self.conn.prepare_cached(
+      "SELECT NOT is_shared AND NOT is_reassigned FROM variables \
+       WHERE simple_name = ?1 AND function_qualified_name IS ?2 AND is_global = ?3 \
+         LIMIT 1",
+    ) {
+      Ok(s) => s,
+      Err(e) => ice!("is_effectively_constant_binding prepare: {}", e),
+    };
+
+    match stmt.query_row(params![name, fqn, is_global], |row| row.get(0)) {
+      Ok(binding_is_constant) => binding_is_constant,
+      Err(rusqlite::Error::QueryReturnedNoRows) => false,
+      Err(e) => ice!("is_effectively_constant_binding query: {}", e),
+    }
   }
 
   /// Create and switch to a function's local scope, register parameters.
@@ -2955,10 +3258,13 @@ mod tests {
       name: Spanned::new("mass".to_string(), location.clone()),
       type_annotation: TypeName {
         base_type: BaseType::F64,
-        inner_type: None,
         array_element: None,
+        rank: 0,
         array_dimensions: vec![],
+        fill_value: None,
         is_optional: false,
+        ownership: TypeOwnership::Owned,
+        reference_nesting: 0,
         location: location.clone(),
       },
       unit: param_unit,

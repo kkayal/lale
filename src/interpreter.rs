@@ -7,9 +7,12 @@
 //! Note: This is a pure Rust interpreter that walks the IR and executes each instruction.
 //!
 //! Quick navigation:
-//!   line   24 — Value enum (String, Int, Uint, Float, Bool, Null, Pointer, Struct, Optional, Vec2/3/4)
+//!   line   24 — Value enum (String, Int, Uint, Float, Bool, Null, Pointer, Struct, Optional)
+//!
+//! The line numbers below are a rough index into `execute_instruction_with_memory`;
+//! they shift, so treat them as hints, not references.
 //!   line   55 — MemoryRegion / MemoryManager types (static memory for globals, heap allocator)
-//!   line  315 — Value::to_c_string / Value::extract_float
+//!   line  315 — Value::to_c_string
 //!   line  350 — extract_value_string helper
 //!   line  511 — ControlFlow enum (Continue, Jump, Return)
 //!   line  600 — write_error_and_abort / render_parts_and_abort helpers
@@ -29,7 +32,7 @@
 //!   line 2251   ├─ Type Conversions (SExt, ZExt, SiToFp, UiToFp, FpToSi, FpToUi, Trunc, FpTrunc, FpExt, IntToPtr)
 //!   line 2407   ├─ Function Calls — CallVoid (puts, exit)
 //!   line 2451   ├─ Function Calls — Call with return (write, malloc, to_str, pow, open, read, write, close, parse, read_line, Lale function dispatch)
-//!   line 3095   ├─ Struct ops (BuildStruct, BuildVec2/3/4, ExtractField, InsertField, StructFieldPtr)
+//!   line 3095   ├─ Struct ops (BuildStruct, ExtractField, InsertField, StructFieldPtr)
 //!   line 3287   ├─ Optional ops (Some, None, UnwrapOptional)
 //!   line 3346   ├─ Bitcast
 //!   line 3386   ├─ Error Stack (PushError, PopError, ErrorCount, DrainErrors)
@@ -39,7 +42,11 @@
 
 use crate::ir::module::Constant;
 use crate::ir::values::{BlockId, GlobalId};
-use crate::ir::{BasicBlock, FuncRef, Function, Instruction, IrType, Module, RenderPart, ValueId};
+use crate::ir::{
+  BasicBlock, FuncRef, Function, Instruction, IrType, Module, RenderPart, ValueId,
+  dynamic_array_descriptor_fields,
+};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs::File;
@@ -53,6 +60,15 @@ thread_local! {
   static NEXT_FD: Mutex<i32> = const { Mutex::new(3) }; // Start fd numbering at 3 (0=stdin, 1=stdout, 2=stderr)
   /// V3 real-heap allocation log.
   static ALLOC_LOG: Mutex<AllocLog> = const { Mutex::new(AllocLog { entries: Vec::new() }) };
+  /// Test facility: the number of heap allocations still allowed before the
+  /// next `__lale_malloc_u64` reports failure. `None` when not armed, which is
+  /// the normal case (`--alloc-fail-at` arms it, see [`arm_alloc_failure`]).
+  static ALLOC_FAILURES_LEFT: Cell<Option<u64>> = const { Cell::new(None) };
+  /// True while `--alloc-fail-at` is in effect, so a failing run can report the
+  /// heap buffers it left behind: the ordinary leak report is skipped when
+  /// execution aborts, and cleanup of a partial copy is exactly what Z3.17 must
+  /// make observable.
+  static ALLOC_FAILURE_TESTS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Represents a value during IR execution
@@ -70,17 +86,33 @@ enum Value {
   Pointer(u64),
   /// A struct value with name and field values
   Struct(String, Vec<Value>),
+  /// An in-register fixed-array value: the elements of an `inline` struct field
+  /// (`[N x T]`), flattened in row-major order (LDP-0003 §3.2.1). Keeping the
+  /// elements in the value means a copied struct carries its own inline bytes
+  /// instead of aliasing a frame slot that dies with the constructor.
+  Array(Vec<Value>),
   /// An optional value: Some(value) or None
   Optional {
     is_some: bool,
     value: Box<Value>,
   },
-  /// 2-component vector value.
-  Vec2(Box<Value>, Box<Value>),
-  /// 3-component vector value.
-  Vec3(Box<Value>, Box<Value>, Box<Value>),
-  /// 4-component vector value.
-  Vec4(Box<Value>, Box<Value>, Box<Value>, Box<Value>),
+}
+
+impl Value {
+  /// Name of the struct value that represents a dynamic array's descriptor.
+  ///
+  /// A descriptor is four (or `2 + rank`) 8-byte words; carrying it as a struct
+  /// value is what lets a by-value copy touch the words without aliasing the
+  /// storage they describe (LDP-0003 §4.2.4). Mirrors `IrType`'s rendering, so
+  /// `array<i32>` and `3D array<f64>` are recognisable by name.
+  fn descriptor_name(ty: &IrType) -> String {
+    ty.to_string()
+  }
+
+  /// True when `name` denotes a dynamic-array descriptor value.
+  fn is_descriptor_struct(name: &str) -> bool {
+    name.ends_with('>') && (name.starts_with("array<") || name.contains("D array<"))
+  }
 }
 
 /// Represents an allocated memory region (for records/structs)
@@ -89,6 +121,27 @@ struct MemoryRegion {
   base_address: i64,
   size: i64,
   fields: HashMap<i64, Value>, // offset -> value
+  /// Where this buffer lives, and therefore whether a destructor may release it.
+  storage: Storage,
+}
+
+/// Where an owning buffer lives.
+///
+/// Destruction releases only buffers the program owns. A static payload — a
+/// global's compile-time initialiser, living in `.data`/`.rodata` — is never
+/// freed, even when a shallow copy of the owning value reaches a destructor
+/// (LDP-0003 §3.1.2, §8.1.2). Without this marker, freeing a local copy of a
+/// global `text` destroys the global's payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Storage {
+  /// A runtime allocation on the real heap.
+  Heap,
+  /// A stack-frame slot. Frames also live on the real heap in the interpreter,
+  /// so they are released through the same path as `Heap`; the variant records
+  /// the intent the ABI describes.
+  Stack,
+  /// `.data`/`.rodata`: allocated for the lifetime of the program, never freed.
+  Static,
 }
 
 /// Sentinel base address for static (global) memory regions.
@@ -121,6 +174,11 @@ struct AllocLog {
 struct AllocEntry {
   ptr: *mut u8,
   size: usize,
+  /// Where the buffer lives. A frame slot is tracked so frame reclamation can
+  /// release it through the same path, but it is not a *program* allocation: an
+  /// abort keeps its frame alive, so only heap entries are leftovers Z3.17 can
+  /// blame on a partial copy.
+  storage: Storage,
   source_file: Option<String>,
   source_line: Option<i64>,
 }
@@ -137,11 +195,21 @@ impl AllocLog {
   }
 
   /// Allocate memory on the real heap and log the allocation.
-  fn alloc_log(&mut self, size: usize, file: Option<&str>, line: Option<i64>) -> *mut u8 {
-    // Alignment 8 is always a power of two, so layout construction is infallible.
+  fn alloc_log(
+    &mut self,
+    size: usize,
+    storage: Storage,
+    file: Option<&str>,
+    line: Option<i64>,
+  ) -> *mut u8 {
+    // Alignment 8 is a valid power of two, but `Layout` also rejects a size
+    // whose rounded value exceeds `isize::MAX`. A byte-size overflow must fail
+    // cleanly, never reach `unreachable!` (LDP-0003 Z4.03).
     let layout = match Layout::from_size_align(size, 8) {
-      Ok(l) => l,
-      Err(_) => unreachable!("alignment 8 is always valid"),
+      Ok(layout) => layout,
+      Err(_) => write_error_and_abort(&format!(
+        "ERROR: an allocation of {size} bytes exceeds the addressable size\n"
+      )),
     };
     let ptr = unsafe { alloc(layout) };
     if ptr.is_null() {
@@ -150,6 +218,7 @@ impl AllocLog {
     self.entries.push(AllocEntry {
       ptr,
       size,
+      storage,
       source_file: file.map(|s| s.to_string()),
       source_line: line,
     });
@@ -160,10 +229,14 @@ impl AllocLog {
   fn dealloc_log(&mut self, ptr: *mut u8) {
     self.entries.retain(|e| {
       if std::ptr::eq(e.ptr, ptr) {
-        // Alignment 8 is always a power of two, so layout construction is infallible.
+        // Alignment 8 is valid, but a recorded size whose rounded value
+        // exceeds `isize::MAX` is corrupt bookkeeping (LDP-0003 Z4.03).
         let layout = match Layout::from_size_align(e.size, 8) {
-          Ok(l) => l,
-          Err(_) => unreachable!("alignment 8 is always valid"),
+          Ok(layout) => layout,
+          Err(_) => write_error_and_abort(&format!(
+            "ERROR: allocator bookkeeping is corrupt (allocated size {})\n",
+            e.size
+          )),
         };
         unsafe { dealloc(e.ptr, layout) };
         false
@@ -171,6 +244,31 @@ impl AllocLog {
         true
       }
     });
+  }
+
+  /// Report heap leaks only, ignoring frame slots.
+  ///
+  /// A successful run has already reclaimed its frames, so this differs from
+  /// [`Self::report_leaks`] only after an abort: the abandoned frames are not
+  /// leaks the program could have avoided, while a residual heap buffer is
+  /// exactly what an allocation-failure test looks for (LDP-0003 Z3.17).
+  fn report_heap_leaks(&self) -> usize {
+    let leaks: Vec<&AllocEntry> = self
+      .entries
+      .iter()
+      .filter(|entry| entry.storage != Storage::Stack)
+      .collect();
+    if !leaks.is_empty() {
+      eprintln!("HEAP LEAK: {} allocation(s) not freed", leaks.len());
+      for entry in &leaks {
+        let src = match (&entry.source_file, entry.source_line) {
+          (Some(f), Some(l)) => format!(" ({}:{})", f, l),
+          _ => String::new(),
+        };
+        eprintln!("  leaked {:p} ({} bytes){}", entry.ptr, entry.size, src);
+      }
+    }
+    leaks.len()
   }
 
   /// Check for unfreed allocations. Returns count of leaks.
@@ -219,7 +317,7 @@ impl MemoryManager {
     const ALIGN: i64 = 8;
 
     for global in &module.globals {
-      let size = Self::compute_type_size(&global.ty);
+      let size = Self::compute_type_size(&global.ty, module);
       let base = self.next_static_addr;
       // Advance the bump pointer: size rounded up to 8-byte alignment.
       self.next_static_addr += (size + ALIGN - 1) & !(ALIGN - 1);
@@ -231,45 +329,37 @@ impl MemoryManager {
           base_address: base,
           size,
           fields: HashMap::new(),
+          storage: Storage::Static,
         },
       );
 
-      if let Some(init) = &global.initializer {
-        // text globals need a pointer to separate string data, matching the
-        // AOT layout (.rodata for bytes, .data for the struct wrapper).
-        // Without this special case, init_constant would store raw bytes
-        // inline at offset 0 instead of a proper Value::Pointer.
-        if let IrType::Struct { name } = &global.ty
-          && name == "text"
-          && let Constant::Struct(fields) = init
-        {
-          if let Some((_, Constant::String(s))) = fields.first() {
-            let data_addr = self.alloc_static_string(s);
-            self.store(base, Value::Pointer(data_addr as u64))?;
-          }
-          if let Some((_, Constant::Uint(len))) = fields.get(1) {
-            self.store(base + 8, Value::Uint(*len))?;
-          }
-          if let Some((_, Constant::Uint(chars))) = fields.get(2) {
-            self.store(base + 16, Value::Uint(*chars))?;
-          }
-          // `continue` to skip the generic init_constant below.
-          continue;
-        }
-        self.init_constant(base, init)?;
+      if let Some(init) = &global.initializer
+        && !matches!(init, Constant::Zero)
+      {
+        // Build the value the same expression would produce at run time, then
+        // place it with the normal store layout: text bytes go to static
+        // storage, dynamic-array payloads to their own static block, and struct
+        // fields at their ABI offsets (LDP-0003 §2.1.6).
+        self.init_value_at(base, &global.ty, init, module)?;
       }
     }
     Ok(())
   }
 
-  /// Recursively compute the byte size of an IR type.
-  fn compute_type_size(ty: &IrType) -> i64 {
+  /// Recursively compute the byte size of an IR type (module-aware for structs).
+  fn compute_type_size(ty: &IrType, module: &Module) -> i64 {
     match ty {
       IrType::Array { element, size } => {
-        let elem_size = Self::compute_type_size(element);
+        let elem_size = Self::compute_type_size(element, module);
         (*size as i64) * elem_size
       }
-      IrType::Struct { .. } => 64, // Conservatively allocate 64 bytes for structs
+      IrType::Struct { .. } => match module.type_size(ty) {
+        Some(size) => size as i64,
+        None => ice!(
+          "compute_type_size: struct layout unavailable for '{:?}'",
+          ty
+        ),
+      },
       IrType::Ptr(_) => 8,
       IrType::I8 | IrType::U8 | IrType::Byte => 1,
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
@@ -278,60 +368,479 @@ impl MemoryManager {
       IrType::Bool => 1,
       IrType::Char => 4,
       IrType::Void => 0,
-      IrType::Optional(_) => 16, // 8 bytes tag (is_some) + 8 bytes value
-      IrType::Vec2(inner) => Self::compute_type_size(inner) * 2,
-      IrType::Vec3(inner) => Self::compute_type_size(inner) * 3,
-      IrType::Vec4(inner) => Self::compute_type_size(inner) * 4,
+      IrType::Optional(_) => match module.type_size(ty) {
+        Some(size) => size as i64,
+        None => ice!(
+          "compute_type_size: optional layout unavailable for '{:?}'",
+          ty
+        ),
+      },
+      IrType::DynamicArray { rank, .. } => {
+        // The value is the fixed-size descriptor; the element payload is heap
+        // allocated and owned by it (LDP-0003 §4.2.4). A rank of 0 or an
+        // overflowing descriptor size cannot arise from a constructed type.
+        match crate::ir::dynamic_array_descriptor_size(*rank) {
+          Some(bytes) => bytes as i64,
+          None => ice!("invalid dynamic-array rank {rank} in compute_type_size"),
+        }
+      }
+      IrType::Reference { .. } => {
+        // A reference value is an 8-byte pointer to a descriptor copy
+        // (LDP-0003 §3.1.4); it owns no buffer.
+        8
+      }
     }
   }
 
-  /// Initialize a memory region with a constant value
-  fn init_constant(&mut self, addr: i64, constant: &Constant) -> Result<(), Box<dyn Error>> {
-    match constant {
-      Constant::Int(i) => {
-        self.store(addr, Value::Int(*i))?;
-      }
-      Constant::Uint(u) => {
-        self.store(addr, Value::Uint(*u))?;
-      }
-      Constant::Float(f) => {
-        self.store(addr, Value::Float(*f))?;
-      }
-      Constant::Bool(b) => {
-        self.store(addr, Value::Bool(*b))?;
-      }
-      Constant::String(s) => {
-        for (i, byte) in s.bytes().enumerate() {
-          self.store(addr + i as i64, Value::Uint(byte as u64))?;
+  /// Reserve `size` bytes of static (`.data`-like) storage and return its
+  /// address.
+  ///
+  /// Static storage is laid out once, ahead of the program, and is never tracked
+  /// by the heap allocator, so materialising a folded constant here is not a
+  /// runtime allocation (LDP-0003 §2.1.6). The region is marked
+  /// `Storage::Static`, which is what makes every later destructor treat a value
+  /// that points into it as non-owning.
+  fn alloc_static_bytes(&mut self, size: usize) -> i64 {
+    const ALIGN: i64 = 8;
+    let size = (size as i64).max(1);
+    let base = self.next_static_addr;
+    self.next_static_addr += (size + ALIGN - 1) & !(ALIGN - 1);
+    self.regions.insert(
+      base,
+      MemoryRegion {
+        base_address: base,
+        size,
+        fields: HashMap::new(),
+        storage: Storage::Static,
+      },
+    );
+    base
+  }
+
+  /// Flatten a (possibly nested) array constant to its per-dimension extents and
+  /// its flat row-major element list.
+  ///
+  /// The constant keeps the source literal's nesting, which is what lets the IR
+  /// text render a folded global exactly like the literal that produced it.
+  /// Returns `None` when the nesting does not match `rank` or the rows are
+  /// ragged, which a compiler-generated constant never is.
+  fn flatten_array_constant(constant: &Constant, rank: u64) -> Option<(Vec<u64>, Vec<&Constant>)> {
+    let mut extents = Vec::with_capacity(rank as usize);
+    let mut level: Vec<&Constant> = match constant {
+      Constant::Array(elements) => elements.iter().collect(),
+      _ => return None,
+    };
+    extents.push(level.len() as u64);
+    for _ in 1..rank {
+      let mut next = Vec::new();
+      let mut extent: Option<usize> = None;
+      for element in &level {
+        let Constant::Array(row) = element else {
+          return None;
+        };
+        if let Some(expected) = extent {
+          if row.len() != expected {
+            return None;
+          }
+        } else {
+          extent = Some(row.len());
         }
+        next.extend(row.iter());
       }
-      Constant::Null => {
-        self.store(addr, Value::Null)?;
+      // A dimension with no rows has extent zero: the product is then zero and
+      // the descriptor takes the zero-product shape.
+      let extent = match extent {
+        Some(extent) => extent as u64,
+        None => 0,
+      };
+      extents.push(extent);
+      level = next;
+    }
+    Some((extents, level))
+  }
+
+  /// Materialise a constant of `ty` at `address` in static storage.
+  ///
+  /// The constant is first built as the value the same expression would produce
+  /// at run time — `text` bytes going into their own static region, the
+  /// `.rodata` equivalent — and then placed with the same layout rules a `Store`
+  /// uses, so a folded value is indistinguishable from one written by module
+  /// load (LDP-0003 §2.1.6).
+  fn init_value_at(
+    &mut self,
+    address: i64,
+    ty: &IrType,
+    constant: &Constant,
+    module: &Module,
+  ) -> Result<(), Box<dyn Error>> {
+    let value = self.constant_value(ty, constant, module)?;
+    self.store_value(address, &value, ty, module)
+  }
+
+  /// Build the in-register value of a folded constant (LDP-0003 §2.1.6).
+  fn constant_value(
+    &mut self,
+    ty: &IrType,
+    constant: &Constant,
+    module: &Module,
+  ) -> Result<Value, Box<dyn Error>> {
+    match (ty, constant) {
+      (IrType::Struct { name }, Constant::String(bytes))
+        if matches!(name.as_str(), "text" | "binary") =>
+      {
+        let data = self.alloc_static_string(bytes);
+        let mut fields = vec![Value::Pointer(data as u64), Value::Uint(bytes.len() as u64)];
+        if name == "text" {
+          fields.push(Value::Uint(bytes.chars().count() as u64));
+        }
+        Ok(Value::Struct(name.clone(), fields))
       }
-      Constant::Array(elements) => {
-        for (i, elem) in elements.iter().enumerate() {
-          let offset = addr + (i as i64) * 8;
-          match elem {
-            Constant::Uint(u) => {
-              self.store(offset, Value::Uint(*u))?;
+      (
+        IrType::Struct { name },
+        Constant::Variant {
+          variant_type,
+          fields,
+        },
+      ) => {
+        // An enum slot stores the variant's words: the discriminant at word 0
+        // and the payload from word 1. Build the variant's own struct value so
+        // `store_value` lays it out with the variant's field offsets.
+        if !variant_type.starts_with(&format!("{name}__")) {
+          return Err(
+            format!("folded enum value '{variant_type}' does not belong to '{name}'").into(),
+          );
+        }
+        let field_defs = match module.struct_def(variant_type) {
+          Some(def) => def.fields.clone(),
+          None => {
+            return Err(format!("folded variant '{variant_type}' has no struct definition").into());
+          }
+        };
+        let mut field_values = Vec::with_capacity(field_defs.len());
+        for (field_name, field_ty) in &field_defs {
+          match fields.iter().find(|(candidate, _)| candidate == field_name) {
+            Some((_, value)) => field_values.push(self.constant_value(field_ty, value, module)?),
+            None => field_values.push(Value::Int(0)),
+          }
+        }
+        Ok(Value::Struct(variant_type.clone(), field_values))
+      }
+      // A folded optional: the tag is the constant's shape and the payload is
+      // materialised with the inner type's own rules (LDP-0003 §2.1.6).
+      (IrType::Optional(inner), Constant::Optional(payload)) => {
+        let value = match payload {
+          Some(payload) => self.constant_value(inner, payload, module)?,
+          // An absent optional's payload is never read; the runtime's `None`
+          // carries the same zero word, so both shapes agree.
+          None => Value::Int(0),
+        };
+        Ok(Value::Optional {
+          is_some: payload.is_some(),
+          value: Box::new(value),
+        })
+      }
+      (IrType::Struct { name }, Constant::Struct(values)) => {
+        let fields = match module.struct_def(name) {
+          Some(def) => def.fields.clone(),
+          None => {
+            return Err(format!("folded '{name}' value has no struct definition").into());
+          }
+        };
+        let mut field_values = Vec::with_capacity(fields.len());
+        for (field_name, field_ty) in &fields {
+          match values.iter().find(|(candidate, _)| candidate == field_name) {
+            Some((_, value)) => field_values.push(self.constant_value(field_ty, value, module)?),
+            // An unmentioned field keeps the zeroed storage it would have.
+            None => field_values.push(Value::Int(0)),
+          }
+        }
+        Ok(Value::Struct(name.clone(), field_values))
+      }
+      (IrType::DynamicArray { element, rank }, Constant::Array(_)) => {
+        // Materialise the payload in its own static block and build the
+        // descriptor value the runtime uses (LDP-0003 §2.1.6, §4.2.4).
+        let (extents, elements) =
+          Self::flatten_array_constant(constant, *rank).ok_or_else(|| {
+            format!(
+              "folded dynamic-array initialiser does not nest {rank} levels deep with equal rows"
+            )
+          })?;
+        // A zero extent anywhere yields a zero count; do not multiply the
+        // earlier nonzero extents first (LDP-0003 §2.1.3, Z4.04).
+        let count = if extents.contains(&0) {
+          0
+        } else {
+          extents
+            .iter()
+            .try_fold(1u64, |product, extent| product.checked_mul(*extent))
+            .ok_or_else(|| {
+              "folded dynamic-array initialiser overflows its element count".to_string()
+            })?
+        };
+        let element_size = Self::compute_type_size(element.as_ref(), module);
+        let payload = if count == 0 {
+          0
+        } else {
+          let bytes = count.checked_mul(element_size as u64).ok_or_else(|| {
+            format!("folded dynamic-array payload of {count} x {element_size} bytes is too large")
+          })?;
+          let bytes = usize::try_from(bytes).map_err(|_| {
+            format!("folded dynamic-array payload of {bytes} bytes does not fit in memory")
+          })?;
+          let payload = self.alloc_static_bytes(bytes);
+          for (index, value) in elements.iter().enumerate() {
+            let address = payload + (index as i64) * element_size;
+            self.init_value_at(address, element.as_ref(), value, module)?;
+          }
+          payload
+        };
+        let mut fields = vec![
+          if payload == 0 {
+            Value::Null
+          } else {
+            Value::Pointer(payload as u64)
+          },
+          Value::Uint(*rank),
+        ];
+        if *rank == 1 {
+          fields.push(Value::Uint(extents[0]));
+          fields.push(Value::Uint(count));
+        } else {
+          for extent in &extents {
+            fields.push(Value::Uint(*extent));
+          }
+        }
+        Ok(Value::Struct(Value::descriptor_name(ty), fields))
+      }
+      (IrType::DynamicArray { rank, .. }, Constant::Struct(values)) => {
+        // A descriptor supplied as static data (LDP-0003 §2.1.6). The named
+        // form is what makes a zero-product shape expressible: `0 by 5` has no
+        // rows to nest, so `Constant::Array` cannot carry the second extent.
+        // Such a shape owns no payload, so `ptr` is null and every word is a
+        // constant.
+        let fields = crate::ir::dynamic_array_descriptor_fields(*rank).ok_or_else(|| {
+          format!("static dynamic-array descriptor has no layout for rank {rank}")
+        })?;
+        let mut words = Vec::with_capacity(fields.len());
+        for field in fields {
+          let value = match values.iter().find(|(name, _)| *name == field.name) {
+            Some((_, Constant::Null)) if field.name == "ptr" => Value::Null,
+            Some((_, Constant::Uint(value))) => Value::Uint(*value),
+            Some((_, Constant::Int(value))) => Value::Uint(*value as u64),
+            Some((_, other)) => {
+              return Err(
+                format!(
+                  "static dynamic-array descriptor field '{}' is not an integer word: {other:?}",
+                  field.name
+                )
+                .into(),
+              );
             }
-            Constant::Int(v) => {
-              self.store(offset, Value::Int(*v))?;
+            None => {
+              return Err(
+                format!(
+                  "static dynamic-array descriptor for rank {rank} has no '{}' field",
+                  field.name
+                )
+                .into(),
+              );
             }
-            _ => {
-              self.init_constant(offset, elem)?;
+          };
+          words.push(value);
+        }
+        Ok(Value::Struct(Value::descriptor_name(ty), words))
+      }
+      (_, Constant::Int(value)) => Ok(Value::Int(*value)),
+      (_, Constant::Uint(value)) => Ok(Value::Uint(*value)),
+      (_, Constant::Float(value)) => Ok(Value::Float(*value)),
+      (_, Constant::Bool(value)) => Ok(Value::Bool(*value)),
+      (_, Constant::Null) => Ok(Value::Null),
+      (_, other) => {
+        Err(format!("folded value {other:?} does not match declared type '{ty}'").into())
+      }
+    }
+  }
+
+  /// Place a value of `ty` at `address`, laying it out the way the ABI does: a
+  /// descriptor as one 8-byte word per field; an ordinary struct's fields at
+  /// their ABI offsets, with a struct-typed field flattened recursively; an enum
+  /// slot's words whole (a variant's payload is an in-register value, T-044); an
+  /// optional as its tag and payload; a fixed array as its elements; and a
+  /// scalar as a single entry.
+  ///
+  /// This is the single layout authority for `Instruction::Store`, the constant
+  /// materialiser, and `GetFieldPtr`'s in-register materialisation, so a folded
+  /// value is laid out exactly as the same value written at run time (LDP-0003
+  /// §2.1.6, §2.1.8).
+  fn store_value(
+    &mut self,
+    address: i64,
+    value: &Value,
+    ty: &IrType,
+    ir_module: &Module,
+  ) -> Result<(), Box<dyn Error>> {
+    // A descriptor value is a sequence of 8-byte words regardless of how its
+    // slot's type is spelled (LDP-0003 §4.2.4).
+    if let Value::Struct(name, fields) = value
+      && Value::is_descriptor_struct(name)
+    {
+      for (index, field) in fields.iter().enumerate() {
+        self.store(address + 8 * index as i64, field.clone())?;
+      }
+      return Ok(());
+    }
+
+    match ty {
+      // A fixed `[N x T]` value is a sequence of element entries — the same
+      // representation an `inline` field occupies inside its struct — so a slot
+      // holding one stays addressable through a synthesised array descriptor
+      // (LDP-0003 §3.2.1).
+      IrType::Array { .. } => {
+        let elements = match value {
+          Value::Array(elements) => elements.clone(),
+          Value::Pointer(source) => {
+            match load_fixed_array_value(self, *source as i64, ty, ir_module, &HashMap::new())? {
+              Value::Array(elements) => elements,
+              other => {
+                return Err(
+                  format!(
+                    "Store: fixed array type '{ty}' did not load as an array value, got {other:?}"
+                  )
+                  .into(),
+                );
+              }
             }
+          }
+          other => {
+            return Err(
+              format!("Store: fixed array type '{ty}' needs an array value, got {other:?}").into(),
+            );
+          }
+        };
+        store_fixed_array_value(self, address, &elements, ty, ir_module)
+      }
+      IrType::Optional(inner) => {
+        // The payload sits wherever this module's optional representation puts
+        // it; see `optional_payload_offset`. Two in-register shapes denote the
+        // same slot: the interpreter's `Value::Optional` and the named
+        // `{is_present, value}` struct a constructor or `Inverse` produces.
+        let payload_offset = optional_payload_offset(ir_module, inner);
+        match value {
+          Value::Optional {
+            is_some,
+            value: payload,
+          } => {
+            self.store(address, Value::Bool(*is_some))?;
+            self.store_value(address + payload_offset, payload, inner, ir_module)
+          }
+          Value::Struct(_, fields) if fields.len() == 2 => {
+            self.store(address, fields[0].clone())?;
+            self.store_value(address + payload_offset, &fields[1], inner, ir_module)
+          }
+          // A non-optional value in an optional slot has always been a raw
+          // single word; keep that behaviour.
+          other => {
+            self.store(address, other.clone())?;
+            Ok(())
           }
         }
       }
-      Constant::Struct(fields) => {
-        for (i, (_name, val)) in fields.iter().enumerate() {
-          self.init_constant(addr + (i as i64) * 8, val)?;
+      IrType::Struct { .. } => {
+        let Value::Struct(name, fields) = value else {
+          // `text` / `binary` literals arrive as `Value::String`; any other
+          // non-struct value is a single word.
+          self.store(address, value.clone())?;
+          return Ok(());
+        };
+        // The value's own struct name is the layout authority: an enum slot can
+        // receive a variant value (`Thing__Named` into `Thing`), and the
+        // variant's fields are the first words of the slot. The old value-driven
+        // store used the same rule (T-044).
+        let is_static = address >= STATIC_ADDR_BASE;
+        // Field offsets come from the shared ABI layout, not an 8-byte slot
+        // convention: a struct such as `{ u32, u32 }` is 8 bytes in total and
+        // writing slot 1 at +8 would leave its own region.
+        let offsets = match ir_module.struct_layout(name) {
+          Some(layout) => layout.offsets,
+          None => ice!("Store: no ABI layout for struct '{name}'; cannot place its fields"),
+        };
+        if offsets.len() != fields.len() {
+          return Err(
+            format!(
+              "Store: struct '{name}' has {} fields but {} layout offsets",
+              fields.len(),
+              offsets.len()
+            )
+            .into(),
+          );
         }
+        // An enum's slot is an in-register word representation: a variant's
+        // payload field is stored whole at its word offset, and an enum value's
+        // fields are those words. Flattening them would lose the nested payload
+        // value the destructor and `switch` binding read (T-044).
+        let whole_fields = ir_module
+          .struct_def(name)
+          .is_some_and(|def| def.word_aligned)
+          || is_enum_type(ir_module, name);
+        let field_types = struct_field_types(ir_module, name);
+        for (index, (field, field_offset)) in fields.iter().zip(offsets).enumerate() {
+          let at = address + field_offset as i64;
+          if whole_fields {
+            self.store(at, field.clone())?;
+            continue;
+          }
+          // A `text` / `binary` value's first word holds its bytes; a String is
+          // materialised there instead of being kept as an aggregate entry.
+          let field_val = if (name == "text" || name == "binary") && field_offset == 0 {
+            match field {
+              Value::String(s) => {
+                let ptr = if is_static {
+                  self.alloc_static_string(s)
+                } else {
+                  self.alloc_null_terminated_string(s)?
+                };
+                Value::Pointer(ptr as u64)
+              }
+              other => other.clone(),
+            }
+          } else {
+            field.clone()
+          };
+          // An ordinary struct's field is laid out at its ABI offset with its
+          // own fields recursively flattened, so `outer + inner + field` is a
+          // real address (LDP-0003 §2.1.8). Scalars end at a single word either
+          // way.
+          match field_types
+            .as_ref()
+            .and_then(|types| types.get(index))
+            .cloned()
+          {
+            Some(field_ty) => self.store_value(at, &field_val, &field_ty, ir_module)?,
+            None => self.store(at, field_val)?,
+          }
+        }
+        Ok(())
       }
-      Constant::Zero => {}
+      _ => {
+        self.store(address, value.clone())?;
+        Ok(())
+      }
     }
-    Ok(())
+  }
+
+  /// Release the bookkeeping for an owning buffer, honouring provenance.
+  ///
+  /// Returns `true` when the caller should deallocate `base` on the real heap.
+  /// A static buffer is never released: a shallow copy of a global's payload
+  /// must not free the global's storage (LDP-0003 §3.1.2).
+  fn release_owned(&mut self, base: i64) -> bool {
+    match self.regions.get(&base).map(|region| region.storage) {
+      Some(Storage::Static) => false,
+      Some(Storage::Heap | Storage::Stack) | None => {
+        self.regions.remove(&base);
+        true
+      }
+    }
   }
 
   /// Get the address of a global variable
@@ -347,6 +856,23 @@ impl MemoryManager {
   /// Uses the real heap via ALLOC_LOG for zero-copy FFI.
   /// Returns the real host address of the allocated string.
   fn alloc_null_terminated_string(&mut self, s: &str) -> Result<i64, Box<dyn Error>> {
+    self.alloc_null_terminated_string_impl(s, false)
+  }
+
+  /// [`Self::alloc_null_terminated_string`] for a **copy**: the allocation
+  /// counts against the `--alloc-fail-at` cap, and exhausting it is an error.
+  fn alloc_checked_string_copy(&mut self, s: &str) -> Result<i64, Box<dyn Error>> {
+    self.alloc_null_terminated_string_impl(s, true)
+  }
+
+  fn alloc_null_terminated_string_impl(
+    &mut self,
+    s: &str,
+    capped: bool,
+  ) -> Result<i64, Box<dyn Error>> {
+    if capped && allocation_capped() {
+      return Err("allocation failed while copying a text value".into());
+    }
     let bytes = s.as_bytes();
     let size = bytes.len() + 1;
     let ptr = ALLOC_LOG.with(|log| {
@@ -354,7 +880,7 @@ impl MemoryManager {
       log
         .lock()
         .expect("mutex poisoned")
-        .alloc_log(size, None, None)
+        .alloc_log(size, Storage::Heap, None, None)
     });
     // Write raw bytes to real heap (for FFI).
     unsafe {
@@ -369,6 +895,7 @@ impl MemoryManager {
         base_address: base,
         size: size as i64,
         fields: HashMap::new(),
+        storage: Storage::Heap,
       },
     );
     for (i, &b) in bytes.iter().enumerate() {
@@ -380,14 +907,27 @@ impl MemoryManager {
   /// Allocate a raw, unowned-in-C byte buffer of exactly `bytes.len()` bytes
   /// (no null terminator) and copy `bytes` into it. Used to deep-copy `binary`
   /// values. Returns the real host address of the allocation.
+  #[cfg(test)]
   fn alloc_bytes_copy(&mut self, bytes: &[u8]) -> Result<i64, Box<dyn Error>> {
+    self.alloc_bytes_copy_impl(bytes, false)
+  }
+
+  /// [`Self::alloc_bytes_copy`] for a **copy**: capped like a text copy.
+  fn alloc_checked_bytes_copy(&mut self, bytes: &[u8]) -> Result<i64, Box<dyn Error>> {
+    self.alloc_bytes_copy_impl(bytes, true)
+  }
+
+  fn alloc_bytes_copy_impl(&mut self, bytes: &[u8], capped: bool) -> Result<i64, Box<dyn Error>> {
+    if capped && allocation_capped() {
+      return Err("allocation failed while copying a binary value".into());
+    }
     let size = bytes.len();
     let ptr = ALLOC_LOG.with(|log| {
       #[allow(clippy::unwrap_used, clippy::expect_used)]
       log
         .lock()
         .expect("mutex poisoned")
-        .alloc_log(size, None, None)
+        .alloc_log(size, Storage::Heap, None, None)
     });
     unsafe {
       std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
@@ -399,12 +939,46 @@ impl MemoryManager {
         base_address: base,
         size: size as i64,
         fields: HashMap::new(),
+        storage: Storage::Heap,
       },
     );
     for (i, &b) in bytes.iter().enumerate() {
       self.store(base + i as i64, Value::Uint(b as u64))?;
     }
     Ok(base)
+  }
+
+  /// Allocate a heap region with no byte image, for values the memory model stores
+  /// as typed entries (a dynamic-array payload copy, for instance).
+  fn alloc_raw(&mut self, size: usize) -> i64 {
+    let ptr = ALLOC_LOG.with(|log| {
+      #[allow(clippy::unwrap_used, clippy::expect_used)]
+      log
+        .lock()
+        .expect("mutex poisoned")
+        .alloc_log(size, Storage::Heap, None, None)
+    });
+    let base = ptr as i64;
+    self.regions.insert(
+      base,
+      MemoryRegion {
+        base_address: base,
+        size: size as i64,
+        fields: HashMap::new(),
+        storage: Storage::Heap,
+      },
+    );
+    base
+  }
+
+  /// [`Self::alloc_raw`] for a **copy**: returns `None` when the allocation cap
+  /// is exhausted, so the copy can report the failure (LDP-0003 Annex B).
+  fn alloc_checked_raw(&mut self, size: usize) -> Option<i64> {
+    if allocation_capped() {
+      None
+    } else {
+      Some(self.alloc_raw(size))
+    }
   }
 
   /// Allocate string data in the static memory pool (emulating .rodata).
@@ -424,11 +998,17 @@ impl MemoryManager {
         base_address: base,
         size,
         fields: HashMap::new(),
+        storage: Storage::Static,
       },
     );
     for (i, &b) in bytes.iter().enumerate() {
       if let Err(e) = self.store(base + i as i64, Value::Uint(b as u64)) {
-        eprintln!("WARNING: alloc_static_string failed to store byte: {}", e);
+        ice!(
+          "alloc_static_string failed to store byte {} of {}: {}",
+          i,
+          bytes.len(),
+          e
+        );
       }
     }
     base
@@ -458,6 +1038,8 @@ impl MemoryManager {
             base_address: address,
             size: 8,
             fields: HashMap::from([(0, value)]),
+            // Conservative: an untracked address is not ours to free.
+            storage: Storage::Static,
           },
         );
       }
@@ -551,23 +1133,6 @@ impl Value {
         Some(bytes)
       }
       _ => None,
-    }
-  }
-
-  /// Extract a float from a Value, converting integers as needed.
-  /// Should only be called on numeric vector components.
-  #[allow(clippy::boxed_local)]
-  fn extract_float(v: Box<Value>) -> f64 {
-    match *v {
-      Value::Float(f) => f,
-      Value::Int(i) => i as f64,
-      Value::Uint(u) => u as f64,
-      other => {
-        ice!(
-          "extract_float called on non-numeric value {:?} — vector IR generation should only produce numeric components",
-          other
-        );
-      }
     }
   }
 }
@@ -693,41 +1258,38 @@ fn extract_value_string(val: &Value, mm: &MemoryManager) -> String {
       }
     }
     Value::Struct(_, _) => "{struct}".to_string(),
-    Value::Vec2(x, y) => format!(
-      "vec2({}, {})",
-      extract_value_string(x, mm),
-      extract_value_string(y, mm)
-    ),
-    Value::Vec3(x, y, z) => format!(
-      "vec3({}, {}, {})",
-      extract_value_string(x, mm),
-      extract_value_string(y, mm),
-      extract_value_string(z, mm)
-    ),
-    Value::Vec4(x, y, z, w) => format!(
-      "vec4({}, {}, {}, {})",
-      extract_value_string(x, mm),
-      extract_value_string(y, mm),
-      extract_value_string(z, mm),
-      extract_value_string(w, mm)
-    ),
+    // A fixed inline array (`[N x T]`) renders like the plain array form of
+    // LDP-0003 §3.4: `[1, 2, 3]`, with nested brackets restored from the flat
+    // row-major element list.
+    Value::Array(elements) => {
+      let rendered: Vec<String> = elements
+        .iter()
+        .map(|element| extract_value_string(element, mm))
+        .collect();
+      format!("[{}]", rendered.join(", "))
+    }
   }
 }
 
 /// Recursively deep-copy a `Value`. Nested `str` buffers are freshly allocated;
-/// primitives and pointers are cloned (shallow). Structs, optionals, and vectors
-/// recurse into their fields/components.
+/// primitives and pointers are cloned (shallow). Structs, optionals, and inline
+/// arrays recurse into their fields/components.
 fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dyn Error>> {
   match val {
+    Value::Struct(name, fields) if Value::is_descriptor_struct(name) => {
+      deep_copy_descriptor(name, fields, mem)
+    }
     Value::Struct(name, fields) if name == "text" => {
       let s = extract_value_string(val, mem);
-      let data_addr = mem.alloc_null_terminated_string(&s)?;
+      // A copy allocates: it counts against the `--alloc-fail-at` cap, and an
+      // exhausted cap is a clean failure (LDP-0003 Z3.17).
+      let data_addr = mem.alloc_checked_string_copy(&s)?;
       Ok(Value::Struct(
         "text".to_string(),
         vec![
           Value::Pointer(data_addr as u64),
-          Value::Int(s.len() as i64),
-          Value::Int(s.chars().count() as i64),
+          Value::Uint(s.len() as u64),
+          Value::Uint(s.chars().count() as u64),
         ],
       ))
     }
@@ -746,27 +1308,396 @@ fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dy
         value: Box::new(inner),
       })
     }
-    Value::Vec2(x, y) => Ok(Value::Vec2(
-      Box::new(deep_copy_value(x, mem)?),
-      Box::new(deep_copy_value(y, mem)?),
-    )),
-    Value::Vec3(x, y, z) => Ok(Value::Vec3(
-      Box::new(deep_copy_value(x, mem)?),
-      Box::new(deep_copy_value(y, mem)?),
-      Box::new(deep_copy_value(z, mem)?),
-    )),
-    Value::Vec4(x, y, z, w) => Ok(Value::Vec4(
-      Box::new(deep_copy_value(x, mem)?),
-      Box::new(deep_copy_value(y, mem)?),
-      Box::new(deep_copy_value(z, mem)?),
-      Box::new(deep_copy_value(w, mem)?),
-    )),
+    // An inline array value owns its element values outright. No element type
+    // that owns heap data is allowed in an `inline` field in 1.0.0
+    // (LDP-0003 §3.2.1), but the recursion keeps the copy complete if that
+    // restriction is ever relaxed.
+    Value::Array(elements) => {
+      let mut copied = Vec::with_capacity(elements.len());
+      for element in elements {
+        copied.push(deep_copy_value(element, mem)?);
+      }
+      Ok(Value::Array(copied))
+    }
     other => Ok(other.clone()),
   }
 }
 
-/// Deep-copy a `binary` value by copying its raw byte buffer (no null
-/// terminator, no code-point scan).
+/// Deep-copy a dynamic-array descriptor value (LDP-0003 §3.1.1).
+///
+/// The descriptor's words are copied verbatim and its payload is duplicated, so
+/// the copy owns an independent buffer with the same live elements. The payload's
+/// byte size is the size of the region the descriptor points at (a constructed
+/// array is compact, so this covers exactly `product(count_i)` element slots);
+/// the element type is not needed here.
+///
+/// The element values are copied at the word level, which is complete only for
+/// an element type that owns no heap data of its own. An owning element type
+/// (`text`, a struct with an owning field, an owning optional) is copied
+/// element by element by the code generator, which emits a `DeepCopy` for each
+/// element before this instruction can see the descriptor, so this function is
+/// never reached with aliased element payloads.
+///
+/// The descriptor layout depends on the rank: rank 1 is
+/// `{ ptr, rank, count, capacity }`, a rectangular rank `r` is
+/// `{ ptr, rank, count_1, ..., count_r }` with no capacity (LDP-0003 §4.2.4).
+fn deep_copy_descriptor(
+  name: &str,
+  fields: &[Value],
+  mem: &mut MemoryManager,
+) -> Result<Value, Box<dyn Error>> {
+  let rank = match fields.get(1) {
+    Some(Value::Uint(rank)) => *rank,
+    Some(Value::Int(rank)) => *rank as u64,
+    other => {
+      return Err(
+        format!(
+          "dynamic-array deep-copy: descriptor `rank` word is not an integer, got {:?}",
+          other
+        )
+        .into(),
+      );
+    }
+  };
+  if fields.len() as u64 != if rank == 1 { 4 } else { rank + 2 } {
+    return Err(
+      format!(
+        "dynamic-array deep-copy: rank {rank} descriptor has {} words",
+        fields.len()
+      )
+      .into(),
+    );
+  }
+  let base = match fields.first() {
+    Some(Value::Pointer(addr)) => *addr as i64,
+    Some(Value::Int(0) | Value::Uint(0) | Value::Null) => {
+      // A zero-product array owns no payload; its null `ptr` word is the value.
+      return Ok(Value::Struct(name.to_string(), fields.to_vec()));
+    }
+    other => {
+      return Err(
+        format!(
+          "dynamic-array deep-copy: descriptor `ptr` word is not a pointer, got {:?}",
+          other
+        )
+        .into(),
+      );
+    }
+  };
+  // Extents live in the words after `ptr` and `rank`; their product is the live
+  // element count (a capacity word exists only at rank 1, after the count).
+  let mut count: u64 = 1;
+  for word in fields.iter().skip(2).take(rank as usize) {
+    let extent = match word {
+      Value::Uint(extent) => *extent,
+      Value::Int(extent) => *extent as u64,
+      other => {
+        return Err(
+          format!(
+            "dynamic-array deep-copy: descriptor extent word is not an integer, got {:?}",
+            other
+          )
+          .into(),
+        );
+      }
+    };
+    count = count.checked_mul(extent).ok_or_else(|| {
+      format!("dynamic-array deep-copy: extent product overflows u64 ({count} × {extent})")
+    })?;
+  }
+  if count == 0 {
+    return Ok(Value::Struct(name.to_string(), fields.to_vec()));
+  }
+  // A partial-index descriptor (`m[i]` of a rectangular array) points into the
+  // middle of the origin's payload, so the payload need not start a region. Find
+  // the containing region and copy its suffix from the descriptor's `ptr` on: the
+  // descriptor's live elements are the first `product(count_i)` slots of that
+  // suffix. Copying the whole suffix is harmless for a compact origin and keeps
+  // this path element-type-agnostic.
+  let (region_base, region) = match mem
+    .regions
+    .iter()
+    .find(|(region_base, region)| {
+      let offset = base - **region_base;
+      offset >= 0 && offset < region.size
+    })
+    .map(|(region_base, region)| (*region_base, region.clone()))
+  {
+    Some(found) => found,
+    None => {
+      return Err(
+        format!("dynamic-array deep-copy: payload at {base:#x} is not a tracked allocation").into(),
+      );
+    }
+  };
+  let start_offset = base - region_base;
+  let copied_size = region.size - start_offset;
+  let new_base = match mem.alloc_checked_raw(copied_size.max(0) as usize) {
+    Some(base) => base,
+    None => return Err("allocation failed while copying an array".into()),
+  };
+  // The element values are richer than a byte image (an `i32` is stored as an
+  // integer, not four bytes), so copy the region's typed contents rather than
+  // writing a byte image.
+  if let Some(new_region) = mem.regions.get_mut(&new_base) {
+    new_region.fields = region
+      .fields
+      .iter()
+      .filter(|(offset, _)| **offset >= start_offset)
+      .map(|(offset, value)| (offset - start_offset, value.clone()))
+      .collect();
+  }
+  let mut copied = fields.to_vec();
+  copied[0] = Value::Pointer(new_base as u64);
+  Ok(Value::Struct(name.to_string(), copied))
+}
+
+// ── Determinant and inverse (LDP-0003 §3.7) ──────────────────────
+
+/// Read the elements of a square rank-2 descriptor in row-major order.
+///
+/// `address` is the descriptor's ABI address, so the words are read exactly as
+/// the code generator laid them out: `ptr` at +0, `rank` at +8, and the two
+/// extents at +16 and +24 (LDP-0003 §4.2.4). The determinant and inverse are
+/// defined only for square floating-point matrices (§3.7); a malformed
+/// descriptor is an error rather than a silent zero.
+fn read_square_matrix(
+  address: i64,
+  element: &IrType,
+  mem: &MemoryManager,
+) -> Result<(usize, Vec<f64>), Box<dyn Error>> {
+  let rank = matrix_extent(&mem.load(address + 8), "rank")?;
+  if rank != 2 {
+    return Err(format!("matrix operation: descriptor rank {rank} is not a matrix").into());
+  }
+  let rows = matrix_extent(&mem.load(address + 16), "count_1")?;
+  let columns = matrix_extent(&mem.load(address + 24), "count_2")?;
+  if rows != columns {
+    return Err(format!("matrix operation requires a square matrix; got {rows}×{columns}").into());
+  }
+  let n = usize::try_from(rows)
+    .map_err(|_| format!("matrix operation: a {rows}×{rows} matrix is too large"))?;
+  let count = n
+    .checked_mul(n)
+    .ok_or_else(|| format!("matrix operation: a {n}×{n} matrix is too large"))?;
+  if count == 0 {
+    // A zero-product matrix owns no payload, so its null `ptr` is the value.
+    return Ok((0, Vec::new()));
+  }
+  let base = match mem.load(address) {
+    Value::Pointer(addr) => addr as i64,
+    other => {
+      return Err(format!("matrix operation: descriptor 'ptr' word is {other:?}").into());
+    }
+  };
+  if base == 0 {
+    return Err("matrix operation: a non-empty matrix has a null payload".into());
+  }
+  let element_size = element
+    .size_bytes()
+    .ok_or_else(|| format!("matrix operation: element type '{element}' has no fixed size"))?
+    as i64;
+  if element_size <= 0 {
+    return Err(format!("matrix operation: element size {element_size} is not positive").into());
+  }
+  let mut matrix = Vec::with_capacity(count);
+  for index in 0..count {
+    let at = base + index as i64 * element_size;
+    matrix.push(match mem.load(at) {
+      Value::Float(value) => value,
+      other => {
+        return Err(
+          format!("matrix operation: element {index} is not a float, got {other:?}").into(),
+        );
+      }
+    });
+  }
+  Ok((n, matrix))
+}
+
+/// One extent word of a descriptor.
+fn matrix_extent(word: &Value, field: &str) -> Result<u64, Box<dyn Error>> {
+  match word {
+    Value::Uint(extent) => Ok(*extent),
+    Value::Int(extent) if *extent >= 0 => Ok(*extent as u64),
+    other => Err(format!("matrix operation: descriptor '{field}' word is {other:?}").into()),
+  }
+}
+
+/// The descriptor address held by a matrix instruction's source operand.
+fn matrix_descriptor_address(
+  value: Option<&Value>,
+  operation: &str,
+) -> Result<i64, Box<dyn Error>> {
+  match value {
+    Some(Value::Pointer(address)) => Ok(*address as i64),
+    Some(Value::Int(address)) => Ok(*address),
+    other => Err(format!("{operation}: expected a descriptor address, got {other:?}").into()),
+  }
+}
+
+/// Gaussian elimination with partial pivoting: the canonical factorization of
+/// LDP-0003 §3.7.
+///
+/// The multipliers are stored in the subdiagonal and the upper triangle holds
+/// `U`. Pivot selection is "largest magnitude, ties to the lowest row", except
+/// that the **lowest row containing NaN** wins when the active column has a NaN
+/// (IEEE comparisons with NaN are false, so a plain magnitude scan would skip
+/// it). Singularity is an **exactly-zero** pivot — no tolerance — and a NaN or
+/// infinite pivot is not zero.
+///
+/// Returns the recorded row swaps in the order they happened, or `None` when the
+/// matrix is singular.
+fn factorize_matrix(matrix: &mut [f64], n: usize) -> Option<Vec<(usize, usize)>> {
+  let trace = dump_pivots_enabled();
+  let mut swaps = Vec::new();
+  for k in 0..n {
+    let mut pivot = k;
+    let mut found_nan = false;
+    for i in k..n {
+      if matrix[i * n + k].is_nan() {
+        pivot = i;
+        found_nan = true;
+        break;
+      }
+    }
+    if !found_nan {
+      for i in (k + 1)..n {
+        if matrix[i * n + k].abs() > matrix[pivot * n + k].abs() {
+          pivot = i;
+        }
+      }
+    }
+    if trace {
+      // 1-based column and row, matching the language's index convention and
+      // the acceptance matrix's white-box expectations (P1.03 names pivot row
+      // 1). The pivot is reported *before* the singularity check, so a
+      // singular matrix's exactly-zero pivot appears in the trace.
+      eprintln!(
+        "pivot column={} row={} value={:?}",
+        k + 1,
+        pivot + 1,
+        matrix[pivot * n + k]
+      );
+    }
+    if matrix[pivot * n + k] == 0.0 {
+      return None;
+    }
+    if pivot != k {
+      for column in 0..n {
+        matrix.swap(k * n + column, pivot * n + column);
+      }
+      swaps.push((k, pivot));
+    }
+    for i in (k + 1)..n {
+      matrix[i * n + k] /= matrix[k * n + k];
+      if trace {
+        eprintln!(
+          "eliminate row={} column={} value={:?}",
+          i + 1,
+          k + 1,
+          matrix[i * n + k]
+        );
+      }
+      for j in (k + 1)..n {
+        matrix[i * n + j] -= matrix[i * n + k] * matrix[k * n + j];
+        if trace {
+          eprintln!(
+            "eliminate row={} column={} value={:?}",
+            i + 1,
+            j + 1,
+            matrix[i * n + j]
+          );
+        }
+      }
+    }
+  }
+  Some(swaps)
+}
+
+/// Solve `A·X = I` column by column from the factorization (LDP-0003 §3.7).
+///
+/// Column `j` of the result is `x`. The recorded row swaps are applied to the
+/// unit vector `b` in the order they happened, then `L·y = b` is solved forward
+/// and `U·x = y` backward, both accumulating in ascending index order so the
+/// operation sequence is fixed.
+fn solve_inverse(matrix: &[f64], swaps: &[(usize, usize)], n: usize) -> Vec<f64> {
+  let mut result = vec![0.0; n * n];
+  for column in 0..n {
+    let mut b = vec![0.0; n];
+    b[column] = 1.0;
+    for (k, p) in swaps {
+      b.swap(*k, *p);
+    }
+    let mut y = vec![0.0; n];
+    for i in 0..n {
+      let mut sum = 0.0;
+      for k in 0..i {
+        sum += matrix[i * n + k] * y[k];
+      }
+      y[i] = b[i] - sum;
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+      let mut sum = 0.0;
+      for k in (i + 1)..n {
+        sum += matrix[i * n + k] * x[k];
+      }
+      x[i] = (y[i] - sum) / matrix[i * n + i];
+    }
+    for i in 0..n {
+      result[i * n + column] = x[i];
+    }
+  }
+  result
+}
+
+/// Build a fresh rank-2 descriptor whose payload holds `values` in row-major
+/// order (`n × n`). A zero-product shape keeps a null pointer and allocates
+/// nothing (LDP-0003 §2.1.8).
+fn build_matrix_value(
+  element: &IrType,
+  n: usize,
+  values: &[f64],
+  mem: &mut MemoryManager,
+) -> Result<Value, Box<dyn Error>> {
+  let ty = IrType::dynamic_array(element.clone(), 2);
+  let name = ty.to_string();
+  if n == 0 {
+    return Ok(Value::Struct(
+      name,
+      vec![
+        Value::Int(0),
+        Value::Uint(2),
+        Value::Uint(0),
+        Value::Uint(0),
+      ],
+    ));
+  }
+  let element_size = element
+    .size_bytes()
+    .ok_or_else(|| format!("matrix operation: element type '{element}' has no fixed size"))?
+    as usize;
+  let bytes = n
+    .checked_mul(n)
+    .and_then(|count| count.checked_mul(element_size))
+    .ok_or_else(|| format!("matrix operation: a {n}×{n} result is too large"))?;
+  let base = mem.alloc_raw(bytes);
+  for (index, value) in values.iter().enumerate() {
+    mem.store(base + (index * element_size) as i64, Value::Float(*value))?;
+  }
+  Ok(Value::Struct(
+    name,
+    vec![
+      Value::Pointer(base as u64),
+      Value::Uint(2),
+      Value::Uint(n as u64),
+      Value::Uint(n as u64),
+    ],
+  ))
+}
+
+/// Deep-copy a `binary` value.
 fn deep_copy_binary(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dyn Error>> {
   let (base, len) = match val {
     Value::Struct(name, fields) if name == "binary" => {
@@ -785,7 +1716,7 @@ fn deep_copy_binary(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<d
   };
 
   let bytes = mem_read_bytes(mem, base, 0, len);
-  let data_addr = mem.alloc_bytes_copy(&bytes)?;
+  let data_addr = mem.alloc_checked_bytes_copy(&bytes)?;
   Ok(Value::Struct(
     "binary".to_string(),
     vec![Value::Pointer(data_addr as u64), Value::Uint(len as u64)],
@@ -793,6 +1724,71 @@ fn deep_copy_binary(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<d
 }
 
 // ── Centralized extern dispatch helpers ──────────────────────────
+
+/// Byte length of the first `chars` UTF-8 code points in a foreign buffer,
+/// then require a NUL terminator exactly at that byte (LDP-0003 §3.3.2).
+///
+/// A code point is counted by its leading byte: every byte that is not a UTF-8
+/// continuation byte (`10xxxxxx`) starts one. No UTF-8 validation is performed;
+/// the binding author is responsible for the buffer's encoding. `chars == 0`
+/// returns zero without dereferencing the pointer, so an empty result may carry
+/// a null pointer.
+///
+/// A terminator before the declared count means the buffer holds fewer code
+/// points than declared, and a byte past the count without a terminator means
+/// the string is longer than declared. Both are contract violations and abort,
+/// as does an address outside the interpreter's known memory. Aborting (rather
+/// than returning an error) matches the trap instructions: an FFI contract
+/// violation is a fatal runtime error, not a value the program can continue
+/// from.
+fn ffi_text_scan_bytes(mem: &MemoryManager, base: i64, offset: i64, chars: u64) -> u64 {
+  let fail = |message: String| -> ! {
+    write_error_and_abort(&colorize_error(&format!("ERROR: {message}")));
+  };
+  if chars == 0 {
+    return 0;
+  }
+  if base == 0 {
+    fail(
+      "FFI text return: the foreign function returned a null pointer for a non-empty result \
+       (LDP-0003 §3.3.2)"
+        .to_string(),
+    );
+  }
+  let mut bytes: u64 = 0;
+  let mut seen: u64 = 0;
+  while seen < chars {
+    let Some(byte) = mem.read_byte(base, offset + bytes as i64) else {
+      fail(format!(
+        "FFI text return: the buffer ended after {bytes} byte(s), before the declared {chars} \
+         code point(s) (LDP-0003 §3.3.2)"
+      ));
+    };
+    if byte == 0 {
+      fail(format!(
+        "FFI text return: the buffer holds {seen} code point(s), fewer than the declared {chars} \
+         (LDP-0003 §3.3.2)"
+      ));
+    }
+    if byte & 0xC0 != 0x80 {
+      seen += 1;
+    }
+    bytes += 1;
+  }
+  let Some(terminator) = mem.read_byte(base, offset + bytes as i64) else {
+    fail(format!(
+      "FFI text return: no NUL terminator at byte {bytes}, past the declared {chars} code \
+       point(s) (LDP-0003 §3.3.2)"
+    ));
+  };
+  if terminator != 0 {
+    fail(format!(
+      "FFI text return: expected a NUL terminator at byte {bytes}, found {terminator:#04x} \
+       (LDP-0003 §3.3.2)"
+    ));
+  }
+  bytes
+}
 
 /// Extract an integer (i64) from a value argument.
 fn get_int_arg(
@@ -868,75 +1864,6 @@ fn write_to_fd(fd: i32, buf: &[u8]) -> i64 {
     }),
     _ => -1,
   }
-}
-
-// ── V3 serialization helpers (Value ↔ raw bytes) ──────────────────
-
-/// Write a Value to a real memory address as raw bytes based on the IR type.
-/// Uses little-endian byte order (Lale canonical).
-#[allow(dead_code)]
-fn v3_store(addr: usize, ty: &IrType, value: &Value) -> Result<(), Box<dyn Error>> {
-  let ptr = addr as *mut u8;
-  match ty {
-    IrType::I8 => unsafe { ptr.write(value.as_i64() as i8 as u8) },
-    IrType::U8 | IrType::Byte => unsafe { ptr.write(value.as_u64() as u8) },
-    IrType::I16 => unsafe { *(ptr as *mut i16) = value.as_i64() as i16 },
-    IrType::U16 => unsafe { *(ptr as *mut u16) = value.as_u64() as u16 },
-    IrType::I32 => unsafe { (ptr as *mut u32).write_unaligned(value.as_i64() as u32) },
-    IrType::U32 => unsafe { (ptr as *mut u32).write_unaligned(value.as_u64() as u32) },
-    IrType::F32 => unsafe { (ptr as *mut u32).write_unaligned((value.as_f64() as f32).to_bits()) },
-    IrType::I64 => unsafe { (ptr as *mut i64).write_unaligned(value.as_i64()) },
-    IrType::U64 => unsafe { (ptr as *mut u64).write_unaligned(value.as_u64()) },
-    IrType::F64 => unsafe { (ptr as *mut f64).write_unaligned(value.as_f64()) },
-    IrType::Bool => unsafe { ptr.write(if value.as_bool() { 1u8 } else { 0u8 }) },
-    IrType::Char => unsafe { (ptr as *mut u32).write_unaligned(value.as_i64() as u32) },
-    IrType::Ptr(_) => unsafe {
-      let pval = value.as_ptr_addr();
-      (ptr as *mut u64).write_unaligned(pval)
-    },
-    IrType::Struct { .. }
-    | IrType::Optional(_)
-    | IrType::Array { .. }
-    | IrType::Vec2(_)
-    | IrType::Vec3(_)
-    | IrType::Vec4(_) => {
-      // Delegated to MemoryManager until layout is fully specified
-      return Err("v3_store: complex type not yet migrated".into());
-    }
-    IrType::Void | IrType::F16 => {}
-  }
-  Ok(())
-}
-
-/// Read a Value from a real memory address based on the IR type.
-#[allow(dead_code)]
-fn v3_load(addr: usize, ty: &IrType) -> Result<Value, Box<dyn Error>> {
-  let ptr = addr as *const u8;
-  Ok(match ty {
-    IrType::I8 => Value::Int(unsafe { ptr.read() } as i8 as i64),
-    IrType::U8 | IrType::Byte => Value::Uint(unsafe { ptr.read() } as u64),
-    IrType::I16 => Value::Int(unsafe { *(ptr as *const i16) } as i64),
-    IrType::U16 => Value::Uint(unsafe { *(ptr as *const u16) } as u64),
-    IrType::I32 => Value::Int(unsafe { (ptr as *const u32).read_unaligned() } as i64),
-    IrType::U32 => Value::Uint(unsafe { (ptr as *const u32).read_unaligned() } as u64),
-    IrType::F32 => {
-      let bits = unsafe { (ptr as *const u32).read_unaligned() };
-      Value::Float(f32::from_bits(bits) as f64)
-    }
-    IrType::I64 => Value::Int(unsafe { (ptr as *const i64).read_unaligned() }),
-    IrType::U64 => Value::Uint(unsafe { (ptr as *const u64).read_unaligned() }),
-    IrType::F64 => Value::Float(unsafe { (ptr as *const f64).read_unaligned() }),
-    IrType::Bool => Value::Bool(unsafe { ptr.read() != 0 }),
-    IrType::Char => {
-      let cp = unsafe { (ptr as *const u32).read_unaligned() };
-      Value::Int(cp as i64)
-    }
-    IrType::Ptr(_) => {
-      let raw = unsafe { (ptr as *const u64).read_unaligned() };
-      Value::Pointer(raw)
-    }
-    _ => return Err("v3_load: complex type not yet migrated".into()),
-  })
 }
 
 // ── Value extraction helpers ─────────────────────────────────────
@@ -1198,16 +2125,24 @@ fn call_extern(
 
     // ── Memory management ──
     "__lale_malloc_u64" | "malloc" => {
+      // A test may cap the allocator so the checked paths can be exercised: the
+      // `n`-th heap allocation after `arm_alloc_failure(n)` reports failure the
+      // way a real allocator does, instead of aborting the host process.
+      if allocation_capped() {
+        return Ok(Some(Value::Pointer(0)));
+      }
       let size = get_int_arg(args, 0, values, 64) as usize;
       let (stack_file, stack_line) = resolve_alloc_source();
       let src_file = stack_file.or(source_file.map(|s| s.to_string()));
       let src_line = stack_line.or(source_line);
       let ptr = ALLOC_LOG.with(|log| {
         #[allow(clippy::unwrap_used, clippy::expect_used)]
-        log
-          .lock()
-          .expect("mutex poisoned")
-          .alloc_log(size, src_file.as_deref(), src_line)
+        log.lock().expect("mutex poisoned").alloc_log(
+          size,
+          Storage::Heap,
+          src_file.as_deref(),
+          src_line,
+        )
       });
       // Create a MemoryManager region so subsequent stores don't overlap with nearby allocations.
       #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1217,20 +2152,23 @@ fn call_extern(
           base_address: ptr as i64,
           size: size as i64,
           fields: HashMap::new(),
+          storage: Storage::Heap,
         },
       );
       Ok(Some(Value::Pointer(ptr as u64)))
     }
     "__lale_free_pointer" | "free" => {
       if let Some(Value::Pointer(addr)) = args.first().and_then(|id| values.get(id)) {
-        mem.regions.remove(&(*addr as i64));
-        ALLOC_LOG.with(|log| {
-          #[allow(clippy::unwrap_used, clippy::expect_used)]
-          log
-            .lock()
-            .expect("mutex poisoned")
-            .dealloc_log(*addr as *mut u8)
-        });
+        let base = *addr as i64;
+        if mem.release_owned(base) {
+          ALLOC_LOG.with(|log| {
+            #[allow(clippy::unwrap_used, clippy::expect_used)]
+            log
+              .lock()
+              .expect("mutex poisoned")
+              .dealloc_log(base as *mut u8)
+          });
+        }
       }
       Ok(None)
     }
@@ -1300,8 +2238,9 @@ fn call_extern(
 
       let result = write_to_fd(fd, &buf);
 
-      if let Some(addr) = owned {
-        mem.regions.remove(&addr);
+      if let Some(addr) = owned
+        && mem.release_owned(addr)
+      {
         ALLOC_LOG.with(|log| {
           #[allow(clippy::unwrap_used, clippy::expect_used)]
           log
@@ -1373,8 +2312,9 @@ fn call_extern(
           .open(&path_str)
       };
 
-      if let Some(addr) = owned {
-        mem.regions.remove(&addr);
+      if let Some(addr) = owned
+        && mem.release_owned(addr)
+      {
         ALLOC_LOG.with(|log| {
           #[allow(clippy::unwrap_used, clippy::expect_used)]
           log
@@ -1573,7 +2513,7 @@ fn call_extern(
         log
           .lock()
           .expect("mutex poisoned")
-          .alloc_log(size, None, None)
+          .alloc_log(size, Storage::Heap, None, None)
       });
       let base_i64 = base as i64;
       mem.regions.insert(
@@ -1582,6 +2522,7 @@ fn call_extern(
           base_address: base_i64,
           size: size as i64,
           fields: HashMap::new(),
+          storage: Storage::Heap,
         },
       );
       for (i, &b) in input.as_bytes().iter().enumerate() {
@@ -1601,6 +2542,29 @@ fn call_extern(
           Value::Uint(input.chars().count() as u64),
         ],
       )))
+    }
+
+    // ── FFI text-return scan ──
+    // A contracted `text` return counts code points but carries no byte length
+    // (LDP-0003 §3.3.2). Return the byte length of the first `chars` code
+    // points, then require a NUL terminator exactly there. `chars == 0` reads no
+    // byte at all, so a null pointer is acceptable for an empty result.
+    "__lale_text_scan_bytes" => {
+      let (base, offset, owned) = get_ptr_arg(args, 0, values, mem)?;
+      let chars = get_int_arg(args, 1, values, 0).max(0) as u64;
+      let bytes = ffi_text_scan_bytes(mem, base, offset, chars);
+      if let Some(addr) = owned
+        && mem.release_owned(addr)
+      {
+        ALLOC_LOG.with(|log| {
+          #[allow(clippy::unwrap_used, clippy::expect_used)]
+          log
+            .lock()
+            .expect("mutex poisoned")
+            .dealloc_log(addr as usize as *mut u8);
+        });
+      }
+      Ok(Some(Value::Uint(bytes)))
     }
 
     // ── POSIX time (clock_gettime) ──
@@ -1631,15 +2595,10 @@ fn call_extern(
       // SAFETY: `info` is a valid, writable out-parameter of the correct size.
       let kr = unsafe { mach2::mach_time::mach_timebase_info(&mut info) };
       // struct mach_timebase_info_data_t { uint32_t numer; uint32_t denom; }
-      //
-      // The C ABI packs the two 32-bit fields at offsets 0 and 4. The
-      // interpreter, however, reconstructs a struct loaded from memory on
-      // 8-byte Value slots, so it reads the second field at offset 8. Write
-      // both layouts: AOT sees the C ABI layout, the interpreter sees its own.
-      // TODO: teach the interpreter to honour declared field sizes.
+      // The C ABI packs the two 32-bit fields at offsets 0 and 4, which is how
+      // struct store/load now addresses fields.
       mem.store(base + off, Value::Uint(info.numer as u64))?;
       mem.store(base + off + 4, Value::Uint(info.denom as u64))?;
-      mem.store(base + off + 8, Value::Uint(info.denom as u64))?;
       Ok(Some(Value::Int(kr as i64)))
     }
     #[cfg(not(target_os = "macos"))]
@@ -1672,7 +2631,7 @@ fn call_extern(
         log
           .lock()
           .expect("mutex poisoned")
-          .alloc_log(size, None, None)
+          .alloc_log(size, Storage::Heap, None, None)
       });
       let base_i64 = base as i64;
       mem.regions.insert(
@@ -1681,6 +2640,7 @@ fn call_extern(
           base_address: base_i64,
           size: size as i64,
           fields: HashMap::new(),
+          storage: Storage::Heap,
         },
       );
       for (i, &b) in ts.as_bytes().iter().enumerate() {
@@ -1782,6 +2742,16 @@ fn colorize_error(line: &str) -> String {
 fn write_error_and_abort(msg: &str) -> ! {
   let _ = write_to_fd(2, msg.as_bytes());
   print_call_stack();
+  // Under allocation-failure injection the abandoned heap buffers are exactly
+  // what the test is about: the compiled cleanup should have released every
+  // partial copy before reaching this point (LDP-0003 Z3.17). Frame slots are
+  // excluded — the abandoned frames are not a program leak.
+  if ALLOC_FAILURE_TESTS.with(|active| active.get()) {
+    ALLOC_LOG.with(|log| {
+      #[allow(clippy::unwrap_used, clippy::expect_used)]
+      log.lock().expect("mutex poisoned").report_heap_leaks();
+    });
+  }
   std::process::abort();
 }
 
@@ -1874,8 +2844,73 @@ fn free_text_data(val: &Value, mm: &mut MemoryManager) {
     _ => None,
   };
   if let Some(base) = ptr {
-    // Remove the stale MemoryRegion so the address can be reused safely.
-    mm.regions.remove(&(base as i64));
+    // Static payloads (a global's initialiser) belong to the program, not to
+    // this value, so a destructor must not release them.
+    release_buffer(mm, base as i64);
+  }
+}
+
+/// Release the payload a dynamic-array descriptor owns.
+///
+/// The descriptor's first word is its `ptr` field (LDP-0003 §4.2.4). Releasing it
+/// honours provenance, so a static payload survives; the field is then cleared,
+/// which makes a second destroy a no-op. A zero-product shape stores a null `ptr`
+/// and no payload (§4.2.4); the memory model materialises that word as a zero
+/// integer, and a moved-from value as `null`, so both mean "nothing to release".
+///
+/// A descriptor may also arrive as an **aggregate value**: an optional array's
+/// payload is stored as the in-register `array<T>` struct, not as four separate
+/// words. Its `ptr` is the first field, and clearing replaces the blob with a
+/// null pointer, which a later destroy treats as nothing to release.
+fn destroy_descriptor(mm: &mut MemoryManager, descriptor: i64) -> Result<(), Box<dyn Error>> {
+  let payload = match mm.load(descriptor) {
+    Value::Pointer(addr) => Some(addr as i64),
+    Value::Int(0) | Value::Uint(0) | Value::Null => None,
+    Value::Struct(name, fields) if name.contains("array<") => match fields.first() {
+      Some(Value::Pointer(addr)) => Some(*addr as i64),
+      Some(Value::Int(0) | Value::Uint(0) | Value::Null) | None => None,
+      Some(other) => {
+        return Err(
+          format!(
+            "Destroy: descriptor struct at {:#x} has a non-pointer first field, got {:?}",
+            descriptor, other
+          )
+          .into(),
+        );
+      }
+    },
+    other => {
+      return Err(
+        format!(
+          "Destroy: descriptor at {:#x} does not start with a pointer, got {:?}",
+          descriptor, other
+        )
+        .into(),
+      );
+    }
+  };
+  if let Some(payload) = payload
+    && payload != 0
+  {
+    release_buffer(mm, payload);
+    mm.store(descriptor, Value::Pointer(0))?;
+  }
+  Ok(())
+}
+
+/// Release `base` when the program owns it, and deallocate a heap buffer.
+/// Static payloads are never released (LDP-0003 §3.1.2). A stack-lowered
+/// payload lives in a frame slot (`Storage::Stack`), which the frame cleanup
+/// reclaims; destroying its descriptor must clear the pointer but leave the
+/// slot alone (LDP-0003 §6.1.3).
+fn release_buffer(mm: &mut MemoryManager, base: i64) {
+  if matches!(
+    mm.regions.get(&base).map(|region| region.storage),
+    Some(Storage::Stack)
+  ) {
+    return;
+  }
+  if mm.release_owned(base) {
     ALLOC_LOG.with(|log| {
       #[allow(clippy::unwrap_used, clippy::expect_used)]
       log
@@ -1883,6 +2918,44 @@ fn free_text_data(val: &Value, mm: &mut MemoryManager) {
         .expect("mutex poisoned")
         .dealloc_log(base as *mut u8);
     });
+  }
+}
+
+/// Release every heap-owned buffer reachable from `val`, recursively.
+///
+/// This is the ownership-aware destructor: `text`/`binary` payloads are freed
+/// only when provenance says the program owns them, and struct fields,
+/// optional payloads, and vector elements are visited in turn. Raw pointers
+/// are opaque, so they are not followed; a moved-from value (`null`) owns
+/// nothing.
+fn destroy_value(val: &Value, mm: &mut MemoryManager) {
+  match val {
+    Value::Struct(name, fields) if is_managed_type(name) => {
+      if let Some(Value::Pointer(base)) = fields.first() {
+        release_buffer(mm, *base as i64);
+      }
+    }
+    // A descriptor value owns the payload its `ptr` word addresses, exactly as
+    // the in-memory descriptor destructor does (LDP-0003 §3.1.2).
+    Value::Struct(name, fields) if Value::is_descriptor_struct(name) => {
+      if let Some(Value::Pointer(base)) = fields.first() {
+        release_buffer(mm, *base as i64);
+      }
+    }
+    Value::Struct(_, fields) => {
+      for field in fields {
+        destroy_value(field, mm);
+      }
+    }
+    Value::Array(elements) => {
+      for element in elements {
+        destroy_value(element, mm);
+      }
+    }
+    Value::Optional { is_some, value } if *is_some => {
+      destroy_value(value, mm);
+    }
+    _ => {}
   }
 }
 
@@ -1908,6 +2981,61 @@ thread_local! {
       any_failed: false,
       ran_any_test: false,
     }) };
+}
+
+thread_local! {
+  /// `--dump-pivots`: print the full Gaussian-elimination trace (LDP-0003
+  /// P1.12). A test facility, not part of the language contract, so the value
+  /// is process-wide rather than carried on the interpreter.
+  static DUMP_PIVOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Enable the `--dump-pivots` elimination trace for this process (LDP-0003
+/// P1.12).
+///
+pub fn set_dump_pivots(enabled: bool) {
+  DUMP_PIVOTS.with(|flag| flag.set(enabled));
+}
+
+/// Whether the elimination trace is enabled.
+fn dump_pivots_enabled() -> bool {
+  DUMP_PIVOTS.with(std::cell::Cell::get)
+}
+
+/// Test facility: make the `index`-th heap allocation fail (1-based).
+///
+/// Counts both the compiled allocations (`__lale_malloc_u64`) and the copies the
+/// interpreter performs itself, so a deep copy is testable at every buffer it
+/// builds (LDP-0003 Z3.17).
+///
+/// Failing once is enough — the failure aborts the program — so the cap disarms
+/// itself when it fires. It also makes a failing run report the heap buffers it
+/// left behind, because the ordinary leak report only runs on success.
+pub fn arm_alloc_failure(index: u64) {
+  ALLOC_FAILURE_TESTS.with(|active| active.set(true));
+  ALLOC_FAILURES_LEFT.with(|left| left.set(index.checked_sub(1)));
+}
+
+/// Consume one heap-allocation permit for `--alloc-fail-at`.
+///
+/// Returns `true` when the cap is armed and exhausted, meaning the allocation
+/// about to be made must fail. Shared by `__lale_malloc_u64` and the
+/// interpreter's own **copy** allocations (a deep copy of `text`, `binary`, or
+/// an array payload), so the cap counts every heap allocation a real allocator
+/// would perform (LDP-0003 Z3.17). A literal's bytes and a `concat` result are
+/// not copies and stay outside the cap.
+fn allocation_capped() -> bool {
+  ALLOC_FAILURES_LEFT.with(|left| match left.get() {
+    None => false,
+    Some(0) => {
+      left.set(None);
+      true
+    }
+    Some(remaining) => {
+      left.set(Some(remaining - 1));
+      false
+    }
+  })
 }
 
 /// Execute an Lale IR module by interpreting it
@@ -1942,6 +3070,15 @@ pub fn execute_module(ir_module: &Module, is_debug: bool) -> Result<i32, Box<dyn
   let result = execute_function(ir_module, main_fn);
   if result.is_err() {
     print_call_stack();
+    // Under allocation-failure injection an interpreted copy can be the failing
+    // allocation; report the heap residual the same way the compiled check does,
+    // so both paths are measured alike (LDP-0003 Z3.17).
+    if ALLOC_FAILURE_TESTS.with(|active| active.get()) {
+      ALLOC_LOG.with(|log| {
+        #[allow(clippy::unwrap_used, clippy::expect_used)]
+        log.lock().expect("mutex poisoned").report_heap_leaks();
+      });
+    }
     return result;
   }
 
@@ -2149,7 +3286,16 @@ fn execute_block_with_return(
           Value::Uint(u) => *u != 0,
           Value::Bool(b) => *b,
           Value::Optional { is_some, .. } => *is_some,
-          _ => false,
+          other => {
+            return Err(
+              format!(
+                "Condition value {} has type {other:?}; a branch condition must be an int, \
+                 uint, bool, or optional",
+                cond.0
+              )
+              .into(),
+            );
+          }
         };
 
         let target = if is_true { *then_block } else { *else_block };
@@ -2160,49 +3306,24 @@ fn execute_block_with_return(
         return Ok((ControlFlow::Return(None), None));
       }
       Instruction::Ret { val } => {
-        // Return value
-        let ret_val = values.get(val).cloned();
-        return Ok((ControlFlow::Return(ret_val.clone()), ret_val));
-      }
-      Instruction::Call {
-        dst: _,
-        func: _,
-        args: _,
-        source_file: _,
-        source_line: _,
-        source_col: _,
-      } => {
-        match execute_instruction_with_memory(
-          ir_module,
-          instr,
-          values,
-          mem_manager,
-          struct_field_counts,
-          error_stack,
-        ) {
-          Ok(()) => {}
-          Err(e) => {
-            eprintln!("Runtime error: {}", e);
-            print_call_stack();
-          }
-        }
+        let ret_val = values
+          .get(val)
+          .cloned()
+          .ok_or_else(|| format!("Return value {} not found", val.0))?;
+        return Ok((ControlFlow::Return(Some(ret_val.clone())), Some(ret_val)));
       }
       _ => {
-        // Regular instruction
-        match execute_instruction_with_memory(
+        // Every other instruction, calls included, propagates its error. A
+        // runtime failure must abort the run: continuing would hide a missing
+        // or wrong value (silent-errors audit, HIGH).
+        execute_instruction_with_memory(
           ir_module,
           instr,
           values,
           mem_manager,
           struct_field_counts,
           error_stack,
-        ) {
-          Ok(()) => {}
-          Err(e) => {
-            eprintln!("Runtime error: {}", e);
-            print_call_stack();
-          }
-        }
+        )?;
       }
     }
   }
@@ -2287,8 +3408,8 @@ fn execute_function_with_args_inner(
                   "text".to_string(),
                   vec![
                     Value::Pointer(data_addr as u64),
-                    Value::Int(s.len() as i64),
-                    Value::Int(s.chars().count() as i64),
+                    Value::Uint(s.len() as u64),
+                    Value::Uint(s.chars().count() as u64),
                   ],
                 )
               }
@@ -2409,14 +3530,15 @@ fn execute_function_with_args_inner(
   // Free freshly-allocated text parameter data before returning.
   // These are string literals converted to heap str during parameter binding.
   for base in &fresh_text_param_bases {
-    parent_mem_manager.regions.remove(base);
-    ALLOC_LOG.with(|log| {
-      #[allow(clippy::unwrap_used, clippy::expect_used)]
-      log
-        .lock()
-        .expect("mutex poisoned")
-        .dealloc_log(*base as usize as *mut u8);
-    });
+    if parent_mem_manager.release_owned(*base) {
+      ALLOC_LOG.with(|log| {
+        #[allow(clippy::unwrap_used, clippy::expect_used)]
+        log
+          .lock()
+          .expect("mutex poisoned")
+          .dealloc_log(*base as usize as *mut u8);
+      });
+    }
   }
 
   Ok(return_value)
@@ -2424,6 +3546,301 @@ fn execute_function_with_args_inner(
 
 /// Load complex types (structs, optionals, vectors, arrays) from MemoryManager.
 /// Fallback for types not yet migrated to V3 real-heap.
+/// Byte offset of an optional's payload field.
+///
+/// Optionals have two producers: `build_optional_wrap`, which builds the named
+/// struct `optional_<T>` (`{ is_present, value }` laid out by the ABI), and
+/// `Some`, which builds the intrinsic `{ bool, value }` pair whose payload sits
+/// at +8. Store and Load must agree on where the payload is, so both consult
+/// this function: the named struct's ABI offset when the module defines it,
+/// otherwise the intrinsic +8 slot.
+fn optional_payload_offset(ir_module: &Module, inner: &IrType) -> i64 {
+  // The payload offset is `align_up(1, align(T))` per the AAPCS64 packing of
+  // `{ is_present: bool, value: T }` (§2). The module computes it from the
+  // inner type's natural alignment, so the interpreter and FFI agree without
+  // depending on a synthetic `optional_<T>` struct having been registered.
+  match ir_module.optional_payload_offset(inner) {
+    Some(offset) => offset as i64,
+    // Only a recursive by-value struct (already a type error) yields `None`;
+    // 8 is the 64-bit alignment fallback and is unreachable for valid input.
+    None => 8,
+  }
+}
+
+/// The innermost element type and flattened element count of a fixed array type.
+///
+/// `inline 2D array of i32 of 2 by 3 elements` has IR type `[2 x [3 x i32]]`.
+/// Its value form is a flat six-element list in row-major order, because the
+/// bytes are contiguous with no padding between elements (LDP-0003 §3.2.1).
+fn fixed_array_flat_layout(ty: &IrType) -> Option<(&IrType, u64)> {
+  let mut current = ty;
+  let mut count: u64 = 1;
+  loop {
+    match current {
+      IrType::Array { element, size } => {
+        count = count.checked_mul(*size)?;
+        current = element.as_ref();
+      }
+      other => return Some((other, count)),
+    }
+  }
+}
+
+/// Read a fixed array's inline bytes as a flat `Value::Array` (row-major).
+///
+/// The element type may be an aggregate (an inline array of C-compatible
+/// structs), so each element is loaded through the same typed loader a struct
+/// field uses (LDP-0003 §2.1.8).
+fn load_fixed_array_value(
+  mem: &MemoryManager,
+  address: i64,
+  ty: &IrType,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+) -> Result<Value, Box<dyn Error>> {
+  let (element, count) = fixed_array_flat_layout(ty).ok_or_else(|| {
+    format!("fixed array type '{ty}' has an extent product that overflows u64").to_string()
+  })?;
+  let stride = MemoryManager::compute_type_size(element, ir_module);
+  let mut elements = Vec::with_capacity(count as usize);
+  for position in 0..count {
+    let at = address + (position as i64) * stride;
+    elements.push(load_value_at(
+      at,
+      element,
+      mem,
+      struct_field_counts,
+      ir_module,
+    )?);
+  }
+  Ok(Value::Array(elements))
+}
+
+/// Flatten a possibly nested `Value::Array` into its row-major element list.
+fn flatten_fixed_array_elements(elements: &[Value], out: &mut Vec<Value>) {
+  for element in elements {
+    match element {
+      Value::Array(inner) => flatten_fixed_array_elements(inner, out),
+      other => out.push(other.clone()),
+    }
+  }
+}
+
+/// Place a fixed array value's elements at `address` in row-major order.
+///
+/// The bytes are the field's own storage, so this is what makes an `inline`
+/// field inline: a descriptor or pointer that addresses the field can index the
+/// elements afterwards (LDP-0003 §3.2.1).
+fn store_fixed_array_value(
+  mem: &mut MemoryManager,
+  address: i64,
+  elements: &[Value],
+  ty: &IrType,
+  ir_module: &Module,
+) -> Result<(), Box<dyn Error>> {
+  let (element, count) = fixed_array_flat_layout(ty).ok_or_else(|| {
+    format!("fixed array type '{ty}' has an extent product that overflows u64").to_string()
+  })?;
+  let mut flat = Vec::with_capacity(elements.len());
+  flatten_fixed_array_elements(elements, &mut flat);
+  if flat.len() as u64 != count {
+    return Err(
+      format!(
+        "fixed array of type '{ty}' needs {count} elements, got {}",
+        flat.len()
+      )
+      .into(),
+    );
+  }
+  let stride = MemoryManager::compute_type_size(element, ir_module);
+  for (position, value) in flat.iter().enumerate() {
+    mem.store_value(
+      address + (position as i64) * stride,
+      value,
+      element,
+      ir_module,
+    )?;
+  }
+  Ok(())
+}
+
+/// The declared field types of a struct, in field order, when the module has a
+/// definition for it.
+fn struct_field_types(ir_module: &Module, name: &str) -> Option<Vec<IrType>> {
+  ir_module
+    .struct_def(name)
+    .map(|def| def.fields.iter().map(|(_, ty)| ty.clone()).collect())
+}
+
+/// True when `name` is an enum type.
+///
+/// The module carries a variant struct `{name}__{variant}` for every variant,
+/// and only a variant struct is word-aligned (T-044), so the prefix plus that
+/// flag identifies the enum without extra metadata.
+fn is_enum_type(ir_module: &Module, name: &str) -> bool {
+  let prefix = format!("{name}__");
+  ir_module
+    .structs
+    .iter()
+    .any(|def| def.word_aligned && def.name.starts_with(&prefix) && def.name.len() > prefix.len())
+}
+
+/// Materialise a dynamic array's descriptor at `address` as an aggregate value:
+/// one 8-byte word per ABI field (LDP-0003 §4.2.4).
+///
+/// The same representation is used whether the descriptor is a variable's slot,
+/// a struct field, or an element of a jagged array, so a by-value copy of any
+/// of them touches the words without aliasing the storage they describe.
+fn load_descriptor_value(
+  mem_manager: &MemoryManager,
+  address: i64,
+  ty: &IrType,
+) -> Result<Value, Box<dyn Error>> {
+  let IrType::DynamicArray { rank, .. } = ty else {
+    ice!("load_descriptor_value called with non-array type '{ty}'");
+  };
+  let descriptor_fields = match dynamic_array_descriptor_fields(*rank) {
+    Some(fields) => fields,
+    None => {
+      return Err(format!("Load: invalid dynamic-array rank {rank}").into());
+    }
+  };
+  let field_values = descriptor_fields
+    .iter()
+    .map(|field| mem_manager.load(address + field.offset as i64))
+    .collect();
+  Ok(Value::Struct(Value::descriptor_name(ty), field_values))
+}
+
+/// Load a value of `ty` from `address`, expanding aggregates recursively.
+///
+/// A struct field is stored at its ABI offset with its own fields flattened, so
+/// `outer + inner + field` is a real address and a nested `inline` field can be
+/// written through a reference (LDP-0003 §2.1.8). A raw aggregate entry — a
+/// scalar `text` kept as a `String`, or an aggregate a legacy path stored as one
+/// value — is returned as it stands.
+fn load_value_at(
+  address: i64,
+  ty: &IrType,
+  mem_manager: &MemoryManager,
+  struct_field_counts: &HashMap<String, usize>,
+  ir_module: &Module,
+) -> Result<Value, Box<dyn Error>> {
+  // Optionals are first-class values with a fixed two-slot layout
+  // `{ is_some: bool, value: T }`. Load them directly instead of going through
+  // the struct-definition table, so `T?` works for aggregate inners like `str`
+  // without requiring a synthetic `optional_*` struct in the module.
+  if let IrType::Optional(inner) = ty {
+    // A raw optional value is still a valid representation (a field written by
+    // an in-register materialisation before the flattening change).
+    if let Value::Optional { .. } = mem_manager.load(address) {
+      return Ok(mem_manager.load(address));
+    }
+    let is_some = matches!(mem_manager.load(address), Value::Bool(true));
+    let value = load_value_at(
+      address + optional_payload_offset(ir_module, inner),
+      inner,
+      mem_manager,
+      struct_field_counts,
+      ir_module,
+    )?;
+    return Ok(Value::Optional {
+      is_some,
+      value: Box::new(value),
+    });
+  }
+
+  // A dynamic array's value is its descriptor: one 8-byte word per ABI field
+  // (LDP-0003 §4.2.4). Materialise the words as a struct value so a by-value
+  // pass or return can copy the descriptor without aliasing its storage.
+  if matches!(ty, IrType::DynamicArray { .. }) {
+    let raw = mem_manager.load(address);
+    if let Value::Struct(name, _) = &raw
+      && Value::is_descriptor_struct(name)
+    {
+      return Ok(raw);
+    }
+    return load_descriptor_value(mem_manager, address, ty);
+  }
+
+  // A fixed `[N x T]` value loads element-wise from its own bytes, mirroring
+  // the way an `inline` field is placed inside its struct (LDP-0003 §3.2.1).
+  if matches!(ty, IrType::Array { .. }) {
+    return load_fixed_array_value(mem_manager, address, ty, ir_module, struct_field_counts);
+  }
+
+  let IrType::Struct { name } = ty else {
+    let value = mem_manager.load(address);
+    return Ok(coerce_load_value(value, ty));
+  };
+
+  // A raw aggregate entry (an in-register struct materialised in an array slot,
+  // or a `text` kept as a `String`) is already the value.
+  let raw = mem_manager.load(address);
+  if let Value::Struct(stored_name, _) = &raw
+    && stored_name == name
+  {
+    return Ok(raw);
+  }
+  if (name == "text" || name == "binary")
+    && let Value::String(_) = &raw
+  {
+    return Ok(raw);
+  }
+
+  let field_count = struct_field_counts
+    .get(name)
+    .copied()
+    .or_else(|| ir_module.struct_def(name).map(|def| def.fields.len()))
+    .unwrap_or_else(|| ice!("Load: struct '{}' not found in field_counts", name));
+  // Read each field at its ABI offset. The 8-byte slot convention this
+  // replaced read past the end of structs whose fields are narrower than
+  // eight bytes (e.g. `{ u32, u32 }`).
+  let offsets = match ir_module.struct_layout(name) {
+    Some(layout) => layout.offsets,
+    None => ice!(
+      "Load: no ABI layout for struct '{}'; cannot locate its fields",
+      name
+    ),
+  };
+  if offsets.len() != field_count {
+    ice!(
+      "Load: struct '{}' reports {} fields but {} layout offsets",
+      name,
+      field_count,
+      offsets.len()
+    );
+  }
+  let field_types = struct_field_types(ir_module, name);
+  // An enum's slot is an in-register word representation: a variant's payload
+  // field is one whole value at its word offset, and an enum value's fields are
+  // those words, so reading them through the field's IR type would look for
+  // sub-words that are not there (T-044).
+  let whole_fields = ir_module
+    .struct_def(name)
+    .is_some_and(|def| def.word_aligned)
+    || is_enum_type(ir_module, name);
+  let mut fields = Vec::with_capacity(offsets.len());
+  for (index, offset) in offsets.iter().enumerate() {
+    let at = address + *offset as i64;
+    let value = if whole_fields {
+      mem_manager.load(at)
+    } else {
+      match field_types.as_ref().and_then(|types| types.get(index)) {
+        Some(field_ty) => load_value_at(at, field_ty, mem_manager, struct_field_counts, ir_module)?,
+        // A field without a declared type has no layout to follow; its raw
+        // entry is the only representation available.
+        None => mem_manager.load(at),
+      }
+    };
+    fields.push(value);
+  }
+  if fields.is_empty() {
+    fields.push(Value::Int(0));
+  }
+  Ok(Value::Struct(name.clone(), fields))
+}
+
 fn load_complex_mem(
   dst: &ValueId,
   address: i64,
@@ -2431,48 +3848,10 @@ fn load_complex_mem(
   values: &mut HashMap<ValueId, Value>,
   mem_manager: &MemoryManager,
   struct_field_counts: &HashMap<String, usize>,
+  ir_module: &Module,
 ) -> Result<(), Box<dyn Error>> {
-  // Optionals are first-class values with a fixed two-slot layout
-  // `{ is_some: bool, value: T }`. Load them directly instead of going through
-  // the struct-definition table, so `T?` works for aggregate inners like `str`
-  // without requiring a synthetic `optional_*` struct in the module.
-  if let IrType::Optional(inner) = ty {
-    let is_some = matches!(mem_manager.load(address), Value::Bool(true));
-    let value = mem_manager.load(address + 8);
-    let value = coerce_load_value(value, inner);
-    values.insert(
-      *dst,
-      Value::Optional {
-        is_some,
-        value: Box::new(value),
-      },
-    );
-    return Ok(());
-  }
-
-  let struct_name = match ty {
-    IrType::Struct { name } => Some(name.clone()),
-    _ => None,
-  };
-
-  if let Some(name) = struct_name {
-    let field_count = struct_field_counts.get(&name).copied().unwrap_or_else(|| {
-      ice!("Load: struct '{}' not found in field_counts", name);
-    });
-    let mut fields = Vec::new();
-    for i in 0..field_count as i64 {
-      let field_val = mem_manager.load(address + i * 8);
-      fields.push(field_val);
-    }
-    if fields.is_empty() {
-      fields.push(Value::Int(0));
-    }
-    values.insert(*dst, Value::Struct(name, fields));
-  } else {
-    let mut value = mem_manager.load(address);
-    value = coerce_load_value(value, ty);
-    values.insert(*dst, value);
-  }
+  let value = load_value_at(address, ty, mem_manager, struct_field_counts, ir_module)?;
+  values.insert(*dst, value);
   Ok(())
 }
 
@@ -2492,7 +3871,11 @@ fn coerce_load_value(value: Value, load_ty: &IrType) -> Value {
     (Value::Int(i), IrType::F32) => Value::Float(f32::from_bits(*i as u32) as f64),
     (Value::Uint(u), IrType::F64) => Value::Float(f64::from_bits(*u)),
     (Value::Uint(u), IrType::F32) => Value::Float(f32::from_bits(*u as u32) as f64),
-    // Default: return as-is (already correct type, or no applicable coercion)
+    // Default: return as-is. The int ↔ uint reinterpretation above is the only
+    // place a signed/unsigned width may change; ordinary typed loads rely on the
+    // producer having stored the correct variant for the declared type, so no
+    // further normalisation is applied here (see LDP-0003 §4.2.16 and the
+    // descriptor producers, which store `bytes`/`chars`/count words as `Uint`).
     _ => value,
   }
 }
@@ -2721,15 +4104,15 @@ fn execute_instruction_with_memory(
           "text".to_string(),
           vec![
             Value::Pointer(data_addr as u64),
-            Value::Int(result.len() as i64),
-            Value::Int(result.chars().count() as i64),
+            Value::Uint(result.len() as u64),
+            Value::Uint(result.chars().count() as u64),
           ],
         ),
       );
       Ok(())
     }
 
-    // Deep-copy a text without freeing the source (used by embedding).
+    // Deep-copy a `text` without freeing the source (used by embedding).
     Instruction::TextCopy { dst, src } => {
       let src_val = values.get(src).cloned().ok_or("Value not found")?;
       let s = extract_value_string(&src_val, mem_manager);
@@ -2740,8 +4123,8 @@ fn execute_instruction_with_memory(
           "text".to_string(),
           vec![
             Value::Pointer(data_addr as u64),
-            Value::Int(s.len() as i64),
-            Value::Int(s.chars().count() as i64),
+            Value::Uint(s.len() as u64),
+            Value::Uint(s.chars().count() as u64),
           ],
         ),
       );
@@ -2756,15 +4139,61 @@ fn execute_instruction_with_memory(
       Ok(())
     }
 
+    // Ownership primitives (LDP-0003 §3.1.2).
+    Instruction::Move { dst, src } => {
+      let src_val = values
+        .get(src)
+        .cloned()
+        .ok_or("Move: source value not found")?;
+      values.insert(*dst, src_val);
+      // A moved-from value owns nothing, so a later destroy is a no-op.
+      values.insert(*src, Value::Null);
+      Ok(())
+    }
+    Instruction::Destroy { value, ty } => {
+      let val = values
+        .get(value)
+        .cloned()
+        .ok_or("Destroy: value not found")?;
+      match ty {
+        IrType::Reference { .. } => {
+          // A reference owns nothing: its descriptor copy lives in a frame slot
+          // and the target payload belongs to the origin (LDP-0003 §3.1.4).
+          return Ok(());
+        }
+        IrType::DynamicArray { .. } => {
+          // The value is a pointer to a descriptor in memory. The buffer the
+          // descriptor owns is its `ptr` field at offset 0; releasing it must
+          // honour provenance, so a static or referenced payload survives.
+          let descriptor = match val {
+            Value::Pointer(addr) => addr as i64,
+            other => ice!(
+              "Destroy: dynamic-array value must be a descriptor pointer, got {:?}",
+              other
+            ),
+          };
+          destroy_descriptor(mem_manager, descriptor)?;
+          // The value is the descriptor's *address*, not the descriptor itself,
+          // so it stays live: the frame reclamation that frees the slot still
+          // needs it. The destructor cleared the `ptr` field instead, which is
+          // what makes a second destroy a no-op.
+          return Ok(());
+        }
+        _ => destroy_value(&val, mem_manager),
+      }
+      values.insert(*value, Value::Null);
+      Ok(())
+    }
+
     // Memory operations
     Instruction::Alloca { dst, ty } => {
-      let size = MemoryManager::compute_type_size(ty);
+      let size = MemoryManager::compute_type_size(ty, ir_module);
       let ptr = ALLOC_LOG.with(|log| {
         #[allow(clippy::unwrap_used, clippy::expect_used)]
         log
           .lock()
           .expect("mutex poisoned")
-          .alloc_log(size as usize, None, None)
+          .alloc_log(size as usize, Storage::Stack, None, None)
       });
       // Create a properly‑sized MemoryManager region at the real address.
       // This prevents byte‑level stores from creating overlapping 8‑byte regions.
@@ -2774,12 +4203,13 @@ fn execute_instruction_with_memory(
           base_address: ptr as i64,
           size,
           fields: HashMap::new(),
+          storage: Storage::Stack,
         },
       );
       values.insert(*dst, Value::Pointer(ptr as u64));
       Ok(())
     }
-    Instruction::Store { val, ptr, ty: _ } => {
+    Instruction::Store { val, ptr, ty } => {
       // Store value to memory location
       if let Some(value) = values.get(val).cloned() {
         let address = match values.get(ptr) {
@@ -2796,36 +4226,7 @@ fn execute_instruction_with_memory(
           }
         };
 
-        if let Value::Struct(name, fields) = &value {
-          let is_static = address >= STATIC_ADDR_BASE;
-          for (i, field) in fields.iter().enumerate() {
-            let field_val = if name == "text" && i == 0 {
-              match field {
-                Value::String(s) => {
-                  let ptr = if is_static {
-                    mem_manager.alloc_static_string(s)
-                  } else {
-                    mem_manager.alloc_null_terminated_string(s)?
-                  };
-                  Value::Pointer(ptr as u64)
-                }
-                other => other.clone(),
-              }
-            } else {
-              field.clone()
-            };
-            mem_manager.store(address + (i as i64) * 8, field_val)?;
-          }
-        } else if let Value::Optional {
-          is_some,
-          value: inner,
-        } = &value
-        {
-          mem_manager.store(address, Value::Bool(*is_some))?;
-          mem_manager.store(address + 8, inner.as_ref().clone())?;
-        } else {
-          mem_manager.store(address, value)?;
-        }
+        mem_manager.store_value(address, &value, ty, ir_module)?;
       }
       Ok(())
     }
@@ -2863,6 +4264,28 @@ fn execute_instruction_with_memory(
         _ => false,
       };
       if is_zero {
+        render_parts_and_abort(parts, values);
+      }
+      Ok(())
+    }
+    Instruction::FailUnless { condition, parts } => {
+      // Abort with the rendered message unless the condition holds. The resize
+      // paths emit a bool or integer condition; any other value is an IR
+      // invariant violation, not a false condition.
+      let holds = match values.get(condition) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Int(i)) => *i != 0,
+        Some(Value::Uint(u)) => *u != 0,
+        Some(other) => {
+          return Err(
+            format!("FailUnless condition must be bool, int, or uint, got {other:?}").into(),
+          );
+        }
+        None => {
+          return Err(format!("FailUnless condition value {condition} is not defined").into());
+        }
+      };
+      if !holds {
         render_parts_and_abort(parts, values);
       }
       Ok(())
@@ -2951,7 +4374,15 @@ fn execute_instruction_with_memory(
         }
       };
 
-      load_complex_mem(dst, address, ty, values, mem_manager, struct_field_counts)?;
+      load_complex_mem(
+        dst,
+        address,
+        ty,
+        values,
+        mem_manager,
+        struct_field_counts,
+        ir_module,
+      )?;
       Ok(())
     }
     Instruction::GetElementPtr { dst, base, indices } => {
@@ -3014,11 +4445,11 @@ fn execute_instruction_with_memory(
             log
               .lock()
               .expect("mutex poisoned")
-              .alloc_log(24, None, None)
+              .alloc_log(24, Storage::Heap, None, None)
           }) as i64;
           mem_manager.store(struct_addr, Value::Pointer(text_data_addr as u64))?;
-          mem_manager.store(struct_addr + 8, Value::Int(s.len() as i64))?;
-          mem_manager.store(struct_addr + 16, Value::Int(s.chars().count() as i64))?;
+          mem_manager.store(struct_addr + 8, Value::Uint(s.len() as u64))?;
+          mem_manager.store(struct_addr + 16, Value::Uint(s.chars().count() as u64))?;
 
           // Update the value map to use the allocated version going forward
           values.insert(*base, Value::Pointer(struct_addr as u64));
@@ -3030,42 +4461,32 @@ fn execute_instruction_with_memory(
           Ok(())
         }
         Some(Value::Struct(..)) => {
-          // In-register struct: look up layout, find field at byte_offset,
-          // and allocate it to a dedicated memory slot.
-          let struct_def = ir_module.struct_def(struct_name);
-          let field_value_and_size: Option<(Value, i64)> = struct_def.and_then(|def| {
-            // Walk fields accumulating byte offsets to find the right one
-            let mut cum = 0u64;
-            for (idx, (_, field_type)) in def.fields.iter().enumerate() {
-              if cum == *byte_offset {
-                // Extract this field by index from the struct value
-                if let Some(Value::Struct(_, fields)) = values.get(base) {
-                  let fv = fields.get(idx).cloned().unwrap_or_else(|| {
-                    ice!(
-                      "GetFieldPtr: field index {} out of bounds for struct with {} fields",
-                      idx,
-                      fields.len()
-                    );
-                  });
-                  let size = field_type.size_bytes()? as i64;
-                  return Some((fv, size));
-                }
+          // In-register struct: find the field whose ABI layout offset equals
+          // the pre-computed `byte_offset`, then materialise it in its own slot
+          // with the same typed layout a stored field uses (LDP-0003 §2.1.8).
+          let field_value_and_size: Option<(Value, i64, IrType)> =
+            ir_module.struct_layout(struct_name).and_then(|layout| {
+              let idx = layout.offsets.iter().position(|&o| o == *byte_offset)?;
+              let field_type = &ir_module.struct_def(struct_name)?.fields.get(idx)?.1;
+              let size = ir_module.type_size(field_type)? as i64;
+              let Value::Struct(_, fields) = values.get(base)? else {
                 return None;
-              }
-              cum += field_type.size_bytes()? as u64;
-            }
-            None
-          });
+              };
+              let fv = fields.get(idx)?.clone();
+              Some((fv, size, field_type.clone()))
+            });
           match field_value_and_size {
-            Some((fv, size)) => {
+            Some((fv, size, field_type)) => {
               let field_addr = ALLOC_LOG.with(|log| {
                 #[allow(clippy::unwrap_used, clippy::expect_used)]
-                log
-                  .lock()
-                  .expect("mutex poisoned")
-                  .alloc_log(size as usize, None, None)
+                log.lock().expect("mutex poisoned").alloc_log(
+                  size as usize,
+                  Storage::Heap,
+                  None,
+                  None,
+                )
               }) as i64;
-              mem_manager.store(field_addr, fv)?;
+              mem_manager.store_value(field_addr, &fv, &field_type, ir_module)?;
               values.insert(*dst, Value::Pointer(field_addr as u64));
             }
             None => {
@@ -3247,69 +4668,13 @@ fn execute_instruction_with_memory(
       }
       Ok(())
     }
-    Instruction::Cross { dst, lhs, rhs } => {
-      // Cross product: vec3 × vec3 → vec3
-      let lv = values.get(lhs).cloned();
-      let rv = values.get(rhs).cloned();
-      match (lv, rv) {
-        (Some(Value::Vec3(lx, ly, lz)), Some(Value::Vec3(rx, ry, rz))) => {
-          let x1 = Value::extract_float(lx);
-          let y1 = Value::extract_float(ly);
-          let z1 = Value::extract_float(lz);
-          let x2 = Value::extract_float(rx);
-          let y2 = Value::extract_float(ry);
-          let z2 = Value::extract_float(rz);
-          // v1 × v2 = (y1*z2 - z1*y2, z1*x2 - x1*z2, x1*y2 - y1*x2)
-          let cx = y1 * z2 - z1 * y2;
-          let cy = z1 * x2 - x1 * z2;
-          let cz = x1 * y2 - y1 * x2;
-          values.insert(
-            *dst,
-            Value::Vec3(
-              Box::new(Value::Float(reject_non_finite(cx, "cross product"))),
-              Box::new(Value::Float(reject_non_finite(cy, "cross product"))),
-              Box::new(Value::Float(reject_non_finite(cz, "cross product"))),
-            ),
-          );
-        }
-        _ => {
-          return Err(
-            format!(
-              "Cross product requires two vec3 operands, got {:?} and {:?}",
-              values.get(lhs),
-              values.get(rhs)
-            )
-            .into(),
-          );
-        }
-      }
-      Ok(())
-    }
     Instruction::Dot { dst, lhs, rhs } => {
-      // Dot product: vecN · vecN → scalar, or scalar · scalar → scalar
+      // Scalar dot product: `a ⋅ b` on two numbers is their product. Array dot
+      // products are generated as loops (LDP-0003 §3.7, §4.7.10), so the
+      // instruction only sees scalars.
       let lv = values.get(lhs).cloned();
       let rv = values.get(rhs).cloned();
       match (lv, rv) {
-        // Vector dot products
-        (Some(Value::Vec2(lx, ly)), Some(Value::Vec2(rx, ry))) => {
-          let result = Value::extract_float(lx) * Value::extract_float(rx)
-            + Value::extract_float(ly) * Value::extract_float(ry);
-          values.insert(*dst, Value::Float(reject_non_finite(result, "dot product")));
-        }
-        (Some(Value::Vec3(lx, ly, lz)), Some(Value::Vec3(rx, ry, rz))) => {
-          let result = Value::extract_float(lx) * Value::extract_float(rx)
-            + Value::extract_float(ly) * Value::extract_float(ry)
-            + Value::extract_float(lz) * Value::extract_float(rz);
-          values.insert(*dst, Value::Float(reject_non_finite(result, "dot product")));
-        }
-        (Some(Value::Vec4(lx, ly, lz, lw)), Some(Value::Vec4(rx, ry, rz, rw))) => {
-          let result = Value::extract_float(lx) * Value::extract_float(rx)
-            + Value::extract_float(ly) * Value::extract_float(ry)
-            + Value::extract_float(lz) * Value::extract_float(rz)
-            + Value::extract_float(lw) * Value::extract_float(rw);
-          values.insert(*dst, Value::Float(reject_non_finite(result, "dot product")));
-        }
-        // Scalar dot products
         (Some(Value::Int(l)), Some(Value::Int(r))) => {
           values.insert(*dst, Value::Int(l.wrapping_mul(r)));
         }
@@ -3330,6 +4695,57 @@ fn execute_instruction_with_memory(
           );
         }
       }
+      Ok(())
+    }
+    Instruction::Determinant { dst, src, element } => {
+      // The canonical partial-pivoting LU of LDP-0003 §3.7. The elimination
+      // runs on f64 values and does not trap on a non-finite intermediate: the
+      // spec defines the result as whatever IEEE 754 produces, including infinity
+      // and NaN, and decides singularity by an exactly-zero pivot only.
+      let address = matrix_descriptor_address(values.get(src), "Determinant")?;
+      let (n, mut matrix) = read_square_matrix(address, element, mem_manager)?;
+      let determinant = match factorize_matrix(&mut matrix, n) {
+        // An exactly-zero pivot: singular, so the determinant is zero.
+        None => 0.0,
+        Some(swaps) => {
+          let mut determinant = 1.0;
+          for k in 0..n {
+            determinant *= matrix[k * n + k];
+          }
+          if swaps.len() % 2 == 1 {
+            determinant = -determinant;
+          }
+          determinant
+        }
+      };
+      values.insert(*dst, Value::Float(determinant));
+      Ok(())
+    }
+    Instruction::Inverse { dst, src, element } => {
+      let address = matrix_descriptor_address(values.get(src), "Inverse")?;
+      let (n, mut matrix) = read_square_matrix(address, element, mem_manager)?;
+      let value = match factorize_matrix(&mut matrix, n) {
+        // Singular: the optional is absent (no trap, LDP-0003 §3.7). This is
+        // the same shape `None` produces, so `has value` and `ExtractField`
+        // read it identically.
+        None => Value::Optional {
+          is_some: false,
+          value: Box::new(Value::Int(0)),
+        },
+        Some(swaps) => {
+          let solved = solve_inverse(&matrix, &swaps, n);
+          let array = build_matrix_value(element, n, &solved, mem_manager)?;
+          // A present result is the named struct `{is_present: true, value}`
+          // that `build_optional_wrap` produces, so a store lays the payload
+          // out at the descriptor's ABI offset.
+          let inner = IrType::dynamic_array(element.clone(), 2);
+          Value::Struct(
+            crate::ir::optional_struct_name(&inner),
+            vec![Value::Bool(true), array],
+          )
+        }
+      };
+      values.insert(*dst, value);
       Ok(())
     }
     Instruction::Div { dst, lhs, rhs } => {
@@ -4319,7 +5735,7 @@ fn execute_instruction_with_memory(
       fields,
     } => {
       // Build a struct value from individual field values
-      let field_values: Vec<Value> = fields
+      let mut field_values: Vec<Value> = fields
         .iter()
         .map(|vid| {
           values.get(vid).cloned().unwrap_or_else(|| {
@@ -4331,115 +5747,89 @@ fn execute_instruction_with_memory(
           })
         })
         .collect();
+      // An `inline` array field is a value, not an address: the argument is the
+      // address of the literal's bytes, which are read into the value here so a
+      // copy of the struct carries its own elements (LDP-0003 §3.2.1).
+      let field_types = struct_field_types(ir_module, struct_name);
+      for (index, field_value) in field_values.iter_mut().enumerate() {
+        let Some(field_ty @ IrType::Array { .. }) =
+          field_types.as_ref().and_then(|types| types.get(index))
+        else {
+          continue;
+        };
+        let current = std::mem::replace(field_value, Value::Null);
+        *field_value = match current {
+          Value::Array(elements) => Value::Array(elements),
+          Value::Pointer(source) => load_fixed_array_value(
+            mem_manager,
+            source as i64,
+            field_ty,
+            ir_module,
+            struct_field_counts,
+          )?,
+          other => {
+            return Err(
+              format!(
+                "BuildStruct '{struct_name}': field {index} has fixed-array type '{field_ty}' \
+                 but the argument is {other:?}"
+              )
+              .into(),
+            );
+          }
+        };
+      }
       values.insert(*dst, Value::Struct(struct_name.clone(), field_values));
       Ok(())
     }
 
-    Instruction::BuildVec2 {
-      dst,
-      elements: [x, y],
-    } => {
-      let vx = values.get(x).cloned().unwrap_or_else(|| {
-        ice!("BuildVec2: x component value not found");
-      });
-      let vy = values.get(y).cloned().unwrap_or_else(|| {
-        ice!("BuildVec2: y component value not found");
-      });
-      values.insert(*dst, Value::Vec2(Box::new(vx), Box::new(vy)));
-      Ok(())
-    }
-
-    Instruction::BuildVec3 {
-      dst,
-      elements: [x, y, z],
-    } => {
-      let vx = values.get(x).cloned().unwrap_or_else(|| {
-        ice!("BuildVec3: x component value not found");
-      });
-      let vy = values.get(y).cloned().unwrap_or_else(|| {
-        ice!("BuildVec3: y component value not found");
-      });
-      let vz = values.get(z).cloned().unwrap_or_else(|| {
-        ice!("BuildVec3: z component value not found");
-      });
-      values.insert(*dst, Value::Vec3(Box::new(vx), Box::new(vy), Box::new(vz)));
-      Ok(())
-    }
-
-    Instruction::BuildVec4 {
-      dst,
-      elements: [x, y, z, w],
-    } => {
-      let vx = values.get(x).cloned().unwrap_or_else(|| {
-        ice!("BuildVec4: x component value not found");
-      });
-      let vy = values.get(y).cloned().unwrap_or_else(|| {
-        ice!("BuildVec4: y component value not found");
-      });
-      let vz = values.get(z).cloned().unwrap_or_else(|| {
-        ice!("BuildVec4: z component value not found");
-      });
-      let vw = values.get(w).cloned().unwrap_or_else(|| {
-        ice!("BuildVec4: w component value not found");
-      });
-      values.insert(
-        *dst,
-        Value::Vec4(Box::new(vx), Box::new(vy), Box::new(vz), Box::new(vw)),
-      );
-      Ok(())
-    }
-
-    Instruction::ExtractVecElement {
+    Instruction::ExtractArrayElement {
       dst,
       src,
       index,
-      inner_ty: _,
+      element_ty,
     } => {
-      let vec_val = values.get(src).cloned().unwrap_or_else(|| {
-        ice!("ExtractVecElement: source value not found");
-      });
-      let element = match vec_val {
-        Value::Vec2(x, y) => {
-          if *index == 0 {
-            x
-          } else {
-            y
-          }
+      // Extract an element from an in-register fixed-array value (an `inline`
+      // struct field read out of an rvalue struct, LDP-0003 §3.2.1).
+      let array_val = match values.get(src).cloned() {
+        Some(value) => value,
+        None => ice!("ExtractArrayElement: source value not found"),
+      };
+      let position = match values.get(index) {
+        Some(Value::Int(i)) => *i,
+        Some(Value::Uint(u)) => *u as i64,
+        other => {
+          return Err(
+            format!("ExtractArrayElement: index is not an integer, got {other:?}").into(),
+          );
         }
-        Value::Vec3(x, y, z) => {
-          if *index == 0 {
-            x
-          } else if *index == 1 {
-            y
-          } else {
-            z
+      };
+      let element = match array_val {
+        Value::Array(elements) => {
+          if position < 0 || position as usize >= elements.len() {
+            return Err(
+              format!(
+                "array index out of bounds (index={}, elements={})",
+                position + 1,
+                elements.len()
+              )
+              .into(),
+            );
           }
+          elements[position as usize].clone()
         }
-        Value::Vec4(x, y, z, w) => {
-          if *index == 0 {
-            x
-          } else if *index == 1 {
-            y
-          } else if *index == 2 {
-            z
-          } else {
-            w
-          }
-        }
-        // Uninitialized slots (e.g. a mode-guarded body in the other mode) hold
-        // `Int(0)`; treat them like `ExtractField` does — as nothing to extract.
-        Value::Int(0) | Value::Uint(0) => Box::new(Value::Int(0)),
-        _ => {
+        // A zeroed slot means the defining block never ran: nothing to read.
+        Value::Int(0) | Value::Uint(0) => Value::Int(0),
+        other => {
           return Err(
             format!(
-              "ExtractVecElement: expected vector value, got {:?}",
-              vec_val
+              "ExtractArrayElement: expected a fixed-array value of element type '{element_ty}', \
+               got {other:?}"
             )
             .into(),
           );
         }
       };
-      values.insert(*dst, *element);
+      values.insert(*dst, element);
       Ok(())
     }
 
@@ -4505,8 +5895,8 @@ fn execute_instruction_with_memory(
 
             Value::Pointer(ptr as u64)
           } else if *field_index == 1 {
-            // .len field
-            Value::Int(s.len() as i64)
+            // .len / .bytes field (the text struct's first width word)
+            Value::Uint(s.len() as u64)
           } else {
             return Err(
               format!(
@@ -4599,10 +5989,21 @@ fn execute_instruction_with_memory(
           struct_name
         )
       })?;
-
-      let field_offset = struct_def.field_offset_by_name(field_name).ok_or_else(|| {
+      let field_idx = struct_def.field_index(field_name).ok_or_else(|| {
         format!(
           "StructFieldPtr: field '{}' not found in struct '{}'",
+          field_name, struct_name
+        )
+      })?;
+      let layout = ir_module.struct_layout(struct_name).ok_or_else(|| {
+        format!(
+          "StructFieldPtr: layout for struct '{}' unavailable",
+          struct_name
+        )
+      })?;
+      let field_offset = *layout.offsets.get(field_idx).ok_or_else(|| {
+        format!(
+          "StructFieldPtr: offset for field '{}' of struct '{}' unavailable",
           field_name, struct_name
         )
       })?;
@@ -4718,6 +6119,10 @@ fn execute_instruction_with_memory(
         (Value::Pointer(addr), IrType::I64 | IrType::U64) => Value::Uint(*addr),
         (Value::Uint(u), IrType::Ptr(_)) => Value::Pointer(*u),
         (Value::Int(i), IrType::Ptr(_)) => Value::Pointer(*i as u64),
+        // Pointer to a same-width pointer-shaped type (a reference value or a
+        // typed pointer): the address is the value, so this is an identity
+        // reinterpretation (LDP-0003 §3.1.4).
+        (Value::Pointer(addr), IrType::Ptr(_) | IrType::Reference { .. }) => Value::Pointer(*addr),
         // Same type - just copy
         _ => {
           return Err(
@@ -4753,13 +6158,15 @@ fn execute_instruction_with_memory(
         "Nothing".to_string()
       };
       // Return as a text struct
-      let byte_len = msg.len() as i64;
+      let byte_len = msg.len() as u64;
       let ptr = ALLOC_LOG.with(|log| {
         #[allow(clippy::unwrap_used, clippy::expect_used)]
-        log
-          .lock()
-          .expect("mutex poisoned")
-          .alloc_log((byte_len + 1) as usize, None, None)
+        log.lock().expect("mutex poisoned").alloc_log(
+          (byte_len + 1) as usize,
+          Storage::Heap,
+          None,
+          None,
+        )
       }) as i64;
       for (i, byte) in msg.as_bytes().iter().enumerate() {
         mem_manager.store(ptr + i as i64, Value::Int(*byte as i64))?;
@@ -4770,8 +6177,8 @@ fn execute_instruction_with_memory(
           "text".to_string(),
           vec![
             Value::Pointer(ptr as u64),
-            Value::Int(byte_len),
-            Value::Int(msg.chars().count() as i64),
+            Value::Uint(byte_len),
+            Value::Uint(msg.chars().count() as u64),
           ],
         ),
       );
@@ -4834,9 +6241,218 @@ mod tests {
   use super::*;
   use crate::ir::{IrBuilder, Linkage};
 
-  /// Helper: construct a Float value.
-  fn f(v: f64) -> Value {
-    Value::Float(v)
+  /// A static payload belongs to the program, not to any value that copied it.
+  /// Releasing it would destroy a global's initialiser (LDP-0003 §3.1.2).
+  #[test]
+  fn release_owned_refuses_static_buffers() {
+    let mut mem = MemoryManager::new();
+    let heap = 0x1000_i64;
+    let stat = 0x2000_i64;
+    for (base, storage) in [(heap, Storage::Heap), (stat, Storage::Static)] {
+      mem.regions.insert(
+        base,
+        MemoryRegion {
+          base_address: base,
+          size: 8,
+          fields: HashMap::new(),
+          storage,
+        },
+      );
+    }
+
+    assert!(
+      !mem.release_owned(stat),
+      "a static buffer must never be released"
+    );
+    assert!(
+      mem.regions.contains_key(&stat),
+      "the static region must survive release"
+    );
+    assert!(mem.release_owned(heap), "a heap buffer is released");
+    assert!(!mem.regions.contains_key(&heap));
+    assert!(
+      mem.release_owned(0x3000),
+      "an untracked pointer carries no bookkeeping to keep"
+    );
+  }
+
+  /// A clone owns its own buffer: a deep copy is not a descriptor copy.
+  #[test]
+  fn deep_copy_allocates_an_independent_text_buffer() {
+    let mut mem = MemoryManager::new();
+    let base = mem
+      .alloc_null_terminated_string("hello")
+      .expect("allocate text payload");
+    let original = Value::Struct(
+      "text".to_string(),
+      vec![Value::Pointer(base as u64), Value::Int(5), Value::Int(5)],
+    );
+
+    let copy = deep_copy_value(&original, &mut mem).expect("deep copy");
+    let copy_base = match &copy {
+      Value::Struct(_, fields) => match fields.first() {
+        Some(Value::Pointer(addr)) => *addr,
+        other => panic!("copied text must start with a pointer, got {other:?}"),
+      },
+      other => panic!("copied text must be a struct, got {other:?}"),
+    };
+
+    assert_ne!(
+      copy_base, base as u64,
+      "a clone must own a freshly allocated buffer"
+    );
+    assert_eq!(extract_value_string(&copy, &mem), "hello");
+    assert_eq!(extract_value_string(&original, &mem), "hello");
+  }
+
+  /// Destroy walks nested aggregates and releases only what the program owns.
+  #[test]
+  fn destroy_releases_heap_buffers_recursively_but_never_static() {
+    let mut mem = MemoryManager::new();
+    let heap = mem
+      .alloc_null_terminated_string("heap")
+      .expect("allocate text payload");
+    let static_base = 0x7fff_0000_0000_0000_i64;
+    mem.regions.insert(
+      static_base,
+      MemoryRegion {
+        base_address: static_base,
+        size: 16,
+        fields: HashMap::new(),
+        storage: Storage::Static,
+      },
+    );
+
+    let heap_text = Value::Struct("text".to_string(), vec![Value::Pointer(heap as u64)]);
+    let static_text = Value::Struct("text".to_string(), vec![Value::Pointer(static_base as u64)]);
+    let nested = Value::Struct(
+      "Pair".to_string(),
+      vec![
+        heap_text,
+        Value::Optional {
+          is_some: true,
+          value: Box::new(static_text),
+        },
+      ],
+    );
+
+    destroy_value(&nested, &mut mem);
+
+    assert!(
+      !mem.regions.contains_key(&heap),
+      "a heap-owned payload must be released"
+    );
+    assert!(
+      mem.regions.contains_key(&static_base),
+      "a static payload must survive destruction"
+    );
+  }
+
+  /// Destroying a descriptor releases only the payload the program owns, and
+  /// clears the field so a second destroy is harmless.
+  #[test]
+  fn destroy_descriptor_releases_only_owned_payloads() {
+    let mut mem = MemoryManager::new();
+    let heap = mem
+      .alloc_null_terminated_string("payload")
+      .expect("allocate payload");
+    let static_base = 0x7fff_0000_0000_0000_i64;
+    mem.regions.insert(
+      static_base,
+      MemoryRegion {
+        base_address: static_base,
+        size: 16,
+        fields: HashMap::new(),
+        storage: Storage::Static,
+      },
+    );
+
+    let heap_descriptor = 0x1000_i64;
+    let static_descriptor = 0x2000_i64;
+    for (descriptor, payload) in [(heap_descriptor, heap), (static_descriptor, static_base)] {
+      mem.regions.insert(
+        descriptor,
+        MemoryRegion {
+          base_address: descriptor,
+          size: 32,
+          fields: HashMap::from([(0, Value::Pointer(payload as u64))]),
+          storage: Storage::Stack,
+        },
+      );
+    }
+
+    destroy_descriptor(&mut mem, heap_descriptor).expect("destroy heap descriptor");
+    assert!(
+      !mem.regions.contains_key(&heap),
+      "a heap payload must be released"
+    );
+    assert!(matches!(mem.load(heap_descriptor), Value::Pointer(0)));
+
+    destroy_descriptor(&mut mem, static_descriptor).expect("destroy static descriptor");
+    assert!(
+      mem.regions.contains_key(&static_base),
+      "a static payload must survive"
+    );
+
+    // Destroying the same descriptor again releases nothing.
+    destroy_descriptor(&mut mem, heap_descriptor).expect("second destroy");
+  }
+
+  /// A zero-product array stores a null `ptr` word and owns no payload
+  /// (LDP-0003 §4.2.4). The destructor must treat the memory model's zero word as
+  /// "nothing to release" instead of failing.
+  #[test]
+  fn destroy_descriptor_treats_a_null_payload_as_no_payload() {
+    let mut mem = MemoryManager::new();
+    for (descriptor, word) in [
+      (0x3000_i64, Value::Int(0)),
+      (0x4000_i64, Value::Uint(0)),
+      (0x5000_i64, Value::Null),
+    ] {
+      mem.regions.insert(
+        descriptor,
+        MemoryRegion {
+          base_address: descriptor,
+          size: 32,
+          fields: HashMap::from([(0, word)]),
+          storage: Storage::Stack,
+        },
+      );
+      destroy_descriptor(&mut mem, descriptor).expect("destroy an empty descriptor");
+    }
+  }
+
+  /// The Move and Destroy instructions run through the interpreter.
+  #[test]
+  fn move_and_destroy_execute() {
+    let mut builder = IrBuilder::new("ownership");
+    builder.start_function("main", IrType::I64, Linkage::Internal);
+    let src = builder.const_int(IrType::I64, 7);
+    let moved = builder.move_value(src, IrType::I64);
+    builder.destroy(src, IrType::I64);
+    builder.destroy(moved, IrType::I64);
+    let result = builder.const_int(IrType::I64, 1);
+    builder.ret(result);
+    let module = builder.build();
+
+    let func = &module.functions[0];
+    let mut mem = MemoryManager::new();
+    let mut error_stack = Vec::new();
+    let parent_values = HashMap::new();
+    let struct_field_counts = HashMap::new();
+    let value = execute_function_with_args(
+      &module,
+      func,
+      &[],
+      &parent_values,
+      &mut mem,
+      &struct_field_counts,
+      &mut error_stack,
+      None,
+      None,
+    )
+    .expect("move/destroy execution failed");
+    assert!(matches!(value, Value::Int(1)));
   }
 
   /// Build a one-function module that returns `round_half_away_from_zero(n, 1000)`
@@ -4893,205 +6509,6 @@ mod tests {
     assert_eq!(eval_round(-1400), -1);
     assert_eq!(eval_round(-1500), -2);
     assert_eq!(eval_round(-2000), -2);
-  }
-
-  #[test]
-  fn test_vec2_construction_and_dot() {
-    let v = Value::Vec2(Box::new(f(1.0)), Box::new(f(2.0)));
-    assert!(matches!(v, Value::Vec2(..)));
-  }
-
-  #[test]
-  fn test_vec3_construction_and_cross() {
-    let v = Value::Vec3(Box::new(f(1.0)), Box::new(f(2.0)), Box::new(f(3.0)));
-    assert!(matches!(v, Value::Vec3(..)));
-  }
-
-  #[test]
-  fn test_vec4_construction() {
-    let v = Value::Vec4(
-      Box::new(f(1.0)),
-      Box::new(f(2.0)),
-      Box::new(f(3.0)),
-      Box::new(f(4.0)),
-    );
-    assert!(matches!(v, Value::Vec4(..)));
-  }
-
-  #[test]
-  fn test_extract_float_from_int() {
-    let v = Box::new(Value::Int(42));
-    assert!((Value::extract_float(v) - 42.0).abs() < 1e-10);
-  }
-
-  #[test]
-  fn test_extract_float_from_uint() {
-    let v = Box::new(Value::Uint(7));
-    assert!((Value::extract_float(v) - 7.0).abs() < 1e-10);
-  }
-
-  #[test]
-  fn test_vec_dot_product_values() {
-    // Manual dot product computation using extract_float
-    let a = Value::Vec2(Box::new(f(1.0)), Box::new(f(2.0)));
-    let b = Value::Vec2(Box::new(f(3.0)), Box::new(f(4.0)));
-    // a · b = 1*3 + 2*4 = 11
-    if let (Value::Vec2(ax, ay), Value::Vec2(bx, by)) = (a, b) {
-      let result = Value::extract_float(ax) * Value::extract_float(bx)
-        + Value::extract_float(ay) * Value::extract_float(by);
-      assert!((result - 11.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec3_cross_product_values() {
-    // Cross product: (1,0,0) × (0,1,0) = (0,0,1)
-    let a = Value::Vec3(Box::new(f(1.0)), Box::new(f(0.0)), Box::new(f(0.0)));
-    let b = Value::Vec3(Box::new(f(0.0)), Box::new(f(1.0)), Box::new(f(0.0)));
-    if let (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) = (a, b) {
-      let x1 = Value::extract_float(ax);
-      let y1 = Value::extract_float(ay);
-      let z1 = Value::extract_float(az);
-      let x2 = Value::extract_float(bx);
-      let y2 = Value::extract_float(by);
-      let z2 = Value::extract_float(bz);
-      let cx = y1 * z2 - z1 * y2;
-      let cy = z1 * x2 - x1 * z2;
-      let cz = x1 * y2 - y1 * x2;
-      assert!((cx - 0.0).abs() < 1e-10);
-      assert!((cy - 0.0).abs() < 1e-10);
-      assert!((cz - 1.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec4_dot_product() {
-    // (1,2,3,4) · (5,6,7,8) = 1*5 + 2*6 + 3*7 + 4*8 = 70
-    let a = Value::Vec4(
-      Box::new(f(1.0)),
-      Box::new(f(2.0)),
-      Box::new(f(3.0)),
-      Box::new(f(4.0)),
-    );
-    let b = Value::Vec4(
-      Box::new(f(5.0)),
-      Box::new(f(6.0)),
-      Box::new(f(7.0)),
-      Box::new(f(8.0)),
-    );
-    if let (Value::Vec4(ax, ay, az, aw), Value::Vec4(bx, by, bz, bw)) = (a, b) {
-      let result = Value::extract_float(ax) * Value::extract_float(bx)
-        + Value::extract_float(ay) * Value::extract_float(by)
-        + Value::extract_float(az) * Value::extract_float(bz)
-        + Value::extract_float(aw) * Value::extract_float(bw);
-      assert!((result - 70.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec2_dot_negative() {
-    // (-1,-2) · (3,4) = -1*3 + -2*4 = -11
-    let a = Value::Vec2(Box::new(f(-1.0)), Box::new(f(-2.0)));
-    let b = Value::Vec2(Box::new(f(3.0)), Box::new(f(4.0)));
-    if let (Value::Vec2(ax, ay), Value::Vec2(bx, by)) = (a, b) {
-      let result = Value::extract_float(ax) * Value::extract_float(bx)
-        + Value::extract_float(ay) * Value::extract_float(by);
-      assert!((result - (-11.0)).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec3_dot_zero() {
-    // (0,0,0) · (1,2,3) = 0
-    let a = Value::Vec3(Box::new(f(0.0)), Box::new(f(0.0)), Box::new(f(0.0)));
-    let b = Value::Vec3(Box::new(f(1.0)), Box::new(f(2.0)), Box::new(f(3.0)));
-    if let (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) = (a, b) {
-      let result = Value::extract_float(ax) * Value::extract_float(bx)
-        + Value::extract_float(ay) * Value::extract_float(by)
-        + Value::extract_float(az) * Value::extract_float(bz);
-      assert!((result - 0.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_scalar_dot_int() {
-    // Int(3) dot Int(4) = 12
-    let a = Box::new(Value::Int(3));
-    let b = Box::new(Value::Int(4));
-    let result = Value::extract_float(a) * Value::extract_float(b);
-    assert!((result - 12.0).abs() < 1e-10);
-  }
-
-  #[test]
-  fn test_scalar_dot_uint() {
-    // Uint(3) dot Uint(4) = 12
-    let a = Box::new(Value::Uint(3));
-    let b = Box::new(Value::Uint(4));
-    let result = Value::extract_float(a) * Value::extract_float(b);
-    assert!((result - 12.0).abs() < 1e-10);
-  }
-
-  #[test]
-  fn test_vec3_cross_parallel() {
-    // (1,2,3) × (2,4,6) = (0,0,0) — parallel vectors
-    let a = Value::Vec3(Box::new(f(1.0)), Box::new(f(2.0)), Box::new(f(3.0)));
-    let b = Value::Vec3(Box::new(f(2.0)), Box::new(f(4.0)), Box::new(f(6.0)));
-    if let (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) = (a, b) {
-      let x1 = Value::extract_float(ax);
-      let y1 = Value::extract_float(ay);
-      let z1 = Value::extract_float(az);
-      let x2 = Value::extract_float(bx);
-      let y2 = Value::extract_float(by);
-      let z2 = Value::extract_float(bz);
-      let cx = y1 * z2 - z1 * y2;
-      let cy = z1 * x2 - x1 * z2;
-      let cz = x1 * y2 - y1 * x2;
-      assert!((cx - 0.0).abs() < 1e-10);
-      assert!((cy - 0.0).abs() < 1e-10);
-      assert!((cz - 0.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec3_cross_same_vector() {
-    // v × v = (0,0,0): (1,2,3) × (1,2,3)
-    let a = Value::Vec3(Box::new(f(1.0)), Box::new(f(2.0)), Box::new(f(3.0)));
-    let b = Value::Vec3(Box::new(f(1.0)), Box::new(f(2.0)), Box::new(f(3.0)));
-    if let (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) = (a, b) {
-      let x1 = Value::extract_float(ax);
-      let y1 = Value::extract_float(ay);
-      let z1 = Value::extract_float(az);
-      let x2 = Value::extract_float(bx);
-      let y2 = Value::extract_float(by);
-      let z2 = Value::extract_float(bz);
-      let cx = y1 * z2 - z1 * y2;
-      let cy = z1 * x2 - x1 * z2;
-      let cz = x1 * y2 - y1 * x2;
-      assert!((cx - 0.0).abs() < 1e-10);
-      assert!((cy - 0.0).abs() < 1e-10);
-      assert!((cz - 0.0).abs() < 1e-10);
-    }
-  }
-
-  #[test]
-  fn test_vec3_cross_negative() {
-    // (-1,2,-3) × (4,-5,6) = (-3,-6,-3)
-    let a = Value::Vec3(Box::new(f(-1.0)), Box::new(f(2.0)), Box::new(f(-3.0)));
-    let b = Value::Vec3(Box::new(f(4.0)), Box::new(f(-5.0)), Box::new(f(6.0)));
-    if let (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) = (a, b) {
-      let x1 = Value::extract_float(ax);
-      let y1 = Value::extract_float(ay);
-      let z1 = Value::extract_float(az);
-      let x2 = Value::extract_float(bx);
-      let y2 = Value::extract_float(by);
-      let z2 = Value::extract_float(bz);
-      let cx = y1 * z2 - z1 * y2;
-      let cy = z1 * x2 - x1 * z2;
-      let cz = x1 * y2 - y1 * x2;
-      assert!((cx - (-3.0)).abs() < 1e-10);
-      assert!((cy - (-6.0)).abs() < 1e-10);
-      assert!((cz - (-3.0)).abs() < 1e-10);
-    }
   }
 
   // ==================== Checked arithmetic helpers ====================
@@ -5158,5 +6575,111 @@ mod tests {
   fn test_checked_neg_value_ok() {
     let result = checked_neg_value(&IrType::I8, &Value::Int(5)).unwrap();
     assert!(matches!(result, Value::Int(-5)));
+  }
+
+  /// The FFI text scan counts code points by leading bytes and returns the
+  /// number of bytes they occupy, then requires a terminator there
+  /// (LDP-0003 §3.3.2). "héllo" is five code points in six bytes.
+  #[test]
+  fn ffi_text_scan_counts_leading_bytes() {
+    let mut mem = MemoryManager::new();
+    let base = mem
+      .alloc_bytes_copy(b"h\xC3\xA9llo\0")
+      .expect("allocate a terminated UTF-8 buffer");
+    assert_eq!(ffi_text_scan_bytes(&mem, base, 0, 5), 6);
+  }
+
+  /// A zero-count text return reads no byte, so a null pointer is acceptable
+  /// (the `n == 0` rule of LDP-0003 §3.3.2).
+  #[test]
+  fn ffi_text_scan_zero_count_dereferences_nothing() {
+    let mem = MemoryManager::new();
+    assert_eq!(ffi_text_scan_bytes(&mem, 0, 0, 0), 0);
+  }
+
+  /// A missing `Ret` operand is an internal error, not a silent `None` that the
+  /// caller turns into a default return value (silent-errors audit, HIGH).
+  #[test]
+  fn block_execution_rejects_a_missing_return_value() {
+    let module = Module::new_empty("test");
+    let mut block = BasicBlock::new(BlockId::new(0), "entry");
+    block.push(Instruction::Ret {
+      val: ValueId::new(7),
+    });
+    let mut values = HashMap::new();
+    let mut mem = MemoryManager::new();
+    let mut error_stack = Vec::new();
+
+    let result = execute_block_with_return(
+      &module,
+      &block,
+      &mut values,
+      &mut mem,
+      &HashMap::new(),
+      &mut error_stack,
+    );
+    assert!(
+      result.is_err(),
+      "a missing Ret operand must fail instead of returning a default"
+    );
+  }
+
+  /// An unexpected branch-condition type is a runtime error, not `false`.
+  #[test]
+  fn block_execution_rejects_a_non_boolean_branch_condition() {
+    let module = Module::new_empty("test");
+    let mut block = BasicBlock::new(BlockId::new(0), "entry");
+    block.push(Instruction::CondBr {
+      cond: ValueId::new(1),
+      then_block: BlockId::new(0),
+      else_block: BlockId::new(0),
+    });
+    let mut values = HashMap::new();
+    values.insert(ValueId::new(1), Value::Float(1.0));
+    let mut mem = MemoryManager::new();
+    let mut error_stack = Vec::new();
+
+    let result = execute_block_with_return(
+      &module,
+      &block,
+      &mut values,
+      &mut mem,
+      &HashMap::new(),
+      &mut error_stack,
+    );
+    assert!(
+      result.is_err(),
+      "a float branch condition must fail instead of taking the else path"
+    );
+  }
+
+  /// A failing non-call instruction propagates its error out of the block.
+  #[test]
+  fn block_execution_propagates_a_non_call_instruction_error() {
+    let module = Module::new_empty("test");
+    let mut block = BasicBlock::new(BlockId::new(0), "entry");
+    block.push(Instruction::Add {
+      dst: ValueId::new(2),
+      lhs: ValueId::new(0),
+      rhs: ValueId::new(1),
+    });
+    let mut values = HashMap::new();
+    values.insert(ValueId::new(0), Value::Bool(true));
+    values.insert(ValueId::new(1), Value::Bool(false));
+    let mut mem = MemoryManager::new();
+    let mut error_stack = Vec::new();
+
+    let result = execute_block_with_return(
+      &module,
+      &block,
+      &mut values,
+      &mut mem,
+      &HashMap::new(),
+      &mut error_stack,
+    );
+    assert!(
+      result.is_err(),
+      "an Add type mismatch must propagate instead of being printed and ignored"
+    );
   }
 }

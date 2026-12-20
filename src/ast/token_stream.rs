@@ -290,7 +290,7 @@ fn classify_gap_text(gap: &str, gap_offset: usize, full_source: &str, out: &mut 
     ("has no value", TokenKind::Operator),
     ("#type of", TokenKind::Operator),
     ("#unit of", TokenKind::Operator),
-    ("#size of", TokenKind::Operator),
+    ("size of", TokenKind::Operator),
     // Multi-word I/O
     ("write inline", TokenKind::Keyword),
     ("add error", TokenKind::Keyword),

@@ -49,21 +49,24 @@
 
 use crate::ast::Spanned;
 use crate::ast::definitions::{
-  AddErrorStmt, AlertStmt, AllocateExpr, ArrayLiteral, AssertStmt, AssignStmt, AttachedComments,
-  BaseType, BinaryOp, BoolLiteral, CharLiteral, CompilerConstKind, CompoundAssignStmt, CompoundOp,
-  DebugStmt, EnumDefStmt, ExitProgramStmt, Expr, FloatLiteral, FnCall, FnDefStmt, HexLiteral,
-  IfStmt, IntLiteral, LogStmt, LoopStmt, MatchStmt, MissingCodeStmt, ParameterPassMode, Program,
-  ReleaseStmt, ReturnStmt, ReturnTypeKind, SourceLocation, StderrStmt, StdinStmt, StdoutStmt, Stmt,
-  StringLiteral, StringPart, SwitchCase, SwitchPattern, SwitchPatternField, SwitchStmt,
-  TypeDefStmt, TypeName, UintLiteral, UnaryExpr, UnaryOp, ValueAtAssignStmt, VarDefStmt, WhenStmt,
+  AddErrorStmt, AlertStmt, AllocateExpr, ArrayIndex, ArrayLiteral, AssertStmt, AssignStmt,
+  AttachedComments, BaseType, BinaryExpr, BinaryOp, BoolLiteral, CharLiteral, CompilerConstKind,
+  CompoundAssignStmt, CompoundOp, DebugStmt, EnumDefStmt, ExitProgramStmt, Expr, FloatLiteral,
+  FnCall, FnDefStmt, FnSignatureStmt, GrowStmt, HexLiteral, IdentifierExpr, IfStmt, IntLiteral,
+  LogStmt, LoopStmt, MatchStmt, MemberAccess, MissingCodeStmt, ParameterPassMode, Program,
+  ReleaseStmt, ReturnStmt, ReturnTypeKind, ShrinkStmt, SourceLocation, StderrStmt, StdinStmt,
+  StdoutStmt, Stmt, StringLiteral, StringPart, SwitchCase, SwitchPattern, SwitchPatternField,
+  SwitchStmt, TypeDefStmt, TypeName, TypeOwnership, UintLiteral, UnaryExpr, UnaryOp,
+  ValueAtAssignStmt, VarDefStmt, WhenStmt,
 };
-use crate::error::{CompileResult, IrGenError};
+use crate::error::{CompileError, CompileResult, IrGenError};
 use crate::semantic_analysis::ConstValue;
 use crate::semantic_analysis::VarScope;
 use crate::semantic_analysis::const_eval::{
-  EvalResult, NumericFoldOp, fold_binary, fold_cmp, fold_neg, numeric_fold_op,
+  EvalResult, fold_binary_op, fold_bit_not, fold_concat, fold_neg, operator_fold,
 };
 use crate::semantic_analysis::expression_analysis::ExpressionAnalyzer;
+use crate::semantic_analysis::type_compatibility::{TypeChecker, TypeInference, is_array_type_str};
 use crate::semantic_analysis::{TypeCategory, TypeValidator};
 use pest::Parser;
 
@@ -74,15 +77,93 @@ enum OutputDest {
   Stderr,
 }
 
+/// Where a returned dynamic array's payload lives (LDP-0003 §3.1.2).
+enum DynamicArrayReturnSource {
+  /// A local slot (including a by-value parameter): the payload transfers to the
+  /// caller with no copy, and the callee's cleanup must not release it.
+  Local(ValueId),
+  /// A global or imported global: static/shared storage is never moved-from and
+  /// must never reach the heap deallocator, so the return materialises a heap
+  /// copy.
+  Global,
+  /// A value that only borrows buffers owned elsewhere — an array element, a
+  /// rectangular row (`m[i]`), or a struct field. Its owner keeps the payload,
+  /// so the return materialises a heap copy (LDP-0003 §3.1.2).
+  Borrowed,
+  /// An rvalue this frame already owns (for example a call result): it moves out
+  /// as-is.
+  OwnedRvalue,
+}
+
 /// Name of the hidden IR global that records the uptime of the most recently
 /// emitted log statement, used to compute the delta column. It is initialized to
 /// `u64::MAX` (the "never logged" sentinel) and updated on every emitted log.
 const LOG_LAST_UPTIME_GLOBAL: &str = "__lale_log_last_uptime";
+
+/// A variant's payload fields, as `(variant name, discriminant, fields)`, where a
+/// field is its variant field index and IR type (T-044).
+type EnumVariantFields = Vec<(String, usize, Vec<(u32, IrType)>)>;
+
+/// Where a resize target's descriptor lives (LDP-0003 §2.1.8).
+struct ResizeTarget {
+  /// Address of the descriptor words (the variable slot, a jagged row inside an
+  /// outer payload, or an unowned copy of a struct field).
+  descriptor: ValueId,
+  /// The target array's declared IR type.
+  array_type: IrType,
+  /// Set for a struct field: the containing value must be rebuilt after the
+  /// descriptor changes (the aggregate-field rule).
+  field: Option<ResizeFieldCommit>,
+}
+
+/// The containing struct of a field resize target.
+///
+/// The field is replaced in the parent *value* and every ancestor is rebuilt
+/// before the root is stored back, so a resize commits through the same value
+/// path an assignment uses (LDP-0003 §2.1.8).
+struct ResizeFieldCommit {
+  /// Where the rebuilt root value is stored (a variable slot or a reference
+  /// target).
+  store_ptr: ValueId,
+  /// The value that contains the resized field.
+  parent_value: ValueId,
+  /// `(parent value, struct name, field index)`, root first, above
+  /// `parent_value`. Empty for a direct field of `store_ptr`.
+  ancestors: Vec<(ValueId, String, u32)>,
+  struct_name: String,
+  field_index: u32,
+}
+
+/// An evaluated resize initialiser.
+///
+/// `Skip` is the `nothing` case: the grow is skipped and nothing is evaluated
+/// further. `Present` is an owned descriptor in a fresh slot; its elements are
+/// moved into the target and its buffer is released afterwards.
+enum ResizeInitializer {
+  Skip,
+  Present { slot: ValueId, array_type: IrType },
+}
+
+/// Where an element-wise array operation takes one operand per iteration
+/// (LDP-0003 §3.7).
+#[derive(Debug, Clone, Copy)]
+enum ElementSource {
+  /// The payload pointer of an array operand: one element per iteration.
+  Array(ValueId),
+  /// A loop-invariant scalar (scalar × array).
+  Scalar(ValueId),
+}
+
+/// A resolved array operand: the address of its descriptor and its array type.
+/// `None` means the expression is not an array (a scalar operand, or a scalar
+/// literal).
+type ResolvedArrayOperand = Option<(ValueId, IrType)>;
+
 use crate::ir::builder::IrBuilder;
 use crate::ir::function::Linkage;
 use crate::ir::types::IrType;
 use crate::ir::values::{BlockId, GlobalId, ValueId};
-use crate::ir::{Constant, Instruction, Module};
+use crate::ir::{Constant, FfiReturnMode, FfiReturnShape, FfiReturnSpec, Instruction, Module};
 use crate::semantic_analysis::SqliteSymbolManager;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -109,6 +190,79 @@ struct TypeLayout {
   field_types: Vec<IrType>,
   /// Physical unit of each field (None if unitless)
   field_units: Vec<Option<String>>,
+}
+
+/// Pure mapping from a source `BaseType` to an `IrType`. Carries no generator
+/// state, so it is reusable and directly testable.
+pub fn base_type_to_ir_type_free(base_type: &BaseType) -> IrType {
+  match base_type {
+    BaseType::U8 => IrType::U8,
+    BaseType::I8 => IrType::I8,
+    BaseType::U16 => IrType::U16,
+    BaseType::I16 => IrType::I16,
+    BaseType::U32 => IrType::U32,
+    BaseType::I32 => IrType::I32,
+    BaseType::U64 => IrType::U64,
+    BaseType::I64 => IrType::I64,
+    BaseType::F16 => IrType::F16,
+    BaseType::F32 => IrType::F32,
+    BaseType::F64 => IrType::F64,
+    BaseType::Bool => IrType::Bool,
+    BaseType::Text => IrType::struct_ref("text"),
+    BaseType::Byte => IrType::Byte,
+    BaseType::Char => IrType::U32,
+    BaseType::Pointer => IrType::raw_ptr(),
+    BaseType::Custom(name) => IrType::struct_ref(name),
+  }
+}
+
+/// Pure mapping from a source `TypeName` to an `IrType` (LDP-0003).
+///
+/// The array form maps to `IrType::DynamicArray` with the element and **rank
+/// only**. Extents are values, not part of the type, so they are never folded in
+/// — `array of i32 of 5 elements` and `array of i32` are the same type (§2.1.1,
+/// §2.1.10, §2.1.12). The fixed `[N x T]` IR type survives only for `inline`
+/// struct fields, which `inline_field_ir_type` builds.
+pub fn type_name_to_ir_type_free(type_name: &TypeName) -> IrType {
+  let mut ty = if let Some(element) = &type_name.array_element {
+    // Rank is part of the type; the count is not.
+    let element_ir = type_name_to_ir_type_free(element);
+    IrType::dynamic_array(element_ir, type_name.rank.max(1))
+  } else {
+    base_type_to_ir_type_free(&type_name.base_type)
+  };
+
+  if type_name.is_optional {
+    ty = IrType::optional(ty);
+  }
+  // A reference is a non-owning value pointing at a descriptor copy of the
+  // wrapped type (LDP-0003 §3.1.4). `view of T` stays gated in semantic
+  // analysis, so reaching here with a view is an invariant violation handled by
+  // the semantic gate rather than a silent fallback.
+  match type_name.ownership {
+    TypeOwnership::Owned => ty,
+    TypeOwnership::Ref { .. } => IrType::reference(ty),
+    TypeOwnership::View { .. } => ty,
+  }
+}
+
+/// Fixed `[N x T]` IR type of an `inline` field (LDP-0003 §3.2.1). Inline fields
+/// carry compile-time extents and have no descriptor; the extent is part of the
+/// field's byte layout, not of the dynamic-array type.
+pub fn inline_field_ir_type(type_name: &TypeName) -> IrType {
+  let mut base = match &type_name.array_element {
+    Some(element) => type_name_to_ir_type_free(element),
+    None => type_name_to_ir_type_free(type_name),
+  };
+  for dim_expr in type_name.array_dimensions.iter().rev() {
+    let size = match dim_expr {
+      Expr::UintLiteral(lit) => lit.value,
+      Expr::IntLiteral(lit) => lit.value as u64,
+      _ => ice!("inline array extent must be a compile-time constant (LDP-0003 §3.2.1)"),
+    };
+    base = IrType::array(base, size);
+  }
+  base
 }
 
 /// Returns true if a test case should run under the active `--filter` patterns.
@@ -152,6 +306,11 @@ pub struct IrGenerator<'a> {
   symbol_manager: Option<&'a crate::semantic_analysis::SqliteSymbolManager>,
   /// Current function name (for __function__ compiler constant)
   current_function: Option<String>,
+  /// The current function's database-qualified name, used to look up the
+  /// Qualified function name used by the symbol database while generating a
+  /// user-defined function body, so the stack-lowering flag stored per variable
+  /// can be queried (LDP-0003 §6.1.3). `None` outside a user-defined function.
+  current_fn_db_name: Option<String>,
   /// Current function return type (for optional wrapping in returns)
   current_return_type: Option<IrType>,
   /// The shared epilogue block (single cleanup path for all returns).
@@ -218,6 +377,10 @@ pub struct IrGenerator<'a> {
   /// transferred (stored in a global, passed to a function that takes ownership).
   /// The auto-free pass skips these variables.
   consumed_text_allocas: HashSet<ValueId>,
+  /// Allocations of `switch` payload bindings. A binding is a shallow view of the
+  /// enum's own payload (T-044), so the frame cleanup must not release what the
+  /// enum still owns.
+  borrowed_bindings: HashSet<ValueId>,
   /// Allocas whose str *data* transfers to the caller but whose alloca wrapper
   /// is temporary and should still be reclaimed at function exit (e.g. a local
   /// `str` variable returned by value).
@@ -228,6 +391,63 @@ pub struct IrGenerator<'a> {
   /// On-exit statements collected during function body generation.
   /// Emitted before every return and at end-of-function, in registration order.
   on_exit_stmts: Vec<Stmt>,
+  /// Values produced while generating the current statement that own heap data
+  /// but have not yet been moved into storage. The end of the statement releases
+  /// them (LDP-0003 §3.1.2). Entries below the innermost frame's watermark were
+  /// produced by an enclosing statement, which is responsible for releasing them.
+  statement_temporaries: Vec<(ValueId, IrType)>,
+  /// One entry per open statement: the `statement_temporaries` watermark and the
+  /// block the statement started in. A temporary is registered only when it is
+  /// defined in that block, because a value created inside a conditional branch
+  /// may never execute while the statement's continuation still runs.
+  statement_temp_frames: Vec<(usize, Option<BlockId>)>,
+  /// Cleanup frames of the enclosing partial copy while an expression is being
+  /// generated inside it (a literal element or a fill seed). A copy reached
+  /// through expression generation merges these frames, so a failure inside a
+  /// nested call releases the enclosing payloads (LDP-0003 Annex B). Empty
+  /// outside such an expression.
+  copy_frames: Vec<CopyCleanup>,
+}
+
+/// One frame of a partially built copy that must be released if a deeper
+/// allocation fails (LDP-0003 Z3.17).
+///
+/// A copy allocates its buffers first and each owning member afterwards, so a
+/// failure inside a member's copy leaves the enclosing frames' payloads — and
+/// the members already built — allocated. Recording each frame lets the failure
+/// path release them before the abort, innermost first: a member is only stored
+/// into its parent after its own copy has succeeded, so the reverse order can
+/// never double-free.
+#[derive(Clone)]
+enum CopyCleanup {
+  /// A dynamic-array payload with the elements already stored in it.
+  Elements {
+    /// The destination payload: the elements copied so far live here.
+    payload: ValueId,
+    /// How many elements have already been stored, as an `i64` value. It is the
+    /// progress at the point where a deeper allocation can fail, so it must be a
+    /// value in scope there rather than a slot read at failure time.
+    count: ValueId,
+    /// The element type, which decides how each copied element is destroyed.
+    element: IrType,
+    /// Whether the payload lives in a frame slot (LDP-0003 §6.1.3). The frame
+    /// reclaims the slot, so the failure cleanup must destroy the elements it
+    /// holds but must not free the payload as a heap buffer.
+    payload_is_stack: bool,
+  },
+  /// An owning aggregate value already copied (a struct field, or a value stored
+  /// by a nested copy). The failure path releases its heap buffers.
+  Value { value: ValueId, ty: IrType },
+}
+
+/// How a function-local array initialiser qualifies for the count-never-changes
+/// stack lowering (LDP-0003 §6.1.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StackArrayPlan {
+  /// A literal or fill clause whose shape folds to a compile-time constant.
+  Literal,
+  /// A `.dimensions` result, whose count is the operand's rank.
+  Dimensions,
 }
 
 impl<'a> IrGenerator<'a> {
@@ -302,6 +522,7 @@ impl<'a> IrGenerator<'a> {
       loop_header_stack: Vec::new(),
       symbol_manager: None,
       current_function: None,
+      current_fn_db_name: None,
       current_return_type: None,
       current_epilogue: None,
       current_return_slot: None,
@@ -323,9 +544,13 @@ impl<'a> IrGenerator<'a> {
       use_color: true,
       redirect_diagnostics_to_stdout: false,
       consumed_text_allocas: HashSet::new(),
+      borrowed_bindings: HashSet::new(),
       transferred_text_data: HashSet::new(),
       param_names: HashSet::new(),
       on_exit_stmts: Vec::new(),
+      statement_temporaries: Vec::new(),
+      statement_temp_frames: Vec::new(),
+      copy_frames: Vec::new(),
     }
   }
 
@@ -408,13 +633,14 @@ impl<'a> IrGenerator<'a> {
   /// function scope that haven't been returned or otherwise transferred.
   /// Parameters and consumed (returned) str allocas are skipped.
   ///
-  /// Frees string data first (via the `.ptr` field), then frees every stack
-  /// slot (alloca) in the frame — mirroring how an AOT backend reclaims a
-  /// whole stack frame on return.
+  /// Frees string data first (via the `.ptr` field), then releases the payloads
+  /// dynamic arrays own, then frees every stack slot (alloca) in the frame —
+  /// mirroring how an AOT backend reclaims a whole stack frame on return.
   fn emit_auto_free(&mut self) {
     self.emit_text_data_auto_free();
+    self.emit_dynamic_array_auto_destroy();
 
-    // Second pass: free every stack slot (alloca) in this function's frame.
+    // Third pass: free every stack slot (alloca) in this function's frame.
     // All allocas are hoisted to the entry block, so this is the whole frame.
     // Consumed (returned/transferred) allocas are skipped.
     let allocas = self.collect_function_allocas();
@@ -425,6 +651,242 @@ impl<'a> IrGenerator<'a> {
           .call_void_named("__lale_free_pointer", vec![alloca]);
       }
     }
+  }
+
+  /// Emit `Destroy` for every local dynamic array in scope.
+  ///
+  /// A dynamic array owns the buffer its descriptor points at, so the buffer is
+  /// released before the frame's allocas are freed (LDP-0003 §4.2.4). Only the
+  /// innermost scope is considered — the function frame or test case being left;
+  /// globals live in the global scope and their lifetime is the program's, so
+  /// reclaiming them is a separate pass. Parameters are caller-owned and are
+  /// skipped.
+  fn emit_dynamic_array_auto_destroy(&mut self) {
+    // Collect first: emitting instructions needs `&mut self`.
+    let mut candidates: Vec<(ValueId, IrType)> = Vec::new();
+    if let Some(scope) = self.scope_stack.last() {
+      for (name, info) in scope {
+        if info.global_id.is_some()
+          || self.param_names.contains(name)
+          || self.borrowed_bindings.contains(&info.allocation)
+        {
+          continue;
+        }
+        if self.type_owns_dynamic_array(&info.var_type) {
+          candidates.push((info.allocation, info.var_type.clone()));
+        }
+      }
+    }
+    for (slot, ty) in candidates {
+      self.emit_owned_value_destroy(slot, &ty);
+    }
+  }
+
+  /// Emit destruction of every dynamic-array payload owned by the storage at
+  /// `addr` whose type is `ty`, recursing through struct fields and optional
+  /// payloads (LDP-0003 §2.1.8, §3.1.2).
+  ///
+  /// A bare descriptor or an optional one is destroyed at its own address: a
+  /// struct's descriptor field is laid out as words at its ABI offset. A struct
+  /// with owning fields is loaded and its fields destroyed in registers instead
+  /// — see `emit_register_value_destroy` — which does not depend on how the
+  /// interpreter materialises a field.
+  ///
+  /// `text` / `binary` data is freed by the separate text pass, and a reference
+  /// owns nothing, so neither is visited here.
+  fn emit_owned_value_destroy(&mut self, addr: ValueId, ty: &IrType) {
+    match ty {
+      IrType::DynamicArray { .. } => self.emit_dynamic_array_destroy(addr, ty.clone()),
+      IrType::Optional(inner) if matches!(inner.as_ref(), IrType::DynamicArray { .. }) => {
+        self.emit_optional_dynamic_array_destroy(addr, inner);
+      }
+      _ if self.type_owns_dynamic_array(ty) => {
+        let value = self.builder.load(addr, ty.clone());
+        self.emit_register_value_destroy(value, ty);
+      }
+      _ => {}
+    }
+  }
+
+  /// Destroy the array payloads reachable from an in-register aggregate value.
+  ///
+  /// A descriptor value is materialised in its own slot first, so the same
+  /// address-based destructor and element loop run as for a stored array.
+  fn emit_register_value_destroy(&mut self, value: ValueId, ty: &IrType) {
+    match ty {
+      IrType::DynamicArray { .. } => {
+        let slot = self.builder.alloca(ty.clone());
+        self.builder.store(value, slot);
+        self.emit_dynamic_array_destroy(slot, ty.clone());
+      }
+      IrType::Optional(inner) if matches!(inner.as_ref(), IrType::DynamicArray { .. }) => {
+        let slot = self.builder.alloca(ty.clone());
+        self.builder.store(value, slot);
+        self.emit_optional_dynamic_array_destroy(slot, inner);
+      }
+      IrType::Optional(inner) => {
+        let struct_name = self.ensure_optional_struct(inner);
+        let present = self
+          .builder
+          .extract_field(value, &struct_name, 0, IrType::Bool);
+        let destroy_block = self.builder.create_block("destroy.reg_optional");
+        let exit = self.builder.create_block("destroy.reg_optional.exit");
+        self.builder.cond_br(present, destroy_block, exit);
+        self.builder.position_at(destroy_block);
+        let payload = self
+          .builder
+          .extract_field(value, &struct_name, 1, inner.as_ref().clone());
+        self.emit_register_value_destroy(payload, inner);
+        self.builder.br(exit);
+        self.builder.position_at(exit);
+      }
+      IrType::Struct { name } if self.enum_variants.contains_key(name) => {
+        // An enum's payload belongs to its **active** variant, so the destructor
+        // dispatches on the discriminant. Only array payloads are handled here;
+        // `text` data is released by the separate text pass, as it is for every
+        // other aggregate (T-044).
+        let enum_name = name.clone();
+        let cases: EnumVariantFields = self
+          .enum_variant_payload_fields(&enum_name)
+          .into_iter()
+          .map(|(variant, index, fields)| {
+            let owning: Vec<(u32, IrType)> = fields
+              .into_iter()
+              .filter(|(_, field_ty)| self.type_owns_dynamic_array(field_ty))
+              .collect();
+            (variant, index, owning)
+          })
+          .filter(|(_, _, owning)| !owning.is_empty())
+          .collect();
+        if cases.is_empty() {
+          return;
+        }
+        // Read the payload through the **active variant** (T-044): spill the
+        // enum value into its word slot, load the slot as the variant struct in
+        // each case, and extract by the variant field index. Indexing the flat
+        // slot directly would need the field's byte offset converted to a word
+        // (a `text` spans three words), and the variant load keeps the layout
+        // typed for a backend.
+        let slot = self.builder.alloca(IrType::struct_ref(&enum_name));
+        self.builder.store(value, slot);
+        let disc = self
+          .builder
+          .extract_field(value, &enum_name, 0u32, IrType::I64);
+        let done = self.builder.create_block("destroy.enum.done");
+        for (variant, index, owning) in cases {
+          let variant_ty = format!("{enum_name}__{variant}");
+          let index_value = self.builder.const_int(IrType::I64, index as i64);
+          let is_this = self.builder.eq(disc, index_value);
+          let case = self.builder.create_block(format!("destroy.enum.{variant}"));
+          let next = self
+            .builder
+            .create_block(format!("destroy.enum.{variant}.next"));
+          self.builder.cond_br(is_this, case, next);
+          self.builder.position_at(case);
+          let variant_value = self.builder.load(slot, IrType::struct_ref(&variant_ty));
+          for (field_index, field_ty) in owning {
+            // A nested struct payload recurses through
+            // `emit_register_value_destroy`.
+            let field =
+              self
+                .builder
+                .extract_field(variant_value, &variant_ty, field_index, field_ty.clone());
+            self.emit_register_value_destroy(field, &field_ty);
+          }
+          self.builder.br(done);
+          self.builder.position_at(next);
+        }
+        self.builder.br(done);
+        self.builder.position_at(done);
+      }
+      IrType::Struct { name } if name != "text" && name != "binary" => {
+        let fields: Vec<(u32, IrType)> = match self.builder.module().struct_def(name) {
+          Some(def) => def
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, field_ty))| self.type_owns_dynamic_array(field_ty))
+            .map(|(index, (_, field_ty))| (index as u32, field_ty.clone()))
+            .collect(),
+          None => ice!("no struct definition for '{name}' while destroying its fields"),
+        };
+        for (index, field_ty) in fields {
+          let field = self
+            .builder
+            .extract_field(value, name.as_str(), index, field_ty.clone());
+          self.emit_register_value_destroy(field, &field_ty);
+        }
+      }
+      IrType::Array { element, size } if self.type_owns_dynamic_array(element) => {
+        for index in 0..*size {
+          let index_value = self.builder.const_int(IrType::I64, index as i64);
+          let element_value =
+            self
+              .builder
+              .extract_array_element(value, index_value, (**element).clone());
+          self.emit_register_value_destroy(element_value, element);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  /// Free the `text` / `binary` bytes owned by the storage at `addr` whose type
+  /// is `ty`, recursively through a struct, optional, or enum value. This is the
+  /// reassignment counterpart of `emit_text_data_auto_free`: the scope-exit
+  /// pass frees only the value that is live then, so an overwritten value must
+  /// be released before the new one is stored (LDP-0003 §3.1.2, T-040).
+  ///
+  /// Dynamic-array payloads are deliberately not walked here: their destructor
+  /// frees each element, and a second walk would double-free the same bytes.
+  fn emit_owned_text_destroy(&mut self, addr: ValueId, ty: &IrType) {
+    let value = if Self::collects_text_by_value(ty) {
+      self.builder.load(addr, ty.clone())
+    } else {
+      addr
+    };
+    let mut ptrs = Vec::new();
+    self.collect_text_allocas(value, ty, &mut ptrs);
+    for ptr in &ptrs {
+      self
+        .builder
+        .call_void_named("__lale_free_pointer", vec![*ptr]);
+    }
+  }
+
+  /// Free the `text` / `binary` bytes owned by an in-register value, the
+  /// counterpart of `emit_owned_text_destroy` for a value that has already been
+  /// loaded (LDP-0003 §3.1.2, T-040).
+  fn emit_register_text_destroy(&mut self, value: ValueId, ty: &IrType) {
+    if !Self::collects_text_by_value(ty) {
+      return;
+    }
+    let mut ptrs = Vec::new();
+    self.collect_text_allocas(value, ty, &mut ptrs);
+    for ptr in &ptrs {
+      self
+        .builder
+        .call_void_named("__lale_free_pointer", vec![*ptr]);
+    }
+  }
+
+  /// Destroy the payload of an optional dynamic array, when it is present.
+  ///
+  /// The optional layout is `{is_present, payload}`. An absent value's payload
+  /// is never initialised, so the destructor branches on the tag instead of
+  /// reading it.
+  fn emit_optional_dynamic_array_destroy(&mut self, slot: ValueId, inner: &IrType) {
+    let struct_name = self.ensure_optional_struct(inner);
+    let present_ptr = self.builder.get_field_ptr(slot, &struct_name, 0);
+    let present = self.builder.load(present_ptr, IrType::Bool);
+    let destroy_block = self.builder.create_block("destroy.optional_array");
+    let exit = self.builder.create_block("destroy.optional_array.exit");
+    self.builder.cond_br(present, destroy_block, exit);
+    self.builder.position_at(destroy_block);
+    let payload_ptr = self.builder.get_field_ptr(slot, &struct_name, 1);
+    self.emit_dynamic_array_destroy(payload_ptr, inner.clone());
+    self.builder.br(exit);
+    self.builder.position_at(exit);
   }
 
   /// Free string data owned by variables in the current scope (the last scope
@@ -439,6 +901,7 @@ impl<'a> IrGenerator<'a> {
           !self.param_names.contains(*name)
             && !self.consumed_text_allocas.contains(&info.allocation)
             && !self.transferred_text_data.contains(&info.allocation)
+            && !self.borrowed_bindings.contains(&info.allocation)
         })
         .map(|(_name, info)| (info.allocation, info.var_type.clone()))
         .collect()
@@ -531,6 +994,34 @@ impl<'a> IrGenerator<'a> {
       self.collect_text_allocas(value, ty, &mut to_free);
     }
 
+    // Globals from merged non-root modules (and the stdlib/builtins) are copied
+    // into this module without their own synthetic `main`, whose epilogue would
+    // have freed them. The root epilogue is the single program-end cleanup, so
+    // include every merged definition not already covered above. An `Import`
+    // entry is a placeholder for another module's storage, not a definition.
+    let mut covered: std::collections::HashSet<GlobalId> =
+      candidates.iter().filter_map(|(_, gid, _)| *gid).collect();
+    for (gid, _) in &self.suite_globals {
+      covered.insert(*gid);
+    }
+    let module_globals: Vec<(GlobalId, IrType)> = self
+      .builder
+      .module()
+      .globals
+      .iter()
+      .filter(|g| g.linkage != Linkage::Import && !covered.contains(&g.id))
+      .map(|g| (g.id, g.ty.clone()))
+      .collect();
+    for (gid, ty) in module_globals {
+      let addr = self.builder.global_addr(gid);
+      let value = if Self::collects_text_by_value(&ty) {
+        self.builder.load(addr, ty.clone())
+      } else {
+        addr
+      };
+      self.collect_text_allocas(value, &ty, &mut to_free);
+    }
+
     for ptr in &to_free {
       self
         .builder
@@ -538,24 +1029,178 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// Emit `Destroy` for every dynamic-array GLOBAL at program exit.
+  ///
+  /// A global descriptor is static storage, so only the payload it owns is
+  /// released (LDP-0003 §4.2.4). The address is re-derived through `global_addr`
+  /// for the same dominance reason as `emit_global_text_auto_free`: the original
+  /// `globaladdr` may sit inside a mode-guarded block that the other mode skips.
+  /// Suite-scope globals are not in the global scope map (their scope is popped
+  /// before the epilogue), so their tracked ids are walked too.
+  fn emit_global_dynamic_array_auto_destroy(&mut self) {
+    // Collect first: emitting instructions needs `&mut self`.
+    let mut candidates: Vec<(GlobalId, IrType)> = Vec::new();
+    if let Some(global_scope) = self.scope_stack.first() {
+      for info in global_scope.values() {
+        // Locals never live in the global scope, so every entry carries an id.
+        if let Some(gid) = info.global_id
+          && self.type_owns_dynamic_array(&info.var_type)
+        {
+          candidates.push((gid, info.var_type.clone()));
+        }
+      }
+    }
+    for (gid, ty) in &self.suite_globals {
+      if self.type_owns_dynamic_array(ty) {
+        candidates.push((*gid, ty.clone()));
+      }
+    }
+
+    // Globals from merged non-root modules (and the stdlib/builtins) are copied
+    // into this module without their own synthetic `main`, whose epilogue would
+    // have released them. The root epilogue is the single program-end cleanup,
+    // so include every merged definition not already covered above. An `Import`
+    // entry is a placeholder for another module's storage, not a definition.
+    let mut covered: std::collections::HashSet<GlobalId> =
+      candidates.iter().map(|(gid, _)| *gid).collect();
+    for (gid, _) in &self.suite_globals {
+      covered.insert(*gid);
+    }
+    let module_globals: Vec<(GlobalId, IrType)> = self
+      .builder
+      .module()
+      .globals
+      .iter()
+      .filter(|g| g.linkage != Linkage::Import && !covered.contains(&g.id))
+      .filter(|g| self.type_owns_dynamic_array(&g.ty))
+      .map(|g| (g.id, g.ty.clone()))
+      .collect();
+    candidates.extend(module_globals);
+
+    for (gid, ty) in candidates {
+      let addr = self.builder.global_addr(gid);
+      self.emit_owned_value_destroy(addr, &ty);
+    }
+  }
+
+  /// True when a value of this type owns at least one dynamic-array payload,
+  /// directly or through a struct field, optional payload, or fixed-array
+  /// element.
+  ///
+  /// This is the destruction predicate, deliberately narrower than
+  /// `type_owns_heap_data`: `text` / `binary` bytes have their own auto-free
+  /// pass, and visiting them here would free the same buffer twice.
+  fn type_owns_dynamic_array(&self, ty: &IrType) -> bool {
+    match ty {
+      IrType::DynamicArray { .. } => true,
+      IrType::Optional(inner) => self.type_owns_dynamic_array(inner),
+      IrType::Struct { name } if name == "text" || name == "binary" => false,
+      // An enum owns an array when any of its variants carries one. The enum's
+      // own struct is a word slot, so the variant structs are the only place the
+      // field types are visible (T-044).
+      IrType::Struct { name } if self.enum_variants.contains_key(name) => self
+        .enum_variant_payload_fields(name)
+        .iter()
+        .any(|(_, _, fields)| {
+          fields
+            .iter()
+            .any(|(_, field_ty)| self.type_owns_dynamic_array(field_ty))
+        }),
+      IrType::Struct { name } => self.builder.module().struct_def(name).is_some_and(|def| {
+        def
+          .fields
+          .iter()
+          .any(|(_, field_ty)| self.type_owns_dynamic_array(field_ty))
+      }),
+      IrType::Array { element, .. } => self.type_owns_dynamic_array(element),
+      _ => false,
+    }
+  }
+
+  /// Every variant of `enum_name`, as `(variant name, discriminant, payload
+  /// fields)`, where a payload field is its **variant field index** and IR type.
+  ///
+  /// The variant struct carries the discriminant at field 0, so payload fields
+  /// start at index 1. The enum's own struct knows nothing about them: it is a
+  /// word slot sized for the widest variant (T-044).
+  fn enum_variant_payload_fields(&self, enum_name: &str) -> EnumVariantFields {
+    let variants = match self.enum_variants.get(enum_name) {
+      Some(variants) => variants.clone(),
+      None => return Vec::new(),
+    };
+    variants
+      .into_iter()
+      .map(|(variant, index)| {
+        let variant_ty = format!("{enum_name}__{variant}");
+        let fields = self
+          .builder
+          .module()
+          .struct_def(&variant_ty)
+          .map(|def| {
+            def
+              .fields
+              .iter()
+              .enumerate()
+              .skip(1)
+              .map(|(position, (_, field_ty))| (position as u32, field_ty.clone()))
+              .collect()
+          })
+          .unwrap_or_default();
+        (variant, index, fields)
+      })
+      .collect()
+  }
+
+  /// True for a by-value parameter that already arrives owning its array
+  /// payload — a bare descriptor or an optional descriptor — so the callee
+  /// adopts it instead of copying again (LDP-0003 §3.1.2).
+  fn is_owning_array_parameter(ty: &IrType) -> bool {
+    match ty {
+      IrType::DynamicArray { .. } => true,
+      IrType::Optional(inner) => matches!(inner.as_ref(), IrType::DynamicArray { .. }),
+      _ => false,
+    }
+  }
+
   /// Whether a value of this type is loaded (rather than treated as a pointer)
-  /// before its nested `str` data is collected for auto-free. Structs,
-  /// optionals, and vectors are in-register values once loaded; arrays stay
-  /// pointer-like in the IR.
+  /// before its nested `str` data is collected for auto-free. Structs and
+  /// optionals are in-register values once loaded; arrays stay pointer-like in
+  /// the IR.
   fn collects_text_by_value(ty: &IrType) -> bool {
-    matches!(
-      ty,
-      IrType::Struct { .. }
-        | IrType::Optional(_)
-        | IrType::Vec2(_)
-        | IrType::Vec3(_)
-        | IrType::Vec4(_)
-    )
+    matches!(ty, IrType::Struct { .. } | IrType::Optional(_))
+  }
+
+  /// Append the field path of every `text` / `binary` leaf reachable from an
+  /// enum variant field. The path starts at the variant struct and then follows
+  /// nested structs and optionals, so a struct payload with several text fields
+  /// yields one path per buffer (review T-054).
+  fn collect_text_field_paths(&self, ty: &IrType, path: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
+    match ty {
+      IrType::Struct { name } if matches!(name.as_str(), "text" | "binary") => {
+        out.push(path.clone());
+      }
+      IrType::Struct { name } => {
+        if let Some(def) = self.builder.module().struct_def(name) {
+          for (index, (_, field_ty)) in def.fields.iter().enumerate() {
+            path.push(index as u32);
+            self.collect_text_field_paths(field_ty, path, out);
+            path.pop();
+          }
+        }
+      }
+      IrType::Optional(inner) => {
+        // The optional struct's payload is field 1.
+        path.push(1);
+        self.collect_text_field_paths(inner, path, out);
+        path.pop();
+      }
+      _ => {}
+    }
   }
 
   /// Recursively collect the `.ptr` values of text data owned by an aggregate
-  /// value (a struct, enum, optional, vector, or array). For a `str`, extracts
-  /// the `.ptr` field directly. Structs, optionals, and vectors are in-register
+  /// value (a struct, enum, optional, or array). For a `str`, extracts
+  /// the `.ptr` field directly. Structs and optionals are in-register
   /// values; arrays are pointer-like, so their `value` is a pointer.
   fn collect_text_allocas(&mut self, value: ValueId, ty: &IrType, out: &mut Vec<ValueId>) {
     match ty {
@@ -564,6 +1209,106 @@ impl<'a> IrGenerator<'a> {
           .builder
           .extract_field(value, name, 0, IrType::raw_ptr());
         out.push(ptr);
+      }
+      IrType::Struct { name } if self.enum_variants.contains_key(name) => {
+        // An enum's active variant is known only at run time, so each text
+        // pointer is selected through its own slot, initialized to null.
+        // A variant may own several text buffers (directly or through a struct
+        // payload), so the slot count is the largest leaf count across variants
+        // (review T-054).
+        let variants = self.enum_variants.get(name).cloned().unwrap_or_default();
+        // (variant name, discriminant, text-field paths from the variant struct)
+        type Case = (String, usize, Vec<Vec<u32>>);
+        let mut cases: Vec<Case> = Vec::new();
+        let mut max_leaves = 0;
+        for (variant, index) in &variants {
+          let variant_ty = format!("{name}__{variant}");
+          let Some(def) = self.builder.module().struct_def(&variant_ty) else {
+            continue;
+          };
+          let mut leaves = Vec::new();
+          for (field_index, (_, field_ty)) in def.fields.iter().enumerate().skip(1) {
+            let mut path = vec![field_index as u32];
+            self.collect_text_field_paths(field_ty, &mut path, &mut leaves);
+          }
+          if !leaves.is_empty() {
+            max_leaves = max_leaves.max(leaves.len());
+            cases.push((variant.clone(), *index, leaves));
+          }
+        }
+        // No variant owns text: nothing to collect, and a null pointer must not
+        // enter the free list.
+        if cases.is_empty() {
+          return;
+        }
+        let slots: Vec<ValueId> = (0..max_leaves)
+          .map(|_| {
+            let slot = self.builder.alloca(IrType::raw_ptr());
+            let null = self.builder.const_null();
+            self.builder.store(null, slot);
+            slot
+          })
+          .collect();
+        // Read the payload through the **active variant** (T-044, T-054): the
+        // enum value is spilled into its word slot and each case loads the
+        // slot as its variant struct, then walks the variant-relative field
+        // indices. The flat slot cannot be indexed by the variant field index
+        // because a `text` payload spans three words.
+        let enum_slot = self.builder.alloca(IrType::struct_ref(name));
+        self.builder.store(value, enum_slot);
+        let disc = self.builder.extract_field(value, name, 0, IrType::I64);
+        let done = self.builder.create_block("enum.text.done");
+        for (variant, index, leaves) in cases {
+          let variant_ty = format!("{name}__{variant}");
+          let index_value = self.builder.const_int(IrType::I64, index as i64);
+          let is_this = self.builder.eq(disc, index_value);
+          let case = self.builder.create_block(format!("enum.text.{variant}"));
+          let next = self
+            .builder
+            .create_block(format!("enum.text.{variant}.next"));
+          self.builder.cond_br(is_this, case, next);
+          self.builder.position_at(case);
+          let variant_value = self
+            .builder
+            .load(enum_slot, IrType::struct_ref(&variant_ty));
+          for (leaf_index, path) in leaves.iter().enumerate() {
+            let mut field = variant_value;
+            let mut field_ty = IrType::Struct {
+              name: variant_ty.clone(),
+            };
+            for &step in path {
+              let struct_name = match &field_ty {
+                IrType::Struct { name } => name.clone(),
+                IrType::Optional(inner) => crate::ir::optional_struct_name(inner),
+                other => ice!("enum text path crosses non-struct type '{other}'"),
+              };
+              let next_ty = self
+                .builder
+                .module()
+                .struct_def(&struct_name)
+                .and_then(|def| def.fields.get(step as usize).map(|(_, ty)| ty.clone()))
+                .unwrap_or_else(|| ice!("enum text path leaves '{struct_name}' at field {step}"));
+              field = self
+                .builder
+                .extract_field(field, &struct_name, step, next_ty.clone());
+              field_ty = next_ty;
+            }
+            let IrType::Struct { name: text_name } = &field_ty else {
+              ice!("enum text path ends at non-text type '{field_ty}'");
+            };
+            let ptr = self
+              .builder
+              .extract_field(field, text_name, 0, IrType::raw_ptr());
+            self.builder.store(ptr, slots[leaf_index]);
+          }
+          self.builder.br(done);
+          self.builder.position_at(next);
+        }
+        self.builder.br(done);
+        self.builder.position_at(done);
+        for slot in &slots {
+          out.push(self.builder.load(*slot, IrType::raw_ptr()));
+        }
       }
       IrType::Struct { name } => {
         // Use the IR module's struct definition (not `type_layouts`) because it
@@ -594,7 +1339,7 @@ impl<'a> IrGenerator<'a> {
       }
       IrType::Optional(inner) => {
         // An optional is in-register here. Its payload is field index 1.
-        let struct_name = Self::optional_struct_name(inner);
+        let struct_name = crate::ir::optional_struct_name(inner);
         let inner_val = self
           .builder
           .extract_field(value, &struct_name, 1, (**inner).clone());
@@ -602,44 +1347,250 @@ impl<'a> IrGenerator<'a> {
           self.collect_text_allocas(inner_val, inner.as_ref(), out);
         }
       }
-      IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
-        let dim = match ty {
-          IrType::Vec2(_) => 2,
-          IrType::Vec3(_) => 3,
-          _ => 4,
-        };
-        if !Self::collects_text_by_value(inner.as_ref()) {
-          return;
-        }
-        for i in 0..dim {
-          let comp = self
+      IrType::Array { .. } => {
+        // A fixed array's value is **flat** in row-major order (LDP-0003
+        // §3.2.1), so walk the innermost element count and recurse with the
+        // innermost element type. 1.0.0 excludes heap-owning element types, but
+        // collecting each element keeps the aggregate free complete if that
+        // changes.
+        let element = Self::innermost_array_element(ty);
+        let count: i64 = Self::array_dimensions_from_ir_type(ty).iter().product();
+        for i in 0..count {
+          let index = self.builder.const_int(IrType::I64, i);
+          let elem_val = self
             .builder
-            .extract_vec_element(value, i, (**inner).clone());
-          self.collect_text_allocas(comp, inner.as_ref(), out);
-        }
-      }
-      IrType::Array { element, size } => {
-        let elem_size = self.ir_type_size(element.as_ref());
-        for i in 0..*size {
-          let offset = self.builder.const_int(IrType::I64, (i as i64) * elem_size);
-          let elem_ptr = self.builder.add(value, offset, IrType::raw_ptr());
-          match element.as_ref() {
-            IrType::Struct { .. }
-            | IrType::Optional(_)
-            | IrType::Vec2(_)
-            | IrType::Vec3(_)
-            | IrType::Vec4(_) => {
-              let elem_val = self.builder.load(elem_ptr, (**element).clone());
-              self.collect_text_allocas(elem_val, element.as_ref(), out);
-            }
-            IrType::Array { .. } => {
-              self.collect_text_allocas(elem_ptr, element.as_ref(), out);
-            }
-            _ => {}
-          }
+            .extract_array_element(value, index, element.clone());
+          self.collect_text_allocas(elem_val, &element, out);
         }
       }
       _ => {}
+    }
+  }
+
+  /// Clear the pointers a local's value owns, so the frame cleanup that frees
+  /// `text` / `binary` data is a no-op on the returning path only
+  /// (LDP-0003 §3.1.2).
+  ///
+  /// The cleanup pass is emitted once for the whole function, not per path, so a
+  /// compile-time "this local was returned" marker would also skip the free on a
+  /// sibling path that did not return — turning a transferred value into a leak.
+  /// Clearing the owner at the return site hands the buffers to the caller and
+  /// leaves every other path's free intact. The traversal mirrors
+  /// `collect_text_allocas`, which is what the cleanup frees.
+  fn emit_ownership_clear(&mut self, slot: ValueId, ty: &IrType) {
+    match ty {
+      // A cleared `text` / `binary` keeps its shape: the whole value becomes an
+      // empty one (null pointer, zero lengths) rather than a bare `null`, so a
+      // later load of the enclosing struct still sees a text value.
+      IrType::Struct { name } if name == "text" => {
+        let empty = self.empty_owned_value(name);
+        self.builder.store(empty, slot);
+      }
+      IrType::Struct { name } if name == "binary" => {
+        let empty = self.empty_owned_value(name);
+        self.builder.store(empty, slot);
+      }
+      // A composite that owns buffers is rebuilt in registers with its owned
+      // leaves cleared and stored back. A field of a nested struct is one
+      // aggregate entry in storage, so an address walk would not reach it.
+      IrType::Struct { .. } | IrType::Optional(_) if self.type_owns_heap_data(ty) => {
+        let value = self.builder.load(slot, ty.clone());
+        let cleared = self.clear_register_value(value, ty);
+        self.builder.store(cleared, slot);
+      }
+      IrType::Array { element, size } => {
+        let element_size = self.ir_type_size(element);
+        for index in 0..*size {
+          let offset = self
+            .builder
+            .const_int(IrType::I64, (index as i64) * element_size);
+          let element_ptr = self.builder.add(slot, offset, IrType::raw_ptr());
+          self.emit_ownership_clear(element_ptr, element);
+        }
+      }
+      // A dynamic array clears all of its descriptor words at its own return
+      // site; a vector component has no addressable slot here and keeps the
+      // compile-time transfer marker.
+      _ => {}
+    }
+  }
+
+  /// Clear a descriptor value to the zero-product shape: a null `ptr`, the
+  /// declared rank, and zero extents (LDP-0003 §2.1.8).
+  fn build_cleared_descriptor(&mut self, rank: u64, ty: &IrType) -> ValueId {
+    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank {rank}"),
+    };
+    let mut words = Vec::with_capacity(fields.len());
+    for field in fields {
+      match field.name.as_str() {
+        "ptr" => words.push(self.builder.const_null()),
+        "rank" => {
+          let rank_value = self.builder.const_uint(IrType::U64, rank);
+          words.push(rank_value);
+        }
+        _ => {
+          let zero = self.builder.const_uint(IrType::U64, 0);
+          words.push(zero);
+        }
+      }
+    }
+    self.builder.build_dynamic_array_value(ty.clone(), words)
+  }
+
+  /// The in-register counterpart of `emit_ownership_clear`: return `value`
+  /// rebuilt with every owned leaf cleared, so a consumer can take the buffers
+  /// and the destructor sees nothing to release (LDP-0003 §3.1.2).
+  fn clear_register_value(&mut self, value: ValueId, ty: &IrType) -> ValueId {
+    match ty {
+      IrType::Struct { name } if name == "text" || name == "binary" => self.empty_owned_value(name),
+      IrType::DynamicArray { rank, .. } => self.build_cleared_descriptor(*rank, ty),
+      IrType::Optional(inner) if matches!(inner.as_ref(), IrType::DynamicArray { .. }) => {
+        self.build_optional_none(inner)
+      }
+      IrType::Struct { name } if self.enum_variants.contains_key(name) => {
+        self.clear_enum_value(value, name)
+      }
+      IrType::Struct { name } => {
+        let fields: Vec<(u32, IrType)> = match self.builder.module().struct_def(name) {
+          Some(def) => def
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, (_, field_ty))| (index as u32, field_ty.clone()))
+            .collect(),
+          None => ice!("no struct definition for '{name}' while clearing its value"),
+        };
+        let mut cleared = Vec::with_capacity(fields.len());
+        for (index, field_ty) in fields {
+          let field = self
+            .builder
+            .extract_field(value, name, index, field_ty.clone());
+          cleared.push(if self.type_owns_heap_data(&field_ty) {
+            self.clear_register_value(field, &field_ty)
+          } else {
+            field
+          });
+        }
+        self.builder.build_struct_value(name, cleared)
+      }
+      IrType::Optional(inner) => {
+        // Rebuild the optional around a cleared payload. The cleared payload is
+        // built inside the `present` branch, so an absent payload (which is not
+        // initialised) is never traversed.
+        let struct_name = self.ensure_optional_struct(inner);
+        let present = self
+          .builder
+          .extract_field(value, &struct_name, 0, IrType::Bool);
+        let slot = self.builder.alloca(ty.clone());
+        let none = self.build_optional_none(inner);
+        self.builder.store(none, slot);
+        let keep = self.builder.create_block("clear.optional.keep");
+        let exit = self.builder.create_block("clear.optional.exit");
+        self.builder.cond_br(present, keep, exit);
+        self.builder.position_at(keep);
+        let payload = self
+          .builder
+          .extract_field(value, &struct_name, 1, inner.as_ref().clone());
+        let cleared_payload = self.clear_register_value(payload, inner);
+        let wrapped = self.builder.some(cleared_payload);
+        self.builder.store(wrapped, slot);
+        self.builder.br(exit);
+        self.builder.position_at(exit);
+        self.builder.load(slot, ty.clone())
+      }
+      _ => value,
+    }
+  }
+
+  /// Return an enum value with the **active variant's** owned fields cleared, so
+  /// a returned enum hands its buffers to the caller and this frame's destructor
+  /// sees nothing to release (T-044).
+  ///
+  /// The enum's own struct is a word slot, so the owned fields are visible only
+  /// through the variant layout: the value is spilled, the active variant is
+  /// rebuilt with its owned leaves cleared, and the result is loaded back. The
+  /// cleared variant is written back into the enum-sized slot, so the caller
+  /// reads the same image a normal assignment would produce.
+  fn clear_enum_value(&mut self, value: ValueId, enum_name: &str) -> ValueId {
+    let enum_type = IrType::struct_ref(enum_name);
+    let cases: EnumVariantFields = self
+      .enum_variant_payload_fields(enum_name)
+      .into_iter()
+      .map(|(variant, index, fields)| {
+        let owning: Vec<(u32, IrType)> = fields
+          .into_iter()
+          .filter(|(_, field_ty)| self.type_owns_heap_data(field_ty))
+          .collect();
+        (variant, index, owning)
+      })
+      .filter(|(_, _, owning)| !owning.is_empty())
+      .collect();
+    if cases.is_empty() {
+      return value;
+    }
+
+    let slot = self.builder.alloca(enum_type.clone());
+    self.builder.store(value, slot);
+    let disc = self
+      .builder
+      .extract_field(value, enum_name, 0u32, IrType::I64);
+    let done = self.builder.create_block("clear.enum.done");
+    for (variant, index, owning) in cases {
+      let variant_ty = format!("{enum_name}__{variant}");
+      let index_value = self.builder.const_int(IrType::I64, index as i64);
+      let is_this = self.builder.eq(disc, index_value);
+      let case = self.builder.create_block(format!("clear.enum.{variant}"));
+      let next = self
+        .builder
+        .create_block(format!("clear.enum.{variant}.next"));
+      self.builder.cond_br(is_this, case, next);
+      self.builder.position_at(case);
+
+      let all_fields: Vec<(u32, IrType)> = match self.builder.module().struct_def(&variant_ty) {
+        Some(def) => def
+          .fields
+          .iter()
+          .enumerate()
+          .map(|(position, (_, field_ty))| (position as u32, field_ty.clone()))
+          .collect(),
+        None => ice!("no struct definition for '{variant_ty}' while clearing an enum"),
+      };
+      let variant_value = self.builder.load(slot, IrType::struct_ref(&variant_ty));
+      let mut rebuilt = Vec::with_capacity(all_fields.len());
+      for (field_index, field_ty) in all_fields {
+        let field =
+          self
+            .builder
+            .extract_field(variant_value, &variant_ty, field_index, field_ty.clone());
+        rebuilt.push(if owning.iter().any(|(owned, _)| *owned == field_index) {
+          self.clear_register_value(field, &field_ty)
+        } else {
+          field
+        });
+      }
+      let cleared = self.builder.build_struct_value(&variant_ty, rebuilt);
+      self.builder.store(cleared, slot);
+      self.builder.br(done);
+      self.builder.position_at(next);
+    }
+    self.builder.br(done);
+    self.builder.position_at(done);
+    self.builder.load(slot, enum_type)
+  }
+
+  /// The empty value of an owning buffer type: a null pointer and zero lengths.
+  /// Used to give away the buffers a moved-from local used to own.
+  fn empty_owned_value(&mut self, name: &str) -> ValueId {
+    let pointer = self.builder.const_int(IrType::raw_ptr(), 0);
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    match name {
+      "text" => self.builder.build_text_value(pointer, zero, zero),
+      "binary" => self
+        .builder
+        .build_struct_value("binary", vec![pointer, zero]),
+      other => ice!("empty_owned_value: '{other}' owns no buffer"),
     }
   }
 
@@ -814,6 +1765,12 @@ impl<'a> IrGenerator<'a> {
   /// integer literal `5` becomes `Constant::Uint(5)` for a `u32` global.
   fn const_value_to_constant(cv: &ConstValue, ty: &IrType) -> Option<crate::ir::module::Constant> {
     use crate::ir::module::Constant;
+    // A present optional wraps the payload; the declared inner type decides the
+    // payload's spelling.
+    if let IrType::Optional(inner) = ty {
+      return Self::const_value_to_constant(cv, inner)
+        .map(|value| Constant::Optional(Some(Box::new(value))));
+    }
     let is_unsigned = matches!(ty, IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64);
     match cv {
       ConstValue::Bool(b) => Some(Constant::Bool(*b)),
@@ -826,7 +1783,15 @@ impl<'a> IrGenerator<'a> {
       }
       ConstValue::Uint(u) => Some(Constant::Uint(*u)),
       ConstValue::Float(bits) => Some(Constant::Float(f64::from_bits(*bits))),
-      ConstValue::Text(s) => Some(Constant::String(s.clone())),
+      ConstValue::Text(s) => match ty {
+        // A bare string constant materialises only for a `text` / `binary`
+        // global. An optional text (or another wrapper) has no single-slot
+        // constant spelling and keeps the runtime store path.
+        IrType::Struct { name } if matches!(name.as_str(), "text" | "binary") => {
+          Some(Constant::String(s.clone()))
+        }
+        _ => None,
+      },
     }
   }
 
@@ -834,19 +1799,43 @@ impl<'a> IrGenerator<'a> {
   /// *effectively constant* module-globals (never reassigned, never shared).
   ///
   /// This is the IR-generation counterpart to the analyzer's
-  /// `expr_const_value_typed`. It folds arithmetic, comparison, and logical
-  /// operations with `const_eval`, keyed off the declared numeric type. Unlike
-  /// the analyzer, IR generation has no flow-sensitive information, so an
-  /// identifier only folds when it is *effectively constant* (a true
-  /// program-wide constant) and a module-global — mirroring the constraints of
-  /// [`Self::emit_const_value`].
+  /// `expr_const_value_typed`. It folds arithmetic, comparison, logical,
+  /// shift, bitwise, power, and text-concatenation operations with `const_eval`,
+  /// keyed off the declared numeric type. Unlike the analyzer, IR generation has
+  /// no flow-sensitive information, so an identifier only folds when it is
+  /// *effectively constant* (a true program-wide constant) and a module-global —
+  /// mirroring the constraints of [`Self::emit_const_value`].
   ///
   /// The result is three-valued: `Value` (folded), `Unknown` (an operand is not
   /// a known constant, or the operation is not foldable), or `Trap` (the
   /// operation would trap at runtime).
   fn eval_const(&self, expr: &Expr) -> EvalResult {
+    self.eval_const_typed(expr, None)
+  }
+
+  /// [`Self::eval_const`] with the expression's declared type available.
+  ///
+  /// `ty_hint` is what lets `var x as i32 = 5 + 5` fold: neither operand is
+  /// typed on its own, so without the declaration the operand type is unknown
+  /// and the arithmetic cannot be folded. The hint is the *whole expression's*
+  /// declared type, so it is consulted only when that type is numeric — a
+  /// comparison's declared type is `bool` and must be ignored. An optional
+  /// declaration (`T?`) uses `T`: a present optional's payload has that type.
+  fn eval_const_typed(&self, expr: &Expr, ty_hint: Option<&IrType>) -> EvalResult {
     match expr {
       Expr::BoolLiteral(l) => EvalResult::Value(ConstValue::Bool(l.value)),
+      Expr::StringLiteral(l) => {
+        // Only a literal with no embedded values is a compile-time constant:
+        // `{expr}` depends on runtime state.
+        let mut text = String::new();
+        for part in &l.parts {
+          match part {
+            StringPart::Text(chunk) => text.push_str(&chunk.node),
+            StringPart::EmbeddedValue(_) => return EvalResult::Unknown,
+          }
+        }
+        EvalResult::Value(ConstValue::Text(text))
+      }
       Expr::IntLiteral(l) => EvalResult::Value(ConstValue::Int(l.value)),
       Expr::UintLiteral(u) => EvalResult::Value(ConstValue::Uint(u.value)),
       Expr::FloatLiteral(f) => EvalResult::Value(ConstValue::float(f.value)),
@@ -877,21 +1866,63 @@ impl<'a> IrGenerator<'a> {
           None => EvalResult::Unknown,
         }
       }
-      Expr::Grouped(inner) => self.eval_const(inner),
-      Expr::Conversion(conv) => self.eval_const(&conv.operand),
+      Expr::Grouped(inner) => self.eval_const_typed(inner, ty_hint),
+      Expr::Conversion(conv) => self.eval_const_typed(&conv.operand, ty_hint),
       Expr::Unary(un) => match un.operator {
         UnaryOp::Not => match self.eval_const(&un.operand) {
           EvalResult::Value(ConstValue::Bool(b)) => EvalResult::Value(ConstValue::Bool(!b)),
           other => other,
         },
         UnaryOp::Neg => {
-          let info = match self.numeric_type_of(&un.operand) {
-            Some(info) => info,
-            None => return EvalResult::Unknown,
-          };
-          match self.eval_const(&un.operand) {
+          let info =
+            match Self::numeric_type_hint(ty_hint).or_else(|| self.numeric_type_of(&un.operand)) {
+              Some(info) => info,
+              None => return EvalResult::Unknown,
+            };
+          match self.eval_const_typed(&un.operand, ty_hint) {
             EvalResult::Value(v) => fold_neg(&info, self.checked_overflow, &v),
             other => other,
+          }
+        }
+        UnaryOp::Invert => {
+          let info =
+            match Self::numeric_type_hint(ty_hint).or_else(|| self.numeric_type_of(&un.operand)) {
+              Some(info) => info,
+              None => return EvalResult::Unknown,
+            };
+          match self.eval_const_typed(&un.operand, ty_hint) {
+            EvalResult::Value(v) => fold_bit_not(&info, &v),
+            other => other,
+          }
+        }
+        UnaryOp::SizeOf => match self.size_of_constant(&un.operand) {
+          Some(bytes) => EvalResult::Value(ConstValue::Uint(bytes)),
+          None => EvalResult::Unknown,
+        },
+        UnaryOp::ValueOf => {
+          // `value of o` reads the payload out of a stored optional. Only an
+          // effectively constant global has a payload known at compile time; an
+          // absent optional aborts at runtime, which is not a value.
+          let mut operand = &*un.operand;
+          while let Expr::Grouped(inner) = operand {
+            operand = inner;
+          }
+          let Expr::Identifier(id) = operand else {
+            return EvalResult::Unknown;
+          };
+          if self.suite_scope_name.is_some() || id.is_qualified() {
+            return EvalResult::Unknown;
+          }
+          let name = id.name();
+          let Some(stack_entry) = self.lookup_var(name) else {
+            return EvalResult::Unknown;
+          };
+          if stack_entry.global_id.is_none() {
+            return EvalResult::Unknown;
+          }
+          match self.lookup_effectively_constant(name) {
+            Some(value) => EvalResult::Value(value),
+            None => EvalResult::Unknown,
           }
         }
         _ => EvalResult::Unknown,
@@ -917,40 +1948,249 @@ impl<'a> IrGenerator<'a> {
           return EvalResult::Value(ConstValue::Bool(b));
         }
 
-        let fold_op = match numeric_fold_op(bin.operator) {
-          Some(op) => op,
+        // Text concatenation folds when both sides are text constants.
+        if matches!(bin.operator, BinaryOp::Append) {
+          let l = match self.eval_const_typed(&bin.left, ty_hint) {
+            EvalResult::Value(v) => v,
+            other => return other,
+          };
+          let r = match self.eval_const_typed(&bin.right, ty_hint) {
+            EvalResult::Value(v) => v,
+            other => return other,
+          };
+          return fold_concat(&l, &r);
+        }
+
+        let fold = match operator_fold(bin.operator) {
+          Some(fold) => fold,
           None => return EvalResult::Unknown,
         };
 
         // The fold key is the *operand* type: for arithmetic it equals the
-        // result type, and for a comparison it is the numeric operand type (the
-        // expression's own result type would be `bool`).
-        let operand_type = self.lookup_expr_type(&bin.left);
-        let operand_type = if operand_type == "unknown" {
-          self.lookup_expr_type(&bin.right)
-        } else {
-          operand_type
-        };
-        let info = match TypeValidator::get_type_category(&operand_type) {
-          TypeCategory::Numeric(info) => info,
-          _ => return EvalResult::Unknown,
+        // result type, for a comparison it is the numeric operand type (the
+        // expression's own result type would be `bool`), and a bare literal has
+        // no type of its own — the declaration supplies it.
+        let info = match Self::numeric_type_hint(ty_hint) {
+          Some(info) => info,
+          None => {
+            let operand_type = self.lookup_expr_type(&bin.left);
+            let operand_type = if operand_type == "unknown" {
+              self.lookup_expr_type(&bin.right)
+            } else {
+              operand_type
+            };
+            match TypeValidator::get_type_category(&operand_type) {
+              TypeCategory::Numeric(info) => info,
+              _ => return EvalResult::Unknown,
+            }
+          }
         };
 
-        let l = match self.eval_const(&bin.left) {
+        let l = match self.eval_const_typed(&bin.left, ty_hint) {
           EvalResult::Value(v) => v,
           other => return other,
         };
-        let r = match self.eval_const(&bin.right) {
+        let r = match self.eval_const_typed(&bin.right, ty_hint) {
           EvalResult::Value(v) => v,
           other => return other,
         };
 
-        match fold_op {
-          NumericFoldOp::Arith(op) => fold_binary(op, &info, self.checked_overflow, &l, &r),
-          NumericFoldOp::Cmp(op) => fold_cmp(op, &info, &l, &r),
+        fold_binary_op(fold, &info, self.checked_overflow, &l, &r)
+      }
+      // A read out of a folded aggregate constant is itself constant: an element
+      // of a constant array, or a field of a constant struct value (LDP-0003
+      // §2.1.6). Only a scalar result has a `ConstValue` spelling; an aggregate
+      // result folds through `element_constant` instead.
+      Expr::ArrayIndex(_) | Expr::MemberAccess(_) => {
+        match self
+          .constant_aggregate(expr)
+          .as_ref()
+          .and_then(Self::constant_scalar)
+        {
+          Some(value) => EvalResult::Value(value),
+          None => EvalResult::Unknown,
         }
       }
       _ => EvalResult::Unknown,
+    }
+  }
+
+  /// The scalar value of a folded `Constant`, if it has one.
+  fn constant_scalar(constant: &Constant) -> Option<ConstValue> {
+    match constant {
+      Constant::Int(value) => Some(ConstValue::Int(*value)),
+      Constant::Uint(value) => Some(ConstValue::Uint(*value)),
+      Constant::Float(value) => Some(ConstValue::float(*value)),
+      Constant::Bool(value) => Some(ConstValue::Bool(*value)),
+      Constant::String(value) => Some(ConstValue::Text(value.clone())),
+      _ => None,
+    }
+  }
+
+  /// The static value of a constant place expression: an identifier bound to a
+  /// folded module-global, or an index/field read out of one (LDP-0003 §2.1.6).
+  ///
+  /// Only a global that *has* a folded initialiser qualifies — a global built at
+  /// module load has no value known at compile time. Indices are 1-based, as in
+  /// the language; a read past the folded extent returns `None`.
+  fn constant_aggregate(&self, expr: &Expr) -> Option<Constant> {
+    let _phase = crate::compiler_oom::PhaseGuard::enter("reading a folded constant");
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    match expr {
+      Expr::Identifier(id) => {
+        // A suite-scoped variable shadows the module global and is invisible to
+        // the symbol manager's global lookup.
+        if self.suite_scope_name.is_some() {
+          return None;
+        }
+        let name = id.path.join(".");
+        // Only a binding that is never written or aliased has its declared
+        // initialiser as its value at every use (LDP-0003 §2.1.6).
+        if !self
+          .symbol_manager
+          .is_some_and(|manager| manager.is_effectively_constant_binding(&name))
+        {
+          return None;
+        }
+        let stack_entry = self.lookup_var(&name)?;
+        let global = self.builder.module().global(stack_entry.global_id?)?;
+        global.initializer.clone()
+      }
+      Expr::ArrayIndex(index) => {
+        let mut current = self.constant_aggregate(&index.array)?;
+        for subscript in &index.indices {
+          let position = match self.eval_const_typed(subscript, Some(&IrType::U64)) {
+            EvalResult::Value(ConstValue::Uint(value)) => value,
+            EvalResult::Value(ConstValue::Int(value)) if value > 0 => value as u64,
+            _ => return None,
+          };
+          // The language indexes from 1; the constant's vector from 0.
+          let offset = position.checked_sub(1)?;
+          let index = match usize::try_from(offset) {
+            Ok(index) => index,
+            // An offset this large cannot index a folded payload.
+            Err(_) => return None,
+          };
+          current = match current {
+            Constant::Array(elements) => elements.get(index)?.clone(),
+            _ => return None,
+          };
+        }
+        Some(current)
+      }
+      Expr::MemberAccess(access) => {
+        // `xs.elements` and friends are array properties, not struct fields; the
+        // descriptor constant would answer with the wrong word.
+        if TypeInference::dynamic_array_rank(&self.lookup_expr_type(&access.object)).is_some() {
+          return None;
+        }
+        let current = self.constant_aggregate(&access.object)?;
+        match current {
+          Constant::Struct(fields) | Constant::Variant { fields, .. } => fields
+            .into_iter()
+            .find(|(field, _)| field == &access.member.node)
+            .map(|(_, value)| value),
+          _ => None,
+        }
+      }
+      _ => None,
+    }
+  }
+
+  /// The element count of a folded array constant of the given rank.
+  ///
+  /// A zero extent anywhere makes the count zero: the folder keeps the literal's
+  /// nesting, so an empty level is an empty `Constant::Array` (or inner arrays of
+  /// empty rows) and the product stops there (LDP-0003 §2.1.3, Z4.04).
+  fn constant_element_count(constant: &Constant, rank: u64) -> Option<u64> {
+    let Constant::Array(elements) = constant else {
+      return None;
+    };
+    let extent = elements.len() as u64;
+    if rank <= 1 {
+      return Some(extent);
+    }
+    let inner = match elements.first() {
+      Some(first) => Self::constant_element_count(first, rank - 1)?,
+      // No rows: the leading extent is zero, so the whole count is zero.
+      None => 0,
+    };
+    extent.checked_mul(inner)
+  }
+
+  /// The compile-time content size of `size of <operand>` (LDP-0003 §4.2.14).
+  ///
+  /// This mirrors [`Self::generate_size_of`] rule for rule: a pure text literal
+  /// has its byte length, a constant `text`/`binary` value has the length of its
+  /// static bytes, a constant array has `count × element size`, and any other
+  /// scalar uses its declared storage size. A content length that is a runtime
+  /// fact — an un-folded array, a string with embedded values — has no constant.
+  ///
+  /// A struct or enum operand is excluded: the runtime helper falls back to an
+  /// 8-byte default for them, so folding would bake a placeholder rather than a
+  /// size.
+  fn size_of_constant(&self, operand: &Expr) -> Option<u64> {
+    if let Some(bytes) = Self::text_literal_byte_len(operand) {
+      return Some(bytes);
+    }
+
+    let type_str = self.lookup_expr_type(operand);
+    // A reference is read through: `size of r` measures the target's content.
+    let content_type = match TypeInference::strip_reference_prefix(&type_str) {
+      Some((_readonly, inner)) => inner.to_string(),
+      None => type_str,
+    };
+
+    if content_type == "text" || content_type == "binary" {
+      return match self.constant_aggregate(operand)? {
+        Constant::String(bytes) => Some(bytes.len() as u64),
+        _ => None,
+      };
+    }
+
+    if is_array_type_str(&content_type) {
+      let rank = TypeInference::dynamic_array_rank(&content_type)?;
+      let element = TypeInference::dynamic_array_element_type(&content_type)?;
+      let count = Self::constant_element_count(&self.constant_aggregate(operand)?, rank)?;
+      let element_size = self.ir_type_size(&self.type_string_to_ir_type(element));
+      if element_size <= 0 {
+        return None;
+      }
+      return count.checked_mul(element_size as u64);
+    }
+
+    // Any other typed operand keeps its declared storage size, from the same
+    // ABI layout the storage uses: a scalar, struct, enum, or optional, and a
+    // pointer too. An operand with no type of its own has no size to compute,
+    // and semantic analysis rejects it before it gets here.
+    if content_type == "unknown" {
+      return None;
+    }
+    let operand_ir_type = self.type_string_to_ir_type(&content_type);
+    self.builder.module().type_size(&operand_ir_type)
+  }
+
+  /// The numeric descriptor of a declared type, for typed folding.
+  ///
+  /// `None` when the declaration is absent, non-numeric (`bool`, `text`, an
+  /// aggregate), or a comparison's `bool` result type — in those cases the
+  /// operand's own type has to supply the fold key.
+  fn numeric_type_hint(
+    ty_hint: Option<&IrType>,
+  ) -> Option<crate::semantic_analysis::NumericTypeInfo> {
+    let ty = ty_hint?;
+    let ty = match ty {
+      // A present optional's payload has the inner type, and a folded
+      // initialiser is always "present".
+      IrType::Optional(inner) => inner.as_ref(),
+      other => other,
+    };
+    match TypeValidator::get_type_category(&ty.to_string()) {
+      TypeCategory::Numeric(info) => Some(info),
+      _ => None,
     }
   }
 
@@ -1020,6 +2260,445 @@ impl<'a> IrGenerator<'a> {
       self.builder.global_addr(global_id)
     } else {
       var_info.allocation
+    }
+  }
+
+  /// Load the live element count of a dynamic array from its descriptor.
+  ///
+  /// Returns `(count, element size in bytes)` when `expr` denotes dynamic-array
+  /// storage, so the compile-time `size of` paths stay untouched for fixed arrays.
+  /// The count is the product of the per-dimension `count_i` words, so a
+  /// rectangular array with a zero extent reports 0 and a rank-1 array keeps its
+  /// single `count` word (LDP-0003 §4.2.4). `None` means the expression is not
+  /// an array.
+  fn try_load_dynamic_array_count(&mut self, expr: &Expr) -> CompileResult<Option<(ValueId, u64)>> {
+    let Some((_, storage_type)) = self.dynamic_array_storage(expr)? else {
+      return Ok(None);
+    };
+    let IrType::DynamicArray { element, .. } = &storage_type else {
+      return Ok(None);
+    };
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!(
+        "dynamic-array storage has non-positive element size {element_size} for type '{element}'"
+      );
+    }
+    let Some((count_words, _rank)) = self.dynamic_array_count_words(expr)? else {
+      return Ok(None);
+    };
+    if count_words.is_empty() {
+      return Ok(None);
+    }
+    // A zero extent makes the count zero without multiplying the extents before
+    // it, so a rectangular array of shape `n by n by 0` reports 0 even when the
+    // product of the earlier extents would overflow (LDP-0003 §2.1.3, Z4.04).
+    let count = self.emit_product_reported(&count_words, String::new(), 0, 0);
+    Ok(Some((count, element_size as u64)))
+  }
+
+  /// The descriptor address and declared type of a dynamic-array value.
+  ///
+  /// Storage is a variable, a global, an imported global, a **partial** index
+  /// of a jagged array whose stored element is itself an array (`rows[1]`,
+  /// LDP-0003 §2.1.7), a `.dimensions` result, or an rvalue array that is
+  /// materialised into a frame slot (and registered as a statement temporary).
+  /// `None` for any other expression. Resolving a partial index can fail (an
+  /// index chain that does not land on an array layer), so the failure is
+  /// propagated rather than folded into "not storage".
+  fn dynamic_array_storage(&mut self, expr: &Expr) -> CompileResult<Option<(ValueId, IrType)>> {
+    if let Some(storage) = self.dynamic_array_name_storage(expr) {
+      return Ok(Some(storage));
+    }
+    // A partial index reaches an inner descriptor stored in the outer payload.
+    self.dynamic_array_operand_storage(expr)
+  }
+
+  /// The descriptor address and declared type of a named dynamic-array variable,
+  /// global, or imported global. `None` for any other expression.
+  fn dynamic_array_name_storage(&mut self, expr: &Expr) -> Option<(ValueId, IrType)> {
+    let name = match expr {
+      Expr::Identifier(id) => id.name(),
+      Expr::Grouped(inner) => return self.dynamic_array_name_storage(inner),
+      _ => return None,
+    };
+    if let Some(var_info) = self.lookup_var(name) {
+      let ptr = self.var_ptr(&var_info);
+      // A reference variable stores the 8-byte pointer to a descriptor copy; the
+      // array it reads as is the reference's target (LDP-0003 §3.1.4).
+      if let IrType::Reference { target } = &var_info.var_type
+        && matches!(target.as_ref(), IrType::DynamicArray { .. })
+      {
+        let reference = self.builder.load(ptr, var_info.var_type.clone());
+        return Some((reference, target.as_ref().clone()));
+      }
+      return Some((ptr, var_info.var_type));
+    }
+    if let Some((global_id, ir_type)) = self.lookup_imported_global(name) {
+      let ptr = self.builder.global_addr(global_id);
+      return Some((ptr, ir_type));
+    }
+    None
+  }
+
+  /// Resolve a dynamic-array operand — a variable/global or a (possibly partial)
+  /// index of a jagged array — to its descriptor address and array type.
+  fn dynamic_array_operand_storage(
+    &mut self,
+    expr: &Expr,
+  ) -> CompileResult<Option<(ValueId, IrType)>> {
+    match expr {
+      Expr::Grouped(inner) => self.dynamic_array_operand_storage(inner),
+      Expr::ArrayIndex(index) => {
+        let Some((descriptor, array_type)) = self.dynamic_array_operand_storage(&index.array)?
+        else {
+          return Ok(None);
+        };
+        let (address, value_type) = self.dynamic_array_index_walk(
+          descriptor,
+          &array_type,
+          &index.indices,
+          &index.location,
+        )?;
+        // Only a stopping layer that is itself an array denotes storage: a full
+        // index yields an element, not a descriptor.
+        Ok(matches!(value_type, IrType::DynamicArray { .. }).then_some((address, value_type)))
+      }
+      Expr::MemberAccess(access)
+        if access.member.node == "dimensions"
+          && is_array_type_str(&self.lookup_expr_type(&access.object)) =>
+      {
+        // `.dimensions` builds a fresh owning rank-1 `array of u64` in a frame
+        // slot. Resolving it as storage lets the introspection result be
+        // indexed, measured, or passed on like any other array value; the
+        // statement's end releases the payload unless a consumer moves it.
+        let type_str = self.lookup_expr_type(expr);
+        if type_str.is_empty() || type_str == "unknown" {
+          return Ok(None);
+        }
+        let array_type = self.type_string_to_ir_type(&type_str);
+        if !matches!(array_type, IrType::DynamicArray { .. }) {
+          return Ok(None);
+        }
+        let slot = self.generate_dimensions_array(&access.object)?;
+        self.register_owned_temp_as(slot, array_type.clone());
+        Ok(Some((slot, array_type)))
+      }
+      _ => {
+        if let Some((ptr, ty)) = self.dynamic_array_name_storage(expr)
+          && matches!(ty, IrType::DynamicArray { .. })
+        {
+          return Ok(Some((ptr, ty)));
+        }
+        // A fixed array (or any other value) is not dynamic-array storage; its
+        // indexing is the compile-time-extent path.
+        if let Expr::MemberAccess(_) = expr {
+          let type_str = self.lookup_expr_type(expr);
+          if !type_str.is_empty() && type_str != "unknown" {
+            let declared = self.type_string_to_ir_type(&type_str);
+            // An owning array field's bytes are descriptor words at its ABI
+            // offset. Read the field as a by-value descriptor anyway: the slot
+            // owns nothing and its `ptr` word still addresses the container's
+            // payload, so element reads, writes, `ref to`, and introspection all
+            // see the origin (LDP-0003 §2.1.8). An rvalue struct falls through
+            // to the materialisation below.
+            if matches!(declared, IrType::DynamicArray { .. }) {
+              let value = self.try_generate_expr_with_resolved_type(expr, Some(&declared))?;
+              let descriptor = match self.get_value_type(value) {
+                IrType::DynamicArray { .. } => value,
+                IrType::Ptr(_) => self.builder.load(value, declared.clone()),
+                other => {
+                  return Err(CompileError::Generic(format!(
+                    "a dynamic-array field read produced '{other}'"
+                  )));
+                }
+              };
+              let slot = self.builder.alloca(declared.clone());
+              self.builder.store(descriptor, slot);
+              return Ok(Some((slot, declared)));
+            }
+            // A reference-typed field reads as its target array: the field value is
+            // the 8-byte pointer to a descriptor copy (LDP-0003 §3.1.4).
+            if let IrType::Reference { target } = &declared
+              && matches!(target.as_ref(), IrType::DynamicArray { .. })
+            {
+              let value = self.try_generate_expr_with_resolved_type(expr, Some(&declared))?;
+              return Ok(Some((value, target.as_ref().clone())));
+            }
+          }
+        }
+        if self.is_dynamic_array_lvalue(expr) {
+          return Ok(None);
+        }
+        // An rvalue array (a call result, say) has no storage: materialise its
+        // descriptor in a frame slot so the value can be indexed or measured,
+        // and let the statement's end release the payload (LDP-0003 §3.1.2). A
+        // transient reference (`ref to x`) also has no storage, but it points at
+        // a borrowed descriptor copy that must not be released.
+        let type_str = self.lookup_expr_type(expr);
+        if type_str.is_empty() || type_str == "unknown" {
+          return Ok(None);
+        }
+        let declared_type = self.type_string_to_ir_type(&type_str);
+        let (array_type, borrowed) = match declared_type {
+          IrType::Reference { target } => match *target {
+            array @ IrType::DynamicArray { .. } => (array, true),
+            _ => return Ok(None),
+          },
+          other => (other, false),
+        };
+        if !matches!(array_type, IrType::DynamicArray { .. }) {
+          return Ok(None);
+        }
+        let hint = if borrowed {
+          IrType::reference(array_type.clone())
+        } else {
+          array_type.clone()
+        };
+        let value = self.try_generate_expr_with_resolved_type(expr, Some(&hint))?;
+        if borrowed {
+          // A reference value is the address of a descriptor copy — the same
+          // representation a `ref of array` variable holds — so it *is* the
+          // descriptor address. Loading it would yield the descriptor value,
+          // which has no address to walk the payload from (LDP-0003 §3.1.4).
+          return Ok(Some((value, array_type)));
+        }
+        let descriptor_value = if matches!(
+          self.get_value_type(value),
+          IrType::Ptr(_) | IrType::Reference { .. }
+        ) {
+          self.builder.load(value, array_type.clone())
+        } else {
+          value
+        };
+        let slot = self.builder.alloca(array_type.clone());
+        self.builder.store(descriptor_value, slot);
+        // A `value of` a stored optional reads a payload the optional owns, so
+        // the descriptor is only copied into a slot for addressing; releasing it
+        // here would free the origin's buffer (LDP-0003 §3.1.2).
+        if !Self::expr_reads_stored_owning_value(expr) && !self.is_statement_temp(descriptor_value)
+        {
+          self.register_owned_temp(descriptor_value);
+        }
+        Ok(Some((slot, array_type)))
+      }
+    }
+  }
+
+  /// Load the per-dimension count words (`u64`) of dynamic-array storage.
+  ///
+  /// Returns `None` when the expression is not an array. An rvalue array is
+  /// materialised into a frame slot and registered as a statement temporary
+  /// (LDP-0003 §3.1.2).
+  fn dynamic_array_count_words(
+    &mut self,
+    expr: &Expr,
+  ) -> CompileResult<Option<(Vec<ValueId>, u64)>> {
+    let Some((descriptor, storage_type)) = self.dynamic_array_storage(expr)? else {
+      return Ok(None);
+    };
+    let IrType::DynamicArray { rank, .. } = &storage_type else {
+      return Ok(None);
+    };
+    let Some(fields) = crate::ir::dynamic_array_descriptor_fields(*rank) else {
+      return Ok(None);
+    };
+    let mut words = Vec::with_capacity(*rank as usize);
+    for dimension in 1..=*rank {
+      let field_name = if *rank == 1 {
+        "count".to_string()
+      } else {
+        format!("count_{dimension}")
+      };
+      let Some(field) = fields.iter().find(|field| field.name == field_name) else {
+        return Ok(None);
+      };
+      let address = self.add_descriptor_offset(descriptor, field.offset);
+      words.push(self.builder.load(address, IrType::U64));
+    }
+    Ok(Some((words, *rank)))
+  }
+
+  /// Generate `.elements` (LDP-0003 §4.2.14): the total element count.
+  ///
+  /// A dynamic array reads its count word(s) at run time; an rvalue array is
+  /// materialised into a statement temporary first.
+  fn generate_array_elements(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    if let Some((count, _element_size)) = self.try_load_dynamic_array_count(operand)? {
+      return Ok(count);
+    }
+    let type_str = self.lookup_expr_type(operand);
+    if is_array_type_str(&type_str) {
+      return Err(CompileError::Generic(format!(
+        "`.elements` on an array value with type '{type_str}' has no descriptor to read"
+      )));
+    }
+    Err(CompileError::Generic(format!(
+      "`.elements` requires an array, got '{type_str}'"
+    )))
+  }
+
+  /// Generate `.rank` (LDP-0003 §2.1.3): the number of dimensions.
+  ///
+  /// The rank is fixed by the static type, so this folds to a constant; the
+  /// descriptor's `rank` word is not read. Resolving the operand as storage
+  /// first keeps the error behaviour identical to `.elements` (an array value
+  /// with no descriptor is reported instead of silently returning a constant)
+  /// and materialises an rvalue array as a statement temporary.
+  fn generate_array_rank(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    let Some((_descriptor, storage_type)) = self.dynamic_array_storage(operand)? else {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.rank` on an array value with type '{type_str}' has no descriptor to read"
+      )));
+    };
+    let IrType::DynamicArray { rank, .. } = &storage_type else {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.rank` requires an array, got '{type_str}'"
+      )));
+    };
+    Ok(self.builder.const_uint(IrType::U64, *rank))
+  }
+
+  /// Generate `.ptr` (LDP-0003 §2.1.3, §3.1.4): the address of the element
+  /// buffer. This is the descriptor's first word, for every rank.
+  ///
+  /// The property is read-only, so reading it is the FFI idiom
+  /// `c_sum(xs.ptr, xs.elements)`; writing it would fabricate a descriptor.
+  fn generate_array_ptr(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    let Some((descriptor, storage_type)) = self.dynamic_array_storage(operand)? else {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.ptr` on an array value with type '{type_str}' has no descriptor to read"
+      )));
+    };
+    if !matches!(storage_type, IrType::DynamicArray { .. }) {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.ptr` requires an array, got '{type_str}'"
+      )));
+    }
+    Ok(self.builder.load(descriptor, IrType::raw_ptr()))
+  }
+
+  /// Generate `.capacity` (LDP-0003 §2.1.3): the number of element slots the
+  /// buffer has room for. Only a rank-1 array has spare capacity; a rectangular
+  /// array is always compact, so the property does not exist there and
+  /// semantic analysis rejects it before this point.
+  fn generate_array_capacity(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    let Some((descriptor, storage_type)) = self.dynamic_array_storage(operand)? else {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.capacity` on an array value with type '{type_str}' has no descriptor to read"
+      )));
+    };
+    let IrType::DynamicArray { rank, .. } = &storage_type else {
+      let type_str = self.lookup_expr_type(operand);
+      return Err(CompileError::Generic(format!(
+        "`.capacity` requires an array, got '{type_str}'"
+      )));
+    };
+    if *rank != 1 {
+      return Err(CompileError::Generic(format!(
+        "`.capacity` is only defined on a rank-1 array, got rank {rank}"
+      )));
+    }
+    let fields = match crate::ir::dynamic_array_descriptor_fields(1) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank 1"),
+    };
+    let capacity = match fields.iter().find(|field| field.name == "capacity") {
+      Some(field) => field,
+      None => ice!("rank-1 dynamic-array descriptor has no 'capacity' field"),
+    };
+    let address = self.add_descriptor_offset(descriptor, capacity.offset);
+    Ok(self.builder.load(address, IrType::U64))
+  }
+
+  /// Generate `.dimensions` (LDP-0003 §4.2.14): an owning rank-1 `array of u64`
+  /// holding the per-dimension extents, in order.
+  ///
+  /// The descriptor lives in a frame slot and its payload is heap-allocated, so
+  /// the result is a temporary the caller owns. `is_dimensions_expr` marks the
+  /// consumers that release it directly: a `var` binding (after its deep copy)
+  /// and a plain `write`. Other consumers (indexing, `size of`, a by-value
+  /// argument) reach it through `dynamic_array_operand_storage`, which
+  /// registers it as a statement temporary; a returned `.dimensions` transfers
+  /// its payload to the caller.
+  fn generate_dimensions_array(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    let extents = match self.dynamic_array_count_words(operand)? {
+      Some((words, _rank)) => words,
+      None => {
+        let type_str = self.lookup_expr_type(operand);
+        return Err(CompileError::Generic(format!(
+          "`.dimensions` requires array storage with a descriptor, got '{type_str}'"
+        )));
+      }
+    };
+    if extents.is_empty() {
+      return Err(CompileError::Generic(
+        "`.dimensions` requires an array with at least one dimension".to_string(),
+      ));
+    }
+    if !self.builder.module().has_extern_func("__lale_malloc_u64") {
+      return Err(CompileError::Generic(
+        "`__lale_malloc_u64` is not declared in this module, so `.dimensions` cannot \
+         allocate its array"
+          .to_string(),
+      ));
+    }
+
+    let dimension_count = extents.len() as u64;
+    let descriptor_type = IrType::dynamic_array(IrType::U64, 1);
+    let slot = self.builder.alloca(descriptor_type);
+
+    // The dimensions array is itself rank 1, so its descriptor uses the
+    // canonical rank-1 field table.
+    let descriptor_fields = match crate::ir::dynamic_array_descriptor_fields(1) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank 1"),
+    };
+    let field_offset = |name: &str| -> u64 {
+      match descriptor_fields.iter().find(|field| field.name == name) {
+        Some(field) => field.offset,
+        None => ice!("dynamic-array descriptor for rank 1 has no '{name}' field"),
+      }
+    };
+
+    let bytes = self.builder.const_uint(IrType::U64, dimension_count * 8);
+    let payload =
+      self.emit_checked_alloc_at(bytes, "allocating a `.dimensions` array", None, 0, 0, &[])?;
+    for (index, extent) in extents.iter().enumerate() {
+      let offset = self.builder.const_int(IrType::I64, (index as i64) * 8);
+      let address = self.builder.add(payload, offset, IrType::raw_ptr());
+      self.builder.store(*extent, address);
+    }
+
+    self.builder.store(payload, slot);
+    let rank_word = self.builder.const_uint(IrType::U64, 1);
+    let rank_address = self.add_descriptor_offset(slot, field_offset("rank"));
+    self.builder.store(rank_word, rank_address);
+    let count_word = self.builder.const_uint(IrType::U64, dimension_count);
+    let count_address = self.add_descriptor_offset(slot, field_offset("count"));
+    self.builder.store(count_word, count_address);
+    let capacity_word = self.builder.const_uint(IrType::U64, dimension_count);
+    let capacity_address = self.add_descriptor_offset(slot, field_offset("capacity"));
+    self.builder.store(capacity_word, capacity_address);
+    Ok(slot)
+  }
+
+  /// True when `expr` produces a fresh owning dynamic array whose consumer must
+  /// release it. Today only `.dimensions` on an array does; a user field of the
+  /// same name is ordinary storage (LDP-0003 §2.1.11).
+  fn is_dimensions_expr(&self, expr: &Expr) -> bool {
+    match expr {
+      Expr::MemberAccess(access) => {
+        access.member.node == "dimensions"
+          && is_array_type_str(&self.lookup_expr_type(&access.object))
+      }
+      Expr::Grouped(inner) => self.is_dimensions_expr(inner),
+      _ => false,
     }
   }
 
@@ -1109,10 +2788,14 @@ impl<'a> IrGenerator<'a> {
       if matches!(bin.operator, BinaryOp::Or | BinaryOp::And | BinaryOp::Xor) {
         return "bool".to_string();
       }
-      // Dot product: vecN<T> · vecN<T> → T (extract inner scalar type)
+      // Dot product: vecN<T> · vecN<T> → T (extract inner scalar type), and
+      // array · array → the element type (LDP-0003 §3.7).
       if bin.operator == BinaryOp::Dot {
         let left_type = self.lookup_expr_type(&bin.left);
         if left_type != "unknown" {
+          if let Some(element) = TypeInference::dynamic_array_element_type(&left_type) {
+            return element.to_string();
+          }
           if let Some(inner) = left_type.find('<')
             && left_type.ends_with('>')
           {
@@ -1123,6 +2806,9 @@ impl<'a> IrGenerator<'a> {
         // Left is unknown, try right side
         let right_type = self.lookup_expr_type(&bin.right);
         if right_type != "unknown" {
+          if let Some(element) = TypeInference::dynamic_array_element_type(&right_type) {
+            return element.to_string();
+          }
           if let Some(inner) = right_type.find('<')
             && right_type.ends_with('>')
           {
@@ -1132,7 +2818,7 @@ impl<'a> IrGenerator<'a> {
         }
         return "unknown".to_string();
       }
-      // Cross product: vec3<T> ⨯ vec3<T> → vec3<T> (same type)
+      // Cross product keeps the operand type (LDP-0003 §3.7).
       if bin.operator == BinaryOp::Cross {
         return self.lookup_expr_type(&bin.left);
       }
@@ -1149,6 +2835,7 @@ impl<'a> IrGenerator<'a> {
           | BinaryOp::Add
           | BinaryOp::Sub
           | BinaryOp::Div
+          | BinaryOp::HadamardDiv
           | BinaryOp::Mod
           | BinaryOp::BitAnd
           | BinaryOp::BitOr
@@ -1160,23 +2847,125 @@ impl<'a> IrGenerator<'a> {
       ) {
         let left_type = self.lookup_expr_type(&bin.left);
         if left_type != "unknown" {
+          // Matrix × vector yields a rank-1 array, so the left operand's rank-2
+          // spelling would misdescribe the result (LDP-0003 §3.7). An array
+          // literal operand has no type string; its nesting supplies the rank.
+          if bin.operator == BinaryOp::Mul
+            && TypeInference::dynamic_array_rank(&left_type) == Some(2)
+          {
+            let right_type = self.lookup_expr_type(&bin.right);
+            let right_rank = TypeInference::dynamic_array_rank(&right_type)
+              .or_else(|| Self::literal_array_rank(&bin.right));
+            if right_rank == Some(1)
+              && let Some(element) = TypeInference::dynamic_array_element_type(&left_type)
+            {
+              return TypeInference::render_array_type(1, element);
+            }
+          }
           return left_type;
         }
         return self.lookup_expr_type(&bin.right);
       }
       // For other binary ops, fall through to identifier lookup
     }
+    // A string literal is `text`, whether or not it embeds values.
+    if matches!(expr, Expr::StringLiteral(_)) {
+      return "text".to_string();
+    }
+    // `transpose` is a built-in array operation: a rank-2 operand gives a rank-2
+    // result of the same element type (LDP-0003 §3.7).
+    if let Expr::FnCallExpr(fc) = expr
+      && fc
+        .target
+        .node
+        .last()
+        .is_some_and(|name| name == "transpose")
+    {
+      let argument_type = match fc.arguments.first() {
+        Some(argument) => self.lookup_expr_type(argument),
+        None => "unknown".to_string(),
+      };
+      if TypeInference::dynamic_array_rank(&argument_type) == Some(2)
+        && let Some(element) = TypeInference::dynamic_array_element_type(&argument_type)
+      {
+        return TypeInference::render_array_type(2, element);
+      }
+      return "unknown".to_string();
+    }
+    // `determinant` gives the element type; `inverse` gives the optional form of
+    // the rank-2 array (LDP-0003 §3.7).
+    if let Expr::FnCallExpr(fc) = expr
+      && let Some(operation) = fc.target.node.last().map(|name| name.as_str())
+      && matches!(operation, "determinant" | "inverse")
+    {
+      let argument_type = match fc.arguments.first() {
+        Some(argument) => self.lookup_expr_type(argument),
+        None => "unknown".to_string(),
+      };
+      if TypeInference::dynamic_array_rank(&argument_type) == Some(2)
+        && let Some(element) = TypeInference::dynamic_array_element_type(&argument_type)
+      {
+        return if operation == "determinant" {
+          element.to_string()
+        } else {
+          format!("{}?", TypeInference::render_array_type(2, element))
+        };
+      }
+      return "unknown".to_string();
+    }
     // Handle function calls: look up the function's return type
     if let Expr::FnCallExpr(fc) = expr
       && let Some(fn_name) = fc.target.node.first()
-      && let Some(manager) = self.symbol_manager
+      && let Some(manager) = &self.symbol_manager
       && let Some(symbol) = self.lookup_symbol_any_scope(manager, fn_name)
     {
       return symbol.data_type;
     }
+    // A type constructor (`Sample(...)`) builds a value of that type. It is not
+    // a function, so the symbol lookup above misses it, and an `inline` field
+    // read needs the struct type to reach its layout (LDP-0003 §3.2.2).
+    if let Expr::FnCallExpr(fc) = expr
+      && let Some(type_name) = fc.target.node.last()
+      && self.type_layouts.contains_key(type_name)
+    {
+      return type_name.clone();
+    }
+    // Handle indexing: each dynamic-array layer consumes its own rank of
+    // indices, and a partial index leaves a lower-rank rectangular array
+    // (LDP-0003 §2.1.7). Without this, the identifier fallback below would
+    // report the array's own type for an element expression.
+    if let Expr::ArrayIndex(idx_expr) = expr {
+      let array_type = self.lookup_expr_type(&idx_expr.array);
+      return TypeInference::index_result_type(&array_type, idx_expr.indices.len());
+    }
     // Handle optional expressions
     if matches!(expr, Expr::NothingExpr) {
       return "?".to_string();
+    }
+    if let Expr::Grouped(inner) = expr {
+      return self.lookup_expr_type(inner);
+    }
+    // The IR scope is authoritative for identifiers: it carries the actual type
+    // of locals and parameters, while the symbol manager can resolve a same-named
+    // global-scope symbol from elsewhere (a stdlib helper, for example).
+    if let Expr::Identifier(id) = expr {
+      let name = if id.path.len() > 1 && self.enum_types.contains(&id.path[0]) {
+        id.path.last().cloned().unwrap_or_default()
+      } else {
+        id.path.join(".")
+      };
+      if let Some(info) = self.lookup_var(&name) {
+        // An enum variable carries either the enum type itself or — while a
+        // variant value is in flight — the variant type. Both answer their
+        // source type directly. Consulting the symbol manager for them would
+        // let a same-named global (a variable of another type at global scope)
+        // shadow the local, which silently sends an enum `switch` down the
+        // open-value path and drops every arm.
+        if let Some(enum_spelling) = self.enum_source_type_of(&info.var_type) {
+          return enum_spelling;
+        }
+        return self.ir_type_to_source_spelling(&info.var_type);
+      }
     }
     // Handle type conversions: type is the target type
     if let Expr::Conversion(conv) = expr {
@@ -1187,10 +2976,29 @@ impl<'a> IrGenerator<'a> {
     // Handle unary operators with a well-defined result type.
     if let Expr::Unary(un) = expr {
       match un.operator {
-        UnaryOp::SizeOf | UnaryOp::CountOf => return "u64".to_string(),
+        UnaryOp::SizeOf => return "u64".to_string(),
         UnaryOp::TypeOf | UnaryOp::UnitOf => return "text".to_string(),
-        UnaryOp::Not => return "bool".to_string(),
+        UnaryOp::Not => {
+          // Component-wise `not` on an array keeps the array type (§3.7).
+          let operand = self.lookup_expr_type(&un.operand);
+          return if TypeInference::dynamic_array_rank(&operand).is_some() {
+            operand
+          } else {
+            "bool".to_string()
+          };
+        }
         UnaryOp::PointerTo => return "pointer".to_string(),
+        UnaryOp::RefTo => {
+          let operand = self.lookup_expr_type(&un.operand);
+          return format!("ref of {operand}");
+        }
+        UnaryOp::CopyOf => {
+          let operand = self.lookup_expr_type(&un.operand);
+          return match TypeInference::strip_reference_prefix(&operand) {
+            Some((_, inner)) => inner.to_string(),
+            None => operand,
+          };
+        }
         UnaryOp::ValueOf => {
           // `value of T?` → `T` (strip the optional marker).
           let inner = self.lookup_expr_type(&un.operand);
@@ -1207,6 +3015,17 @@ impl<'a> IrGenerator<'a> {
     // Handle member access: resolve the field type from the object's type definition.
     if let Expr::MemberAccess(acc) = expr {
       let object_type = self.lookup_expr_type(&acc.object);
+      // An `inline` array field reads as a **reference** over its own bytes
+      // (LDP-0003 §3.2.2): `ref of array of T` / `ref of ND array of T`.
+      if let Some(field_ir) = self.inline_field_ir_type(&object_type, &acc.member.node) {
+        return self.fixed_array_reference_spelling(&field_ir);
+      }
+      // A reference is read through for its target's members: `r.bytes` on a
+      // `ref of text` is the text's `bytes` word (LDP-0003 §3.1.4).
+      let object_type = match TypeInference::strip_reference_prefix(&object_type) {
+        Some((_readonly, inner)) => inner.to_string(),
+        None => object_type,
+      };
       // `text` and `binary` fields are defined in builtins.lale and may not be
       // resolvable through the type registry in every path, so resolve them
       // directly (mirrors the analyzer).
@@ -1225,12 +3044,22 @@ impl<'a> IrGenerator<'a> {
           _ => "unknown".to_string(),
         };
       }
+      if is_array_type_str(&object_type) {
+        return match acc.member.node.as_str() {
+          "elements" => "u64".to_string(),
+          "dimensions" => "array of u64".to_string(),
+          "rank" => "u64".to_string(),
+          "ptr" => "pointer".to_string(),
+          "capacity" => "u64".to_string(),
+          _ => "unknown".to_string(),
+        };
+      }
       if let Some(manager) = &self.symbol_manager
         && let Some(type_info) = manager.lookup_type(&object_type)
-        && let Some((_, field_type, _, _)) = type_info
+        && let Some((_, field_type, _, _, _)) = type_info
           .fields
           .iter()
-          .find(|(name, _, _, _)| name == &acc.member.node)
+          .find(|(name, _, _, _, _)| name == &acc.member.node)
       {
         return field_type.clone();
       }
@@ -1304,13 +3133,9 @@ impl<'a> IrGenerator<'a> {
   // ==================== Optional type helpers ====================
 
   /// Return the struct name for an optional type (e.g., `optional_f64`).
-  fn optional_struct_name(inner_type: &IrType) -> String {
-    format!("optional_{}", inner_type.to_string().replace('%', ""))
-  }
-
   /// Ensure the optional struct type is registered in the module.
   fn ensure_optional_struct(&mut self, inner_type: &IrType) -> String {
-    let name = Self::optional_struct_name(inner_type);
+    let name = crate::ir::optional_struct_name(inner_type);
     // Check module's struct map — avoid duplicate registration
     if self.builder.module().struct_def(&name).is_none() {
       let mut def = crate::ir::module::StructDef::new(&name);
@@ -1330,14 +3155,62 @@ impl<'a> IrGenerator<'a> {
       .build_struct_value(&name, vec![is_present, value])
   }
 
-  /// Build a nothing optional: `{is_present: false, zero_init}`.
+  /// Wrap a non-optional assignment value when the target is an optional, so
+  /// `o = 5` stores a present optional instead of overwriting the presence
+  /// flag. An existing optional (`o = q`, `o = nothing`) is stored as it is.
+  /// This matches initialisation (TODO.md [T-056]; §8.2.1 D9).
+  fn coerce_optional_assignment(&mut self, value: ValueId, target: &IrType) -> ValueId {
+    let IrType::Optional(inner) = target else {
+      return value;
+    };
+    let value_type = self.get_value_type(value);
+    if matches!(value_type, IrType::Optional(_)) || Self::is_optional_struct_type(&value_type) {
+      value
+    } else {
+      self.build_optional_wrap(value, inner)
+    }
+  }
+
+  /// Build a nothing optional: `{is_present: false, zero_init}` for scalar
+  /// payloads, or a first-class `none` value for composite payloads.
+  ///
+  /// The IR constant set has typed zero constants only for scalars. A composite
+  /// payload (`text`, `%Pair`, a descriptor) has no such constant, so the absent
+  /// value is built with `none`: an absent optional's payload is never read, and
+  /// `none` carries no payload at all. Emitting `const %Pair 0` instead would
+  /// name a constant the interpreter cannot materialise.
   fn build_optional_none(&mut self, inner_type: &IrType) -> ValueId {
+    if !Self::has_ir_zero_constant(inner_type) {
+      return self.builder.none(inner_type.clone());
+    }
     let name = self.ensure_optional_struct(inner_type);
     let is_present = self.builder.const_bool(false);
     let zero_init = self.builder.const_int(inner_type.clone(), 0);
     self
       .builder
       .build_struct_value(&name, vec![is_present, zero_init])
+  }
+
+  /// True when `const <ty> 0` is a constant the IR can represent and the
+  /// interpreter can materialise (see `Instruction::ConstInt`).
+  fn has_ir_zero_constant(ty: &IrType) -> bool {
+    matches!(
+      ty,
+      IrType::I8
+        | IrType::I16
+        | IrType::I32
+        | IrType::I64
+        | IrType::U8
+        | IrType::U16
+        | IrType::U32
+        | IrType::U64
+        | IrType::Byte
+        | IrType::F16
+        | IrType::F32
+        | IrType::F64
+        | IrType::Char
+        | IrType::Ptr(_)
+    )
   }
 
   /// Extract the is_present tag from an optional value.
@@ -1357,12 +3230,34 @@ impl<'a> IrGenerator<'a> {
 
   /// Look up the physical unit of an expression.
   fn lookup_expr_unit(&self, expr: &Expr) -> String {
+    // The symbol manager's current scope is global during IR generation, so a
+    // local array is not resolvable through `UnitComputer`'s identifier path.
+    // Resolve the introspection unit from the IR's own type information first:
+    // `.elements`, `.dimensions`, and `.capacity` are counts of elements
+    // (LDP-0003 §2.1.3, §4.2.14). `.rank` stays unitless.
+    if let Expr::MemberAccess(acc) = expr
+      && matches!(
+        acc.member.node.as_str(),
+        "elements" | "dimensions" | "capacity"
+      )
+      && is_array_type_str(&self.lookup_expr_type(&acc.object))
+    {
+      return "elements".to_string();
+    }
+
     // Use UnitComputer for full expression unit analysis (handles `v^2`, `m * v`, etc.)
     // Falls back to searching all function scopes via lookup_var_unit when needed.
     if let Some(manager) = self.symbol_manager {
       use crate::semantic_analysis::unit_computer::UnitComputer;
+      use std::collections::HashMap;
       let mut errors = Vec::new();
-      let mut computer = UnitComputer::new(manager, &mut errors);
+      // IR generation has no shape map: extents are values, not part of the
+      // symbol table. A shape-dependent unit (`determinant` of a unit-bearing
+      // matrix) therefore resolves to `Unknown` here and the unit is omitted;
+      // `debug` prints the type alone. Every other expression unit is
+      // unaffected.
+      let no_extents: HashMap<String, Option<Vec<u64>>> = HashMap::new();
+      let mut computer = UnitComputer::new(manager, &no_extents, &mut errors);
       let unit = computer.expr_unit(expr);
       return match unit {
         crate::ast::definitions::ExprUnit::Unit(u) => u.to_string(),
@@ -1408,6 +3303,8 @@ impl<'a> IrGenerator<'a> {
         stmt,
         Stmt::VarDef(_)
           | Stmt::Assign(_)
+          | Stmt::Grow(_)
+          | Stmt::Shrink(_)
           | Stmt::CompoundAssign(_)
           | Stmt::If(_)
           | Stmt::When(_)
@@ -1457,11 +3354,12 @@ impl<'a> IrGenerator<'a> {
     }
 
     // Close the main function if we created one.
-    // Emit global str cleanup then auto-free for str locals before returning.
-    // Return 0 (success) per C runtime convention.
+    // Emit global text and dynamic-array cleanup, then auto-free for locals,
+    // before returning. Return 0 (success) per C runtime convention.
     if create_main {
       if !self.builder.is_current_block_terminated() {
         self.emit_global_text_auto_free();
+        self.emit_global_dynamic_array_auto_destroy();
         self.emit_auto_free();
       }
       let zero = self.builder.const_int(IrType::I32, 0);
@@ -1511,6 +3409,8 @@ impl<'a> IrGenerator<'a> {
         stmt,
         Stmt::VarDef(_)
           | Stmt::Assign(_)
+          | Stmt::Grow(_)
+          | Stmt::Shrink(_)
           | Stmt::CompoundAssign(_)
           | Stmt::If(_)
           | Stmt::When(_)
@@ -1557,11 +3457,12 @@ impl<'a> IrGenerator<'a> {
     }
 
     // Finalize the main function if it was created.
-    // Emit global str cleanup then auto-free for str locals before returning.
-    // Return 0 (success) per C runtime convention.
+    // Emit global text and dynamic-array cleanup, then auto-free for locals, before
+    // returning. Return 0 (success) per C runtime convention.
     if create_main {
       if !self.builder.is_current_block_terminated() {
         self.emit_global_text_auto_free();
+        self.emit_global_dynamic_array_auto_destroy();
         self.emit_auto_free();
       }
       self.pop_scope();
@@ -1693,7 +3594,7 @@ impl<'a> IrGenerator<'a> {
   /// Functions that already exist in the target are remapped (not duplicated).
   /// Internal globals referenced by copied functions are also copied with ID remapping.
   fn copy_module_to_target(target_module: &mut Module, src_module: &Module) {
-    use crate::ir::instructions::Instruction;
+    use crate::ir::instructions::{FuncRef, Instruction};
 
     // Copy struct definitions (e.g. `str` from builtins.lale) into the target.
     // Skip structs that already exist by name so a struct is never duplicated.
@@ -1717,6 +3618,38 @@ impl<'a> IrGenerator<'a> {
         let new_id = target_module.alloc_func_id();
         id_remap_map.insert(func.id, new_id);
         funcs_to_add.push((func.clone(), new_id));
+      }
+    }
+
+    // Extern declarations travel with the functions that call them. A contracted
+    // extern is always copied because its contract is data that code generation
+    // and IR serialisation need; a compiler-emitted hook (for example
+    // `__lale_text_scan_bytes`) is copied only when a merged function calls it,
+    // so the root module keeps a declaration for every foreign symbol it names.
+    // A contract-free extern with no call site stays implicit, which keeps the
+    // merged IR in its historical form.
+    let mut called_externs: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (func, _) in &funcs_to_add {
+      for block in &func.blocks {
+        for instr in &block.instructions {
+          if let Instruction::Call {
+            func: FuncRef::External(name),
+            ..
+          }
+          | Instruction::CallVoid {
+            func: FuncRef::External(name),
+            ..
+          } = instr
+          {
+            called_externs.insert(name.as_str());
+          }
+        }
+      }
+    }
+    for ext in &src_module.extern_funcs {
+      let needed = ext.ffi_return.is_some() || called_externs.contains(ext.name.as_str());
+      if needed && !target_module.has_extern_func(&ext.name) {
+        target_module.add_extern_func(ext.clone());
       }
     }
 
@@ -1797,7 +3730,25 @@ impl<'a> IrGenerator<'a> {
     checked_overflow: bool,
     test_mode: bool,
   ) -> CompileResult<()> {
-    let mut ir_gen = IrGenerator::new(module_name);
+    // Generate against the already-merged module so builtin types (`text`,
+    // `binary`), externs (`__lale_malloc_u64`, `write`, …), and previously
+    // merged user modules are visible. `copy_module_to_target` below copies only
+    // the definitions this module adds; the prelude and earlier modules are
+    // skipped by name.
+    let mut base = target_module.clone();
+    base.name = module_name.to_string();
+    // The root adds the stdlib externs when it generates, after the non-root
+    // modules; seed them here so a module that allocates or prints compiles.
+    // Deduplicate by name because builtins may already declare some hooks.
+    let mut hooks = Module::new("__stdlib_externs");
+    hooks.add_stdlib_externs();
+    for ext in hooks.extern_funcs {
+      if !base.has_extern_func(&ext.name) {
+        base.add_extern_func(ext);
+      }
+    }
+    let mut ir_gen =
+      IrGenerator::with_module_and_stdlib(base, "main", crate::config::StdlibLevel::Full);
     // Qualify this module's globals by its file name so same-named exports across
     // modules stay distinct in the merged IR (`@math.lale.e` vs `@physics.lale.e`).
     ir_gen.set_module_qualifier(module_name);
@@ -1807,7 +3758,7 @@ impl<'a> IrGenerator<'a> {
       is_debug,
       checked_overflow,
       test_mode,
-      false, // no stdlib externs for a user module
+      false, // the prelude already declares the stdlib externs
     )?;
     Self::copy_module_to_target(target_module, &src_module);
     Ok(())
@@ -1973,6 +3924,8 @@ impl<'a> IrGenerator<'a> {
     matches!(
       stmt,
       Stmt::Assign(_)
+        | Stmt::Grow(_)
+        | Stmt::Shrink(_)
         | Stmt::CompoundAssign(_)
         | Stmt::ValueAtAssign(_)
         | Stmt::FnCall(_)
@@ -2024,11 +3977,132 @@ impl<'a> IrGenerator<'a> {
 
   /// Dispatch a statement to the appropriate generator method.
   ///
+  /// Every statement is wrapped in a temporary-ownership frame: values an
+  /// expression produces but does not store are released when the statement
+  /// ends (LDP-0003 §3.1.2, "Freeing the received value"). The wrapper records
+  /// the frame and releases anything still live after the statement's code has
+  /// been generated.
+  fn try_generate_stmt(&mut self, stmt: &Stmt) -> CompileResult<()> {
+    let frame = (
+      self.statement_temporaries.len(),
+      self.builder.get_current_block(),
+    );
+    self.statement_temp_frames.push(frame);
+    let result = self.generate_stmt_inner(stmt);
+    self.statement_temp_frames.pop();
+    self.release_statement_temporaries(frame.0);
+    result
+  }
+
+  /// Release a value that owns heap data and that no variable or container took
+  /// ownership of. A dynamic array's descriptor value is materialised in a slot
+  /// before its destructor runs, because the destructor takes an address.
+  fn release_owned_temp(&mut self, value: ValueId, ty: IrType) {
+    if let IrType::DynamicArray { .. } = &ty {
+      let descriptor = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+        value
+      } else {
+        let slot = self.builder.alloca(ty.clone());
+        self.builder.store(value, slot);
+        slot
+      };
+      self.emit_dynamic_array_destroy(descriptor, ty);
+    } else if let IrType::Optional(inner) = &ty
+      && matches!(inner.as_ref(), IrType::DynamicArray { .. })
+    {
+      // An owned optional array temporary: release the payload when present.
+      let inner = (**inner).clone();
+      let slot = self.builder.alloca(ty.clone());
+      self.builder.store(value, slot);
+      self.emit_optional_dynamic_array_destroy(slot, &inner);
+    } else {
+      self.builder.destroy(value, ty);
+    }
+  }
+
+  /// Register a freshly produced value as owned by the current statement. It is
+  /// released at the end of that statement unless a move site claims it.
+  ///
+  /// Registration is limited to values defined in the statement's entry block:
+  /// a value created inside a conditional branch may never execute while the
+  /// statement's continuation still runs, so releasing it there would name an
+  /// undefined value. Values created in nested statements are registered and
+  /// released by those nested statements.
+  fn register_owned_temp(&mut self, value: ValueId) {
+    let Some(&(_, entry_block)) = self.statement_temp_frames.last() else {
+      return;
+    };
+    if self.builder.get_current_block() != entry_block {
+      return;
+    }
+    let ty = self.get_value_type(value);
+    // A `text` / `binary` call result is already released by the consumer that
+    // handles it (output, interpolation, binding), so registering it here would
+    // free it twice. An internal copy of a field or element is registered
+    // explicitly through `register_owned_temp_as` instead.
+    if matches!(&ty, IrType::Struct { name } if name == "text" || name == "binary") {
+      return;
+    }
+    self.register_owned_temp_as(value, ty);
+  }
+
+  /// Register a value produced by the generator itself, whose definition is on
+  /// the statement's code path by construction (a descriptor slot built by an
+  /// introspection query, a deep copy on the current path).
+  fn register_owned_temp_as(&mut self, value: ValueId, ty: IrType) {
+    if !self.type_owns_heap_data(&ty) {
+      return;
+    }
+    self.statement_temporaries.push((value, ty));
+  }
+
+  /// Claim a registered temporary: the caller moves the value into storage, so
+  /// the end-of-statement release must skip it. Returns whether it was
+  /// registered.
+  fn take_statement_temp(&mut self, value: ValueId) -> bool {
+    match self
+      .statement_temporaries
+      .iter()
+      .position(|(registered, _)| *registered == value)
+    {
+      Some(position) => {
+        self.statement_temporaries.remove(position);
+        true
+      }
+      None => false,
+    }
+  }
+
+  /// Whether a value is currently registered as a statement temporary.
+  fn is_statement_temp(&self, value: ValueId) -> bool {
+    self
+      .statement_temporaries
+      .iter()
+      .any(|(registered, _)| *registered == value)
+  }
+
+  /// Release every temporary registered after `watermark`. Removing the entries
+  /// first means a later (outer) drain never releases them a second time.
+  fn release_statement_temporaries(&mut self, watermark: usize) {
+    if self.statement_temporaries.len() <= watermark {
+      return;
+    }
+    let temporaries = self.statement_temporaries.split_off(watermark);
+    if self.builder.is_current_block_terminated() {
+      return;
+    }
+    for (value, ty) in temporaries {
+      self.release_owned_temp(value, ty);
+    }
+  }
+
+  /// Dispatch a statement to the appropriate generator method.
+  ///
   /// This is the entry point for all IR code generation from statements.
   /// Each statement type (var def, assignment, if, loop, fn call, etc.)
   /// has its own `try_generate_*` method. The dispatcher delegates and
   /// propagates errors via `CompileResult<()>`.
-  fn try_generate_stmt(&mut self, stmt: &Stmt) -> CompileResult<()> {
+  fn generate_stmt_inner(&mut self, stmt: &Stmt) -> CompileResult<()> {
     match stmt {
       Stmt::Use(_) => {
         // Use statements are compile-time only; no IR generation needed
@@ -2058,12 +4132,22 @@ impl<'a> IrGenerator<'a> {
         }
       }
       Stmt::UnsafeDecl(decl) => {
-        self.generate_unsafe_decl(decl);
+        self.try_generate_unsafe_decl(decl)?;
       }
       Stmt::Assign(assign) => {
         // In lib mode, skip top-level statements (require main function context)
         if self.builder.get_current_func().is_some() || self.mode == "main" {
           self.try_generate_assign(assign)?;
+        }
+      }
+      Stmt::Grow(grow) => {
+        if self.builder.get_current_func().is_some() || self.mode == "main" {
+          self.try_generate_grow(grow)?;
+        }
+      }
+      Stmt::Shrink(shrink) => {
+        if self.builder.get_current_func().is_some() || self.mode == "main" {
+          self.try_generate_shrink(shrink)?;
         }
       }
       Stmt::CompoundAssign(compound) => {
@@ -2079,13 +4163,14 @@ impl<'a> IrGenerator<'a> {
         }
       }
       Stmt::FnDef(fn_def) => self.try_generate_fn_def(fn_def)?,
-      Stmt::FnSignature(_) => {
-        // Function signatures are declarations only; code is in FnDef
-      }
+      Stmt::FnSignature(fn_signature) => self.try_generate_fn_signature(fn_signature)?,
       Stmt::FnCall(fn_call) => {
         // In lib mode, skip top-level function calls (require main context)
         if self.builder.get_current_func().is_some() || self.mode == "main" {
-          self.generate_fn_call_expr(fn_call, None);
+          let result = self.generate_fn_call_expr(fn_call, None);
+          // An unused call result is an rvalue released at the end of its
+          // statement (LDP-0003 §3.1.2).
+          self.register_owned_temp(result);
         }
       }
       Stmt::If(if_stmt) => {
@@ -2293,9 +4378,11 @@ impl<'a> IrGenerator<'a> {
           for stmt in &case.body {
             self.try_generate_stmt(stmt)?;
           }
-          // Free the case's string data before leaving the case scope so that
-          // same-named variables in different cases are each cleaned up.
+          // Free the case's string data and dynamic-array payloads before
+          // leaving the case scope so that same-named variables in different
+          // cases are each cleaned up.
           self.emit_text_data_auto_free();
+          self.emit_dynamic_array_auto_destroy();
           self.pop_scope();
           self.in_user_function = was_in_user_function;
           self.in_test_case = was_in_test_case;
@@ -2318,10 +4405,73 @@ impl<'a> IrGenerator<'a> {
   /// 3. Allocate stack space (for locals) or a global (for globals) and store
   ///    the value.
   ///
-  /// Global vs local detection: if `in_user_function` is false, the variable
-  /// becomes an IR global; otherwise it's a stack alloca.
+  /// Global vs local detection: a definition at module scope (outside any user
+  /// function) becomes an IR global; otherwise it is a stack slot in the
+  /// synthetic main or the function's frame.
   fn try_generate_var_def(&mut self, var_def: &VarDefStmt) -> CompileResult<()> {
     let var_name = var_def.name.node.clone();
+
+    // A declaration with no initialiser states its whole value as a shape: a
+    // zero-product array with constant extents (LDP-0003 §2.1.11). Semantic
+    // analysis rejected every other valueless form, so the remaining cases are
+    // exactly the ones below.
+    let Some(value_expr) = var_def.value.as_ref() else {
+      return self.generate_shape_only_var_def(var_def);
+    };
+
+    // A declaration inside a loop body is re-executed on every pass, so it is a
+    // frame local even at the top level (mirrors the analyzer's per-iteration
+    // rule). The synthetic `loop var` counter is likewise frame-local.
+    let is_global = self.is_module_level_definition(var_def.is_loop_var);
+
+    // Count-never-changes stack lowering (LDP-0003 §6.1.3): a function-local
+    // array with a provably constant positive count whose payload cannot escape
+    // the frame keeps its elements in a fixed frame slot. A `.dimensions`
+    // binding has no literal to build in place, so it is generated here; a
+    // literal is handled in the array branch below.
+    if !is_global && !self.is_sibling_join(&var_name) {
+      let candidate = match &var_def.type_annotation {
+        Some(annotation) => Some(self.type_name_to_ir_type(annotation)),
+        None if self.is_dimensions_expr(value_expr) => Some(IrType::dynamic_array(IrType::U64, 1)),
+        None => None,
+      };
+      if let Some(ty) = candidate
+        && let Some((StackArrayPlan::Dimensions, count)) =
+          self.stack_lowering_plan(&var_name, &ty, value_expr)
+      {
+        return self.generate_stack_lowered_dimensions_var(var_def, &ty, count, value_expr);
+      }
+    }
+
+    // A module-level initialiser is a compile-time constant (LDP-0003 §2.1.6),
+    // so fold it **before** generating the value. Generating the constructor
+    // first would emit its allocation instructions and run them at module load
+    // even when the static initialiser later supersedes the result. Only a type
+    // that owns heap data needs this: a scalar keeps its runtime computation, so
+    // a float overflow still traps instead of folding to `Infinity`.
+    if is_global
+      && !self.is_sibling_join(&var_name)
+      && let Some(type_annotation) = &var_def.type_annotation
+    {
+      let ir_type = self.type_name_to_ir_type(type_annotation);
+      if self.type_owns_heap_data(&ir_type)
+        && let Some(constant) = self.element_constant(value_expr, &ir_type)
+      {
+        let linkage = if var_def.is_export {
+          Linkage::Export
+        } else {
+          Linkage::Internal
+        };
+        let storage_name = self.global_storage_name(&var_name);
+        let gid = self
+          .builder
+          .add_global(&storage_name, ir_type.clone(), linkage);
+        let ptr = self.builder.global_addr(gid);
+        self.builder.set_global_init(gid, constant);
+        self.define_var(var_name, ptr, ir_type, Some(gid));
+        return Ok(());
+      }
+    }
 
     // Determine type: use annotation if present, else infer from expression value.
     // When no annotation exists, we generate the expression first to extract its IR type,
@@ -2333,18 +4483,35 @@ impl<'a> IrGenerator<'a> {
       // element directly into their destination slot below. Generating a temporary
       // here would allocate a second copy of every `str` element that is never
       // freed, so skip it and let `initialize_array_from_literal` do the work.
-      if matches!(&ty, IrType::Array { .. }) && matches!(&var_def.value, Expr::ArrayLiteral(_)) {
+      // Dynamic arrays follow the same rule through
+      // `initialize_dynamic_array_from_literal`.
+      if Self::is_array_literal_target(&ty) && matches!(value_expr, Expr::ArrayLiteral(_)) {
+        (ty, None)
+      } else if matches!(ty, IrType::DynamicArray { .. })
+        && let Expr::Identifier(id) = value_expr
+        && is_global
+        && self.array_global_constant(id.name(), &ty).is_some()
+      {
+        // A module-level seed copy folds into the destination global below;
+        // generating a temporary would deep-copy it at module load (LDP-0003
+        // §2.1.6).
         (ty, None)
       } else {
-        let val = self.try_generate_expr_with_resolved_type(&var_def.value, Some(&ty))?;
+        let val = self.try_generate_expr_with_resolved_type(value_expr, Some(&ty))?;
         (ty, Some(val))
       }
     } else {
       // No type annotation: generate expression without context to determine its IR type.
       // This works for self-typing expressions (string literals, type constructors,
       // function calls). Unannotated numeric literals are rejected by semantic analysis.
-      let val = self.try_generate_expr(&var_def.value)?;
-      let ty = self.get_value_type(val);
+      let val = self.try_generate_expr(value_expr)?;
+      let ty = if self.is_dimensions_expr(value_expr) {
+        // `.dimensions` yields an owning rank-1 `array of u64` whose IR value is
+        // a descriptor address, so the type is known even without an annotation.
+        IrType::dynamic_array(IrType::U64, 1)
+      } else {
+        self.get_value_type(val)
+      };
       (ty, Some(val))
     };
 
@@ -2361,7 +4528,6 @@ impl<'a> IrGenerator<'a> {
     // Global-scope definitions create IR globals (accessible from any function).
     // Function-local definitions use stack allocas. Synthetic loop variables are
     // function-local even at the top level (they live in the synthetic main).
-    let is_global = !self.in_user_function && !var_def.is_loop_var;
 
     let (allocation, global_id) = if self.is_sibling_join(&var_name) {
       // Sibling join: reuse the slot allocated in a previous branch of the same
@@ -2393,11 +4559,7 @@ impl<'a> IrGenerator<'a> {
       // Suite globals get a `suite::` prefix to avoid colliding with module globals;
       // user-module globals get a `module.` prefix so same-named exports across
       // modules stay distinct.
-      let storage_name = match (&self.suite_scope_name, &self.module_qualifier) {
-        (Some(prefix), _) => format!("{}{}", prefix, var_name),
-        (None, Some(qualifier)) => format!("{}.{}", qualifier, var_name),
-        (None, None) => var_name.clone(),
-      };
+      let storage_name = self.global_storage_name(&var_name);
       let gid = self
         .builder
         .add_global(&storage_name, ir_type.clone(), linkage);
@@ -2408,20 +4570,189 @@ impl<'a> IrGenerator<'a> {
       (alloc, None)
     };
 
-    // Handle array initialization first: arrays bypass the normal store path and
-    // are initialized element-by-element directly into their destination slot.
-    // No pre-generated value is needed here (the annotated branch above skipped it).
-    if let IrType::Array { .. } = &ir_type
-      && let Expr::ArrayLiteral(arr_lit) = &var_def.value
+    // `var xs as array of T? = [literal]`: build the descriptor at the inner
+    // array type, then wrap it into the optional. The literal's element context
+    // is the array element, never the optional wrapper (see the grammar note on
+    // `array_type_core`).
+    if let IrType::Optional(inner) = &ir_type
+      && let IrType::DynamicArray { element, rank } = inner.as_ref()
+      && let Expr::ArrayLiteral(arr_lit) = value_expr
     {
-      self.initialize_array_from_literal(allocation, &ir_type, arr_lit)?;
+      let inner_type = (**inner).clone();
+      let element = (**element).clone();
+      let rank = *rank;
+      // A fully constant literal folds as a present optional whose payload is
+      // the array's own static data (LDP-0003 §2.1.6).
+      if let Some(gid) = global_id
+        && let Some(constant) = self.dynamic_array_constant(&element, rank, arr_lit)
+      {
+        self
+          .builder
+          .set_global_init(gid, Constant::Optional(Some(Box::new(constant))));
+        self.define_var(var_name, allocation, ir_type, global_id);
+        return Ok(());
+      }
+      let temporary = self
+        .builder
+        .alloca_named(inner_type.clone(), "optional_array_literal");
+      self.initialize_dynamic_array_from_literal(temporary, &element, rank, arr_lit, &[], None)?;
+      let descriptor = self.builder.load(temporary, inner_type);
+      let wrapped = self.builder.some(descriptor);
+      self.builder.store(wrapped, allocation);
       self.define_var(var_name, allocation, ir_type, global_id);
       return Ok(());
+    }
+
+    // A dynamic array is a descriptor in the variable's slot; its payload lives
+    // in a separate buffer the descriptor owns (LDP-0003 §4.2.4).
+    if let IrType::DynamicArray { element, rank } = &ir_type {
+      // A module-level initialiser must be a compile-time constant, so when the
+      // literal is fully constant its descriptor and every payload are folded
+      // into static storage and module load performs no allocation
+      // (LDP-0003 §2.1.6). The same applies to a copy of another constant array
+      // global (`var copy as array of T = seed`). A non-constant initialiser
+      // keeps the runtime construction below.
+      let folded = match value_expr {
+        Expr::ArrayLiteral(arr_lit) => self.dynamic_array_constant(element, *rank, arr_lit),
+        Expr::Identifier(id) => self.array_global_constant(id.name(), &ir_type),
+        _ => None,
+      };
+      if let Some(gid) = global_id
+        && let Some(constant) = folded
+      {
+        self.builder.set_global_init(gid, constant);
+        self.define_var(var_name, allocation, ir_type, global_id);
+        return Ok(());
+      }
+      if let Expr::ArrayLiteral(arr_lit) = value_expr {
+        let element = (**element).clone();
+        let rank = *rank;
+        // A `var` inside a loop body reuses one slot, so this construction
+        // overwrites whatever the previous iteration left there. Releasing that
+        // payload first is what makes repeated execution leak-free; on the first
+        // execution the slot is zeroed, which the destructor treats as "nothing to
+        // release". Globals are not released at all in this increment.
+        if global_id.is_none() {
+          self.emit_dynamic_array_destroy(allocation, ir_type.clone());
+        }
+        // Count-never-changes stack lowering (LDP-0003 §6.1.3): when the
+        // declaration qualifies, the payload lives in a fixed frame slot.
+        let stack_payload = match self.stack_lowering_plan(&var_name, &ir_type, value_expr) {
+          Some((StackArrayPlan::Literal, count)) => Some(
+            self
+              .allocate_stack_array_payload(&ir_type, count)
+              .ok_or_else(|| {
+                CompileError::Generic(format!(
+                  "cannot allocate a frame slot of {count} element(s) for '{var_name}'"
+                ))
+              })?,
+          ),
+          _ => None,
+        };
+        self.initialize_dynamic_array_from_literal(
+          allocation,
+          &element,
+          rank,
+          arr_lit,
+          &[],
+          stack_payload,
+        )?;
+        self.define_var(var_name, allocation, ir_type, global_id);
+        return Ok(());
+      }
     }
 
     // Use the pre-generated value (from above) to avoid redundant regeneration.
     // For the remaining (non-array-literal) paths, pre_generated_value is always
     // Some — see both branches of the `if` above.
+    //
+    // Initialising a dynamic array from another array *value* copies it (value
+    // semantics, §3.1.1): the variable's value is the descriptor's address, so
+    // load the descriptor and deep-copy its payload. The two variables then never
+    // share a buffer. A call result already arrives as an owned descriptor value
+    // and is moved into the variable as-is.
+    let pre_generated_value = match (&ir_type, pre_generated_value) {
+      (IrType::DynamicArray { .. }, Some(value))
+        if matches!(self.get_value_type(value), IrType::Ptr(_)) =>
+      {
+        let loaded = self.builder.load(value, ir_type.clone());
+        let copied = self.emit_dynamic_array_deep_copy(loaded, &ir_type);
+        // `.dimensions` produced an owning temporary; the variable now has its
+        // own deep copy, so release the temporary's payload immediately.
+        if self.is_dimensions_expr(value_expr) {
+          self.emit_dynamic_array_destroy(value, ir_type.clone());
+        }
+        Some(copied)
+      }
+      // An optional array built from an owning array value reads as a value:
+      // load the descriptor and deep-copy it so the optional does not alias the
+      // source (LDP-0003 §3.1.1). The literal case was handled in place above.
+      (IrType::Optional(inner), Some(value))
+        if matches!(inner.as_ref(), IrType::DynamicArray { .. })
+          && matches!(self.get_value_type(value), IrType::Ptr(_)) =>
+      {
+        let inner_type = (**inner).clone();
+        let loaded = self.builder.load(value, inner_type.clone());
+        Some(self.emit_dynamic_array_deep_copy(loaded, &inner_type))
+      }
+      // Binding an optional array from another stored optional copies it; an
+      // owned rvalue (a call result) moves instead (LDP-0003 §3.1.1).
+      (IrType::Optional(inner), Some(value))
+        if matches!(inner.as_ref(), IrType::DynamicArray { .. })
+          && matches!(self.get_value_type(value), IrType::Optional(_))
+          && Self::expr_reads_stored_owning_value(value_expr) =>
+      {
+        Some(self.emit_optional_deep_copy_guarded(value, inner, &[]))
+      }
+      // `value of o` on a stored optional hands out the payload descriptor: a
+      // binding needs its own copy. The optional wrap below still applies.
+      (IrType::Optional(inner), Some(value))
+        if matches!(inner.as_ref(), IrType::DynamicArray { .. })
+          && matches!(self.get_value_type(value), IrType::DynamicArray { .. })
+          && Self::expr_reads_stored_owning_value(value_expr) =>
+      {
+        let inner_type = (**inner).clone();
+        Some(self.emit_dynamic_array_deep_copy(value, &inner_type))
+      }
+      // `var xs as array of i32 = value of o` reads a stored payload, so the
+      // binding copies it rather than aliasing the optional's buffer.
+      (IrType::DynamicArray { .. }, Some(value))
+        if matches!(self.get_value_type(value), IrType::DynamicArray { .. })
+          && Self::expr_reads_stored_owning_value(value_expr) =>
+      {
+        Some(self.emit_dynamic_array_deep_copy(value, &ir_type))
+      }
+      // Any owning aggregate bound from stored storage copies its buffers; an
+      // owned rvalue is moved (LDP-0003 §3.1.1). The compiled copy carries the
+      // partial-copy cleanup, so a failing allocation releases what it built
+      // (Annex B).
+      (_, Some(value))
+        if self.type_owns_heap_data(&ir_type)
+          && Self::expr_reads_stored_owning_value(value_expr) =>
+      {
+        Some(self.emit_owned_value_copy(value, &ir_type))
+      }
+      (_, other) => other,
+    };
+    // An initialiser that reads another dynamic array's element only borrows
+    // that array's payload, so the new variable gets its own copy
+    // (LDP-0003 §3.1.1). A dynamic-array target was already copied above —
+    // including the partial-index case, whose value is an inner descriptor
+    // address — so a second copy here would leak the first.
+    let pre_generated_value = match pre_generated_value {
+      Some(value)
+        if !matches!(ir_type, IrType::DynamicArray { .. })
+          && Self::needs_deep_copy(&ir_type)
+          && !self.type_owns_heap_data(&ir_type)
+          && self.expr_borrows_dynamic_array_element(value_expr) =>
+      {
+        // An owning value read from an element was already copied above; this
+        // keeps the scalar-only aggregate path (a word copy with no buffers)
+        // for the types that own nothing.
+        Some(self.builder.deep_copy(value, ir_type.clone()))
+      }
+      other => other,
+    };
     let value = pre_generated_value.unwrap_or_else(|| {
       ice!("pre_generated_value is None — invariant violation in try_generate_var_def")
     });
@@ -2463,20 +4794,367 @@ impl<'a> IrGenerator<'a> {
       actual_value
     };
 
+    // A `var` inside a loop reuses one slot, so a later iteration overwrites
+    // the previous value's payloads; release them first, exactly as the array
+    // literal path does (LDP-0003 §2.1.8). A first execution sees zeroed
+    // storage, which the destructors treat as "nothing to release".
+    if global_id.is_none() && self.type_owns_heap_data(&ir_type) {
+      // A `var` inside a loop reuses one slot, so a later iteration overwrites
+      // the previous value's payloads; release them first, exactly as the array
+      // literal path does (LDP-0003 §2.1.8). A first execution sees zeroed
+      // storage, which the destructors treat as "nothing to release".
+      if !self.type_owns_dynamic_array(&ir_type) {
+        self.emit_owned_text_destroy(allocation, &ir_type);
+      }
+      self.emit_owned_value_destroy(allocation, &ir_type);
+    }
+
     self.builder.store(actual_value, allocation);
+    // The variable owns the initial value now, so the end-of-statement release
+    // must not free it too (LDP-0003 §3.1.2, binding moves an rvalue).
+    self.take_statement_temp(value);
 
     // Record a compile-time-constant initializer in the global itself (§5.29),
     // so the value travels with the global during module merge instead of living
     // only in a top-level `Store` (which the merge does not carry over).
-    if let Some(gid) = global_id
-      && let EvalResult::Value(cv) = self.eval_const(&var_def.value)
-      && let Some(constant) = Self::const_value_to_constant(&cv, &ir_type)
-    {
-      self.builder.set_global_init(gid, constant);
+    if let Some(gid) = global_id {
+      // Aggregates (structs with array/text fields) fold through
+      // `element_constant`; the scalar fold remains as a fallback.
+      let constant = self.element_constant(value_expr, &ir_type).or_else(|| {
+        match self.eval_const_typed(value_expr, Some(&ir_type)) {
+          EvalResult::Value(cv) => Self::const_value_to_constant(&cv, &ir_type),
+          EvalResult::Unknown | EvalResult::Trap => None,
+        }
+      });
+      if let Some(constant) = constant {
+        self.builder.set_global_init(gid, constant);
+      }
     }
 
     // Track the allocation in the scope
     self.define_var(var_name, allocation, ir_type, global_id);
+    Ok(())
+  }
+
+  /// The IR global name for a module- or suite-scope variable.
+  fn global_storage_name(&self, var_name: &str) -> String {
+    match (&self.suite_scope_name, &self.module_qualifier) {
+      (Some(prefix), _) => format!("{}{}", prefix, var_name),
+      (None, Some(qualifier)) => format!("{}.{}", qualifier, var_name),
+      (None, None) => var_name.to_string(),
+    }
+  }
+
+  /// Whether a definition is module-level storage (an IR global).
+  ///
+  /// A definition inside a loop body runs again on every pass, so it is a frame
+  /// local even at the top level; a module-level initialiser is a compile-time
+  /// constant (LDP-0003 §2.1.6).
+  fn is_module_level_definition(&self, is_loop_var: bool) -> bool {
+    !self.in_user_function && !is_loop_var && self.loop_stack.is_empty()
+  }
+
+  /// The expression inside parentheses, if any.
+  fn ungrouped_expr(mut expr: &Expr) -> &Expr {
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    expr
+  }
+
+  /// The compile-time `u64` value of an extent or count expression.
+  fn const_u64_expr(&self, expr: &Expr) -> Option<u64> {
+    match self.eval_const_typed(expr, Some(&IrType::U64)) {
+      EvalResult::Value(ConstValue::Uint(value)) => Some(value),
+      EvalResult::Value(ConstValue::Int(value)) if value >= 0 => Some(value as u64),
+      _ => None,
+    }
+  }
+
+  /// The product of static extents, or `None` when a zero extent makes the
+  /// array empty (such an array needs no payload slot at all).
+  fn stacked_array_count_from_extents(extents: &[u64]) -> Option<u64> {
+    if extents.contains(&0) {
+      return None;
+    }
+    let count = extents
+      .iter()
+      .try_fold(1u64, |acc, extent| acc.checked_mul(*extent))?;
+    (count > 0).then_some(count)
+  }
+
+  /// Decide whether this initialiser qualifies for stack lowering and, if so,
+  /// which plan builds it and how many elements its frame slot needs
+  /// (LDP-0003 §6.1.3).
+  fn stack_array_plan(
+    &self,
+    value_expr: &Expr,
+    array_type: &IrType,
+  ) -> Option<(StackArrayPlan, u64)> {
+    let IrType::DynamicArray { element, rank } = array_type else {
+      return None;
+    };
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return None;
+    }
+    let expr = Self::ungrouped_expr(value_expr);
+    let (plan, count) = match expr {
+      Expr::ArrayLiteral(literal) => {
+        if literal.fill.is_some() {
+          if literal.fill_dims.is_empty() {
+            if *rank != 1 {
+              return None;
+            }
+            let count = self.const_u64_expr(literal.fill_count.as_deref()?)?;
+            (StackArrayPlan::Literal, count)
+          } else {
+            if literal.fill_dims.len() as u64 != *rank {
+              return None;
+            }
+            let mut extents = Vec::with_capacity(literal.fill_dims.len());
+            for extent in &literal.fill_dims {
+              extents.push(self.const_u64_expr(extent)?);
+            }
+            (
+              StackArrayPlan::Literal,
+              Self::stacked_array_count_from_extents(&extents)?,
+            )
+          }
+        } else {
+          // A ragged or malformed literal is not a lowering candidate; the heap
+          // path reports the shape error when it builds the literal.
+          let Ok((extents, _)) = Self::rectangular_literal_shape(*rank, literal) else {
+            return None;
+          };
+          (
+            StackArrayPlan::Literal,
+            Self::stacked_array_count_from_extents(&extents)?,
+          )
+        }
+      }
+      Expr::MemberAccess(access)
+        if access.member.node == "dimensions" && self.is_dimensions_expr(expr) =>
+      {
+        // `.dimensions` returns a rank-1 `array of u64` with one element per
+        // dimension of the operand — a compile-time-constant count.
+        if !matches!(element.as_ref(), IrType::U64) || *rank != 1 {
+          return None;
+        }
+        let object_type = self.lookup_expr_type(&access.object);
+        let target = match TypeInference::strip_reference_prefix(&object_type) {
+          Some((_, inner)) => inner.to_string(),
+          None => object_type,
+        };
+        let object_rank = TypeInference::dynamic_array_rank(&target)?;
+        (StackArrayPlan::Dimensions, object_rank)
+      }
+      // A copy (`var b as array of T = a`) keeps the heap in this increment:
+      // it needs a copy-into-slot path, and a missed case simply stays on the
+      // heap (LDP-0003 §6.1.3).
+      _ => return None,
+    };
+    if count == 0 {
+      return None;
+    }
+    let total_bytes = count.checked_mul(element_size as u64)?;
+    // The interpreter's `compute_type_size` measures a slot in `i64`; a larger
+    // demand keeps the heap so the checked allocation path reports it cleanly.
+    if total_bytes > i64::MAX as u64 {
+      return None;
+    }
+    Some((plan, count))
+  }
+
+  /// Whether a local array declaration qualifies for stack lowering, and the
+  /// plan and constant count to build it (LDP-0003 §6.1.3).
+  ///
+  /// The semantic analyzer's per-variable flag is the gate: it has already
+  /// cleared the flag for any escaping or resizing use, so a `true` flag here
+  /// means the narrow escape check passed. Anything IR generation cannot decide
+  /// returns `None`, which keeps the heap (fail closed).
+  fn stack_lowering_plan(
+    &self,
+    var_name: &str,
+    ir_type: &IrType,
+    value_expr: &Expr,
+  ) -> Option<(StackArrayPlan, u64)> {
+    if !self.in_user_function || !self.loop_stack.is_empty() || self.is_sibling_join(var_name) {
+      return None;
+    }
+    if !matches!(ir_type, IrType::DynamicArray { .. }) {
+      return None;
+    }
+    let db_name = self.current_fn_db_name.as_deref()?;
+    let manager = self.symbol_manager?;
+    if !manager.function_variable_is_stack_lowerable(db_name, var_name) {
+      return None;
+    }
+    self.stack_array_plan(value_expr, ir_type)
+  }
+
+  /// Allocate the frame slot a stack-lowered array's payload will live in.
+  fn allocate_stack_array_payload(&mut self, array_type: &IrType, count: u64) -> Option<ValueId> {
+    let IrType::DynamicArray { element, .. } = array_type else {
+      return None;
+    };
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 || count == 0 {
+      return None;
+    }
+    let total_bytes = count.checked_mul(element_size as u64)?;
+    if total_bytes > i64::MAX as u64 {
+      return None;
+    }
+    let slot_type = IrType::Array {
+      element: element.clone(),
+      size: count,
+    };
+    let typed = self.builder.alloca_named(slot_type, "stack_payload");
+    Some(self.builder.bitcast(typed, IrType::raw_ptr()))
+  }
+
+  /// The operand of a `.dimensions` access, through parentheses.
+  fn dimensions_operand_expr(expr: &Expr) -> Option<&Expr> {
+    match Self::ungrouped_expr(expr) {
+      Expr::MemberAccess(access) if access.member.node == "dimensions" => Some(&access.object),
+      _ => None,
+    }
+  }
+
+  /// Generate a `.dimensions` binding whose payload lives in a fixed frame slot
+  /// (LDP-0003 §6.1.3). The extents are copied into the slot and the rank-1
+  /// descriptor points at it; the observable value matches the heap form.
+  fn generate_stack_lowered_dimensions_var(
+    &mut self,
+    var_def: &VarDefStmt,
+    ir_type: &IrType,
+    count: u64,
+    value_expr: &Expr,
+  ) -> CompileResult<()> {
+    let var_name = var_def.name.node.clone();
+    let operand = Self::dimensions_operand_expr(value_expr).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "stack-lowered `.dimensions` binding '{var_name}' has no dimension operand"
+      ))
+    })?;
+    let (words, _rank) = self.dynamic_array_count_words(operand)?.ok_or_else(|| {
+      CompileError::Generic(format!(
+        "`.dimensions` requires array storage with a descriptor for '{var_name}'"
+      ))
+    })?;
+    if words.len() as u64 != count {
+      return Err(CompileError::Generic(format!(
+        "stack-lowered `.dimensions` binding '{var_name}' has {} dimension word(s), but its \
+         frame slot holds {count}",
+        words.len()
+      )));
+    }
+    let allocation = self.builder.alloca_named(ir_type.clone(), &var_name);
+    let payload = self
+      .allocate_stack_array_payload(ir_type, count)
+      .ok_or_else(|| {
+        CompileError::Generic(format!(
+          "cannot allocate a frame slot of {count} element(s) for '{var_name}'"
+        ))
+      })?;
+    for (index, word) in words.iter().enumerate() {
+      let offset = self.builder.const_int(IrType::I64, (index as i64) * 8);
+      let address = self.builder.add(payload, offset, IrType::raw_ptr());
+      self.builder.store(*word, address);
+    }
+    let fields = crate::ir::dynamic_array_descriptor_fields(1).ok_or_else(|| {
+      CompileError::Generic("no dynamic-array descriptor layout for rank 1".to_string())
+    })?;
+    let field_offset = |name: &str| -> CompileResult<u64> {
+      fields
+        .iter()
+        .find(|field| field.name == name)
+        .map(|field| field.offset)
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic-array descriptor for rank 1 has no '{name}' field"
+          ))
+        })
+    };
+    self.builder.store(payload, allocation);
+    let rank_word = self.builder.const_uint(IrType::U64, 1);
+    let rank_address = self.add_descriptor_offset(allocation, field_offset("rank")?);
+    self.builder.store(rank_word, rank_address);
+    let count_word = self.builder.const_uint(IrType::U64, count);
+    let count_address = self.add_descriptor_offset(allocation, field_offset("count")?);
+    self.builder.store(count_word, count_address);
+    let capacity_address = self.add_descriptor_offset(allocation, field_offset("capacity")?);
+    self.builder.store(count_word, capacity_address);
+    self.define_var(var_name, allocation, ir_type.clone(), None);
+    Ok(())
+  }
+
+  /// Generate a declaration whose value is its stated shape (LDP-0003 §2.1.11).
+  ///
+  /// Only a zero-product array with constant extents reaches here: there are no
+  /// element slots to initialise, so the whole value is the descriptor itself.
+  /// Module-level storage emits that descriptor as static data (§2.1.6), while
+  /// function-local storage builds it when the declaration executes.
+  fn generate_shape_only_var_def(&mut self, var_def: &VarDefStmt) -> CompileResult<()> {
+    let var_name = var_def.name.node.clone();
+    let type_annotation = match &var_def.type_annotation {
+      Some(annotation) => annotation,
+      None => ice!(
+        "'{}' has neither an initialiser nor a type annotation — semantic analysis should \
+         have rejected it",
+        var_name
+      ),
+    };
+    let ir_type = self.type_name_to_ir_type(type_annotation);
+    let (element, rank) = match &ir_type {
+      IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+      _ => ice!(
+        "'{}' has no initialiser but its type is '{ir_type}' — semantic analysis should have \
+         rejected it",
+        var_name
+      ),
+    };
+
+    if self.is_module_level_definition(var_def.is_loop_var) {
+      let extents = self.constant_extents(&type_annotation.array_dimensions, &var_def.location)?;
+      let constant = Self::descriptor_constant(rank, &extents)?;
+      let storage_name = match (&self.suite_scope_name, &self.module_qualifier) {
+        (Some(prefix), _) => format!("{}{}", prefix, var_name),
+        (None, Some(qualifier)) => format!("{}.{}", qualifier, var_name),
+        (None, None) => var_name.clone(),
+      };
+      let linkage = if var_def.is_export {
+        Linkage::Export
+      } else {
+        Linkage::Internal
+      };
+      let gid = self
+        .builder
+        .add_global(&storage_name, ir_type.clone(), linkage);
+      self.builder.set_global_init(gid, constant);
+      let ptr = self.builder.global_addr(gid);
+      self.define_var(var_name, ptr, ir_type, Some(gid));
+      return Ok(());
+    }
+
+    let extents = type_annotation
+      .array_dimensions
+      .iter()
+      .map(|extent| self.try_generate_expr_with_resolved_type(extent, Some(&IrType::U64)))
+      .collect::<CompileResult<Vec<_>>>()?;
+    let allocation = self.builder.alloca_named(ir_type.clone(), &var_name);
+    // A declaration inside a loop body reuses one slot; the descriptor is
+    // overwritten here, so release whatever a previous iteration left.
+    self.emit_dynamic_array_destroy(allocation, ir_type.clone());
+    self.initialize_dynamic_array_from_extents(
+      allocation,
+      &element,
+      rank,
+      &extents,
+      &var_def.location,
+    )?;
+    self.define_var(var_name, allocation, ir_type, None);
     Ok(())
   }
 
@@ -2498,38 +5176,143 @@ impl<'a> IrGenerator<'a> {
       if let Some(var_info) = self.lookup_var(var_name) {
         let ptr = self.var_ptr(&var_info);
         if assign.indices.is_empty() {
+          if matches!(var_info.var_type, IrType::DynamicArray { .. }) {
+            // Whole-array reassignment (LDP-0003 §3.1.2): an lvalue right side
+            // is deep-copied, an rvalue is moved, the target's old buffer is
+            // released, then the new descriptor is stored. The copy happens
+            // before the release, which makes `a = a` safe.
+            let value =
+              self.generate_owned_dynamic_array_value(&assign.value, &var_info.var_type)?;
+            self.emit_dynamic_array_destroy(ptr, var_info.var_type.clone());
+            self.builder.store(value, ptr);
+            return Ok(());
+          }
+          if let IrType::Optional(inner) = &var_info.var_type
+            && matches!(inner.as_ref(), IrType::DynamicArray { .. })
+          {
+            let optional_type = var_info.var_type.clone();
+            let inner_type = (**inner).clone();
+            self.assign_optional_dynamic_array(ptr, &optional_type, &inner_type, &assign.value)?;
+            return Ok(());
+          }
+          // An owning aggregate follows value semantics on reassignment: a value
+          // read from stored storage is deep-copied, an owned rvalue is moved,
+          // and the old buffers are released before the new value is stored
+          // (LDP-0003 §2.1.8, §3.1.1). The compiled copy carries the
+          // partial-copy cleanup, so a failing allocation releases what it built
+          // (Annex B).
+          if self.type_owns_heap_data(&var_info.var_type) {
+            let value =
+              self.try_generate_expr_with_resolved_type(&assign.value, Some(&var_info.var_type))?;
+            let value = self.coerce_optional_assignment(value, &var_info.var_type);
+            let value = if Self::expr_reads_stored_owning_value(&assign.value) {
+              self.emit_owned_value_copy(value, &var_info.var_type)
+            } else {
+              self.take_statement_temp(value);
+              value
+            };
+            if !self.type_owns_dynamic_array(&var_info.var_type) {
+              self.emit_owned_text_destroy(ptr, &var_info.var_type);
+            }
+            self.emit_owned_value_destroy(ptr, &var_info.var_type);
+            self.builder.store(value, ptr);
+            return Ok(());
+          }
           // Simple variable assignment: arr = [1, 2, 3]
           let value =
             self.try_generate_expr_with_resolved_type(&assign.value, Some(&var_info.var_type))?;
+          let value = self.coerce_optional_assignment(value, &var_info.var_type);
+          // A value read from a dynamic array's element borrows that array's
+          // payload, so the target takes an independent copy (LDP-0003 §3.1.1).
+          let value = if Self::needs_deep_copy(&var_info.var_type)
+            && self.expr_borrows_dynamic_array_element(&assign.value)
+          {
+            self.builder.deep_copy(value, var_info.var_type.clone())
+          } else {
+            value
+          };
+          // The variable owns the stored value now (LDP-0003 §3.1.2). The
+          // previous `text` / `binary` bytes are released first; the scope-exit
+          // pass frees only the value that is live then (T-040). A parameter's
+          // old value belongs to the caller's argument temporary, and a switch
+          // payload binding is a shallow view, so neither is freed here.
+          if !self.param_names.contains(var_name.as_str())
+            && !self.borrowed_bindings.contains(&var_info.allocation)
+            && self.type_owns_heap_data(&var_info.var_type)
+            && !self.type_owns_dynamic_array(&var_info.var_type)
+          {
+            self.emit_owned_text_destroy(ptr, &var_info.var_type);
+          }
+          self.take_statement_temp(value);
           self.builder.store(value, ptr);
         } else {
-          // Array element assignment: arr[i] = value
-          // Check if this is an array assignment
+          // Array element assignment: arr[i] = value (including a reference
+          // variable: writes go through the copied `ptr`, LDP-0003 §3.1.4).
           if let Some(array_info) = self.lookup_var(var_name) {
-            if matches!(array_info.var_type, IrType::Array { .. }) {
-              let element_type = self.get_array_element_type(var_name);
+            let array_layout = match &array_info.var_type {
+              IrType::DynamicArray { .. } => Some((ptr, array_info.var_type.clone())),
+              IrType::Reference { target }
+                if matches!(target.as_ref(), IrType::DynamicArray { .. }) =>
+              {
+                let reference = self.builder.load(ptr, array_info.var_type.clone());
+                Some((reference, target.as_ref().clone()))
+              }
+              _ => None,
+            };
+            if let Some((descriptor, array_type)) = array_layout {
+              // A dynamic array writes through the descriptor: `ptr` at 0 and one
+              // `count_i` word per dimension (LDP-0003 §4.2.4). A jagged element
+              // recurses into the inner descriptor stored in the outer payload.
+              let (target_addr, element_type) = self.dynamic_array_index_walk(
+                descriptor,
+                &array_type,
+                &assign.indices,
+                &assign.location,
+              )?;
+              // A partial index into a rectangular layer is a borrowed view, not
+              // stored descriptor storage; semantic analysis rejects it, so a
+              // descriptor here must be a stored inner array (jagged/nested).
+              if matches!(element_type, IrType::DynamicArray { .. }) {
+                let outer_rank = match &array_type {
+                  IrType::DynamicArray { rank, .. } => *rank,
+                  other => ice!("an indexed array target must be a dynamic array, got '{other}'"),
+                };
+                if (assign.indices.len() as u64) < outer_rank {
+                  return Err(CompileError::Generic(
+                    "assigning to a rectangular sub-array view is not supported (LDP-0003 §2.1.8)"
+                      .to_string(),
+                  ));
+                }
+                // Whole-sub-array assignment: the RHS is deep-copied when it
+                // reads stored storage and moved when it is an owned rvalue; the
+                // old inner array is released first (LDP-0003 §2.1.8, §8.1.2).
+                let value =
+                  self.generate_owned_dynamic_array_value(&assign.value, &element_type)?;
+                self.emit_dynamic_array_destroy(target_addr, element_type.clone());
+                self.builder.store(value, target_addr);
+                return Ok(());
+              }
               let value =
                 self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
-              let dimensions = self.get_array_dimensions(var_name);
-
-              // For array types, var_ptr returns the array pointer directly
-              let array_ptr = ptr;
-
-              // Compute offset for the array element
-              let offset =
-                self.compute_array_offset(&assign.indices, &dimensions, &assign.location);
-
-              // Compute element size
-              let element_size = self.ir_type_size(&element_type);
-
-              // Multiply offset by element size
-              let size_const = self.builder.const_int(IrType::I64, element_size);
-              let byte_offset = self.builder.mul(offset, size_const, IrType::I64);
-
-              // Compute target address: array_ptr + byte_offset
-              let target_addr = self.builder.add(array_ptr, byte_offset, IrType::raw_ptr());
-
-              // Store the value at the computed address
+              let value = self.coerce_optional_assignment(value, &element_type);
+              // An owning element follows value semantics: the stored value is
+              // moved in when it is an rvalue this frame owns and copied when
+              // it only borrows another array's payload; the element being
+              // overwritten is released first (LDP-0003 §3.1.1).
+              let value = if self.type_owns_heap_data(&element_type) {
+                let value = if self.expr_borrows_dynamic_array_element(&assign.value) {
+                  self.emit_owned_value_copy(value, &element_type)
+                } else {
+                  value
+                };
+                let previous = self.builder.load(target_addr, element_type.clone());
+                self.builder.destroy(previous, element_type.clone());
+                value
+              } else {
+                value
+              };
+              // The element owns the stored value now (LDP-0003 §3.1.1).
+              self.take_statement_temp(value);
               self.builder.store(value, target_addr);
             }
           } else {
@@ -2547,6 +5330,7 @@ impl<'a> IrGenerator<'a> {
         // Imported global (shared by reference, §5.4): write to the shared storage.
         let ptr = self.builder.global_addr(gid);
         let value = self.try_generate_expr_with_resolved_type(&assign.value, Some(&ir_ty))?;
+        self.take_statement_temp(value);
         self.builder.store(value, ptr);
       }
     }
@@ -2558,25 +5342,214 @@ impl<'a> IrGenerator<'a> {
       if let Some(var_info) = self.lookup_var(obj_name) {
         let obj_ptr = self.var_ptr(&var_info);
 
-        // Find the field in the type layout
-        for (type_name, layout) in self.type_layouts.iter() {
-          if let Some(field_idx) = layout.field_names.iter().position(|f| f == field_name) {
-            let field_type = layout.field_types[field_idx].clone();
-            let field_offset = (0..field_idx)
-              .map(|i| self.ir_type_size(&layout.field_types[i]))
-              .sum::<i64>();
+        // Resolve the field from the object's **own** type: a blind scan for
+        // the name can pick an unrelated struct that shares it (every
+        // `optional_T` has a `value` field), reading or writing the wrong
+        // offset (LDP-0003 §2.1.8).
+        if let Some((field_idx, field_type, type_name)) =
+          self.layout_field_of(&var_info.var_type, field_name)
+        {
+          {
+            let field_offset = self.struct_field_offset(&type_name, field_idx as usize);
 
             let field_ptr = if field_offset == 0 {
-              self
-                .builder
-                .get_field_ptr(obj_ptr, type_name, field_idx as u32)
+              self.builder.get_field_ptr(obj_ptr, &type_name, field_idx)
             } else {
               let offset_val = self.builder.const_int(IrType::I64, field_offset);
               self.builder.add(obj_ptr, offset_val, IrType::raw_ptr())
             };
 
+            // `obj.field[i] = v`: a reference-typed field reads as its target
+            // array; indexing goes through the copied descriptor pointer
+            // (LDP-0003 §3.1.4). An `inline` field is the struct's own bytes, so
+            // the write lands in place through the field address (§3.2.1).
+            if !assign.indices.is_empty() {
+              if matches!(field_type, IrType::Array { .. }) {
+                let (linear_index, element_type) =
+                  self.fixed_array_linear_index(&field_type, &assign.indices, &assign.location)?;
+                let element_size = self.ir_type_size(&element_type);
+                let size_const = self.builder.const_int(IrType::I64, element_size);
+                let offset = self.builder.mul(linear_index, size_const, IrType::I64);
+                let target_addr = self.builder.add(field_ptr, offset, IrType::raw_ptr());
+                let value =
+                  self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
+                self.take_statement_temp(value);
+                self.builder.store(value, target_addr);
+                return Ok(());
+              }
+              let (array_type, descriptor) = match &field_type {
+                // An owning array field is read as a descriptor value and
+                // materialised in a slot that owns nothing. Its `ptr` word still
+                // addresses the field's payload, so an element write lands in the
+                // struct's buffer (LDP-0003 §2.1.8).
+                IrType::DynamicArray { .. } => {
+                  let (descriptor, array_type) =
+                    self.owning_array_field_descriptor(obj_ptr, &var_info.var_type, field_name)?;
+                  (array_type, descriptor)
+                }
+                IrType::Reference { target }
+                  if matches!(target.as_ref(), IrType::DynamicArray { .. }) =>
+                {
+                  let descriptor = self.builder.load(field_ptr, field_type.clone());
+                  (target.as_ref().clone(), descriptor)
+                }
+                other => {
+                  return Err(CompileError::Generic(format!(
+                    "indexed assignment requires an array-valued field, but '{field_name}' has \
+                     type '{other}'"
+                  )));
+                }
+              };
+              let (target_addr, element_type) = self.dynamic_array_index_walk(
+                descriptor,
+                &array_type,
+                &assign.indices,
+                &assign.location,
+              )?;
+              // A partial index into a rectangular layer is a borrowed view, not
+              // stored descriptor storage; semantic analysis rejects it, so a
+              // descriptor here must be a stored inner array (jagged/nested).
+              if matches!(element_type, IrType::DynamicArray { .. }) {
+                let outer_rank = match &array_type {
+                  IrType::DynamicArray { rank, .. } => *rank,
+                  other => ice!("an indexed array field must be a dynamic array, got '{other}'"),
+                };
+                if (assign.indices.len() as u64) < outer_rank {
+                  return Err(CompileError::Generic(
+                    "assigning to a rectangular sub-array view is not supported (LDP-0003 §2.1.8)"
+                      .to_string(),
+                  ));
+                }
+                // Whole-sub-array assignment: the RHS is deep-copied when it
+                // reads stored storage and moved when it is an owned rvalue; the
+                // old inner array is released first (LDP-0003 §2.1.8, §8.1.2).
+                let value =
+                  self.generate_owned_dynamic_array_value(&assign.value, &element_type)?;
+                self.emit_dynamic_array_destroy(target_addr, element_type.clone());
+                self.builder.store(value, target_addr);
+                return Ok(());
+              }
+              let value =
+                self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
+              let value = self.coerce_optional_assignment(value, &element_type);
+              let value = if self.type_owns_heap_data(&element_type) {
+                let value = if self.expr_borrows_dynamic_array_element(&assign.value) {
+                  self.emit_owned_value_copy(value, &element_type)
+                } else {
+                  value
+                };
+                let previous = self.builder.load(target_addr, element_type.clone());
+                self.builder.destroy(previous, element_type.clone());
+                value
+              } else {
+                value
+              };
+              self.take_statement_temp(value);
+              self.builder.store(value, target_addr);
+              return Ok(());
+            }
+
+            // A whole owning array field assignment (`s.items = other`) is
+            // committed by rebuilding the containing value with the new field
+            // and storing it back. The rebuild is independent of how the
+            // interpreter materialises a field, and the old payload is released
+            // first, after the new value is ready (LDP-0003 §2.1.8, §3.1.1).
+            let is_owning_array_field = matches!(field_type, IrType::DynamicArray { .. })
+              || matches!(&field_type, IrType::Optional(inner) if matches!(inner.as_ref(), IrType::DynamicArray { .. }));
+            if is_owning_array_field {
+              let new_value = match &field_type {
+                IrType::DynamicArray { .. } => {
+                  self.generate_owned_dynamic_array_value(&assign.value, &field_type)?
+                }
+                IrType::Optional(inner) => {
+                  self.build_optional_dynamic_array_value(&field_type, inner, &assign.value)?
+                }
+                other => ice!("an owning array field cannot have type '{other}'"),
+              };
+              let struct_name = match &var_info.var_type {
+                IrType::Struct { name } => name.clone(),
+                other => ice!("an owning array field of a non-struct value (type '{other}')"),
+              };
+              let (field_index, owned_field_type) = match self
+                .builder
+                .module()
+                .struct_def(&struct_name)
+                .and_then(|def| {
+                  def
+                    .fields
+                    .iter()
+                    .position(|(name, _)| name == field_name)
+                    .map(|index| (index as u32, def.fields[index].1.clone()))
+                }) {
+                Some(found) => found,
+                None => {
+                  return Err(CompileError::Generic(format!(
+                    "'{struct_name}' has no field '{field_name}'"
+                  )));
+                }
+              };
+              self.assign_stored_struct_field(
+                obj_ptr,
+                &var_info.var_type,
+                &struct_name,
+                field_index,
+                &owned_field_type,
+                new_value,
+              );
+              return Ok(());
+            }
+            // A whole `inline` array field assignment (`s.values = other`)
+            // copies the value's elements into the field's own bytes
+            // (LDP-0003 §3.2.1). The value is evaluated once and its element
+            // count is checked against the declared extents before any element
+            // is written, so a mismatch never leaves the field half-written.
+            if let Some(inline_field) = self.inline_field_ir_type(&type_name, field_name) {
+              let typed_field_ptr = self.builder.get_field_ptr_typed(
+                obj_ptr,
+                type_name.clone(),
+                field_idx,
+                inline_field.clone(),
+              );
+              let field_address = self.builder.bitcast(typed_field_ptr, IrType::raw_ptr());
+              let element = Self::innermost_array_element(&inline_field);
+              let rank = Self::array_dimensions_from_ir_type(&inline_field).len() as u64;
+              let dynamic_type = IrType::dynamic_array(element, rank);
+              self.emit_inline_field_whole_assignment(
+                field_address,
+                &inline_field,
+                &dynamic_type,
+                field_name,
+                &assign.value,
+                &assign.location,
+              )?;
+              return Ok(());
+            }
+
             let value =
               self.try_generate_expr_with_resolved_type(&assign.value, Some(&field_type))?;
+            let value = self.coerce_optional_assignment(value, &field_type);
+            // A value read from storage is an lvalue: the field needs its own
+            // copy, and the value it overwrites must be released first
+            // (LDP-0003 §3.1.1). A value read from a dynamic
+            // array's element borrows that array's payload for the same reason.
+            let value = if self.type_owns_heap_data(&field_type)
+              && (Self::expr_reads_stored_owning_value(&assign.value)
+                || self.expr_borrows_dynamic_array_element(&assign.value))
+            {
+              self.emit_owned_value_copy(value, &field_type)
+            } else if Self::needs_deep_copy(&field_type)
+              && self.expr_borrows_dynamic_array_element(&assign.value)
+            {
+              self.builder.deep_copy(value, field_type.clone())
+            } else {
+              value
+            };
+            if !self.type_owns_dynamic_array(&field_type) {
+              self.emit_owned_text_destroy(field_ptr, &field_type);
+            }
+            self.emit_owned_value_destroy(field_ptr, &field_type);
+            // The field owns the stored value now (LDP-0003 §3.1.1).
+            self.take_statement_temp(value);
             self.builder.store(value, field_ptr);
             return Ok(());
           }
@@ -2593,11 +5566,2153 @@ impl<'a> IrGenerator<'a> {
       if let Some((gid, ir_ty)) = self.module_member_global_by_name(obj_name, field_name) {
         let ptr = self.builder.global_addr(gid);
         let value = self.try_generate_expr_with_resolved_type(&assign.value, Some(&ir_ty))?;
+        let value = self.coerce_optional_assignment(value, &ir_ty);
+        self.take_statement_temp(value);
         self.builder.store(value, ptr);
         return Ok(());
       }
     }
+
+    // A nested field path (`o.inner.items = v`, `o.inner.items[i] = v`) is
+    // rebuilt from the root **value**: a struct-typed field is stored as one
+    // aggregate entry, so only a top-level struct's fields are addressable.
+    // Each level is extracted, the final field is replaced, and every ancestor
+    // is rebuilt with `insertfield` and stored back once (LDP-0003 §2.1.8).
+    // The two-segment forms above keep their existing address-based fast path.
+    if assign.target.node.len() >= 3 {
+      let obj_name = &assign.target.node[0];
+      if let Some(var_info) = self.lookup_var(obj_name) {
+        let root_ptr = self.var_ptr(&var_info);
+        // A reference-valued root or intermediate field is dereferenced: its
+        // struct lives outside this root, so it is rebuilt on its own and
+        // stored through the reference (LDP-0003 §3.1.4).
+        let mut store_ptr = root_ptr;
+        let mut current = self.builder.load(root_ptr, var_info.var_type.clone());
+        let mut current_type = var_info.var_type.clone();
+        if let Some((deref, target_type)) = self.deref_struct_reference(current, &current_type) {
+          store_ptr = current;
+          current = deref;
+          current_type = target_type;
+        }
+        // `(parent value, struct name, field index)`, root first.
+        let mut ancestors: Vec<(ValueId, String, u32)> = Vec::new();
+        for segment in &assign.target.node[1..assign.target.node.len() - 1] {
+          let (index, field_type, struct_name) =
+            self.struct_field_layout(&current_type, segment)?;
+          ancestors.push((current, struct_name.clone(), index));
+          current = self
+            .builder
+            .extract_field(current, &struct_name, index, field_type.clone());
+          current_type = field_type;
+          if let Some((deref, target_type)) = self.deref_struct_reference(current, &current_type) {
+            store_ptr = current;
+            ancestors.clear();
+            current = deref;
+            current_type = target_type;
+          }
+        }
+        let parent_value = current;
+        let field_name = &assign.target.node[assign.target.node.len() - 1];
+        let (field_index, field_type, struct_name) =
+          self.struct_field_layout(&current_type, field_name)?;
+
+        if !assign.indices.is_empty() {
+          // An `inline` field's elements live in a slot the enclosing value was
+          // loaded from, so the write goes through a materialised copy that is
+          // rebuilt into the ancestry (LDP-0003 §3.2.1).
+          if matches!(field_type, IrType::Array { .. }) {
+            let field_value = self.builder.extract_field(
+              parent_value,
+              &struct_name,
+              field_index,
+              field_type.clone(),
+            );
+            let slot = self.builder.alloca(field_type.clone());
+            self.builder.store(field_value, slot);
+            let (linear_index, element_type) =
+              self.fixed_array_linear_index(&field_type, &assign.indices, &assign.location)?;
+            let element_size = self.ir_type_size(&element_type);
+            let size_const = self.builder.const_int(IrType::I64, element_size);
+            let offset = self.builder.mul(linear_index, size_const, IrType::I64);
+            let target_addr = self.builder.add(slot, offset, IrType::raw_ptr());
+            let value =
+              self.try_generate_expr_with_resolved_type(&assign.value, Some(&element_type))?;
+            self.take_statement_temp(value);
+            self.builder.store(value, target_addr);
+            let new_value = self.builder.load(slot, field_type.clone());
+            let rebuilt = self.rebuild_field_value(
+              parent_value,
+              &struct_name,
+              field_index,
+              &field_type,
+              new_value,
+              &mut ancestors,
+            );
+            self.builder.store(rebuilt, store_ptr);
+            return Ok(());
+          }
+          let (array_type, descriptor) = match &field_type {
+            IrType::DynamicArray { .. } => {
+              // Read the field as a descriptor value and materialise it in a
+              // slot that owns nothing. Element writes reach the field's
+              // payload, so no ancestor rebuild is needed (LDP-0003 §2.1.8).
+              let field_value = self.builder.extract_field(
+                parent_value,
+                &struct_name,
+                field_index,
+                field_type.clone(),
+              );
+              let slot = self.builder.alloca(field_type.clone());
+              self.builder.store(field_value, slot);
+              (field_type.clone(), slot)
+            }
+            IrType::Reference { target }
+              if matches!(target.as_ref(), IrType::DynamicArray { .. }) =>
+            {
+              let descriptor = self.builder.extract_field(
+                parent_value,
+                &struct_name,
+                field_index,
+                field_type.clone(),
+              );
+              (target.as_ref().clone(), descriptor)
+            }
+            other => {
+              return Err(CompileError::Generic(format!(
+                "indexed assignment requires an array-valued field, but '{field_name}' has \
+                 type '{other}'"
+              )));
+            }
+          };
+          return self.assign_dynamic_array_element(
+            descriptor,
+            array_type,
+            &assign.indices,
+            &assign.value,
+            &assign.location,
+          );
+        }
+
+        let is_owning_array_field = matches!(field_type, IrType::DynamicArray { .. })
+          || matches!(&field_type, IrType::Optional(inner) if matches!(inner.as_ref(), IrType::DynamicArray { .. }));
+        let new_value = if is_owning_array_field {
+          match &field_type {
+            IrType::DynamicArray { .. } => {
+              self.generate_owned_dynamic_array_value(&assign.value, &field_type)?
+            }
+            IrType::Optional(inner) => {
+              self.build_optional_dynamic_array_value(&field_type, inner, &assign.value)?
+            }
+            other => ice!("an owning array field cannot have type '{other}'"),
+          }
+        } else if let Some(inline_field) = self.inline_field_ir_type(&struct_name, field_name) {
+          let field_value = self.builder.extract_field(
+            parent_value,
+            &struct_name,
+            field_index,
+            inline_field.clone(),
+          );
+          let slot = self.builder.alloca(inline_field.clone());
+          self.builder.store(field_value, slot);
+          let element = Self::innermost_array_element(&inline_field);
+          let rank = Self::array_dimensions_from_ir_type(&inline_field).len() as u64;
+          let dynamic_type = IrType::dynamic_array(element, rank);
+          self.emit_inline_field_whole_assignment(
+            slot,
+            &inline_field,
+            &dynamic_type,
+            field_name,
+            &assign.value,
+            &assign.location,
+          )?;
+          self.builder.load(slot, inline_field.clone())
+        } else {
+          let value =
+            self.try_generate_expr_with_resolved_type(&assign.value, Some(&field_type))?;
+          let value = self.coerce_optional_assignment(value, &field_type);
+          // The same value-semantics rule as the two-segment path: a stored
+          // value is copied and the overwritten field is released by
+          // `rebuild_field_value` (LDP-0003 §3.1.1).
+          let value = if self.type_owns_heap_data(&field_type)
+            && (Self::expr_reads_stored_owning_value(&assign.value)
+              || self.expr_borrows_dynamic_array_element(&assign.value))
+          {
+            self.emit_owned_value_copy(value, &field_type)
+          } else if Self::needs_deep_copy(&field_type)
+            && self.expr_borrows_dynamic_array_element(&assign.value)
+          {
+            self.builder.deep_copy(value, field_type.clone())
+          } else {
+            value
+          };
+          self.take_statement_temp(value);
+          value
+        };
+        let rebuilt = self.rebuild_field_value(
+          parent_value,
+          &struct_name,
+          field_index,
+          &field_type,
+          new_value,
+          &mut ancestors,
+        );
+        self.builder.store(rebuilt, store_ptr);
+        return Ok(());
+      }
+    }
     Ok(())
+  }
+
+  /// Replace one field of a struct *value* and rebuild every ancestor, returning
+  /// the new root value (LDP-0003 §2.1.8).
+  ///
+  /// The replaced field's old payload is released before the new value is
+  /// inserted, so `o.inner.items = o.inner.items` stays safe.
+  fn rebuild_field_value(
+    &mut self,
+    parent_value: ValueId,
+    struct_name: &str,
+    field_index: u32,
+    field_type: &IrType,
+    new_value: ValueId,
+    ancestors: &mut Vec<(ValueId, String, u32)>,
+  ) -> ValueId {
+    let previous =
+      self
+        .builder
+        .extract_field(parent_value, struct_name, field_index, field_type.clone());
+    self.emit_register_value_destroy(previous, field_type);
+    self.emit_register_text_destroy(previous, field_type);
+    let mut rebuilt = self
+      .builder
+      .insert_field(parent_value, struct_name, field_index, new_value);
+    while let Some((parent, name, index)) = ancestors.pop() {
+      rebuilt = self.builder.insert_field(parent, &name, index, rebuilt);
+    }
+    rebuilt
+  }
+
+  /// Resolve a field of a struct **type** to its defining struct name, index,
+  /// and IR type (LDP-0003 §2.1.8).
+  ///
+  /// A field name is not unique across the type registry — every synthetic
+  /// `optional_T` struct has a field called `value` — so a name must always be
+  /// resolved against the type of the object it is read from or written
+  /// through. Returns `None` when `struct_type` is not a struct or has no such
+  /// field, letting the caller try its remaining paths.
+  fn layout_field_of(
+    &self,
+    struct_type: &IrType,
+    field_name: &str,
+  ) -> Option<(u32, IrType, String)> {
+    let IrType::Struct { name } = struct_type else {
+      return None;
+    };
+    let layout = self.type_layouts.get(name)?;
+    let index = layout.field_names.iter().position(|f| f == field_name)?;
+    Some((
+      index as u32,
+      layout.field_types[index].clone(),
+      name.clone(),
+    ))
+  }
+
+  /// Resolve a field of a struct *value* to its index, IR type, and defining
+  /// struct name (LDP-0003 §2.1.8).
+  fn struct_field_layout(
+    &self,
+    struct_type: &IrType,
+    field_name: &str,
+  ) -> CompileResult<(u32, IrType, String)> {
+    let IrType::Struct { name } = struct_type else {
+      return Err(CompileError::Generic(format!(
+        "a field path requires a struct value, got '{struct_type}'"
+      )));
+    };
+    match self.builder.module().struct_def(name).and_then(|def| {
+      def
+        .fields
+        .iter()
+        .position(|(field, _)| field == field_name)
+        .map(|index| (index as u32, def.fields[index].1.clone()))
+    }) {
+      Some((index, field_type)) => Ok((index, field_type, name.clone())),
+      None => Err(CompileError::Generic(format!(
+        "'{name}' has no field '{field_name}'"
+      ))),
+    }
+  }
+
+  /// Dereference a `ref of struct` value so a field path can walk it
+  /// (LDP-0003 §3.1.4). Returns the loaded struct and its type.
+  fn deref_struct_reference(
+    &mut self,
+    value: ValueId,
+    value_type: &IrType,
+  ) -> Option<(ValueId, IrType)> {
+    let IrType::Reference { target } = value_type else {
+      return None;
+    };
+    if !matches!(target.as_ref(), IrType::Struct { .. }) {
+      return None;
+    }
+    let loaded = self.load_reference_target(value, target.as_ref());
+    Some((loaded, target.as_ref().clone()))
+  }
+
+  /// Produce an owned dynamic-array value for a whole-array consumer (a `var`
+  /// binding or an assignment target).
+  ///
+  /// A literal is constructed directly into a temporary slot. An lvalue right
+  /// side (`a = b`, `a = m[1]`) is deep-copied so the source keeps its payload.
+  /// An rvalue right side (`a = f()`, `a = xs.dimensions`) is moved: its
+  /// ownership transfers to the caller and the statement-temporary registry no
+  /// longer releases it (LDP-0003 §3.1.2, "Reassignment — rvalue moves, lvalue
+  /// copies").
+  fn generate_owned_dynamic_array_value(
+    &mut self,
+    expr: &Expr,
+    array_type: &IrType,
+  ) -> CompileResult<ValueId> {
+    let IrType::DynamicArray { element, rank } = array_type else {
+      return Err(CompileError::Generic(format!(
+        "expected a dynamic-array value, got '{array_type}'"
+      )));
+    };
+    if let Expr::ArrayLiteral(literal) = expr {
+      let slot = self.builder.alloca(array_type.clone());
+      self.initialize_dynamic_array_from_literal(slot, element, *rank, literal, &[], None)?;
+      return Ok(self.builder.load(slot, array_type.clone()));
+    }
+    let value = self.try_generate_expr_with_resolved_type(expr, Some(array_type))?;
+    let value = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+      self.builder.load(value, array_type.clone())
+    } else {
+      value
+    };
+    if self.is_dynamic_array_lvalue(expr) {
+      // A named place (or a stored inner row): the owner keeps its payload, so
+      // the consumer takes an independent copy.
+      Ok(self.emit_dynamic_array_deep_copy(value, array_type))
+    } else {
+      // An rvalue this statement owns: move it out of the temporary registry.
+      self.take_statement_temp(value);
+      Ok(value)
+    }
+  }
+
+  /// Assign to a variable of type `array of T?` (LDP-0003 §2.1.8, Annex B).
+  ///
+  /// The right side may be a literal (built at the inner array type), another
+  /// optional (copied when it names stored storage, moved when it is an rvalue),
+  /// an owning array value (copied when stored), or `nothing`. The previous
+  /// payload is released only after the new value is ready, so `a = a` is safe
+  /// and a failure leaves the target unchanged.
+  fn assign_optional_dynamic_array(
+    &mut self,
+    ptr: ValueId,
+    optional_type: &IrType,
+    inner: &IrType,
+    value_expr: &Expr,
+  ) -> CompileResult<()> {
+    let value = self.build_optional_dynamic_array_value(optional_type, inner, value_expr)?;
+    self.emit_optional_dynamic_array_destroy(ptr, inner);
+    self.builder.store(value, ptr);
+    self.take_statement_temp(value);
+    Ok(())
+  }
+
+  /// Build the optional value an `array of T?` target takes from `value_expr`,
+  /// without touching the target. A literal is built at the inner array type, a
+  /// stored optional or owning array is copied, and an owned rvalue is moved
+  /// (LDP-0003 §2.1.8, Annex B).
+  fn build_optional_dynamic_array_value(
+    &mut self,
+    optional_type: &IrType,
+    inner: &IrType,
+    value_expr: &Expr,
+  ) -> CompileResult<ValueId> {
+    let (element, rank) = match inner {
+      IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+      other => {
+        return Err(CompileError::Generic(format!(
+          "optional array assignment: inner type '{other}' is not an array"
+        )));
+      }
+    };
+    let value = match value_expr {
+      Expr::ArrayLiteral(literal) => {
+        let temporary = self
+          .builder
+          .alloca_named(inner.clone(), "optional_array_literal");
+        self.initialize_dynamic_array_from_literal(
+          temporary,
+          &element,
+          rank,
+          literal,
+          &[],
+          None,
+        )?;
+        let descriptor = self.builder.load(temporary, inner.clone());
+        self.builder.some(descriptor)
+      }
+      Expr::NothingExpr => self.build_optional_none(inner),
+      _ => {
+        let value = self.try_generate_expr_with_resolved_type(value_expr, Some(optional_type))?;
+        match self.get_value_type(value) {
+          IrType::Optional(_) => {
+            if Self::expr_reads_stored_owning_value(value_expr) {
+              let frames = self.copy_frames.clone();
+              self.emit_optional_deep_copy_guarded(value, inner, &frames)
+            } else {
+              value
+            }
+          }
+          IrType::Ptr(_) => {
+            let loaded = self.builder.load(value, inner.clone());
+            let frames = self.copy_frames.clone();
+            let copied = self.emit_dynamic_array_deep_copy_guarded(loaded, inner, &frames);
+            self.builder.some(copied)
+          }
+          IrType::DynamicArray { .. } => {
+            let moved = !Self::expr_reads_stored_owning_value(value_expr);
+            let descriptor = if moved {
+              value
+            } else {
+              let frames = self.copy_frames.clone();
+              self.emit_dynamic_array_deep_copy_guarded(value, inner, &frames)
+            };
+            let wrapped = self.builder.some(descriptor);
+            if moved {
+              // The optional owns the payload now; the argument-site temporary
+              // must not release it as well (LDP-0003 §3.1.2).
+              self.take_statement_temp(descriptor);
+            }
+            wrapped
+          }
+          _ => value,
+        }
+      }
+    };
+    Ok(value)
+  }
+
+  /// Read an owning array field as a descriptor value in a slot that owns
+  /// nothing.
+  ///
+  /// The returned slot is a descriptor *copy*: element addresses computed from
+  /// it point into the container's payload, which is what makes reads, writes,
+  /// and `ref to` reach the origin whatever layout the interpreter gives the
+  /// field (LDP-0003 §2.1.8).
+  fn owning_array_field_descriptor(
+    &mut self,
+    obj_ptr: ValueId,
+    struct_type: &IrType,
+    field_name: &str,
+  ) -> CompileResult<(ValueId, IrType)> {
+    let struct_name = match struct_type {
+      IrType::Struct { name } => name.clone(),
+      other => {
+        return Err(CompileError::Generic(format!(
+          "an owning array field requires a struct value, got '{other}'"
+        )));
+      }
+    };
+    let (index, field_type) = match self
+      .builder
+      .module()
+      .struct_def(&struct_name)
+      .and_then(|def| {
+        def
+          .fields
+          .iter()
+          .position(|(name, _)| name == field_name)
+          .map(|index| (index as u32, def.fields[index].1.clone()))
+      }) {
+      Some(found) => found,
+      None => {
+        return Err(CompileError::Generic(format!(
+          "'{struct_name}' has no field '{field_name}'"
+        )));
+      }
+    };
+    let object = self.builder.load(obj_ptr, struct_type.clone());
+    let descriptor = self
+      .builder
+      .extract_field(object, &struct_name, index, field_type.clone());
+    let slot = self.builder.alloca(field_type.clone());
+    self.builder.store(descriptor, slot);
+    Ok((slot, field_type))
+  }
+
+  /// Replace one field of a stored struct value and write the struct back.
+  ///
+  /// Rebuilding the containing value keeps every other field intact, and
+  /// releasing the old field payload first makes `s.items = s.items` safe
+  /// (LDP-0003 §2.1.8, §3.1.1).
+  fn assign_stored_struct_field(
+    &mut self,
+    obj_ptr: ValueId,
+    struct_type: &IrType,
+    struct_name: &str,
+    field_index: u32,
+    field_type: &IrType,
+    new_value: ValueId,
+  ) {
+    let object = self.builder.load(obj_ptr, struct_type.clone());
+    let previous = self
+      .builder
+      .extract_field(object, struct_name, field_index, field_type.clone());
+    self.emit_register_value_destroy(previous, field_type);
+    let updated = self
+      .builder
+      .insert_field(object, struct_name, field_index, new_value);
+    self.builder.store(updated, obj_ptr);
+  }
+
+  /// Assign one element of an owning dynamic-array field, reached through a
+  /// descriptor the caller materialised (LDP-0003 §2.1.8).
+  fn assign_dynamic_array_element(
+    &mut self,
+    descriptor: ValueId,
+    array_type: IrType,
+    indices: &[Expr],
+    value_expr: &Expr,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let (target_addr, element_type) =
+      self.dynamic_array_index_walk(descriptor, &array_type, indices, location)?;
+    if matches!(element_type, IrType::DynamicArray { .. }) {
+      let outer_rank = match &array_type {
+        IrType::DynamicArray { rank, .. } => *rank,
+        other => ice!("an indexed array field must be a dynamic array, got '{other}'"),
+      };
+      if (indices.len() as u64) < outer_rank {
+        return Err(CompileError::Generic(
+          "assigning to a rectangular sub-array view is not supported (LDP-0003 §2.1.8)"
+            .to_string(),
+        ));
+      }
+      let value = self.generate_owned_dynamic_array_value(value_expr, &element_type)?;
+      self.emit_dynamic_array_destroy(target_addr, element_type.clone());
+      self.builder.store(value, target_addr);
+      return Ok(());
+    }
+    let value = self.try_generate_expr_with_resolved_type(value_expr, Some(&element_type))?;
+    let value = self.coerce_optional_assignment(value, &element_type);
+    let value = if self.type_owns_heap_data(&element_type) {
+      let value = if self.expr_borrows_dynamic_array_element(value_expr) {
+        self.emit_owned_value_copy(value, &element_type)
+      } else {
+        value
+      };
+      let previous = self.builder.load(target_addr, element_type.clone());
+      self.builder.destroy(previous, element_type.clone());
+      value
+    } else {
+      value
+    };
+    self.take_statement_temp(value);
+    self.builder.store(value, target_addr);
+    Ok(())
+  }
+
+  /// Generate a `grow` statement (LDP-0003 §2.1.8).
+  ///
+  /// Evaluation order is normative: the amount is evaluated once; `0` is a
+  /// no-op and does not evaluate the initialiser; `nothing` skips the grow; the
+  /// count/shape is checked before anything is allocated; and the new
+  /// descriptor is committed last, so a failure leaves the target unchanged.
+  fn try_generate_grow(&mut self, grow: &GrowStmt) -> CompileResult<()> {
+    let target = self.resolve_resize_target(&grow.target, &grow.indices, &grow.location)?;
+    let (element, rank) = match &target.array_type {
+      IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+      other => {
+        return Err(CompileError::Generic(format!(
+          "`grow` target is not a dynamic array ('{other}')"
+        )));
+      }
+    };
+    match (rank, grow.dimension) {
+      (1, None) => self.emit_rank_one_grow(
+        &target,
+        &element,
+        &grow.amount,
+        &grow.value,
+        grow.amount_from_value,
+        &grow.location,
+      )?,
+      (1, Some(_)) => {
+        return Err(CompileError::Generic(
+          "a rank-1 array keeps `grow xs by k`".to_string(),
+        ));
+      }
+      (_, Some(dimension)) if dimension >= 1 => self.emit_rectangular_grow(
+        &target,
+        &element,
+        rank,
+        dimension as u64,
+        &grow.amount,
+        &grow.value,
+        grow.amount_from_value,
+        &grow.location,
+      )?,
+      (_, Some(dimension)) => {
+        return Err(CompileError::Generic(format!(
+          "dimension {dimension} is not positive"
+        )));
+      }
+      (_, None) => {
+        return Err(CompileError::Generic(
+          "a rectangular grow needs `dimension d of`".to_string(),
+        ));
+      }
+    }
+    self.commit_resize_target(&target);
+    Ok(())
+  }
+
+  /// Generate a `shrink` statement: evaluate the amount once, check it against
+  /// the selected extent, then destruct the removed elements and commit.
+  fn try_generate_shrink(&mut self, shrink: &ShrinkStmt) -> CompileResult<()> {
+    let target = self.resolve_resize_target(&shrink.target, &shrink.indices, &shrink.location)?;
+    let (element, rank) = match &target.array_type {
+      IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+      other => {
+        return Err(CompileError::Generic(format!(
+          "`shrink` target is not a dynamic array ('{other}')"
+        )));
+      }
+    };
+    match (rank, shrink.dimension) {
+      (1, None) => {
+        self.emit_rank_one_shrink(&target, &element, &shrink.amount, &shrink.location)?
+      }
+      (1, Some(_)) => {
+        return Err(CompileError::Generic(
+          "a rank-1 array keeps `shrink xs by k`".to_string(),
+        ));
+      }
+      (_, Some(dimension)) if dimension >= 1 => self.emit_rectangular_shrink(
+        &target,
+        &element,
+        rank,
+        dimension as u64,
+        &shrink.amount,
+        &shrink.location,
+      )?,
+      (_, Some(dimension)) => {
+        return Err(CompileError::Generic(format!(
+          "dimension {dimension} is not positive"
+        )));
+      }
+      (_, None) => {
+        return Err(CompileError::Generic(
+          "a rectangular shrink needs `dimension d of`".to_string(),
+        ));
+      }
+    }
+    self.commit_resize_target(&target);
+    Ok(())
+  }
+
+  /// Resolve a resize target to its descriptor address and declared type.
+  ///
+  /// A struct field is read as a descriptor *value* and its container is rebuilt
+  /// after the resize; every other target designates stored descriptor words, so
+  /// it is updated in place. A nested field path (`o.inner.items`) rebuilds every
+  /// ancestor (LDP-0003 §2.1.8).
+  fn resolve_resize_target(
+    &mut self,
+    target: &Spanned<Vec<String>>,
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) -> CompileResult<ResizeTarget> {
+    if target.node.len() >= 2 && indices.is_empty() {
+      let object_name = &target.node[0];
+      // The object may be a local, a module global, or an imported global
+      // (shared storage in the exporter's module, LDP-0003 §2.1.6).
+      let (root_ptr, root_type) = match self.lookup_var(object_name) {
+        Some(info) => (self.var_ptr(&info), info.var_type),
+        None => match self.lookup_imported_global(object_name) {
+          Some((gid, ir_type)) => (self.builder.global_addr(gid), ir_type),
+          None => {
+            return Err(CompileError::Generic(format!(
+              "resize target object '{object_name}' is not in scope"
+            )));
+          }
+        },
+      };
+
+      // Walk the struct values, exactly as a nested assignment target does: the
+      // path is rebuilt from the root value, so the resize commits through one
+      // store and does not depend on a field's addressability.
+      let mut store_ptr = root_ptr;
+      let mut current = self.builder.load(root_ptr, root_type.clone());
+      let mut current_type = root_type;
+      if let Some((deref, target_type)) = self.deref_struct_reference(current, &current_type) {
+        store_ptr = current;
+        current = deref;
+        current_type = target_type;
+      }
+      let mut ancestors: Vec<(ValueId, String, u32)> = Vec::new();
+      for segment in &target.node[1..target.node.len() - 1] {
+        let (index, field_type, struct_name) = self.struct_field_layout(&current_type, segment)?;
+        ancestors.push((current, struct_name.clone(), index));
+        current = self
+          .builder
+          .extract_field(current, &struct_name, index, field_type.clone());
+        current_type = field_type;
+        if let Some((deref, target_type)) = self.deref_struct_reference(current, &current_type) {
+          store_ptr = current;
+          ancestors.clear();
+          current = deref;
+          current_type = target_type;
+        }
+      }
+
+      let field_name = &target.node[target.node.len() - 1];
+      let (field_index, field_type, struct_name) =
+        self.struct_field_layout(&current_type, field_name)?;
+      let descriptor_value =
+        self
+          .builder
+          .extract_field(current, &struct_name, field_index, field_type.clone());
+      let slot = self.builder.alloca(field_type.clone());
+      self.builder.store(descriptor_value, slot);
+      return Ok(ResizeTarget {
+        descriptor: slot,
+        array_type: field_type.clone(),
+        field: Some(ResizeFieldCommit {
+          store_ptr,
+          parent_value: current,
+          ancestors,
+          struct_name,
+          field_index,
+        }),
+      });
+    }
+
+    let expr = Self::resize_target_expr(&target.node, indices, location);
+    let Some((descriptor, array_type)) = self.dynamic_array_storage(&expr)? else {
+      return Err(CompileError::Generic(format!(
+        "resize target '{}' is not a stored dynamic array",
+        target.node.join(".")
+      )));
+    };
+    Ok(ResizeTarget {
+      descriptor,
+      array_type,
+      field: None,
+    })
+  }
+
+  /// Rebuild a containing struct after a field resize (the aggregate-field
+  /// rule: the field is replaced in the value and the value is stored back).
+  ///
+  /// The old descriptor is not destroyed: the resize already released or reused
+  /// its payload, and the commit only replaces the descriptor value.
+  fn commit_resize_target(&mut self, target: &ResizeTarget) {
+    let Some(field) = &target.field else {
+      return;
+    };
+    let descriptor_value = self
+      .builder
+      .load(target.descriptor, target.array_type.clone());
+    let mut rebuilt = self.builder.insert_field(
+      field.parent_value,
+      &field.struct_name,
+      field.field_index,
+      descriptor_value,
+    );
+    let mut ancestors = field.ancestors.clone();
+    while let Some((parent, name, index)) = ancestors.pop() {
+      rebuilt = self.builder.insert_field(parent, &name, index, rebuilt);
+    }
+    self.builder.store(rebuilt, field.store_ptr);
+  }
+
+  /// Build the expression a resize target denotes, so the existing storage and
+  /// indexing machinery can resolve it (`rows[1]`, `bag.rows[1]`, …).
+  fn resize_target_expr(target: &[String], indices: &[Expr], location: &SourceLocation) -> Expr {
+    let mut expr = Expr::Identifier(IdentifierExpr {
+      path: vec![target[0].clone()],
+      location: location.clone(),
+    });
+    for segment in &target[1..] {
+      expr = Expr::MemberAccess(MemberAccess {
+        object: Box::new(expr),
+        member: Spanned::new(segment.clone(), location.clone()),
+        location: location.clone(),
+      });
+    }
+    if !indices.is_empty() {
+      expr = Expr::ArrayIndex(ArrayIndex {
+        array: Box::new(expr),
+        indices: indices.to_vec(),
+        location: location.clone(),
+      });
+    }
+    expr
+  }
+
+  /// Generate the amount expression, typed `u64 in <elements>`.
+  fn generate_resize_amount(
+    &mut self,
+    amount: &Expr,
+    _location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    let value = self.try_generate_expr_with_resolved_type(amount, Some(&IrType::U64))?;
+    match self.get_value_type(value) {
+      IrType::U64 => Ok(value),
+      IrType::I64
+      | IrType::I32
+      | IrType::U32
+      | IrType::I16
+      | IrType::U16
+      | IrType::I8
+      | IrType::U8 => Ok(self.builder.bitcast(value, IrType::U64)),
+      other => Err(CompileError::Generic(format!(
+        "the resize amount must be `u64 in <elements>`, got '{other}'"
+      ))),
+    }
+  }
+
+  /// Evaluate a grow initialiser exactly once and return an owned descriptor.
+  ///
+  /// The expression is evaluated in the current block. An optional initialiser
+  /// branches: an absent value jumps to `done` (the grow is skipped), and a
+  /// present value leaves the builder positioned on the present path.
+  fn resize_initializer(
+    &mut self,
+    value: &Expr,
+    target: &IrType,
+    _location: &SourceLocation,
+    done: BlockId,
+  ) -> CompileResult<ResizeInitializer> {
+    if matches!(value, Expr::NothingExpr) {
+      return Ok(ResizeInitializer::Skip);
+    }
+    let init_type = self.resize_init_value_type(value, target);
+    if !matches!(init_type, IrType::DynamicArray { .. }) {
+      return Err(CompileError::Generic(format!(
+        "`grow` initialiser must be an array, got '{init_type}'"
+      )));
+    }
+
+    let declared = self.lookup_expr_type(value);
+    // Compare against the **initialiser's** own array type, not the target's: for a
+    // rectangular grow the initialiser is a slice of rank `r - 1`, so a comparison
+    // with the target's spelling never matched and the optional was left unwrapped
+    // (its has-value flag was then stored where `ptr` belongs).
+    let init_spelling = self.ir_type_to_source_spelling(&init_type);
+    let is_optional = TypeInference::is_optional_type(&declared)
+      && TypeInference::optional_inner_type(&declared) == init_spelling;
+    if is_optional {
+      let optional_type = IrType::optional(init_type.clone());
+      let optional = self.build_optional_dynamic_array_value(&optional_type, &init_type, value)?;
+      // The payload's elements are moved into the target below, so the optional
+      // temporary must not be released twice.
+      self.take_statement_temp(optional);
+      let struct_name = self.ensure_optional_struct(&init_type);
+      let present = self
+        .builder
+        .extract_field(optional, &struct_name, 0, IrType::Bool);
+      let present_block = self.builder.create_block("resize.init.present");
+      let absent_block = self.builder.create_block("resize.init.absent");
+      self.builder.cond_br(present, present_block, absent_block);
+      self.builder.position_at(absent_block);
+      self.builder.br(done);
+      self.builder.position_at(present_block);
+      let payload = self
+        .builder
+        .extract_field(optional, &struct_name, 1, init_type.clone());
+      let slot = self.builder.alloca(init_type.clone());
+      self.builder.store(payload, slot);
+      return Ok(ResizeInitializer::Present {
+        slot,
+        array_type: init_type,
+      });
+    }
+
+    let descriptor = self.generate_owned_dynamic_array_value(value, &init_type)?;
+    let slot = self.builder.alloca(init_type.clone());
+    self.builder.store(descriptor, slot);
+    Ok(ResizeInitializer::Present {
+      slot,
+      array_type: init_type,
+    })
+  }
+
+  /// Rectangular extents of a literal, outermost first; `None` for a ragged or
+  /// fill literal (whose shape comes from context).
+  fn literal_array_shape(literal: &ArrayLiteral) -> Option<Vec<u64>> {
+    if literal.fill.is_some() {
+      return None;
+    }
+    let mut shape = vec![literal.elements.len() as u64];
+    let mut nested: Option<Vec<u64>> = None;
+    for element in &literal.elements {
+      let Expr::ArrayLiteral(inner) = element else {
+        if nested.is_some() {
+          return None;
+        }
+        continue;
+      };
+      let inner_shape = Self::literal_array_shape(inner)?;
+      match &nested {
+        Some(existing) if *existing != inner_shape => return None,
+        Some(_) => {}
+        None => nested = Some(inner_shape),
+      }
+    }
+    if let Some(inner) = nested {
+      shape.extend(inner);
+    }
+    Some(shape)
+  }
+
+  /// The IR array type of a grow initialiser.
+  ///
+  /// A rank-1 target always takes one array layer: a nested literal supplies
+  /// elements of a jagged array, not extra dimensions. A rectangular literal
+  /// may be built at the rank of its own shape (so a `k == 1` slice can be
+  /// written as a rank-`(r-1)` literal); an expression keeps its declared rank.
+  /// `[fill N elements with v]` is a rank-1 initialiser.
+  fn resize_init_value_type(&mut self, value: &Expr, target: &IrType) -> IrType {
+    let (element, target_rank) = match target {
+      IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+      other => ice!("a resize target must be a dynamic array, got '{other}'"),
+    };
+    if let Expr::ArrayLiteral(literal) = value {
+      let rank = if target_rank == 1 {
+        1
+      } else {
+        match Self::literal_array_shape(literal) {
+          Some(shape) => shape.len() as u64,
+          None => 1,
+        }
+      };
+      return IrType::dynamic_array(element, rank);
+    }
+    let declared = self.lookup_expr_type(value);
+    if declared.is_empty() || declared == "unknown" {
+      return target.clone();
+    }
+    let inner = if TypeInference::is_optional_type(&declared) {
+      TypeInference::optional_inner_type(&declared).to_string()
+    } else {
+      declared
+    };
+    let ir_type = self.type_string_to_ir_type(&inner);
+    if matches!(ir_type, IrType::DynamicArray { .. }) {
+      ir_type
+    } else {
+      target.clone()
+    }
+  }
+
+  /// Rank-1 `grow`: append `n` elements, reallocating amortised when the
+  /// capacity is exhausted.
+  fn emit_rank_one_grow(
+    &mut self,
+    target: &ResizeTarget,
+    element: &IrType,
+    amount: &Expr,
+    value: &Expr,
+    amount_from_value: bool,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let descriptor = target.descriptor;
+    let array_type = target.array_type.clone();
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot grow an array with non-positive element size {element_size}");
+    }
+    let element_size_u64 = self.builder.const_uint(IrType::U64, element_size as u64);
+
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let done = self.builder.create_block("grow.done");
+    let body = self.builder.create_block("grow.body");
+
+    // Value form (`grow xs by <array>`): the value is evaluated **first**, exactly
+    // once, and its own element count is the amount (LDP-0003 §2.1.8).
+    let mut preinit = None;
+    let n = if amount_from_value {
+      let (slot, init_type) = match self.resize_initializer(value, &array_type, location, done)? {
+        ResizeInitializer::Skip => {
+          self.builder.br(done);
+          self.builder.position_at(done);
+          return Ok(());
+        }
+        ResizeInitializer::Present { slot, array_type } => (slot, array_type),
+      };
+      match &init_type {
+        IrType::DynamicArray { rank: 1, .. } => {}
+        other => {
+          return Err(CompileError::Generic(format!(
+            "a rank-1 grow needs a rank-1 value, got '{other}'"
+          )));
+        }
+      }
+      preinit = Some((slot, init_type));
+      self.load_descriptor_word(slot, 1, "count", IrType::U64)
+    } else {
+      self.generate_resize_amount(amount, location)?
+    };
+
+    let is_zero = self.builder.eq(n, zero);
+    self.builder.cond_br(is_zero, done, body);
+    self.builder.position_at(body);
+
+    let (init_slot, init_type) = match preinit {
+      Some(pair) => pair,
+      None => match self.resize_initializer(value, &array_type, location, done)? {
+        ResizeInitializer::Skip => {
+          self.builder.br(done);
+          self.builder.position_at(done);
+          return Ok(());
+        }
+        ResizeInitializer::Present { slot, array_type } => (slot, array_type),
+      },
+    };
+    let init_rank = match &init_type {
+      IrType::DynamicArray { rank, .. } => *rank,
+      other => {
+        return Err(CompileError::Generic(format!(
+          "a rank-1 grow needs a rank-1 initialiser, got '{other}'"
+        )));
+      }
+    };
+    if init_rank != 1 {
+      return Err(CompileError::Generic(format!(
+        "a rank-1 grow needs a rank-1 initialiser, got rank {init_rank}"
+      )));
+    }
+
+    let init_ptr = self.load_descriptor_word(init_slot, 1, "ptr", IrType::raw_ptr());
+    if !amount_from_value {
+      let init_count = self.load_descriptor_word(init_slot, 1, "count", IrType::U64);
+      let counts_match = self.builder.eq(init_count, n);
+      self.builder.fail_unless_parts(
+        counts_match,
+        vec![
+          crate::ir::RenderPart::Text(format!(
+            "ERROR at {}:{}:{}: the `grow` initialiser has ",
+            location.source_file, location.line, location.col
+          )),
+          crate::ir::RenderPart::Value(init_count),
+          crate::ir::RenderPart::Text(" elements, but this grow needs ".to_string()),
+          crate::ir::RenderPart::Value(n),
+          crate::ir::RenderPart::Text(" (LDP-0003 §2.1.8)".to_string()),
+        ],
+      );
+    }
+
+    let old_ptr = self.load_descriptor_word(descriptor, 1, "ptr", IrType::raw_ptr());
+    let old_count = self.load_descriptor_word(descriptor, 1, "count", IrType::U64);
+    let old_capacity = self.load_descriptor_word(descriptor, 1, "capacity", IrType::U64);
+    let new_count = self.builder.checked_add(
+      old_count,
+      n,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    // The survivor destination offset is shared by the in-place and the
+    // reallocating path, so it must dominate both branches.
+    let old_offset = self.element_byte_offset(old_count, element_size);
+
+    let fits = self.builder.le(new_count, old_capacity);
+    let in_place = self.builder.create_block("grow.in_place");
+    let allocate = self.builder.create_block("grow.allocate");
+    let commit = self.builder.create_block("grow.commit");
+    self.builder.cond_br(fits, in_place, allocate);
+
+    self.builder.position_at(in_place);
+    let destination = self.builder.add(old_ptr, old_offset, IrType::raw_ptr());
+    self.emit_element_copy_loop(init_ptr, destination, n, element, "grow.in_place.copy")?;
+    self.store_descriptor_count(descriptor, 1, new_count);
+    self.builder.br(commit);
+
+    self.builder.position_at(allocate);
+    let two = self.builder.const_uint(IrType::U64, 2);
+    let doubled = self.builder.checked_mul(
+      old_capacity,
+      two,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let new_capacity = self.select_u64(doubled, new_count, "grow.capacity");
+    let bytes = self.builder.checked_mul(
+      new_capacity,
+      element_size_u64,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let new_ptr = self.emit_checked_alloc(bytes, "resizing an array", location)?;
+    self.emit_element_copy_loop(old_ptr, new_ptr, old_count, element, "grow.move.survivors")?;
+    let added_destination = self.builder.add(new_ptr, old_offset, IrType::raw_ptr());
+    self.emit_element_copy_loop(init_ptr, added_destination, n, element, "grow.move.added")?;
+    // Survivors have moved; the old buffer owns nothing any more.
+    self.builder.destroy(descriptor, array_type.clone());
+    self.store_descriptor_pointer(descriptor, 1, new_ptr);
+    let capacity_offset = Self::descriptor_field_offset(1, "capacity");
+    let capacity_address = self.add_descriptor_offset(descriptor, capacity_offset);
+    self.builder.store(new_capacity, capacity_address);
+    self.store_descriptor_count(descriptor, 1, new_count);
+    self.builder.br(commit);
+
+    self.builder.position_at(commit);
+    // The initialiser's elements moved out, so its buffer is now empty.
+    self.builder.destroy(init_slot, init_type);
+    self.builder.br(done);
+    self.builder.position_at(done);
+    Ok(())
+  }
+
+  /// Rank-1 `shrink`: drop the last `n` elements, destroying them exactly once.
+  fn emit_rank_one_shrink(
+    &mut self,
+    target: &ResizeTarget,
+    element: &IrType,
+    amount: &Expr,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let descriptor = target.descriptor;
+    let n = self.generate_resize_amount(amount, location)?;
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_zero = self.builder.eq(n, zero);
+    let done = self.builder.create_block("shrink.done");
+    let body = self.builder.create_block("shrink.body");
+    self.builder.cond_br(is_zero, done, body);
+    self.builder.position_at(body);
+
+    let count = self.load_descriptor_word(descriptor, 1, "count", IrType::U64);
+    let fits = self.builder.le(n, count);
+    self.builder.fail_unless_parts(
+      fits,
+      vec![
+        crate::ir::RenderPart::Text(format!(
+          "ERROR at {}:{}:{}: cannot shrink by ",
+          location.source_file, location.line, location.col
+        )),
+        crate::ir::RenderPart::Value(n),
+        crate::ir::RenderPart::Text("; the array has ".to_string()),
+        crate::ir::RenderPart::Value(count),
+        crate::ir::RenderPart::Text(" elements (LDP-0003 §2.1.8)".to_string()),
+      ],
+    );
+
+    if self.type_owns_heap_data(element) {
+      let element_size = self.ir_type_size(element);
+      let start_index = self.builder.checked_sub(
+        count,
+        n,
+        IrType::U64,
+        location.source_file.clone(),
+        location.line as i64,
+        location.col as i64,
+      );
+      let start_offset = self.element_byte_offset(start_index, element_size);
+      let old_ptr = self.load_descriptor_word(descriptor, 1, "ptr", IrType::raw_ptr());
+      let start = self.builder.add(old_ptr, start_offset, IrType::raw_ptr());
+      self.emit_element_destroy_loop_at(start, n, element, "shrink.destroy")?;
+    }
+    let new_count = self.builder.checked_sub(
+      count,
+      n,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    self.store_descriptor_count(descriptor, 1, new_count);
+    self.builder.br(done);
+    self.builder.position_at(done);
+    Ok(())
+  }
+
+  /// Rectangular `grow dimension d of m by k` (LDP-0003 §2.1.8).
+  ///
+  /// The buffer is rebuilt compact: survivors move to their new row-major
+  /// indices, the added block is moved in, and the old buffer is released after
+  /// the transfer. A zero-slot added block (another extent is zero) changes the
+  /// shape only, without evaluating the initialiser.
+  #[allow(clippy::too_many_arguments)]
+  fn emit_rectangular_grow(
+    &mut self,
+    target: &ResizeTarget,
+    element: &IrType,
+    rank: u64,
+    dimension: u64,
+    amount: &Expr,
+    value: &Expr,
+    amount_from_value: bool,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let descriptor = target.descriptor;
+    let array_type = target.array_type.clone();
+    let dimension_index = (dimension - 1) as usize;
+
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let done = self.builder.create_block("rgrow.done");
+    let body = self.builder.create_block("rgrow.body");
+
+    // Value form (`grow dimension d of m by <slice>`): the value is evaluated
+    // **first** and its shape supplies the added extent — 1 for a rank-(r-1)
+    // singleton slice, otherwise its own count along `d` (LDP-0003 §2.1.8).
+    let mut preinit = None;
+    let added = if amount_from_value {
+      let (slot, init_type) = match self.resize_initializer(value, &array_type, location, done)? {
+        ResizeInitializer::Skip => {
+          self.builder.br(done);
+          self.builder.position_at(done);
+          return Ok(());
+        }
+        ResizeInitializer::Present { slot, array_type } => (slot, array_type),
+      };
+      let init_rank = match &init_type {
+        IrType::DynamicArray { rank, .. } => *rank,
+        other => {
+          return Err(CompileError::Generic(format!(
+            "a rectangular grow needs an array value, got '{other}'"
+          )));
+        }
+      };
+      let added = if init_rank + 1 == rank {
+        self.builder.const_uint(IrType::U64, 1)
+      } else if init_rank == rank {
+        self.load_descriptor_extent(slot, rank, dimension)
+      } else {
+        return Err(CompileError::Generic(format!(
+          "growing dimension {dimension} of a rank-{rank} array needs a rank-{rank} value \
+           or a rank-{} slice, got rank {init_rank}",
+          rank - 1
+        )));
+      };
+      preinit = Some((slot, init_type));
+      added
+    } else {
+      self.generate_resize_amount(amount, location)?
+    };
+
+    let is_zero = self.builder.eq(added, zero);
+    self.builder.cond_br(is_zero, done, body);
+    self.builder.position_at(body);
+
+    let old_extents = self.load_descriptor_extents(descriptor, rank);
+    let new_extents: Vec<ValueId> = old_extents
+      .iter()
+      .enumerate()
+      .map(|(index, extent)| {
+        if index == dimension_index {
+          self.builder.checked_add(
+            *extent,
+            added,
+            IrType::U64,
+            location.source_file.clone(),
+            location.line as i64,
+            location.col as i64,
+          )
+        } else {
+          *extent
+        }
+      })
+      .collect();
+
+    let other_extents: Vec<ValueId> = old_extents
+      .iter()
+      .enumerate()
+      .filter(|(index, _)| *index != dimension_index)
+      .map(|(_, extent)| *extent)
+      .collect();
+    let other_product = self.emit_product(&other_extents, location);
+    let added_slots = self.builder.checked_mul(
+      added,
+      other_product,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let added_is_zero = self.builder.eq(added_slots, zero);
+    let shape_only = self.builder.create_block("rgrow.shape_only");
+    let initialise = self.builder.create_block("rgrow.initialise");
+    self.builder.cond_br(added_is_zero, shape_only, initialise);
+
+    self.builder.position_at(shape_only);
+    if let Some((slot, ty)) = preinit.clone() {
+      self.builder.destroy(slot, ty);
+    }
+    self.commit_descriptor_extents(descriptor, rank, &new_extents);
+    self.builder.br(done);
+
+    self.builder.position_at(initialise);
+    let (init_slot, init_type) = match preinit {
+      Some(pair) => pair,
+      None => match self.resize_initializer(value, &array_type, location, done)? {
+        ResizeInitializer::Skip => {
+          self.builder.br(done);
+          self.builder.position_at(done);
+          return Ok(());
+        }
+        ResizeInitializer::Present { slot, array_type } => (slot, array_type),
+      },
+    };
+    let init_rank = match &init_type {
+      IrType::DynamicArray { rank, .. } => *rank,
+      other => {
+        return Err(CompileError::Generic(format!(
+          "a rectangular grow needs an array initialiser, got '{other}'"
+        )));
+      }
+    };
+    self.emit_rectangular_grow_shape_check(
+      init_slot,
+      init_rank,
+      rank,
+      dimension_index,
+      added,
+      &old_extents,
+      location,
+    )?;
+
+    let suffix = self.emit_product(&old_extents[dimension_index + 1..], location);
+    let prefix = self.emit_product(&old_extents[..dimension_index], location);
+    let block_old = self.builder.checked_mul(
+      old_extents[dimension_index],
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let block_new = self.builder.checked_mul(
+      new_extents[dimension_index],
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let added_per_block = self.builder.checked_mul(
+      added,
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+
+    let old_ptr = self.load_descriptor_word(descriptor, rank, "ptr", IrType::raw_ptr());
+    let new_product = self.emit_product(&new_extents, location);
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot grow an array with non-positive element size {element_size}");
+    }
+    let element_size_u64 = self.builder.const_uint(IrType::U64, element_size as u64);
+    let bytes = self.builder.checked_mul(
+      new_product,
+      element_size_u64,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let new_ptr = self.emit_checked_alloc(bytes, "resizing an array", location)?;
+
+    self.emit_block_element_copy(
+      old_ptr,
+      new_ptr,
+      prefix,
+      block_old,
+      block_new,
+      zero,
+      block_old,
+      element,
+      "rgrow.survivors",
+    )?;
+    let init_ptr = self.load_descriptor_word(init_slot, init_rank, "ptr", IrType::raw_ptr());
+    self.emit_block_element_copy(
+      init_ptr,
+      new_ptr,
+      prefix,
+      added_per_block,
+      block_new,
+      block_old,
+      added_per_block,
+      element,
+      "rgrow.added",
+    )?;
+
+    self.builder.destroy(descriptor, array_type.clone());
+    self.store_descriptor_pointer(descriptor, rank, new_ptr);
+    self.commit_descriptor_extents(descriptor, rank, &new_extents);
+    self.builder.destroy(init_slot, init_type);
+    self.builder.br(done);
+    self.builder.position_at(done);
+    Ok(())
+  }
+
+  /// Rectangular `shrink dimension d of m by k`.
+  #[allow(clippy::too_many_arguments)]
+  fn emit_rectangular_shrink(
+    &mut self,
+    target: &ResizeTarget,
+    element: &IrType,
+    rank: u64,
+    dimension: u64,
+    amount: &Expr,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let descriptor = target.descriptor;
+    let array_type = target.array_type.clone();
+    let dimension_index = (dimension - 1) as usize;
+    let removed = self.generate_resize_amount(amount, location)?;
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_zero = self.builder.eq(removed, zero);
+    let done = self.builder.create_block("rshrink.done");
+    let body = self.builder.create_block("rshrink.body");
+    self.builder.cond_br(is_zero, done, body);
+    self.builder.position_at(body);
+
+    let old_extents = self.load_descriptor_extents(descriptor, rank);
+    let old_dimension = old_extents[dimension_index];
+    let fits = self.builder.le(removed, old_dimension);
+    self.builder.fail_unless_parts(
+      fits,
+      vec![
+        crate::ir::RenderPart::Text(format!(
+          "ERROR at {}:{}:{}: cannot shrink dimension {dimension} by ",
+          location.source_file, location.line, location.col
+        )),
+        crate::ir::RenderPart::Value(removed),
+        crate::ir::RenderPart::Text("; the extent is ".to_string()),
+        crate::ir::RenderPart::Value(old_dimension),
+        crate::ir::RenderPart::Text(" (LDP-0003 §2.1.8)".to_string()),
+      ],
+    );
+
+    let new_extents: Vec<ValueId> = old_extents
+      .iter()
+      .enumerate()
+      .map(|(index, extent)| {
+        if index == dimension_index {
+          self.builder.checked_sub(
+            *extent,
+            removed,
+            IrType::U64,
+            location.source_file.clone(),
+            location.line as i64,
+            location.col as i64,
+          )
+        } else {
+          *extent
+        }
+      })
+      .collect();
+    let old_product = self.emit_product(&old_extents, location);
+    let suffix = self.emit_product(&old_extents[dimension_index + 1..], location);
+    let prefix = self.emit_product(&old_extents[..dimension_index], location);
+    let block_old = self.builder.checked_mul(
+      old_dimension,
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let block_new = self.builder.checked_mul(
+      new_extents[dimension_index],
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let new_product = self.emit_product(&new_extents, location);
+    let new_is_empty = self.builder.eq(new_product, zero);
+    let empty = self.builder.create_block("rshrink.empty");
+    let rebuild = self.builder.create_block("rshrink.rebuild");
+    self.builder.cond_br(new_is_empty, empty, rebuild);
+
+    self.builder.position_at(empty);
+    let old_ptr = self.load_descriptor_word(descriptor, rank, "ptr", IrType::raw_ptr());
+    if self.type_owns_heap_data(element) {
+      self.emit_element_destroy_loop_at(old_ptr, old_product, element, "rshrink.destroy_all")?;
+    }
+    self.builder.destroy(descriptor, array_type.clone());
+    self.commit_descriptor_extents(descriptor, rank, &new_extents);
+    self.builder.br(done);
+
+    self.builder.position_at(rebuild);
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot shrink an array with non-positive element size {element_size}");
+    }
+    let element_size_u64 = self.builder.const_uint(IrType::U64, element_size as u64);
+    let bytes = self.builder.checked_mul(
+      new_product,
+      element_size_u64,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let new_ptr = self.emit_checked_alloc(bytes, "resizing an array", location)?;
+    let old_ptr = self.load_descriptor_word(descriptor, rank, "ptr", IrType::raw_ptr());
+
+    self.emit_block_element_copy(
+      old_ptr,
+      new_ptr,
+      prefix,
+      block_old,
+      block_new,
+      zero,
+      block_new,
+      element,
+      "rshrink.survivors",
+    )?;
+    if self.type_owns_heap_data(element) {
+      self.emit_block_element_destroy(
+        old_ptr,
+        prefix,
+        block_old,
+        block_new,
+        removed,
+        suffix,
+        element,
+        location,
+        "rshrink.removed",
+      )?;
+    }
+    self.builder.destroy(descriptor, array_type.clone());
+    self.store_descriptor_pointer(descriptor, rank, new_ptr);
+    self.commit_descriptor_extents(descriptor, rank, &new_extents);
+    self.builder.br(done);
+    self.builder.position_at(done);
+    Ok(())
+  }
+
+  /// Check a rectangular grow initialiser against the added block's shape.
+  #[allow(clippy::too_many_arguments)]
+  fn emit_rectangular_grow_shape_check(
+    &mut self,
+    init_descriptor: ValueId,
+    init_rank: u64,
+    rank: u64,
+    dimension_index: usize,
+    added: ValueId,
+    old_extents: &[ValueId],
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let one = self.builder.const_uint(IrType::U64, 1);
+    if init_rank == rank {
+      for (index, old_extent) in old_extents.iter().enumerate() {
+        let expected = if index == dimension_index {
+          added
+        } else {
+          *old_extent
+        };
+        let actual = self.load_descriptor_extent(init_descriptor, init_rank, index as u64 + 1);
+        self.emit_extent_check(actual, expected, index as u64 + 1, location);
+      }
+      return Ok(());
+    }
+    if init_rank + 1 == rank {
+      let added_is_one = self.builder.eq(added, one);
+      self.builder.fail_unless_parts(
+        added_is_one,
+        vec![crate::ir::RenderPart::Text(format!(
+          "ERROR at {}:{}:{}: a rank-{init_rank} slice initialiser needs `by 1` for a \
+           rank-{rank} grow (LDP-0003 §2.1.8)",
+          location.source_file, location.line, location.col
+        ))],
+      );
+      let mut init_extent = 1;
+      for target_dimension in 1..=rank {
+        if target_dimension as usize - 1 == dimension_index {
+          continue;
+        }
+        let actual = self.load_descriptor_extent(init_descriptor, init_rank, init_extent);
+        self.emit_extent_check(
+          actual,
+          old_extents[target_dimension as usize - 1],
+          target_dimension,
+          location,
+        );
+        init_extent += 1;
+      }
+      return Ok(());
+    }
+    Err(CompileError::Generic(format!(
+      "the initialiser for growing dimension {} must be rank {rank} or a rank-{} slice, \
+       got rank {init_rank}",
+      dimension_index + 1,
+      rank - 1
+    )))
+  }
+
+  /// Abort unless an initialiser extent matches the required one.
+  fn emit_extent_check(
+    &mut self,
+    actual: ValueId,
+    expected: ValueId,
+    dimension: u64,
+    location: &SourceLocation,
+  ) {
+    let matches = self.builder.eq(actual, expected);
+    self.builder.fail_unless_parts(
+      matches,
+      vec![
+        crate::ir::RenderPart::Text(format!(
+          "ERROR at {}:{}:{}: the initialiser's extent along dimension {dimension} is ",
+          location.source_file, location.line, location.col
+        )),
+        crate::ir::RenderPart::Value(actual),
+        crate::ir::RenderPart::Text(", but the new block needs ".to_string()),
+        crate::ir::RenderPart::Value(expected),
+        crate::ir::RenderPart::Text(" (LDP-0003 §2.1.8)".to_string()),
+      ],
+    );
+  }
+
+  /// Move `count` elements from `source` to `destination`.
+  ///
+  /// A typed load and store relocates the element representation without
+  /// running destructors, which is what "survivors move" means: an owning
+  /// element's buffers transfer instead of being copied or freed.
+  fn emit_element_copy_loop(
+    &mut self,
+    source: ValueId,
+    destination: ValueId,
+    count: ValueId,
+    element: &IrType,
+    label: &str,
+  ) -> CompileResult<()> {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot move elements of '{element}': size {element_size} is not positive");
+    }
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    self.emit_count_loop(count, label, move |this, index| {
+      let offset = this.builder.mul(index, stride, IrType::I64);
+      let src = this.builder.add(source, offset, IrType::raw_ptr());
+      let dst = this.builder.add(destination, offset, IrType::raw_ptr());
+      let value = this.builder.load(src, (*element).clone());
+      this.builder.store(value, dst);
+      Ok(())
+    })
+  }
+
+  /// Destroy `count` elements starting at `base`, recursing through an owning
+  /// element type exactly once.
+  fn emit_element_destroy_loop_at(
+    &mut self,
+    base: ValueId,
+    count: ValueId,
+    element: &IrType,
+    label: &str,
+  ) -> CompileResult<()> {
+    self.emit_element_destroy_range(base, count, element, label);
+    Ok(())
+  }
+
+  /// Destroy `count` elements starting at `base`, accepting either a `u64` or an
+  /// `i64` count.
+  ///
+  /// Used both by the resize paths (a `u64` element count) and by the
+  /// allocation-failure cleanup (an `i64` progress counter).
+  fn emit_element_destroy_range(
+    &mut self,
+    base: ValueId,
+    count: ValueId,
+    element: &IrType,
+    label: &str,
+  ) {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot destroy elements of '{element}': size {element_size} is not positive");
+    }
+    let count = if matches!(self.get_value_type(count), IrType::I64) {
+      count
+    } else {
+      self.builder.bitcast(count, IrType::I64)
+    };
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    let counter = self.builder.alloca(IrType::I64);
+    let zero = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(zero, counter);
+    let condition = self.builder.create_block(format!("{label}.cond"));
+    let body = self.builder.create_block(format!("{label}.body"));
+    let exit = self.builder.create_block(format!("{label}.exit"));
+    self.builder.br(condition);
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::I64);
+    let more = self.builder.lt(index, count);
+    self.builder.cond_br(more, body, exit);
+    self.builder.position_at(body);
+    let index = self.builder.load(counter, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let address = self.builder.add(base, offset, IrType::raw_ptr());
+    if matches!(element, IrType::DynamicArray { .. }) {
+      self.emit_dynamic_array_destroy(address, element.clone());
+    } else {
+      let value = self.builder.load(address, element.clone());
+      self.builder.destroy(value, element.clone());
+    }
+    let index = self.builder.load(counter, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+    self.builder.position_at(exit);
+  }
+
+  /// Copy elements block by block: `count_per_block` elements from
+  /// `source + block*source_stride` to
+  /// `destination + block*destination_stride + destination_bias` (element
+  /// counts; the byte scaling happens in the loop).
+  #[allow(clippy::too_many_arguments)]
+  fn emit_block_element_copy(
+    &mut self,
+    source: ValueId,
+    destination: ValueId,
+    blocks: ValueId,
+    source_stride: ValueId,
+    destination_stride: ValueId,
+    destination_bias: ValueId,
+    count_per_block: ValueId,
+    element: &IrType,
+    label: &str,
+  ) -> CompileResult<()> {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot move elements of '{element}': size {element_size} is not positive");
+    }
+    let size = self.builder.const_int(IrType::I64, element_size);
+    let source_stride = self.builder.bitcast(source_stride, IrType::I64);
+    let destination_stride = self.builder.bitcast(destination_stride, IrType::I64);
+    let destination_bias = self.builder.bitcast(destination_bias, IrType::I64);
+    // A zero element count per block means every iteration would copy nothing.
+    // Skipping the loop also keeps a null source out of the byte-offset
+    // arithmetic: a zero-product array has a null `ptr`, and `ptr + 0` is not a
+    // valid pointer operation (LDP-0003 §2.1.7).
+    let empty = self.builder.const_uint(IrType::U64, 0);
+    let copy_is_empty = self.builder.eq(count_per_block, empty);
+    let copy_block = self.builder.create_block(format!("{label}.copy"));
+    let copy_done = self.builder.create_block(format!("{label}.copy.done"));
+    self.builder.cond_br(copy_is_empty, copy_done, copy_block);
+    self.builder.position_at(copy_block);
+    self.emit_count_loop(blocks, label, move |this, block| {
+      let source_elements = this.builder.mul(block, source_stride, IrType::I64);
+      let destination_elements = this.builder.mul(block, destination_stride, IrType::I64);
+      let destination_elements =
+        this
+          .builder
+          .add(destination_elements, destination_bias, IrType::I64);
+      let source_bytes = this.builder.mul(source_elements, size, IrType::I64);
+      let destination_bytes = this.builder.mul(destination_elements, size, IrType::I64);
+      let source_base = this.builder.add(source, source_bytes, IrType::raw_ptr());
+      let destination_base = this
+        .builder
+        .add(destination, destination_bytes, IrType::raw_ptr());
+      this.emit_element_copy_loop(
+        source_base,
+        destination_base,
+        count_per_block,
+        element,
+        &format!("{label}.elements"),
+      )
+    })?;
+    self.builder.br(copy_done);
+    self.builder.position_at(copy_done);
+    Ok(())
+  }
+
+  /// Destroy removed elements block by block: `count_per_block` elements at
+  /// `base + block*source_stride + bias` (element counts).
+  #[allow(clippy::too_many_arguments)]
+  fn emit_block_element_destroy(
+    &mut self,
+    base: ValueId,
+    blocks: ValueId,
+    source_stride: ValueId,
+    bias: ValueId,
+    removed: ValueId,
+    suffix: ValueId,
+    element: &IrType,
+    location: &SourceLocation,
+    label: &str,
+  ) -> CompileResult<()> {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot destroy elements of '{element}': size {element_size} is not positive");
+    }
+    let size = self.builder.const_int(IrType::I64, element_size);
+    let source_stride = self.builder.bitcast(source_stride, IrType::I64);
+    let bias = self.builder.bitcast(bias, IrType::I64);
+    let removed_per_block = self.builder.checked_mul(
+      removed,
+      suffix,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    // As in `emit_block_element_copy`: a zero count per block destroys nothing,
+    // and a zero-product origin has no payload to address (LDP-0003 §2.1.7).
+    let empty = self.builder.const_uint(IrType::U64, 0);
+    let destroy_is_empty = self.builder.eq(removed_per_block, empty);
+    let destroy_block = self.builder.create_block(format!("{label}.destroy"));
+    let destroy_done = self.builder.create_block(format!("{label}.destroy.done"));
+    self
+      .builder
+      .cond_br(destroy_is_empty, destroy_done, destroy_block);
+    self.builder.position_at(destroy_block);
+    self.emit_count_loop(blocks, label, move |this, block| {
+      let elements = this.builder.mul(block, source_stride, IrType::I64);
+      let elements = this.builder.add(elements, bias, IrType::I64);
+      let bytes = this.builder.mul(elements, size, IrType::I64);
+      let start = this.builder.add(base, bytes, IrType::raw_ptr());
+      this.emit_element_destroy_loop_at(
+        start,
+        removed_per_block,
+        element,
+        &format!("{label}.elements"),
+      )
+    })?;
+    self.builder.br(destroy_done);
+    self.builder.position_at(destroy_done);
+    Ok(())
+  }
+
+  /// A counted loop over `0..count` (`count` is u64); `body` receives the
+  /// 0-based index as i64.
+  fn emit_count_loop<F>(&mut self, count: ValueId, label: &str, mut body: F) -> CompileResult<()>
+  where
+    F: FnMut(&mut Self, ValueId) -> CompileResult<()>,
+  {
+    let count = self.builder.bitcast(count, IrType::I64);
+    let counter = self.builder.alloca(IrType::I64);
+    let zero = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(zero, counter);
+    let condition = self.builder.create_block(format!("{label}.cond"));
+    let body_block = self.builder.create_block(format!("{label}.body"));
+    let exit = self.builder.create_block(format!("{label}.exit"));
+    self.builder.br(condition);
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::I64);
+    let more = self.builder.lt(index, count);
+    self.builder.cond_br(more, body_block, exit);
+    self.builder.position_at(body_block);
+    let index = self.builder.load(counter, IrType::I64);
+    body(self, index)?;
+    let index = self.builder.load(counter, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+    self.builder.position_at(exit);
+    Ok(())
+  }
+
+  /// Choose the larger of two u64 values by branching through a slot.
+  fn select_u64(&mut self, lhs: ValueId, rhs: ValueId, label: &str) -> ValueId {
+    let slot = self.builder.alloca(IrType::U64);
+    let use_lhs = self.builder.ge(lhs, rhs);
+    let then_block = self.builder.create_block(format!("{label}.lhs"));
+    let else_block = self.builder.create_block(format!("{label}.rhs"));
+    let merge = self.builder.create_block(format!("{label}.merge"));
+    self.builder.cond_br(use_lhs, then_block, else_block);
+    self.builder.position_at(then_block);
+    self.builder.store(lhs, slot);
+    self.builder.br(merge);
+    self.builder.position_at(else_block);
+    self.builder.store(rhs, slot);
+    self.builder.br(merge);
+    self.builder.position_at(merge);
+    self.builder.load(slot, IrType::U64)
+  }
+
+  /// Allocate `bytes` on the heap and abort before the target is touched when
+  /// the allocator reports failure (LDP-0003 §2.1.8). `operation` completes the
+  /// diagnostic ("allocation failed while …").
+  fn emit_checked_alloc(
+    &mut self,
+    bytes: ValueId,
+    operation: &str,
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    self.emit_checked_alloc_at(
+      bytes,
+      operation,
+      Some(location.source_file.clone()),
+      location.line as i64,
+      location.col as i64,
+      &[],
+    )
+  }
+
+  /// [`Self::emit_checked_alloc`] with an explicit diagnostic location and an
+  /// optional cleanup chain for a partially built copy.
+  ///
+  /// `cleanup` names the enclosing partial copies, outermost first. On failure
+  /// they are released innermost-first before the abort, so a nested copy leaves
+  /// no partly owned buffer behind (LDP-0003 Z3.17).
+  fn emit_checked_alloc_at(
+    &mut self,
+    bytes: ValueId,
+    operation: &str,
+    file: Option<String>,
+    line: i64,
+    col: i64,
+    cleanup: &[CopyCleanup],
+  ) -> CompileResult<ValueId> {
+    if !self.builder.module().has_extern_func("__lale_malloc_u64") {
+      return Err(CompileError::Generic(
+        "`__lale_malloc_u64` is not declared, so this allocation cannot be made".to_string(),
+      ));
+    }
+    let allocation = self
+      .builder
+      .call_named("__lale_malloc_u64", vec![bytes], IrType::raw_ptr());
+    let address = self.builder.bitcast(allocation, IrType::U64);
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let non_null = self.builder.ne(address, zero);
+    if cleanup.is_empty() {
+      self.builder.fail_unless(
+        non_null,
+        format!("allocation failed while {operation}"),
+        file.unwrap_or_default(),
+        line,
+        col,
+      );
+      return Ok(allocation);
+    }
+    let failed = self.builder.create_block("alloc.failed");
+    let done = self.builder.create_block("alloc.ok");
+    self.builder.cond_br(non_null, done, failed);
+    self.builder.position_at(failed);
+    for frame in cleanup.iter().rev() {
+      self.emit_partial_copy_cleanup(frame);
+    }
+    // The condition is known false on this path; the instruction renders the
+    // diagnostic and aborts.
+    self.builder.fail_unless(
+      non_null,
+      format!("allocation failed while {operation}"),
+      file.unwrap_or_default(),
+      line,
+      col,
+    );
+    // Unreachable, but the block needs a terminator so the CFG stays well formed.
+    self.builder.br(done);
+    self.builder.position_at(done);
+    Ok(allocation)
+  }
+
+  /// Release one partially built copy: destroy the members already stored, then
+  /// free the payload.
+  fn emit_partial_copy_cleanup(&mut self, frame: &CopyCleanup) {
+    match frame {
+      CopyCleanup::Elements {
+        payload,
+        count,
+        element,
+        payload_is_stack,
+      } => {
+        self.emit_element_destroy_range(*payload, *count, element, "alloc.cleanup");
+        if *payload_is_stack {
+          // The frame owns the slot; the enclosing frame cleanup reclaims it.
+          return;
+        }
+        if !self.builder.module().has_extern_func("__lale_free_pointer") {
+          ice!(
+            "`__lale_free_pointer` is not declared, so a failed copy cannot release its partial \
+             payload"
+          );
+        }
+        self
+          .builder
+          .call_void_named("__lale_free_pointer", vec![*payload]);
+      }
+      CopyCleanup::Value { value, ty } => self.emit_register_value_release(*value, ty),
+    }
+  }
+
+  /// Release an in-register owning value that a failed copy had already built.
+  ///
+  /// This mirrors the scope-exit split: `text` / `binary` bytes have their own
+  /// pass, and the dynamic-array destructor must not walk the same bytes a
+  /// second time (T-040). An owning value that reaches a cleanup frame is
+  /// always fully built — the copy only records it after success — so releasing
+  /// it cannot free a partial buffer.
+  fn emit_register_value_release(&mut self, value: ValueId, ty: &IrType) {
+    if !self.type_owns_dynamic_array(ty) {
+      let slot = self.builder.alloca(ty.clone());
+      self.builder.store(value, slot);
+      self.emit_owned_text_destroy(slot, ty);
+    }
+    self.emit_register_value_destroy(value, ty);
+  }
+
+  /// The byte offset of `index` elements, as i64.
+  fn element_byte_offset(&mut self, index: ValueId, element_size: i64) -> ValueId {
+    let size = self.builder.const_int(IrType::I64, element_size);
+    let index = self.builder.bitcast(index, IrType::I64);
+    self.builder.mul(index, size, IrType::I64)
+  }
+
+  /// Product of runtime u64 extents, starting at 1.
+  ///
+  /// A zero extent anywhere makes the count zero without multiplying the
+  /// extents before it: a later zero must not be preceded by a spurious
+  /// overflow failure (LDP-0003 §2.1.3, Z4.04).
+  fn emit_product(&mut self, extents: &[ValueId], location: &SourceLocation) -> ValueId {
+    self.emit_product_reported(
+      extents,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    )
+  }
+
+  /// `emit_product` for a caller with no source location to attribute.
+  fn emit_product_reported(
+    &mut self,
+    extents: &[ValueId],
+    source_file: String,
+    line: i64,
+    col: i64,
+  ) -> ValueId {
+    if extents.is_empty() {
+      return self.builder.const_uint(IrType::U64, 1);
+    }
+    if let [only] = extents {
+      return *only;
+    }
+
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let mut any_zero = self.builder.const_bool(false);
+    for extent in extents {
+      let is_zero = self.builder.eq(*extent, zero);
+      any_zero = self.builder.or(any_zero, is_zero);
+    }
+
+    let slot = self.builder.alloca_named(IrType::U64, "extent.product");
+    let zero_block = self.builder.create_block("extent.product.zero");
+    let product_block = self.builder.create_block("extent.product.mul");
+    let merge_block = self.builder.create_block("extent.product.done");
+    self.builder.cond_br(any_zero, zero_block, product_block);
+
+    self.builder.position_at(zero_block);
+    let zero_value = self.builder.const_uint(IrType::U64, 0);
+    self.builder.store(zero_value, slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(product_block);
+    let mut product = self.builder.const_uint(IrType::U64, 1);
+    for extent in extents {
+      product = self.builder.checked_mul(
+        product,
+        *extent,
+        IrType::U64,
+        source_file.clone(),
+        line,
+        col,
+      );
+    }
+    self.builder.store(product, slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(merge_block);
+    self.builder.load(slot, IrType::U64)
+  }
+
+  /// Offset of a named descriptor field.
+  fn descriptor_field_offset(rank: u64, name: &str) -> u64 {
+    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank {rank}"),
+    };
+    match fields.iter().find(|field| field.name == name) {
+      Some(field) => field.offset,
+      None => ice!("rank-{rank} descriptor has no '{name}' field"),
+    }
+  }
+
+  /// Load a named descriptor word.
+  fn load_descriptor_word(
+    &mut self,
+    descriptor: ValueId,
+    rank: u64,
+    name: &str,
+    ty: IrType,
+  ) -> ValueId {
+    let offset = Self::descriptor_field_offset(rank, name);
+    let address = self.add_descriptor_offset(descriptor, offset);
+    self.builder.load(address, ty)
+  }
+
+  /// Load the extent word of dimension `dimension` (1-based).
+  fn load_descriptor_extent(&mut self, descriptor: ValueId, rank: u64, dimension: u64) -> ValueId {
+    let name = if rank == 1 {
+      "count".to_string()
+    } else {
+      format!("count_{dimension}")
+    };
+    self.load_descriptor_word(descriptor, rank, &name, IrType::U64)
+  }
+
+  /// Load every extent of a descriptor, in dimension order.
+  fn load_descriptor_extents(&mut self, descriptor: ValueId, rank: u64) -> Vec<ValueId> {
+    (1..=rank)
+      .map(|dimension| self.load_descriptor_extent(descriptor, rank, dimension))
+      .collect()
+  }
+
+  /// Store the `ptr` word of a descriptor.
+  fn store_descriptor_pointer(&mut self, descriptor: ValueId, rank: u64, pointer: ValueId) {
+    let offset = Self::descriptor_field_offset(rank, "ptr");
+    let address = self.add_descriptor_offset(descriptor, offset);
+    self.builder.store(pointer, address);
+  }
+
+  /// Store the live count of a rank-1 descriptor.
+  fn store_descriptor_count(&mut self, descriptor: ValueId, rank: u64, count: ValueId) {
+    let name = if rank == 1 {
+      "count".to_string()
+    } else {
+      "count_1".to_string()
+    };
+    let offset = Self::descriptor_field_offset(rank, &name);
+    let address = self.add_descriptor_offset(descriptor, offset);
+    self.builder.store(count, address);
+  }
+
+  /// Store a descriptor's rank and extent words, leaving `ptr` alone.
+  fn commit_descriptor_extents(&mut self, descriptor: ValueId, rank: u64, extents: &[ValueId]) {
+    let rank_word = self.builder.const_uint(IrType::U64, rank);
+    let offset = Self::descriptor_field_offset(rank, "rank");
+    let address = self.add_descriptor_offset(descriptor, offset);
+    self.builder.store(rank_word, address);
+    for (index, extent) in extents.iter().enumerate() {
+      let name = if rank == 1 {
+        "count".to_string()
+      } else {
+        format!("count_{}", index + 1)
+      };
+      let offset = Self::descriptor_field_offset(rank, &name);
+      let address = self.add_descriptor_offset(descriptor, offset);
+      self.builder.store(*extent, address);
+    }
   }
 
   /// Generate code for a compound assignment, returning Result on failure.
@@ -2652,26 +7767,43 @@ impl<'a> IrGenerator<'a> {
 
           self.builder.store(new_value, ptr);
         } else {
-          // Array element compound assignment: arr[i] += value
-          let element_type = self.get_array_element_type(var_name);
-          let dimensions = self.get_array_dimensions(var_name);
-
-          // For array types, var_ptr returns the array pointer directly
-          let array_ptr = ptr;
-
-          // Compute offset for the array element
-          let offset =
-            self.compute_array_offset(&compound.indices, &dimensions, &compound.location);
-
-          // Compute element size
-          let element_size = self.ir_type_size(&element_type);
-
-          // Multiply offset by element size
-          let size_const = self.builder.const_int(IrType::I64, element_size);
-          let byte_offset = self.builder.mul(offset, size_const, IrType::I64);
-
-          // Compute target address
-          let target_addr = self.builder.add(array_ptr, byte_offset, IrType::raw_ptr());
+          // Array element compound assignment: `arr[i] += value`. A dynamic
+          // array computes the element address through its descriptor; a
+          // reference variable computes it through the referenced descriptor.
+          let array_layout = match &var_info.var_type {
+            IrType::DynamicArray { .. } => Some((ptr, var_info.var_type.clone())),
+            IrType::Reference { target }
+              if matches!(target.as_ref(), IrType::DynamicArray { .. }) =>
+            {
+              let reference = self.builder.load(ptr, var_info.var_type.clone());
+              Some((reference, target.as_ref().clone()))
+            }
+            _ => None,
+          };
+          let (element_type, target_addr) = if let Some((descriptor, array_type)) = array_layout {
+            let (addr, element_type) = self.dynamic_array_index_walk(
+              descriptor,
+              &array_type,
+              &compound.indices,
+              &compound.location,
+            )?;
+            if matches!(element_type, IrType::DynamicArray { .. }) {
+              return Err(CompileError::Generic(
+                "compound assignment to a whole sub-array is not implemented yet; assign \
+                   elements individually (LDP-0003)"
+                  .to_string(),
+              ));
+            }
+            (element_type, addr)
+          } else {
+            // A non-array variable cannot be indexed; semantic analysis reports
+            // this and IR generation never receives it.
+            return Err(CompileError::Generic(format!(
+              "compound assignment with indices requires an array variable, but '{var_name}' \
+               has type '{}'",
+              var_info.var_type
+            )));
+          };
 
           // Load current value, apply compound op, store back
           let current_value = self.builder.load(target_addr, element_type.clone());
@@ -2734,17 +7866,14 @@ impl<'a> IrGenerator<'a> {
       if let Some(var_info) = self.lookup_var(obj_name) {
         let obj_ptr = self.var_ptr(&var_info);
 
-        for (type_name, layout) in self.type_layouts.iter() {
-          if let Some(field_idx) = layout.field_names.iter().position(|f| f == field_name) {
-            let field_type = layout.field_types[field_idx].clone();
-            let field_offset = (0..field_idx)
-              .map(|i| self.ir_type_size(&layout.field_types[i]))
-              .sum::<i64>();
+        if let Some((field_idx, field_type, type_name)) =
+          self.layout_field_of(&var_info.var_type, field_name)
+        {
+          {
+            let field_offset = self.struct_field_offset(&type_name, field_idx as usize);
 
             let field_ptr = if field_offset == 0 {
-              self
-                .builder
-                .get_field_ptr(obj_ptr, type_name, field_idx as u32)
+              self.builder.get_field_ptr(obj_ptr, type_name, field_idx)
             } else {
               let offset_val = self.builder.const_int(IrType::I64, field_offset);
               self.builder.add(obj_ptr, offset_val, IrType::raw_ptr())
@@ -2814,6 +7943,55 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// Materialise an imported signature's FFI return contract (LDP-0003 §3.3.2).
+  ///
+  /// The contract lives on an [`ExternFunc`](crate::ir::ExternFunc) so that code
+  /// generation can look it up by name at every call site and so that IR
+  /// serialisation preserves it. Only a signature that actually binds a foreign
+  /// buffer declares an extern: an ordinary import keeps its historical
+  /// behaviour (the call itself resolves by name).
+  fn try_generate_fn_signature(&mut self, signature: &FnSignatureStmt) -> CompileResult<()> {
+    if !signature.is_import {
+      return Ok(());
+    }
+    let (spec, errors) = crate::ffi::resolve_ffi_return(signature);
+    if let Some((message, location)) = errors.first() {
+      ice!(
+        "invalid FFI return contract on '{}' reached IR generation: {message} ({}:{}) — \
+         semantic analysis must reject it first",
+        signature.name.node,
+        location.source_file,
+        location.line
+      );
+    }
+    let Some(spec) = spec else {
+      return Ok(());
+    };
+    if let Some(existing) = self
+      .builder
+      .module_mut()
+      .extern_func_mut(&signature.name.node)
+    {
+      // A compiler-provided extern (for example `write`) keeps its ABI
+      // declaration; the source declaration contributes the return contract.
+      // Ignoring it would make a contracted call silently return a bare pointer.
+      existing.ffi_return = Some(spec);
+      return Ok(());
+    }
+    let params = signature
+      .parameters
+      .iter()
+      .map(|param| self.type_name_to_ir_type(&param.type_annotation))
+      .collect();
+    // The foreign symbol returns a bare pointer; the descriptor is built after
+    // the call, which is why no marshalling layer exists at the boundary.
+    let mut extern_func =
+      crate::ir::ExternFunc::new(&signature.name.node, params, IrType::raw_ptr());
+    extern_func.ffi_return = Some(spec);
+    self.builder.module_mut().add_extern_func(extern_func);
+    Ok(())
+  }
+
   /// Generate code for a function definition, returning Result on failure.
   fn try_generate_fn_def(&mut self, fn_def: &FnDefStmt) -> CompileResult<()> {
     let fn_name = fn_def.name.node.clone();
@@ -2829,8 +8007,17 @@ impl<'a> IrGenerator<'a> {
       })
       .collect();
     let param_texts: Vec<&str> = param_types.iter().map(|s| s.as_str()).collect();
-    let _qualified_name =
-      crate::semantic_analysis::QualifiedFunctionName::new(&fn_name, param_texts);
+    // The symbol database keys a function's variables by the mangled qualified
+    // name, even for a C-ABI export whose IR symbol stays plain (LDP-0003 §3.3).
+    let db_fn_name = crate::semantic_analysis::QualifiedFunctionName::new(&fn_name, param_texts).0;
+    // A C-ABI export keeps its plain name: that string is the C symbol the
+    // linker must find, with no parameter suffix (LDP-0003 §3.3). Every other
+    // function uses the mangled qualified name.
+    let ir_fn_name = if fn_def.is_c_abi {
+      fn_name.clone()
+    } else {
+      db_fn_name.clone()
+    };
 
     // Convert return type
     let return_type = match &fn_def.return_type.kind {
@@ -2838,26 +8025,101 @@ impl<'a> IrGenerator<'a> {
       ReturnTypeKind::Type(type_name) => self.type_name_to_ir_type(type_name),
     };
 
-    let linkage = if fn_def.is_export {
+    let linkage = if fn_def.is_export || fn_def.is_c_abi {
       Linkage::Export
     } else {
       Linkage::Internal
     };
 
+    // Backstop for the semantic name-collision check: a C symbol occupies one
+    // flat IR name, so it may not meet an existing function in the merged module
+    // — including one merged from another module whose diagnostics are not the
+    // root module's (LDP-0003 §3.3).
+    if fn_def.is_c_abi
+      && self
+        .builder
+        .module()
+        .function_by_name(&ir_fn_name)
+        .is_some()
+    {
+      return Err(
+        IrGenError::InvalidBuilderState {
+          reason: format!(
+            "C-ABI export '{}' collides with an existing function of that name in the merged \
+             module ({}:{}); C has one flat name space (LDP-0003 §3.3)",
+            ir_fn_name, fn_def.location.source_file, fn_def.location.line
+          ),
+        }
+        .into(),
+      );
+    }
+
+    // A C-ABI export declares a C signature, so every parameter and the return
+    // must be C-compatible. Semantic analysis reports this with source locations;
+    // this backstop also covers a dependency module, whose diagnostics are not
+    // the root module's, so an incompatible symbol is never exported silently
+    // (LDP-0003 §3.3, §4.2.5).
+    if fn_def.is_c_abi {
+      let manager = self
+        .symbol_manager
+        .ok_or_else(|| IrGenError::InvalidBuilderState {
+          reason: format!(
+            "C-ABI export '{}' was generated without a symbol manager, so its signature cannot \
+             be checked",
+            fn_name
+          ),
+        })?;
+      if let ReturnTypeKind::Type(type_name) = &fn_def.return_type.kind {
+        let type_str = TypeInference::type_name_to_string(type_name);
+        if let Some(problem) =
+          crate::semantic_analysis::c_abi::c_abi_type_problem(manager, &type_str)
+        {
+          return Err(
+            IrGenError::InvalidBuilderState {
+              reason: format!(
+                "the return type of the C-ABI export '{}' is not C-compatible: {problem} ({}:{})",
+                fn_name, fn_def.location.source_file, fn_def.location.line
+              ),
+            }
+            .into(),
+          );
+        }
+      }
+      for param in &fn_def.parameters {
+        let type_str = TypeInference::type_name_to_string(&param.type_annotation);
+        if let Some(problem) =
+          crate::semantic_analysis::c_abi::c_abi_type_problem(manager, &type_str)
+        {
+          return Err(
+            IrGenError::InvalidBuilderState {
+              reason: format!(
+                "parameter '{}' of the C-ABI export '{}' is not C-compatible: {problem} ({}:{})",
+                param.name.node, fn_name, fn_def.location.source_file, fn_def.location.line
+              ),
+            }
+            .into(),
+          );
+        }
+      }
+    }
+
     // Save the current function context (in case we're inside main)
     let prev_func = self.builder.get_current_func();
     let prev_block = self.builder.get_current_block();
     let prev_function_name = self.current_function.clone();
+    let prev_fn_db_name = self.current_fn_db_name.clone();
     let prev_return_type = self.current_return_type.clone();
     let prev_epilogue = self.current_epilogue;
     let prev_return_slot = self.current_return_slot;
 
     // Set current function name (use simple name for internal tracking)
     self.current_function = Some(fn_name.clone());
+    self.current_fn_db_name = Some(db_fn_name);
     self.current_return_type = Some(return_type.clone());
 
-    // Use qualified name in IR (includes parameter types for overloading)
-    self._start_function(_qualified_name.as_str(), return_type.clone(), linkage);
+    // Use the plain name for a C-ABI export, the qualified name otherwise
+    // (which includes the parameter types for overloading).
+    self._start_function(&ir_fn_name, return_type.clone(), linkage);
 
     // Push new scope for function body
     self.push_scope();
@@ -2865,6 +8127,7 @@ impl<'a> IrGenerator<'a> {
     // Clear str tracking sets for this function
     self.consumed_text_allocas.clear();
     self.transferred_text_data.clear();
+    self.borrowed_bindings.clear();
     self.param_names.clear();
     self.on_exit_stmts.clear();
 
@@ -2888,6 +8151,11 @@ impl<'a> IrGenerator<'a> {
     //   * by-value parameters (`copy` or the default) receive an SSA value;
     //     `str` values are deep-copied so the callee owns an independent buffer.
     //     Everything else is stored into a fresh stack slot like a local.
+    //
+    // A parameter copy that fails must release the copies already made for the
+    // earlier parameters (LDP-0003 Annex B). Caller-owned array descriptors are
+    // arguments, not copies, and stay out of the chain.
+    let mut parameter_frames: Vec<CopyCleanup> = Vec::new();
     for param in &fn_def.parameters {
       let param_type = self.type_name_to_ir_type(&param.type_annotation);
 
@@ -2899,13 +8167,6 @@ impl<'a> IrGenerator<'a> {
         let param_value_id = self.builder.add_param(&param.name.node, ptr_type, None);
         self.define_var(param.name.node.clone(), param_value_id, param_type, None);
         self.param_names.insert(param.name.node.clone());
-      } else if matches!(&param_type, IrType::Array { .. }) {
-        // By-value array: arrays are pointer-like in the IR, so the caller passes
-        // a pointer to a fresh copy it allocated (see `generate_array_by_value_copy`).
-        // Bind it exactly like `ref` — reads/writes go through the pointer to the copy.
-        let ptr_type = IrType::ptr(param_type.clone());
-        let param_value_id = self.builder.add_param(&param.name.node, ptr_type, None);
-        self.define_var(param.name.node.clone(), param_value_id, param_type, None);
       } else {
         // By-value parameter. SSA parameter value from function signature.
         let param_value_id = self
@@ -2914,12 +8175,31 @@ impl<'a> IrGenerator<'a> {
 
         // Deep-copy aggregate parameters (str, struct, enum, optional, aggregate
         // vectors) so the callee owns an independent value; primitives and
-        // pointers are already cheap bitwise/shallow copies.
-        let bound_value = if Self::needs_deep_copy(&param_type) {
+        // pointers are already cheap bitwise/shallow copies. A by-value dynamic
+        // array parameter already arrives as an owned descriptor: the caller
+        // copies an lvalue argument and moves an rvalue one (LDP-0003 §3.1.2,
+        // "Passing by value — rvalue moves, lvalue copies"). The same holds for
+        // an optional array, whose descriptor the caller hands over inside the
+        // optional payload. The callee's frame cleanup releases it exactly once.
+        let callee_copies =
+          !Self::is_owning_array_parameter(&param_type) && self.type_owns_heap_data(&param_type);
+        let bound_value = if Self::is_owning_array_parameter(&param_type) {
+          param_value_id
+        } else if self.type_owns_heap_data(&param_type) {
+          // Every owning aggregate copies through the compiled path so a
+          // failing allocation releases its partial work (LDP-0003 Annex B).
+          self.emit_owned_value_copy_guarded(param_value_id, &param_type, &parameter_frames)
+        } else if Self::needs_deep_copy(&param_type) {
           self.builder.deep_copy(param_value_id, param_type.clone())
         } else {
           param_value_id
         };
+        if callee_copies {
+          parameter_frames.push(CopyCleanup::Value {
+            value: bound_value,
+            ty: param_type.clone(),
+          });
+        }
 
         // Allocate stack storage for this parameter and store the (possibly
         // copied) incoming value into it.
@@ -2991,6 +8271,7 @@ impl<'a> IrGenerator<'a> {
     self.builder.set_current_func(prev_func);
     self.builder.set_current_block(prev_block);
     self.current_function = prev_function_name;
+    self.current_fn_db_name = prev_fn_db_name;
     self.current_return_type = prev_return_type;
     self.current_epilogue = prev_epilogue;
     self.current_return_slot = prev_return_slot;
@@ -3003,6 +8284,7 @@ impl<'a> IrGenerator<'a> {
     // temporary, which would then leak).
     self.consumed_text_allocas.clear();
     self.transferred_text_data.clear();
+    self.borrowed_bindings.clear();
     self.param_names.clear();
     self.on_exit_stmts.clear();
     Ok(())
@@ -3014,28 +8296,259 @@ impl<'a> IrGenerator<'a> {
     Self::unwrap_or_panic(self.try_generate_stmt(stmt), "generate_stmt");
   }
 
-  /// Generate code for an unsafe declaration (uninitialized variable).
+  /// Generate storage for an unsafe declaration (uninitialised storage).
   ///
-  /// Unsafe declarations (e.g., `unsafe x: i64`) allocate stack space without initializing.
-  /// Unlike regular definitions, there is no stored value until an assignment occurs.
+  /// A scalar declaration needs no instruction: its address is the symbol-table
+  /// entry, and the programmer initialises it before reading. A **dynamic array**
+  /// is different — the descriptor and its payload have no other source — so the
+  /// extent clause becomes storage here and the elements stay uninitialised,
+  /// which is exactly what `unsafe decl` requests (LDP-0003 §2.1.11).
   ///
-  /// Implementation Note:
-  /// The unsafe declaration is handled entirely by semantic analysis. When the semantic
-  /// analyzer processes an unsafe declaration, it:
-  /// 1. Creates a symbol table entry marking the variable as unsafe
-  /// 2. Does NOT assign an initial value (unlike regular definitions)
-  /// 3. Tracks that the variable requires initialization before use
+  /// A module-level declaration is static data, so semantic analysis accepts it
+  /// only for a zero-product shape; its every descriptor word is therefore a
+  /// constant (§2.1.6).
+  fn try_generate_unsafe_decl(
+    &mut self,
+    decl: &crate::ast::definitions::UnsafeDeclStmt,
+  ) -> CompileResult<()> {
+    let Some(type_annotation) = &decl.type_annotation else {
+      return Ok(());
+    };
+    let ir_type = self.type_name_to_ir_type(type_annotation);
+    let (element, rank) = match &ir_type {
+      IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+      _ => return Ok(()),
+    };
+    if type_annotation.array_dimensions.is_empty() {
+      // Semantic analysis requires the extent clause for this form; reaching
+      // code generation without one means the shape is unknowable.
+      return Err(CompileError::Generic(format!(
+        "`unsafe decl` of '{}' has no extent clause to derive its shape from",
+        decl.name.node
+      )));
+    }
+
+    if self.is_module_level_definition(false) {
+      let extents = self.constant_extents(&type_annotation.array_dimensions, &decl.location)?;
+      let constant = Self::descriptor_constant(rank, &extents)?;
+      let storage_name = match (&self.suite_scope_name, &self.module_qualifier) {
+        (Some(prefix), _) => format!("{}{}", prefix, decl.name.node),
+        (None, Some(qualifier)) => format!("{}.{}", qualifier, decl.name.node),
+        (None, None) => decl.name.node.clone(),
+      };
+      let linkage = if decl.is_export {
+        Linkage::Export
+      } else {
+        Linkage::Internal
+      };
+      let gid = self
+        .builder
+        .add_global(&storage_name, ir_type.clone(), linkage);
+      self.builder.set_global_init(gid, constant);
+      let ptr = self.builder.global_addr(gid);
+      self.define_var(decl.name.node.clone(), ptr, ir_type, Some(gid));
+      return Ok(());
+    }
+
+    let extents = type_annotation
+      .array_dimensions
+      .iter()
+      .map(|extent| self.try_generate_expr_with_resolved_type(extent, Some(&IrType::U64)))
+      .collect::<CompileResult<Vec<_>>>()?;
+    let allocation = self.builder.alloca_named(ir_type.clone(), &decl.name.node);
+    // A declaration inside a loop body reuses one slot, so release whatever a
+    // previous iteration left there before overwriting the descriptor.
+    self.emit_dynamic_array_destroy(allocation, ir_type.clone());
+    self.initialize_dynamic_array_from_extents(
+      allocation,
+      &element,
+      rank,
+      &extents,
+      &decl.location,
+    )?;
+    self.define_var(decl.name.node.clone(), allocation, ir_type, None);
+    Ok(())
+  }
+
+  /// Fold an extent clause's expressions to `u64` constants.
   ///
-  /// At the IR generation level, no explicit code is needed because:
-  /// - The variable allocation happens during semantic analysis passes
-  /// - Stack space is managed by the scope stack (lookup_var handles retrieval)
-  /// - Assignment statements (Stmt::Assign) handle storing actual values
-  /// - Use-before-initialization is validated by semantic analysis
+  /// Semantic analysis has already required the extents of a module-level
+  /// declaration to be constant, so a non-constant extent here is an internal
+  /// inconsistency rather than a user error.
+  fn constant_extents(
+    &mut self,
+    dimensions: &[Expr],
+    location: &SourceLocation,
+  ) -> CompileResult<Vec<u64>> {
+    let mut extents = Vec::with_capacity(dimensions.len());
+    for dimension in dimensions {
+      match self.eval_const_typed(dimension, Some(&IrType::U64)) {
+        EvalResult::Value(ConstValue::Uint(value)) => extents.push(value),
+        EvalResult::Value(ConstValue::Int(value)) if value >= 0 => extents.push(value as u64),
+        EvalResult::Value(_) | EvalResult::Unknown | EvalResult::Trap => {
+          return Err(CompileError::Generic(format!(
+            "extent '{}' is not a constant u64 at {}:{}:{} although semantic analysis \
+             accepted it for module-level storage",
+            ExpressionAnalyzer::expr_to_string(dimension),
+            location.source_file,
+            location.line,
+            location.col
+          )));
+        }
+      }
+    }
+    Ok(extents)
+  }
+
+  /// Build a static descriptor for a zero-product shape (LDP-0003 §2.1.6).
   ///
-  /// This design follows Lale's philosophy of explicit error checking at compile time
-  /// rather than runtime initialization checks.
-  fn generate_unsafe_decl(&mut self, _decl: &crate::ast::definitions::UnsafeDeclStmt) {
-    // No IR generation needed - semantic analysis handles everything
+  /// The named-field form is what makes the shape expressible: `0 by 5` has no
+  /// rows to nest, so an element list cannot carry the second extent. A
+  /// zero-product shape owns no payload, so `ptr` is null and every word is a
+  /// constant.
+  fn descriptor_constant(rank: u64, extents: &[u64]) -> CompileResult<crate::ir::module::Constant> {
+    use crate::ir::module::Constant;
+    let fields = crate::ir::dynamic_array_descriptor_fields(rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    // A zero extent anywhere makes the count zero; it must be seen before any
+    // earlier nonzero extents are multiplied (LDP-0003 §2.1.3, Z4.04).
+    let count = if extents.contains(&0) {
+      0
+    } else {
+      extents
+        .iter()
+        .try_fold(1u64, |product, extent| product.checked_mul(*extent))
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "the product of the extents of a rank-{rank} array overflows u64"
+          ))
+        })?
+    };
+    let mut words = Vec::with_capacity(fields.len());
+    for field in fields {
+      let value = match field.name.as_str() {
+        "ptr" => Constant::Null,
+        "rank" => Constant::Uint(rank),
+        "capacity" => Constant::Uint(count),
+        name => {
+          let dimension = if name == "count" {
+            0
+          } else {
+            let suffix = name.strip_prefix("count_").ok_or_else(|| {
+              CompileError::Generic(format!("unexpected descriptor field '{name}'"))
+            })?;
+            let dimension = suffix
+              .parse::<usize>()
+              .map_err(|_| CompileError::Generic(format!("malformed descriptor field '{name}'")))?;
+            dimension.checked_sub(1).ok_or_else(|| {
+              CompileError::Generic(format!("malformed descriptor field '{name}'"))
+            })?
+          };
+          let extent = extents.get(dimension).ok_or_else(|| {
+            CompileError::Generic(format!(
+              "descriptor field '{name}' has no extent ({} supplied for rank {rank})",
+              extents.len()
+            ))
+          })?;
+          Constant::Uint(*extent)
+        }
+      };
+      words.push((field.name, value));
+    }
+    Ok(Constant::Struct(words))
+  }
+
+  /// Store a descriptor built from an extent clause, allocating the payload but
+  /// leaving every element uninitialised (`unsafe decl`, LDP-0003 §2.1.11).
+  ///
+  /// A zero-product shape keeps a null `ptr` and allocates nothing, exactly as
+  /// the literal path does (§4.2.4). The capacity word exists only at rank 1 and
+  /// a fresh array has no spare room, so it starts equal to the count.
+  fn initialize_dynamic_array_from_extents(
+    &mut self,
+    allocation: ValueId,
+    element: &IrType,
+    rank: u64,
+    extents: &[ValueId],
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let fields = crate::ir::dynamic_array_descriptor_fields(rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    let field_offset = |name: &str| -> CompileResult<u64> {
+      fields
+        .iter()
+        .find(|field| field.name == name)
+        .map(|field| field.offset)
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic-array descriptor for rank {rank} has no '{name}' field"
+          ))
+        })
+    };
+
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot reserve elements of type '{element}': the element size is not positive"
+      )));
+    }
+
+    let count = self.emit_product(extents, location);
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_empty = self.builder.eq(count, zero);
+
+    let payload_slot = self.builder.alloca(IrType::raw_ptr());
+    let empty_block = self.builder.create_block("unsafe_array.empty");
+    let alloc_block = self.builder.create_block("unsafe_array.alloc");
+    let merge_block = self.builder.create_block("unsafe_array.merge");
+    self.builder.cond_br(is_empty, empty_block, alloc_block);
+
+    self.builder.position_at(empty_block);
+    let null = self.builder.const_null();
+    self.builder.store(null, payload_slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(alloc_block);
+    let element_size = self.builder.const_uint(IrType::U64, element_size as u64);
+    let bytes = self.builder.checked_mul(
+      count,
+      element_size,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let payload =
+      self.emit_checked_alloc(bytes, "declaring uninitialised array storage", location)?;
+    self.builder.store(payload, payload_slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(merge_block);
+    let payload = self.builder.load(payload_slot, IrType::raw_ptr());
+    self.builder.store(payload, allocation);
+    let rank_word = self.builder.const_uint(IrType::U64, rank);
+    let rank_address = self.add_descriptor_offset(allocation, field_offset("rank")?);
+    self.builder.store(rank_word, rank_address);
+    for (dimension, extent) in extents.iter().enumerate() {
+      let field_name = if rank == 1 {
+        "count".to_string()
+      } else {
+        format!("count_{}", dimension + 1)
+      };
+      let address = self.add_descriptor_offset(allocation, field_offset(&field_name)?);
+      self.builder.store(*extent, address);
+    }
+    if fields.iter().any(|field| field.name == "capacity") {
+      let address = self.add_descriptor_offset(allocation, field_offset("capacity")?);
+      self.builder.store(count, address);
+    }
+    Ok(())
   }
 
   fn generate_value_at_assign(&mut self, value_at: &ValueAtAssignStmt) {
@@ -3458,18 +8971,7 @@ impl<'a> IrGenerator<'a> {
       if matches!(value_expr, Expr::NothingExpr) && matches!(&return_type, Some(IrType::Void)) {
         None
       } else {
-        // If the return expression is a simple text-typed identifier, mark its
-        // alloca as consumed so frame reclamation skips it (ownership transfers).
-        if let Expr::Identifier(ident) = value_expr
-          && ident.path.len() == 1
-        {
-          let var_name = &ident.path[0];
-          if let Some(var_info) = self.lookup_var(var_name)
-            && matches!(&var_info.var_type, IrType::Struct { name } if matches!(name.as_str(), "text" | "binary"))
-          {
-            self.transferred_text_data.insert(var_info.allocation);
-          }
-        }
+        let moves_local = self.return_moves_local(value_expr);
         // For Optional(T) return types, resolve to the inner type T so that
         // `return 42` in `fn f() returns i64?` generates 42 as i64.
         let resolved_ret_type = return_type.clone().map(|rt| match rt {
@@ -3477,8 +8979,126 @@ impl<'a> IrGenerator<'a> {
           other => other,
         });
         let value = self.generate_expr_with_resolved_type(value_expr, resolved_ret_type.as_ref());
-        // If the function returns T?, wrap the value as optional if not already.
-        let wrapped = if let Some(IrType::Optional(inner)) = &return_type {
+        let generated_value = value;
+        // Ownership transfer (LDP-0003 §3.1.2): a returned *local* hands its
+        // heap buffers to the caller, so the frame cleanup must not release
+        // them. The local is cleared at this return site — not marked
+        // compile-time — so a sibling path that keeps the value still releases
+        // it. A parameter is caller-owned and a global is never moved-from, so
+        // neither transfers. A local dynamic array's payload is moved by the
+        // descriptor clear in the array branch below.
+        if moves_local
+          && let Expr::Identifier(ident) = value_expr
+          && ident.path.len() == 1
+          && let Some(var_info) = self.lookup_var(&ident.path[0])
+        {
+          self.emit_ownership_clear(var_info.allocation, &var_info.var_type);
+        }
+        // A returned value that only borrows buffers owned elsewhere — an array
+        // element, a struct field, or a global — gets an independent copy,
+        // because its owner keeps them. Only `return a` of a named local moves
+        // (LDP-0003 §3.1.2).
+        let value = match &resolved_ret_type {
+          Some(ret_ty)
+            if Self::needs_deep_copy(ret_ty)
+              && !matches!(ret_ty, IrType::DynamicArray { .. })
+              && !moves_local
+              && Self::expr_is_owned_place(value_expr) =>
+          {
+            if self.type_owns_heap_data(ret_ty) {
+              self.emit_owned_value_copy(value, ret_ty)
+            } else {
+              self.builder.deep_copy(value, ret_ty.clone())
+            }
+          }
+          _ => value,
+        };
+        // Returning an rvalue moves it to the caller (LDP-0003 §3.1.2), so the
+        // statement-temporary release must not free it here as well.
+        if !Self::expr_is_owned_place(value_expr) {
+          self.take_statement_temp(generated_value);
+        }
+        // A dynamic array is returned by value: the four descriptor words travel,
+        // not an address into this frame. A local's payload transfers to the
+        // caller; a global's payload stays put, so the return materialises a heap
+        // copy (LDP-0003 §3.1.2).
+        let wrapped = if matches!(&return_type, Some(IrType::DynamicArray { .. })) {
+          let array_type = match &return_type {
+            Some(array_type) => array_type.clone(),
+            None => ice!("dynamic-array return type missing"),
+          };
+          let value = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+            self.builder.load(value, array_type.clone())
+          } else {
+            value
+          };
+          match self.dynamic_array_return_source(value_expr) {
+            DynamicArrayReturnSource::Local(slot) => {
+              // Move out: the caller owns the payload now, so the slot is left in
+              // the zero-product shape (null `ptr`, zero extents). Every later
+              // destructor — the frame cleanup's element loop and `Destroy` — is
+              // then a no-op on this path. Cleared at the return site, not
+              // compile-time, so a sibling branch returning a different local
+              // still releases its own payload.
+              match &array_type {
+                IrType::DynamicArray { rank, .. } => {
+                  self.emit_dynamic_array_clear_descriptor(slot, *rank)
+                }
+                other => ice!("dynamic-array return type expected, got '{other}'"),
+              }
+              value
+            }
+            DynamicArrayReturnSource::Global => {
+              self.emit_dynamic_array_deep_copy(value, &array_type)
+            }
+            DynamicArrayReturnSource::Borrowed => {
+              self.emit_dynamic_array_deep_copy(value, &array_type)
+            }
+            DynamicArrayReturnSource::OwnedRvalue => value,
+          }
+        } else if let Some(IrType::Optional(inner)) = &return_type
+          && matches!(inner.as_ref(), IrType::DynamicArray { .. })
+        {
+          // An optional array travels by value like a bare array descriptor, and
+          // then sits in the optional payload. The generated value is the
+          // descriptor's *address* for a local or global, so it must be loaded
+          // (and a local moved out) before wrapping.
+          let array_type = (**inner).clone();
+          if matches!(self.get_value_type(value), IrType::Optional(_)) {
+            value
+          } else {
+            let descriptor = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+              self.builder.load(value, array_type.clone())
+            } else {
+              value
+            };
+            let descriptor = match self.dynamic_array_return_source(value_expr) {
+              DynamicArrayReturnSource::Local(slot) => {
+                match &array_type {
+                  IrType::DynamicArray { rank, .. } => {
+                    self.emit_dynamic_array_clear_descriptor(slot, *rank)
+                  }
+                  other => ice!("dynamic-array return type expected, got '{other}'"),
+                }
+                descriptor
+              }
+              // A global and a borrowed value keep their payload, so the return
+              // materialises a heap copy (LDP-0003 §3.1.2).
+              DynamicArrayReturnSource::Global | DynamicArrayReturnSource::Borrowed => {
+                self.emit_dynamic_array_deep_copy(descriptor, &array_type)
+              }
+              // An rvalue — an array literal or `.dimensions` — is this frame's
+              // own payload and transfers to the caller as-is (mirroring the
+              // bare-array branch above). Copying here would leave the original
+              // allocation unreleased. The statement-temporary release already
+              // skipped it: a literal is not an owned place, so its descriptor
+              // was claimed at the return site.
+              DynamicArrayReturnSource::OwnedRvalue => descriptor,
+            };
+            self.build_optional_wrap(descriptor, &array_type)
+          }
+        } else if let Some(IrType::Optional(inner)) = &return_type {
+          // If the function returns T?, wrap the value as optional if not already.
           let value_type = self.get_value_type(value);
           if !matches!(value_type, IrType::Optional(_))
             && !Self::is_optional_struct_type(&value_type)
@@ -3500,6 +9120,12 @@ impl<'a> IrGenerator<'a> {
         None
       }
     };
+
+    // Any owned temporary still live at a return is dead on this path: the
+    // function is leaving, so release it before the epilogue branch. A
+    // temporary from an enclosing statement is unreachable from here and is
+    // released by the path that continues instead (LDP-0003 §3.1.2).
+    self.release_statement_temporaries(0);
 
     // Store the return value into the return slot (non-void functions).
     if let (Some(slot), Some(val)) = (self.current_return_slot, value_to_store) {
@@ -3532,7 +9158,9 @@ impl<'a> IrGenerator<'a> {
     // the failure message can report "expected b, found a". Other conditions
     // keep the location-only message.
     let (cond, expected, found) = match &assert.condition {
-      Expr::Binary(bin) if bin.operator == BinaryOp::Eq => {
+      Expr::Binary(bin)
+        if bin.operator == BinaryOp::Eq && self.optional_nothing_operand(bin).is_none() =>
+      {
         let lhs = self.generate_expr(&bin.left);
         let lhs_type = self.get_value_type(lhs);
         let rhs = self.generate_expr_with_resolved_type(&bin.right, Some(&lhs_type));
@@ -3614,11 +9242,23 @@ impl<'a> IrGenerator<'a> {
     // Generate the enum value as an SSA value (not stored to memory)
     let enum_val = self.generate_expr(&switch.value);
 
-    // Extract discriminant from field 0 using ExtractField (operates on SSA values)
+    // Read the payload through the **active variant's** layout, not through the
+    // enum's own flat word list. The payload region starts at the variant's
+    // offset 0 for every variant, so the same storage is a valid image of any
+    // variant (T-044). Spilling once means a field that spans several words (a
+    // `text` is three) no longer shifts the field index of everything after it,
+    // and a freshly constructed variant value and one loaded from a variable are
+    // both read the same way.
+    let enum_slot = self.builder.alloca(IrType::struct_ref(enum_type));
+    self.builder.store(enum_val, enum_slot);
+
+    // Extract discriminant from field 0 of the variant layout: every variant puts
+    // it at offset 0, so any variant names the same slot.
     let first_variant_name = format!("{}__{}", enum_type, variants[0].0);
-    let disc_val = self
+    let disc_ptr = self
       .builder
-      .extract_field(enum_val, &first_variant_name, 0u32, IrType::I64);
+      .get_field_ptr(enum_slot, &first_variant_name, 0u32);
+    let disc_val = self.builder.load(disc_ptr, IrType::I64);
 
     // After the switch, execution continues here
     let cont_block = self.builder.create_block("switch.cont");
@@ -3657,14 +9297,14 @@ impl<'a> IrGenerator<'a> {
 
         // Then block: generate case body
         self.builder.position_at(then_block);
-        self.generate_enum_switch_case_body(case, fields, enum_val, enum_type, &variant_name.node);
+        self.generate_enum_switch_case_body(case, fields, enum_slot, enum_type, &variant_name.node);
         self.builder.br(cont_block);
 
         // Else block: continue to next comparison
         self.builder.position_at(else_block);
       } else {
         // Last case with no default: no comparison needed, just emit body
-        self.generate_enum_switch_case_body(case, fields, enum_val, enum_type, &variant_name.node);
+        self.generate_enum_switch_case_body(case, fields, enum_slot, enum_type, &variant_name.node);
         self.builder.br(cont_block);
       }
     }
@@ -3735,34 +9375,55 @@ impl<'a> IrGenerator<'a> {
     self.builder.position_at(cont_block);
   }
 
-  /// Generate the body of a single enum switch case: extract variant fields and execute statements.
+  /// Generate the body of a single enum switch case: bind the variant's fields and
+  /// execute statements.
+  ///
+  /// The scrutinee lives in `enum_slot` (an enum-sized frame slot), and the arm
+  /// reads it back **as its variant type**: the variant's fields sit at their own
+  /// ABI offsets in that storage, so this is the only view that lines up a
+  /// multi-word payload with the field that follows it (T-044).
+  ///
+  /// A binding **borrows** the enum's payload rather than copying it: the enum
+  /// keeps ownership of its own buffers for the arm's whole life, so nothing has
+  /// to be released when the arm ends. A consumer that would outlive the enum
+  /// (a return, a variable binding) copies at that site, exactly as it does for an
+  /// array element or a struct field (LDP-0003 §3.1.2).
   fn generate_enum_switch_case_body(
     &mut self,
     case: &SwitchCase,
     fields: &[SwitchPatternField],
-    enum_val: ValueId,
+    enum_slot: ValueId,
     enum_type: &str,
     variant_name: &str,
   ) {
     let variant_type_name = format!("{}__{}", enum_type, variant_name);
 
-    // Extract pattern fields from the enum value using ExtractField (SSA, no memory round-trip)
-    for (idx, field) in fields.iter().enumerate() {
-      match field {
-        SwitchPatternField::Bind(name) => {
-          // Field index: +1 to skip the discriminant at field 0
-          let field_idx = (idx + 1) as u32;
-          let field_type = self.get_variant_field_type(&variant_type_name, field_idx);
-          let field_val =
-            self
-              .builder
-              .extract_field(enum_val, &variant_type_name, field_idx, field_type.clone());
-          let alloca = self.builder.alloca(field_type.clone());
-          self.builder.store(field_val, alloca);
-          self.define_var(name.clone(), alloca, field_type, None);
-        }
-        SwitchPatternField::Discard => {
-          // _ field — skip, no binding
+    if !fields.is_empty() {
+      let variant_type = IrType::struct_ref(&variant_type_name);
+      let variant_val = self.builder.load(enum_slot, variant_type);
+
+      for (idx, field) in fields.iter().enumerate() {
+        match field {
+          SwitchPatternField::Bind(name) => {
+            // Field index: +1 to skip the discriminant at field 0
+            let field_idx = (idx + 1) as u32;
+            let field_type = self.get_variant_field_type(&variant_type_name, field_idx);
+            let field_val = self.builder.extract_field(
+              variant_val,
+              &variant_type_name,
+              field_idx,
+              field_type.clone(),
+            );
+            let alloca = self.builder.alloca(field_type.clone());
+            self.builder.store(field_val, alloca);
+            self.define_var(name.clone(), alloca, field_type, None);
+            // The binding is a shallow view of the payload, so the frame cleanup
+            // must not release what the enum still owns.
+            self.borrowed_bindings.insert(alloca);
+          }
+          SwitchPatternField::Discard => {
+            // _ field — skip, no binding
+          }
         }
       }
     }
@@ -4236,6 +9897,43 @@ impl<'a> IrGenerator<'a> {
       } // end inner: variant type path
     }
 
+    // A dynamic array's debug form is §3.4's JSON: the element type and unit
+    // appear once, with a `dimensions` list and the flat row-major values. A
+    // reference reads through to its array target (LDP-0003 §3.1.4).
+    if let Some((element, rank)) = resolved_ir_type.as_ref().and_then(Self::array_view) {
+      // Resolve the descriptor's *address*: a stored array (a variable, a field,
+      // a partial index) is read in place, and an rvalue is materialised in a
+      // slot and registered as a statement temporary, so the end-of-statement
+      // drain releases its payload. This is the same path `write` uses
+      // (LDP-0003 §3.4, §3.1.2).
+      let descriptor = Self::unwrap_or_panic(
+        self.dynamic_array_storage(&debug.value),
+        "resolving dynamic-array storage for debug",
+      )
+      .map(|(address, _)| address);
+      let descriptor = match descriptor {
+        Some(address) => address,
+        None => ice!("an array operand has no storage to debug"),
+      };
+      let json = self.format_dynamic_array_json(descriptor, element, rank, &expr_unit);
+
+      let prefix = self.builder.const_string(format!(
+        "{}DEBUG: {} = {}",
+        self.a_cyan(),
+        debug.expr_text,
+        self.a_bold()
+      ));
+      // The JSON already states the type once, so the suffix carries only the
+      // source location and timestamp (as the struct debug path does).
+      let suffix = self.debug_suffix_value(&debug.location, None);
+
+      let result = self.builder.concat(prefix, json);
+      let result = self.builder.concat(result, suffix);
+
+      self.generate_output_text(result, false, self.diagnostic_dest());
+      return;
+    }
+
     // For composite (struct) types, generate JSON with type annotations directly
     // (bypass string embedding which omits types)
     let is_composite = self.type_layouts.contains_key(&expr_type) && expr_type != "text";
@@ -4295,6 +9993,88 @@ impl<'a> IrGenerator<'a> {
   /// Shared implementation for stdout/stderr output.
   /// The string data and temporary newline allocas are freed after writing.
   fn generate_output(&mut self, expr: &Expr, inline: bool, dest: OutputDest) {
+    // `.dimensions` owns a fresh descriptor and payload; render it and release
+    // the temporary, because nothing else will.
+    if self.is_dimensions_expr(expr) {
+      let value = self.generate_expr(expr);
+      let dimensions_type = IrType::dynamic_array(IrType::U64, 1);
+      let text = self.format_dynamic_array_value(value, &IrType::U64, 1);
+      self.builder.destroy(value, dimensions_type);
+      self.generate_output_text(text, inline, dest);
+      return;
+    }
+
+    // A whole dynamic array renders as plain bracketed values (§3.4), the same
+    // form string embedding uses. Without this branch the descriptor's `ptr`
+    // word would be mistaken for text data and raw element bytes would be
+    // written to the stream.
+    if let Some(IrType::DynamicArray { element, rank }) = self.dynamic_array_operand_type(expr) {
+      // Render from the descriptor's storage: a stored array is read in place, and
+      // an rvalue is materialised once into a statement temporary. A member read
+      // yields the descriptor *value*, which has no address to walk the payload
+      // from, so resolving storage is what keeps field arrays renderable
+      // (LDP-0003 §3.4, §2.1.8).
+      let descriptor = Self::unwrap_or_panic(
+        self.dynamic_array_storage(expr),
+        "resolving dynamic-array storage for output",
+      )
+      .map(|(address, _)| address);
+      let descriptor = match descriptor {
+        Some(address) => address,
+        None => ice!("an array operand has no storage to render"),
+      };
+      let text = self.format_dynamic_array_value(descriptor, &element, rank);
+      self.generate_output_text(text, inline, dest);
+      return;
+    }
+
+    // A dynamic-array rvalue (a call result, say) has no storage. Materialise
+    // its descriptor in a slot, render it, then release the payload — the
+    // operand owns it and nothing else will (LDP-0003 §3.1.2). A reference
+    // (`ref to x`) points at a borrowed descriptor copy and is not released,
+    // and neither is a payload read out of stored storage (`value of` a stored
+    // optional): the storage keeps it, so the descriptor is only copied into a
+    // slot for rendering. `expr_reads_stored_owning_value` is the same rule a
+    // binding uses before it deep-copies.
+    let output_type_str = self.lookup_expr_type(expr);
+    if is_array_type_str(&output_type_str) {
+      let output_type = self.type_string_to_ir_type(&output_type_str);
+      let array_type = match &output_type {
+        IrType::Reference { target } => target.as_ref().clone(),
+        other => other.clone(),
+      };
+      if let Some((element, rank)) = Self::array_view(&array_type) {
+        let value = Self::unwrap_or_panic(
+          self.try_generate_expr_with_resolved_type(expr, Some(&output_type)),
+          "outputting an array value",
+        );
+        // A descriptor *value* has no address to walk the payload from, so it is
+        // copied into a slot for rendering. Only a payload this statement owns is
+        // released afterwards; a `value of` a stored optional borrows its
+        // payload (see the comment above), so its descriptor copy is left
+        // alone.
+        let needs_slot = !matches!(
+          self.get_value_type(value),
+          IrType::Ptr(_) | IrType::Reference { .. }
+        );
+        let owns_payload = needs_slot && !Self::expr_reads_stored_owning_value(expr);
+        let slot = if needs_slot {
+          let slot = self.builder.alloca(array_type.clone());
+          self.builder.store(value, slot);
+          slot
+        } else {
+          value
+        };
+        let text = self.format_dynamic_array_value(slot, element, rank);
+        if owns_payload {
+          self.take_statement_temp(value);
+          self.emit_dynamic_array_destroy(slot, array_type);
+        }
+        self.generate_output_text(text, inline, dest);
+        return;
+      }
+    }
+
     let value = self.generate_expr(expr);
     let value_type = self.get_value_type(value);
 
@@ -4315,6 +10095,18 @@ impl<'a> IrGenerator<'a> {
           .builder
           .extract_field(value, "text", 0, IrType::raw_ptr());
         let l = self.builder.extract_field(value, "text", 1, IrType::U64);
+        (p, l)
+      }
+      // A reference to text is a pointer to a copy of the text descriptor; the
+      // output reads the descriptor's `ptr` and `bytes` through it
+      // (LDP-0003 §3.1.4).
+      IrType::Reference { target } if matches!(target.as_ref(), IrType::Struct { name } if name == "text") =>
+      {
+        let loaded = self.load_reference_target(value, target.as_ref());
+        let p = self
+          .builder
+          .extract_field(loaded, "text", 0, IrType::raw_ptr());
+        let l = self.builder.extract_field(loaded, "text", 1, IrType::U64);
         (p, l)
       }
       IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 => {
@@ -4441,10 +10233,19 @@ impl<'a> IrGenerator<'a> {
       | IrType::Bool
       | IrType::Char
       | IrType::Byte => true,
-      // text-typed values: a plain variable reference is owned elsewhere.
-      _ => !matches!(expr, Expr::Identifier(_)),
+      // text-typed values: a plain variable reference is owned elsewhere, and
+      // so is an element read from a dynamic array — the array's destructor
+      // releases it (LDP-0003 §3.1.1).
+      //
+      // A reference is never freed: the bytes belong to the origin
+      // (LDP-0003 §3.1.4).
+      IrType::Reference { .. } => false,
+      _ => !matches!(expr, Expr::Identifier(_)) && !self.expr_borrows_dynamic_array_element(expr),
     };
     if needs_free {
+      // An internally-copied temporary is this statement's to release; the free
+      // below is that release.
+      self.take_statement_temp(value);
       self
         .builder
         .call_void_named("__lale_free_pointer", vec![ptr]);
@@ -4592,6 +10393,18 @@ impl<'a> IrGenerator<'a> {
   ) -> CompileResult<ValueId> {
     Ok(match expr {
       Expr::Binary(binary) => {
+        // `optional == nothing` / `!=` tests presence. Lower it before the
+        // array rules see an optional array operand (LDP-0003 §3.1.2).
+        if let Some(value) = self.try_generate_optional_nothing_comparison(binary)? {
+          return Ok(value);
+        }
+        // An array operand selects the array rules of LDP-0003 §3.7. The
+        // operands are resolved through their *storage*, so an array value is
+        // never handed to the scalar binary path (where a descriptor would be
+        // read as a number).
+        if self.is_array_binary_expression(binary, type_hint) {
+          return self.try_generate_array_binary(binary, type_hint);
+        }
         // For binary operations, the left operand usually determines the type hint
         // for the right operand (e.g., `j > 2` where j is i32 → 2 should be i32).
         // But when the left operand is an untyped numeric literal and no type hint
@@ -4627,8 +10440,15 @@ impl<'a> IrGenerator<'a> {
         // inner expression. This ensures that `10 as u64` generates `const u64`
         // instead of `const i64`, avoiding mixed-type arithmetic bugs.
         let target_ir_type = self.type_name_to_ir_type(&conv.target_type);
+        // A conversion to `T?` wraps the value with `some`, so the operand has
+        // type `T`. Passing `T?` down would make a literal emit `const i32? 5`,
+        // which no store or materialiser can place (LDP-0003 §2.1.2).
+        let operand_ir_type = match &target_ir_type {
+          IrType::Optional(inner) => inner.as_ref().clone(),
+          other => other.clone(),
+        };
         let src_value =
-          self.try_generate_expr_with_resolved_type(&conv.operand, Some(&target_ir_type))?;
+          self.try_generate_expr_with_resolved_type(&conv.operand, Some(&operand_ir_type))?;
         let source_ir_type = self.get_value_type(src_value);
         self.generate_type_conversion(src_value, source_ir_type, target_ir_type)
       }
@@ -4667,9 +10487,15 @@ impl<'a> IrGenerator<'a> {
           }
           // Get the pointer to the variable (GlobalAddr for globals, alloca for locals)
           let ptr = self.var_ptr(&var_info);
-          // For array types, return the pointer directly (don't load)
-          // For other types, load the value
-          if matches!(var_info.var_type, IrType::Array { .. }) {
+          // Arrays (fixed and dynamic) are pointer-like in the IR: the pointer is
+          // the array's storage — a fixed array's elements, or a dynamic array's
+          // descriptor — so hand it out instead of loading a value. A reference
+          // is the opposite: its value is the 8-byte pointer stored in the slot
+          // (LDP-0003 §3.1.4), so load it.
+          if matches!(
+            var_info.var_type,
+            IrType::Array { .. } | IrType::DynamicArray { .. }
+          ) {
             ptr
           } else {
             self.builder.load(ptr, var_info.var_type)
@@ -4680,7 +10506,7 @@ impl<'a> IrGenerator<'a> {
         } else if let Some((gid, ir_ty)) = self.lookup_imported_global(&var_name) {
           // Imported global: reference the shared storage by name.
           let ptr = self.builder.global_addr(gid);
-          if matches!(ir_ty, IrType::Array { .. }) {
+          if matches!(ir_ty, IrType::Array { .. } | IrType::DynamicArray { .. }) {
             ptr
           } else {
             self.builder.load(ptr, ir_ty)
@@ -4697,10 +10523,52 @@ impl<'a> IrGenerator<'a> {
       Expr::BoolLiteral(bool_lit) => self.generate_bool_literal(bool_lit),
       Expr::StringLiteral(str_lit) => self.generate_string_literal(str_lit),
       Expr::ArrayLiteral(arr_lit) => {
-        // Generate array literal initialization
+        // In a dynamic-array context the literal builds a descriptor plus an
+        // owned payload, exactly as a `var ... as array of T = [...]`
+        // declaration does (LDP-0003 §2.1.8). An optional array context builds
+        // the inner descriptor and wraps it. The result is an owned statement
+        // temporary unless the consumer moves it.
+        let array_hint = match type_hint {
+          Some(hint @ IrType::DynamicArray { .. }) => Some((hint.clone(), false)),
+          Some(IrType::Optional(inner))
+            if matches!(inner.as_ref(), IrType::DynamicArray { .. }) =>
+          {
+            Some(((**inner).clone(), true))
+          }
+          _ => None,
+        };
+        if let Some((array_type, wrap_optional)) = array_hint {
+          let (element, rank) = match &array_type {
+            IrType::DynamicArray { element, rank } => ((**element).clone(), *rank),
+            other => ice!("dynamic-array literal hint expected, got '{other}'"),
+          };
+          let slot = self.builder.alloca(array_type.clone());
+          // An array literal evaluated inside an enclosing partial copy must
+          // carry that copy's cleanup frames: if this literal's payload cannot
+          // be allocated, the enclosing payload is not yet complete either.
+          let frames = self.copy_frames.clone();
+          self
+            .initialize_dynamic_array_from_literal(slot, &element, rank, arr_lit, &frames, None)?;
+          let descriptor = self.builder.load(slot, array_type.clone());
+          if wrap_optional {
+            let optional_type = IrType::optional(array_type);
+            let wrapped = self.builder.some(descriptor);
+            self.register_owned_temp_as(wrapped, optional_type);
+            return Ok(wrapped);
+          }
+          self.register_owned_temp_as(descriptor, array_type);
+          return Ok(descriptor);
+        }
+        // Generate fixed-array literal initialization
         self.generate_array_literal(arr_lit, type_hint)
       }
-      Expr::FnCallExpr(fn_call) => self.generate_fn_call_expr(fn_call, type_hint),
+      Expr::FnCallExpr(fn_call) => {
+        let value = self.generate_fn_call_expr(fn_call, type_hint);
+        // A call result that owns heap data is a temporary of the enclosing
+        // statement unless a consumer moves it into storage (LDP-0003 §3.1.2).
+        self.register_owned_temp(value);
+        value
+      }
       Expr::MemberAccess(member_access) => {
         // Enum-variant access: `Shape.Point` where `Shape` is an enum type.
         if let Expr::Identifier(id) = &*member_access.object {
@@ -4723,161 +10591,230 @@ impl<'a> IrGenerator<'a> {
           self.module_member_global(&member_access.object, &member_access.member.node)
         {
           let ptr = self.builder.global_addr(gid);
-          if matches!(ir_ty, IrType::Array { .. }) {
+          if matches!(ir_ty, IrType::Array { .. } | IrType::DynamicArray { .. }) {
             return Ok(ptr);
           }
           return Ok(self.builder.load(ptr, ir_ty));
         }
 
+        // Array introspection (LDP-0003 §2.1.3, §4.2.14): `.elements` is the
+        // total element count, `.dimensions` an owning rank-1 `array of u64`,
+        // `.rank` the statically known rank, `.ptr` the payload address, and
+        // (rank 1 only) `.capacity` the spare capacity.
+        //
+        // `ptr` is also a `text` / `binary` field and an ordinary struct field
+        // name, so a non-array object falls through to the normal member path;
+        // only the array-exclusive properties report "requires an array".
+        if matches!(
+          member_access.member.node.as_str(),
+          "elements" | "dimensions" | "rank" | "ptr" | "capacity"
+        ) {
+          let object_type = self.lookup_expr_type(&member_access.object);
+          if is_array_type_str(&object_type) {
+            return match member_access.member.node.as_str() {
+              "elements" => self.generate_array_elements(&member_access.object),
+              "dimensions" => self.generate_dimensions_array(&member_access.object),
+              "rank" => self.generate_array_rank(&member_access.object),
+              "ptr" => self.generate_array_ptr(&member_access.object),
+              "capacity" => self.generate_array_capacity(&member_access.object),
+              _ => unreachable!("array introspection member checked above"),
+            };
+          }
+        }
+
         // Generate code for the object expression
-        let object_val = self.try_generate_expr(&member_access.object)?;
         let member_name = &member_access.member.node;
 
-        // Try to determine the type and field index from type layouts
-        let mut field_index = 0;
-        let mut field_type = IrType::I64;
-        let mut type_name = String::new();
+        // An `inline` array field reads as a **reference** over its own bytes
+        // (LDP-0003 §3.2.2): synthesise the view descriptor. Element indexing,
+        // `.elements`, `write`, `size of`, `copy of`, and passing it to a `ref`
+        // parameter all consume that reference.
+        let object_type = self.lookup_expr_type(&member_access.object);
+        if let Some(field_ir) = self.inline_field_ir_type(&object_type, member_name) {
+          let (slot, descriptor_type) =
+            self.inline_field_descriptor_slot(&member_access.object, member_name, &field_ir)?;
+          return Ok(
+            self
+              .builder
+              .bitcast(slot, IrType::reference(descriptor_type)),
+          );
+        }
 
-        // Look up the field in all type layouts
-        for (layout_type_name, layout) in self.type_layouts.iter() {
-          if let Some(field_idx) = layout.field_names.iter().position(|f| f == member_name) {
-            field_index = field_idx;
-            field_type = layout.field_types[field_idx].clone();
-            type_name = layout_type_name.clone();
-            break;
+        // Resolve the field from the object's **own** type layout. Scanning
+        // every layout for a matching name can pick an unrelated struct that
+        // happens to share it — the synthetic `optional_T` structs have a
+        // field literally called `value`, so `o.inner.value` on a struct with
+        // a `value` field resolved to the optional's payload word. The object
+        // type decides which struct a member belongs to (LDP-0003 §2.1.8).
+        let resolved = self.type_layouts.get(&object_type).and_then(|layout| {
+          layout
+            .field_names
+            .iter()
+            .position(|field| field == member_name)
+            .map(|index| {
+              (
+                index as u32,
+                layout.field_types[index].clone(),
+                object_type.clone(),
+              )
+            })
+        });
+        // An object type the registry cannot spell (a `text`/`binary` member
+        // reached here, or an unresolved spelling) keeps the name-based scan.
+        let (field_index, field_type, type_name) = match resolved {
+          Some(field) => field,
+          None => {
+            let mut field_index = 0;
+            let mut field_type = IrType::I64;
+            let mut type_name = String::new();
+            for (layout_type_name, layout) in self.type_layouts.iter() {
+              if let Some(field_idx) = layout.field_names.iter().position(|f| f == member_name) {
+                field_index = field_idx;
+                field_type = layout.field_types[field_idx].clone();
+                type_name = layout_type_name.clone();
+                break;
+              }
+            }
+            (field_index as u32, field_type, type_name)
           }
+        };
+
+        let object_val = self.try_generate_expr(&member_access.object)?;
+
+        // A reference to `text` / `binary` reads its descriptor members
+        // (`.ptr`, `.bytes`, `.chars`) through the pointer: load the descriptor
+        // copy, then extract the named field (LDP-0003 §3.1.4).
+        if let IrType::Reference { target } = self.get_value_type(object_val)
+          && let IrType::Struct { name } = target.as_ref()
+          && (name == "text" || name == "binary")
+        {
+          let descriptor_field = self
+            .type_layouts
+            .get(name)
+            .and_then(|layout| {
+              layout
+                .field_names
+                .iter()
+                .position(|field| field == member_name)
+                .map(|index| (index, layout.field_types[index].clone()))
+            })
+            .ok_or_else(|| {
+              CompileError::Generic(format!(
+                "`{name}` has no member '{member_name}' (LDP-0003 §3.1.4)"
+              ))
+            })?;
+          let loaded = self.load_reference_target(object_val, target.as_ref());
+          return Ok(self.builder.extract_field(
+            loaded,
+            name,
+            descriptor_field.0 as u32,
+            descriptor_field.1,
+          ));
         }
 
         // The constructor returns a pointer to the struct
         // Use ExtractField instruction which handles both struct values and pointers
-        self
-          .builder
-          .extract_field(object_val, &type_name, field_index as u32, field_type)
+        let field =
+          self
+            .builder
+            .extract_field(object_val, &type_name, field_index, field_type.clone());
+        // A field read from an rvalue borrows storage that dies at the end of
+        // the statement; handing out an isolated value keeps an escaping read
+        // valid (LDP-0003 §3.1.2). The copy is itself a temporary of this
+        // statement.
+        if self.is_statement_temp(object_val) && self.type_owns_heap_data(&field_type) {
+          let copied = if matches!(field_type, IrType::DynamicArray { .. }) {
+            self.emit_dynamic_array_deep_copy(field, &field_type)
+          } else {
+            self.builder.deep_copy(field, field_type.clone())
+          };
+          self.register_owned_temp_as(copied, field_type.clone());
+          return Ok(copied);
+        }
+        field
       }
       Expr::ArrayIndex(arr_idx) => {
-        // Generate code for the array expression
-        let array_val = self.try_generate_expr(&arr_idx.array)?;
-
         // Check if there are any indices
         if arr_idx.indices.is_empty() {
-          return Ok(array_val); // Return array itself if no index
+          return self.try_generate_expr(&arr_idx.array); // Return array itself if no index
         }
 
-        // Get array name to look up type information
-        let array_name = match &*arr_idx.array {
-          Expr::Identifier(id) => id.name(),
-          _ => "",
+        // A dynamic array reads its element through the descriptor's `ptr` and
+        // per-dimension `count_i` fields instead of compile-time extents. The
+        // walk recurses through a jagged element type, and a partial index yields
+        // the stored inner descriptor's address (LDP-0003 §2.1.7).
+        if let Some((descriptor, array_type)) =
+          self.dynamic_array_operand_storage(&arr_idx.array)?
+        {
+          // An rvalue operand (a call result) dies at the end of the statement,
+          // so a read of an owning element would dangle past it: the read takes
+          // an independent value (LDP-0003 §3.1.2).
+          let operand_is_temporary = !self.is_dynamic_array_lvalue(&arr_idx.array);
+          let (address, value_type) = self.dynamic_array_index_walk(
+            descriptor,
+            &array_type,
+            &arr_idx.indices,
+            &arr_idx.location,
+          )?;
+          if matches!(value_type, IrType::DynamicArray { .. }) {
+            if !operand_is_temporary {
+              return Ok(address);
+            }
+            // The outer temporary dies at the end of the statement, so an inner
+            // descriptor read out of it is copied (deeply) into a slot the
+            // statement's release handles.
+            let copied = self.emit_dynamic_array_deep_copy(address, &value_type);
+            let slot = self.builder.alloca(value_type.clone());
+            self.builder.store(copied, slot);
+            self.register_owned_temp_as(slot, value_type.clone());
+            return Ok(slot);
+          }
+          let loaded = self.builder.load(address, value_type.clone());
+          if operand_is_temporary && self.type_owns_heap_data(&value_type) {
+            let copied = self.emit_owned_value_copy(loaded, &value_type);
+            self.register_owned_temp(copied);
+            return Ok(copied);
+          }
+          return Ok(loaded);
+        }
+
+        // Generate code for the array expression. A fixed array (an `inline`
+        // struct field) reaches here either as an **address** (`ptr<[N x T]>`,
+        // from stored storage) or as an **in-register value** (`[N x T]`, read
+        // out of an rvalue struct). Both share one index computation; they
+        // differ only in how the element is fetched (LDP-0003 §3.2.1).
+        let array_val = self.try_generate_expr(&arr_idx.array)?;
+        let operand_ty = self.get_value_type(array_val);
+        let array_ty = match &operand_ty {
+          IrType::Array { .. } => operand_ty.clone(),
+          IrType::Ptr(inner) if matches!(inner.as_ref(), IrType::Array { .. }) => {
+            inner.as_ref().clone()
+          }
+          other => {
+            return Err(CompileError::Generic(format!(
+              "indexing requires an array, but the operand has type '{other}'"
+            )));
+          }
         };
 
-        // Get the element type from the semantic analyzer
-        let element_type = self.get_array_element_type(array_name);
+        let (linear_index, element_type) =
+          self.fixed_array_linear_index(&array_ty, &arr_idx.indices, &arr_idx.location)?;
 
-        // Array is represented as a pointer; compute offset and load
-        // Lale uses 1-based indexing like Julia/MATLAB/Fortran
-        // User writes arr[1] to access first element
-        // Memory access is 0-based, so we subtract 1 from each index
+        // An in-register value has no address: extract the element from it.
+        if matches!(operand_ty, IrType::Array { .. }) {
+          return Ok(
+            self
+              .builder
+              .extract_array_element(array_val, linear_index, element_type),
+          );
+        }
 
+        // Lale uses 1-based indexing like Julia/MATLAB/Fortran; memory access is
+        // 0-based, which the linear index has already accounted for. The array
+        // value is its storage's address, so the element is address + index×size.
         let element_size = self.ir_type_size(&element_type);
-
-        // Get array dimensions for multi-dimensional array support
-        let dimensions = self.get_array_dimensions(array_name);
-
-        // Compute total offset for multi-dimensional arrays
-        let mut total_offset = self.builder.const_int(IrType::I64, 0);
-
-        // Collect the indices for bounds checking
-        let mut indices = Vec::new();
-        for (dim_idx, index_expr) in arr_idx.indices.iter().enumerate() {
-          let index_val =
-            self.try_generate_expr_with_resolved_type(index_expr, Some(&IrType::I64))?;
-          indices.push(index_val);
-
-          // Convert 1-based index to 0-based: subtract 1
-          // Get the index type and perform subtraction in that type
-          let idx_type = self.get_value_type(index_val);
-          let one_typed = match idx_type.clone() {
-            IrType::I32 => self.builder.const_int(IrType::I32, 1),
-            IrType::I64 => self.builder.const_int(IrType::I64, 1),
-            IrType::U32 => self.builder.const_uint(IrType::U32, 1),
-            IrType::U64 => self.builder.const_uint(IrType::U64, 1),
-            _ => self.builder.const_int(IrType::I64, 1),
-          };
-
-          let zero_based_index = self.builder.sub(index_val, one_typed, idx_type.clone());
-
-          // Compute stride for this dimension
-          // For dimension i, stride = product of dimensions[i+1..n]
-          let mut stride = 1i64;
-          for dim in dimensions.iter().skip(dim_idx + 1) {
-            stride *= dim;
-          }
-
-          // Offset contribution from this dimension: index * stride
-          // Convert zero_based_index to i64 for offset computation
-          // Properly extend based on signedness
-          let zero_based_i64 = match idx_type.clone() {
-            IrType::I64 => zero_based_index,
-            IrType::U64 => self.builder.bitcast(zero_based_index, IrType::I64),
-            IrType::I32 => {
-              // Sign extend i32 to i64
-
-              self.builder.sext(zero_based_index, IrType::I64)
-            }
-            IrType::U32 => {
-              // Zero extend u32 to i64 (bitcast to i32 first, then zext)
-              let as_i32 = self.builder.bitcast(zero_based_index, IrType::I32);
-              self.builder.zext(as_i32, IrType::I64)
-            }
-            IrType::I16 => self.builder.sext(zero_based_index, IrType::I64),
-            IrType::U16 => {
-              let as_i16 = self.builder.bitcast(zero_based_index, IrType::I16);
-              self.builder.zext(as_i16, IrType::I64)
-            }
-            IrType::I8 => self.builder.sext(zero_based_index, IrType::I64),
-            IrType::U8 => {
-              let as_i8 = self.builder.bitcast(zero_based_index, IrType::I8);
-              self.builder.zext(as_i8, IrType::I64)
-            }
-            _ => {
-              ice!(
-                "Unhandled index type {:?} in array offset computation — semantic analysis should have validated index types",
-                idx_type
-              );
-            }
-          };
-
-          let stride_const = self.builder.const_int(IrType::I64, stride);
-          let dim_offset = self.builder.mul(zero_based_i64, stride_const, IrType::I64);
-
-          // Add to total offset
-          total_offset = self.builder.add(total_offset, dim_offset, IrType::I64);
-        }
-
-        // Insert bounds checks for each dimension
-        for (dim_idx, index_val) in indices.iter().enumerate() {
-          if dim_idx < dimensions.len() {
-            let dim_size = self.builder.const_int(IrType::I64, dimensions[dim_idx]);
-            let file_name = arr_idx.location.source_file.clone();
-            let line_num = arr_idx.location.line as i64;
-            let column_num = arr_idx.location.col as i64;
-
-            self.builder.bounds_check(
-              *index_val,
-              dim_size,
-              "array index out of bounds",
-              file_name,
-              line_num,
-              column_num,
-            );
-          }
-        }
-
-        // Multiply total offset by element size
         let size_const = self.builder.const_int(IrType::I64, element_size);
-        let offset = self.builder.mul(total_offset, size_const, IrType::I64);
-
-        // Add offset to array pointer: array + offset
-        // Result is a pointer, not I64
+        let offset = self.builder.mul(linear_index, size_const, IrType::I64);
         let addr = self.builder.add(array_val, offset, IrType::raw_ptr());
 
         // Load from computed address
@@ -4981,7 +10918,7 @@ impl<'a> IrGenerator<'a> {
         let val = self.try_generate_expr(inner)?;
         let opt_type = self.get_value_type(val);
         if let IrType::Optional(inner_ty) = &opt_type {
-          let struct_name = Self::optional_struct_name(inner_ty);
+          let struct_name = crate::ir::optional_struct_name(inner_ty);
           self.ensure_optional_struct(inner_ty);
           // Extract is_present tag
           let tag_val = self
@@ -5156,6 +11093,11 @@ impl<'a> IrGenerator<'a> {
     op: &BinaryOp,
     location: &SourceLocation,
   ) -> ValueId {
+    // A reference operand is read through: concatenation and comparison consume
+    // the target value, not the 8-byte reference (LDP-0003 §3.1.4).
+    let left = self.binary_operand_value(left, op);
+    let right = self.binary_operand_value(right, op);
+
     // Get the types of both operands
     let left_type = self.get_value_type(left);
     let right_type = self.get_value_type(right);
@@ -5168,14 +11110,9 @@ impl<'a> IrGenerator<'a> {
       return self.builder.ptr_diff(left, right);
     }
 
-    // Use the left operand's type as the result type (override for Dot/Cross)
-    let result_type = match op {
-      BinaryOp::Dot => match &left_type {
-        IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => *inner.clone(),
-        _ => left_type.clone(),
-      },
-      _ => left_type.clone(),
-    };
+    // Use the left operand's type as the result type. A scalar dot product keeps
+    // that type too: its result is a number of the same kind.
+    let result_type = left_type.clone();
 
     // Emit zero-check before division or modulo
     if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
@@ -5202,6 +11139,9 @@ impl<'a> IrGenerator<'a> {
       BinaryOp::Pow => self.builder.pow(left, right, result_type),
       BinaryOp::Eq => self.builder.eq(left, right),
       BinaryOp::NotEq => self.builder.ne(left, right),
+      BinaryOp::HadamardDiv => {
+        unreachable!("`⊘` is array-only; semantic analysis gates scalar operands")
+      }
       BinaryOp::Lt => self.builder.lt(left, right),
       BinaryOp::LtEq => self.builder.le(left, right),
       BinaryOp::Gt => self.builder.gt(left, right),
@@ -5234,11 +11174,1431 @@ impl<'a> IrGenerator<'a> {
         }
       }
       BinaryOp::Cross => {
-        // Cross product — emits a dedicated Cross IR instruction.
-        // The interpreter performs component-wise computation for vec3.
-        self.builder.cross(left, right, result_type)
+        // A cross product reaches IR generation only through the array path
+        // (`emit_array_cross`); on scalars semantic analysis has already
+        // rejected it.
+        unreachable!("scalar cross product reached IR generation — semantic analysis gates it")
       }
     }
+  }
+
+  /// Whether `binary` is one of the array operations of LDP-0003 §3.7 and has at
+  /// least one dynamic-array operand.
+  ///
+  /// The array path resolves its operands through their storage, so it must be
+  /// selected before the scalar operands are generated (a descriptor address is
+  /// not a number). An array *literal* has no type of its own; it takes the
+  /// other operand's array type (or the declaration's, when both are literals).
+  fn is_array_binary_expression(&self, binary: &BinaryExpr, type_hint: Option<&IrType>) -> bool {
+    if !matches!(
+      binary.operator,
+      BinaryOp::Add
+        | BinaryOp::Sub
+        | BinaryOp::Mul
+        | BinaryOp::HadamardDiv
+        | BinaryOp::Mod
+        | BinaryOp::Eq
+        | BinaryOp::NotEq
+        | BinaryOp::Dot
+        | BinaryOp::Cross
+    ) {
+      return false;
+    }
+    let left_type = self.lookup_expr_type(&binary.left);
+    let right_type = self.lookup_expr_type(&binary.right);
+    if TypeInference::dynamic_array_rank(&left_type).is_some()
+      || TypeInference::dynamic_array_rank(&right_type).is_some()
+    {
+      return true;
+    }
+    // Both operands are literals: only a declared array type can give them one.
+    // A dot or cross product yields the element type, so a numeric declaration
+    // hint types both literal operands as rank-1 arrays of that element.
+    if !(Self::is_array_literal(&binary.left) && Self::is_array_literal(&binary.right)) {
+      return false;
+    }
+    match binary.operator {
+      BinaryOp::Dot | BinaryOp::Cross => Self::literal_vector_hint(type_hint).is_some(),
+      _ => matches!(type_hint, Some(IrType::DynamicArray { .. })),
+    }
+  }
+
+  /// The array type a literal dot/cross operand takes: the scalar `type_hint`
+  /// (the operation's result type is the element type) as a rank-1 array, or the
+  /// hint unchanged when it is already an array.
+  fn literal_vector_hint(type_hint: Option<&IrType>) -> Option<IrType> {
+    match type_hint? {
+      array @ IrType::DynamicArray { .. } => Some(array.clone()),
+      scalar if scalar.is_numeric() => Some(IrType::dynamic_array(scalar.clone(), 1)),
+      _ => None,
+    }
+  }
+
+  /// Whether an expression is an array literal (possibly grouped).
+  fn is_array_literal(expr: &Expr) -> bool {
+    match expr {
+      Expr::ArrayLiteral(_) => true,
+      Expr::Grouped(inner) => Self::is_array_literal(inner),
+      _ => false,
+    }
+  }
+
+  /// Whether `expr` is `nothing`, possibly parenthesised.
+  fn is_nothing_expression(expr: &Expr) -> bool {
+    match expr {
+      Expr::NothingExpr => true,
+      Expr::Grouped(inner) => Self::is_nothing_expression(inner),
+      _ => false,
+    }
+  }
+
+  /// The optional operand of `optional == nothing` / `optional != nothing`,
+  /// with `true` when the comparison means "is absent" (`==`).
+  fn optional_nothing_operand<'b>(&self, bin: &'b BinaryExpr) -> Option<(&'b Expr, bool)> {
+    if !matches!(bin.operator, BinaryOp::Eq | BinaryOp::NotEq) {
+      return None;
+    }
+    let (other, absent_is_true) = match (
+      Self::is_nothing_expression(&bin.left),
+      Self::is_nothing_expression(&bin.right),
+    ) {
+      (true, false) => (&*bin.right, bin.operator == BinaryOp::Eq),
+      (false, true) => (&*bin.left, bin.operator == BinaryOp::Eq),
+      _ => return None,
+    };
+    let other_type = self.lookup_expr_type(other);
+    // `lookup_expr_type` renders `nothing` itself as "?"; that is not an
+    // optional operand to test.
+    if other_type == "?" || !TypeInference::is_optional_type(&other_type) {
+      return None;
+    }
+    Some((other, absent_is_true))
+  }
+
+  /// Lower `optional == nothing` / `optional != nothing` to a presence test on
+  /// the optional tag (LDP-0003 §3.1.2). It is the expression form of
+  /// `has no value` / `has value`, and it reads the tag through `ExtractField`,
+  /// which handles both runtime optional representations.
+  fn try_generate_optional_nothing_comparison(
+    &mut self,
+    bin: &BinaryExpr,
+  ) -> CompileResult<Option<ValueId>> {
+    let Some((other, absent_is_true)) = self.optional_nothing_operand(bin) else {
+      return Ok(None);
+    };
+    let value = self.try_generate_expr(other)?;
+    let IrType::Optional(inner) = self.get_value_type(value) else {
+      return Err(CompileError::Generic(format!(
+        "'{}' compared with `nothing` must have an optional type (LDP-0003 §3.1.2)",
+        ExpressionAnalyzer::expr_to_string(other)
+      )));
+    };
+    let tag = self.extract_optional_tag(value, &inner);
+    let false_value = self.builder.const_bool(false);
+    Ok(Some(if absent_is_true {
+      self.builder.eq(tag, false_value)
+    } else {
+      self.builder.ne(tag, false_value)
+    }))
+  }
+
+  /// The rank an array literal builds by itself: one level per literal layer,
+  /// plus the layer a fill literal supplies. `None` when there is no literal.
+  fn literal_array_rank(expr: &Expr) -> Option<u64> {
+    match expr {
+      Expr::ArrayLiteral(literal) => {
+        let inner = if let Some(fill) = literal.fill.as_deref() {
+          // A scalar fill contributes no extra rank.
+          Self::literal_array_rank(fill).map_or(0, |rank| rank)
+        } else {
+          let mut deepest = 0;
+          for element in &literal.elements {
+            if let Some(rank) = Self::literal_array_rank(element) {
+              deepest = deepest.max(rank);
+            }
+          }
+          deepest
+        };
+        Some(1 + inner)
+      }
+      Expr::Grouped(inner) => Self::literal_array_rank(inner),
+      _ => None,
+    }
+  }
+
+  /// Resolve one operand of an array operation to its descriptor address and
+  /// array type. A literal takes `hint` (the other operand's array type, or the
+  /// declaration's) and is materialised as an owned statement temporary; its
+  /// own nesting decides the rank, so `matrix * [1, 2]` types the literal as a
+  /// rank-1 array of the matrix's element type.
+  fn resolve_array_operand(
+    &mut self,
+    expr: &Expr,
+    hint: Option<&IrType>,
+  ) -> CompileResult<ResolvedArrayOperand> {
+    if let Some(storage) = self.dynamic_array_storage(expr)? {
+      return Ok(Some(storage));
+    }
+    if !Self::is_array_literal(expr) {
+      return Ok(None);
+    }
+    let Some(hint_type) = hint.cloned() else {
+      return Ok(None);
+    };
+    let Some((element, hint_rank)) = hint_type.dynamic_array_element_and_rank() else {
+      return Ok(None);
+    };
+    let rank = match Self::literal_array_rank(expr) {
+      Some(rank) => rank,
+      // No measurable nesting: build the literal at the hint's rank.
+      None => hint_rank,
+    };
+    let array_type = IrType::dynamic_array(element.clone(), rank);
+    let value = self.try_generate_expr_with_resolved_type(expr, Some(&array_type))?;
+    let slot = self.builder.alloca(array_type.clone());
+    self.builder.store(value, slot);
+    self.register_owned_temp_as(value, array_type.clone());
+    Ok(Some((slot, array_type)))
+  }
+
+  /// Resolve both operands of an array operation. A literal operand takes the
+  /// other operand's array type, or `type_hint` when both are literals. Either
+  /// side may be `None`: it is then not an array (a scalar operand, or a scalar
+  /// literal).
+  fn resolve_array_binary_operands(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+  ) -> CompileResult<(ResolvedArrayOperand, ResolvedArrayOperand)> {
+    let mut left = self.resolve_array_operand(&bin.left, type_hint)?;
+    let mut right = self.resolve_array_operand(&bin.right, type_hint)?;
+    let resolved_hint = left
+      .as_ref()
+      .map(|(_, array_type)| array_type.clone())
+      .or_else(|| right.as_ref().map(|(_, array_type)| array_type.clone()));
+    if left.is_none() {
+      left = self.resolve_array_operand(&bin.left, resolved_hint.as_ref())?;
+    }
+    if right.is_none() {
+      right = self.resolve_array_operand(&bin.right, resolved_hint.as_ref())?;
+    }
+    Ok((left, right))
+  }
+
+  /// Generate an element-wise array operation, a scalar × array product, a
+  /// dot or cross product, or a deep array comparison (LDP-0003 §3.7, §3.1.2).
+  ///
+  /// The result is a fresh descriptor whose payload this statement owns until a
+  /// binding or a container claims it (a scalar result for the dot product).
+  fn try_generate_array_binary(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+  ) -> CompileResult<ValueId> {
+    match bin.operator {
+      BinaryOp::Eq | BinaryOp::NotEq => return self.emit_array_equality(bin, type_hint),
+      BinaryOp::Dot => {
+        let vector_hint = Self::literal_vector_hint(type_hint);
+        return self.emit_array_dot(bin, vector_hint.as_ref());
+      }
+      BinaryOp::Cross => {
+        let vector_hint = Self::literal_vector_hint(type_hint);
+        return self.emit_array_cross(bin, vector_hint.as_ref());
+      }
+      _ => {}
+    }
+
+    let left_type_str = self.lookup_expr_type(&bin.left);
+    let right_type_str = self.lookup_expr_type(&bin.right);
+    let (left_operand, right_operand) = self.resolve_array_binary_operands(bin, type_hint)?;
+    let left_is_array = left_operand.is_some();
+    let right_is_array = right_operand.is_some();
+    if !left_is_array && !right_is_array {
+      return Err(CompileError::Generic(format!(
+        "{} has no array operand to operate on",
+        TypeChecker::operator_name(&bin.operator)
+      )));
+    }
+
+    // Two arrays of `*` are a matrix product, never an element-wise product
+    // (LDP-0003 §3.7).
+    if bin.operator == BinaryOp::Mul && left_is_array && right_is_array {
+      let (Some(left), Some(right)) = (&left_operand, &right_operand) else {
+        return Err(CompileError::Generic(
+          "matrix multiplication needs two array operands".to_string(),
+        ));
+      };
+      return self.emit_matrix_product(left, right, &bin.location);
+    }
+
+    // The array operand supplies the result's element type, rank, and shape.
+    let (array_descriptor, array_type) = if left_is_array {
+      match &left_operand {
+        Some(storage) => storage.clone(),
+        None => ice!("left operand was resolved as an array above"),
+      }
+    } else {
+      match &right_operand {
+        Some(storage) => storage.clone(),
+        None => ice!("right operand was resolved as an array above"),
+      }
+    };
+    let (element, rank) = match array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{array_type}'"),
+    };
+    if rank == 0 {
+      return Err(CompileError::Generic(
+        "an array result needs a rank of at least 1".to_string(),
+      ));
+    }
+    let array_pointer = self.load_descriptor_word(array_descriptor, rank, "ptr", IrType::raw_ptr());
+    let extents = self.load_descriptor_extents(array_descriptor, rank);
+
+    // Element-wise operations pair the operands element by element, so the
+    // shapes must be equal. The analyzer rejects every statically knowable
+    // mismatch; a runtime extent is checked here, before any element is read
+    // (LDP-0003 §3.7).
+    let (left_source, right_source): (ElementSource, ElementSource) =
+      if left_is_array && right_is_array {
+        let (right_descriptor, right_array_type) = match &right_operand {
+          Some(storage) => storage.clone(),
+          None => ice!("right operand was resolved as an array above"),
+        };
+        let (right_element, right_rank) = match right_array_type.dynamic_array_element_and_rank() {
+          Some((element, rank)) => (element.clone(), rank),
+          None => ice!("array operand has the non-array type '{right_array_type}'"),
+        };
+        if right_rank != rank || right_element != element {
+          return Err(CompileError::Generic(format!(
+            "element-wise array operands must share a rank and element type; got \
+             '{array_type}' and '{right_array_type}'"
+          )));
+        }
+        let right_extents = self.load_descriptor_extents(right_descriptor, right_rank);
+        for (left_extent, right_extent) in extents.iter().zip(right_extents.iter()) {
+          let equal = self.builder.eq(*left_extent, *right_extent);
+          self.builder.fail_unless(
+            equal,
+            format!(
+              "element-wise {} requires identical dimensions ({left_type_str} vs \
+               {right_type_str})",
+              TypeChecker::operator_name(&bin.operator)
+            ),
+            bin.location.source_file.clone(),
+            bin.location.line as i64,
+            bin.location.col as i64,
+          );
+        }
+        let right_pointer =
+          self.load_descriptor_word(right_descriptor, right_rank, "ptr", IrType::raw_ptr());
+        (
+          ElementSource::Array(array_pointer),
+          ElementSource::Array(right_pointer),
+        )
+      } else if bin.operator == BinaryOp::Mul {
+        // Scalar × array: the scalar is loop-invariant and follows the element
+        // type (no implicit conversion, LDP-0003 §3.7).
+        let scalar_expr = if left_is_array { &bin.right } else { &bin.left };
+        let scalar = self.try_generate_expr_with_resolved_type(scalar_expr, Some(&element))?;
+        let scalar_type = self.get_value_type(scalar);
+        if scalar_type != element {
+          return Err(CompileError::Generic(format!(
+            "scalar × array needs the scalar's type to equal the element type; got \
+             '{scalar_type}' and '{element}'"
+          )));
+        }
+        if left_is_array {
+          (
+            ElementSource::Array(array_pointer),
+            ElementSource::Scalar(scalar),
+          )
+        } else {
+          (
+            ElementSource::Scalar(scalar),
+            ElementSource::Array(array_pointer),
+          )
+        }
+      } else {
+        return Err(CompileError::Generic(format!(
+          "{} is not an array operation with these operands",
+          TypeChecker::operator_name(&bin.operator)
+        )));
+      };
+
+    let (pointer_slot, count) = self.allocate_array_result(&extents, &element, &bin.location)?;
+    let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    self.emit_element_operation_loop(
+      left_source,
+      right_source,
+      result_pointer,
+      count,
+      &element,
+      &bin.operator,
+      &bin.location,
+    )?;
+    let result =
+      self.build_array_result_descriptor(pointer_slot, &extents, count, rank, &array_type);
+    self.register_owned_temp_as(result, array_type);
+    Ok(result)
+  }
+
+  /// Allocate a zero-product-aware payload for an array result.
+  ///
+  /// Returns the slot that holds the payload pointer and the total element
+  /// count. A zero count allocates nothing and keeps a null pointer, which is
+  /// the zero-product rule (LDP-0003 §2.1.8).
+  fn allocate_array_result(
+    &mut self,
+    extents: &[ValueId],
+    element: &IrType,
+    location: &SourceLocation,
+  ) -> CompileResult<(ValueId, ValueId)> {
+    let count = self.emit_product(extents, location);
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot build an array result whose element type '{element}' has size {element_size}"
+      )));
+    }
+    let pointer_slot = self.builder.alloca(IrType::raw_ptr());
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_empty = self.builder.eq(count, zero);
+    let empty_block = self.builder.create_block("array.op.empty");
+    let alloc_block = self.builder.create_block("array.op.alloc");
+    let merge_block = self.builder.create_block("array.op.payload");
+    self.builder.cond_br(is_empty, empty_block, alloc_block);
+
+    self.builder.position_at(empty_block);
+    let null = self.builder.const_null();
+    self.builder.store(null, pointer_slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(alloc_block);
+    let element_size_value = self.builder.const_uint(IrType::U64, element_size as u64);
+    let bytes = self.builder.checked_mul(
+      count,
+      element_size_value,
+      IrType::U64,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+    let allocation = self.emit_checked_alloc(bytes, "building an array result", location)?;
+    self.builder.store(allocation, pointer_slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(merge_block);
+    Ok((pointer_slot, count))
+  }
+
+  /// The loop that applies one scalar operation to each element pair.
+  ///
+  /// An array source supplies one element per iteration; a scalar source is
+  /// loop-invariant (scalar × array), which is the only mixed form §3.7 defines.
+  #[allow(clippy::too_many_arguments)]
+  fn emit_element_operation_loop(
+    &mut self,
+    left: ElementSource,
+    right: ElementSource,
+    result_pointer: ValueId,
+    count: ValueId,
+    element: &IrType,
+    operator: &BinaryOp,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot operate element-wise on '{element}': element size {element_size} is not positive"
+      )));
+    }
+    let cursor = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    let count = self.builder.bitcast(count, IrType::I64);
+    self.builder.store(zero_index, cursor);
+
+    let condition_block = self.builder.create_block("array.op.cond");
+    let body_block = self.builder.create_block("array.op.body");
+    let exit_block = self.builder.create_block("array.op.exit");
+    self.builder.br(condition_block);
+
+    self.builder.position_at(condition_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let more = self.builder.lt(index, count);
+    self.builder.cond_br(more, body_block, exit_block);
+
+    self.builder.position_at(body_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let left_value = self.element_operand_value(left, offset, element);
+    let right_value = self.element_operand_value(right, offset, element);
+    let result =
+      self.emit_scalar_element_operation(left_value, right_value, operator, element, location)?;
+    let result_address = self.builder.add(result_pointer, offset, IrType::raw_ptr());
+    self.builder.store(result, result_address);
+    let index = self.builder.load(cursor, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, cursor);
+    self.builder.br(condition_block);
+
+    self.builder.position_at(exit_block);
+    Ok(())
+  }
+
+  /// One operand's value for an element at `offset` bytes into the payload.
+  fn element_operand_value(
+    &mut self,
+    source: ElementSource,
+    offset: ValueId,
+    element: &IrType,
+  ) -> ValueId {
+    match source {
+      ElementSource::Array(payload) => {
+        let address = self.builder.add(payload, offset, IrType::raw_ptr());
+        self.builder.load(address, element.clone())
+      }
+      ElementSource::Scalar(value) => value,
+    }
+  }
+
+  /// One element's arithmetic, with the scalar operator's own checks.
+  fn emit_scalar_element_operation(
+    &mut self,
+    left: ValueId,
+    right: ValueId,
+    operator: &BinaryOp,
+    element: &IrType,
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    Ok(match operator {
+      BinaryOp::Add => self.emit_int_add(left, right, element.clone(), location),
+      BinaryOp::Sub => self.emit_int_sub(left, right, element.clone(), location),
+      BinaryOp::Mul => self.emit_int_mul(left, right, element.clone(), location),
+      BinaryOp::HadamardDiv => {
+        self.emit_element_zero_check(right, "division by zero", location);
+        self.builder.div(left, right, element.clone())
+      }
+      BinaryOp::Mod => {
+        self.emit_element_zero_check(right, "modulo by zero", location);
+        self.builder.rem(left, right, element.clone())
+      }
+      other => {
+        return Err(CompileError::Generic(format!(
+          "{} is not an element-wise array operator",
+          TypeChecker::operator_name(other)
+        )));
+      }
+    })
+  }
+
+  /// The scalar path's zero check, applied to one element of the divisor.
+  fn emit_element_zero_check(
+    &mut self,
+    divisor: ValueId,
+    message: &str,
+    location: &SourceLocation,
+  ) {
+    self.builder.zero_check(
+      divisor,
+      message,
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+  }
+
+  /// Build the result descriptor value from the payload pointer and the operand's
+  /// extents. A rank-1 result is compact, so its capacity equals its count.
+  fn build_array_result_descriptor(
+    &mut self,
+    pointer_slot: ValueId,
+    extents: &[ValueId],
+    count: ValueId,
+    rank: u64,
+    array_type: &IrType,
+  ) -> ValueId {
+    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank {rank}"),
+    };
+    let pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    let mut words = Vec::with_capacity(fields.len());
+    for field in &fields {
+      match field.name.as_str() {
+        "ptr" => words.push(pointer),
+        "rank" => {
+          let rank_value = self.builder.const_uint(IrType::U64, rank);
+          words.push(rank_value);
+        }
+        "capacity" => words.push(count),
+        "count" => words.push(extents[0]),
+        name => {
+          // `count_<dimension>` (1-based, LDP-0003 §4.2.4). Every other field
+          // name would mean the descriptor layout and this builder disagree.
+          let digits = match name.strip_prefix("count_") {
+            Some(digits) => digits,
+            None => ice!("rank-{rank} descriptor has an unexpected field '{name}'"),
+          };
+          let dimension: usize = match digits.parse() {
+            Ok(dimension) => dimension,
+            Err(_) => ice!("rank-{rank} descriptor field '{name}' is not a count"),
+          };
+          match extents.get(dimension.saturating_sub(1)) {
+            Some(extent) => words.push(*extent),
+            None => ice!("rank-{rank} descriptor has no extent for '{name}'"),
+          }
+        }
+      }
+    }
+    self
+      .builder
+      .build_dynamic_array_value(array_type.clone(), words)
+  }
+
+  /// Deep array equality: the counts, then the elements with their own `==`
+  /// (LDP-0003 §3.1.2). `!=` is the negation.
+  fn emit_array_equality(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+  ) -> CompileResult<ValueId> {
+    let (left_operand, right_operand) = self.resolve_array_binary_operands(bin, type_hint)?;
+    let (Some((left_descriptor, left_array_type)), Some((right_descriptor, right_array_type))) =
+      (left_operand, right_operand)
+    else {
+      return Err(CompileError::Generic(format!(
+        "array equality needs two array operands; got '{}' and '{}'",
+        self.lookup_expr_type(&bin.left),
+        self.lookup_expr_type(&bin.right)
+      )));
+    };
+    let (element, rank) = match left_array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{left_array_type}'"),
+    };
+    if let Some((right_element, right_rank)) = right_array_type.dynamic_array_element_and_rank()
+      && (right_element != &element || right_rank != rank)
+    {
+      return Err(CompileError::Generic(format!(
+        "array equality needs the same element type and rank; got '{left_array_type}' and \
+         '{right_array_type}'"
+      )));
+    }
+
+    let left_extents = self.load_descriptor_extents(left_descriptor, rank);
+    let right_extents = self.load_descriptor_extents(right_descriptor, rank);
+    let count = self.emit_product(&left_extents, &bin.location);
+
+    // The extents are compared first; the element walk runs only when they are
+    // equal, so a shape mismatch never reads past either payload.
+    let mut same_shape = self.builder.const_bool(true);
+    for (left_extent, right_extent) in left_extents.iter().zip(right_extents.iter()) {
+      let equal = self.builder.eq(*left_extent, *right_extent);
+      same_shape = self.builder.and(same_shape, equal);
+    }
+
+    let result_slot = self.builder.alloca(IrType::Bool);
+    let initially_false = self.builder.const_bool(false);
+    self.builder.store(initially_false, result_slot);
+
+    let compare_block = self.builder.create_block("array.eq.compare");
+    let done_block = self.builder.create_block("array.eq.done");
+    self.builder.cond_br(same_shape, compare_block, done_block);
+
+    self.builder.position_at(compare_block);
+    let left_pointer = self.load_descriptor_word(left_descriptor, rank, "ptr", IrType::raw_ptr());
+    let right_pointer = self.load_descriptor_word(right_descriptor, rank, "ptr", IrType::raw_ptr());
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot compare arrays of '{element}': element size {element_size} is not positive"
+      )));
+    }
+    let all_equal_slot = self.builder.alloca(IrType::Bool);
+    let initially_equal = self.builder.const_bool(true);
+    self.builder.store(initially_equal, all_equal_slot);
+    let cursor = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    let count_index = self.builder.bitcast(count, IrType::I64);
+    self.builder.store(zero_index, cursor);
+
+    let condition_block = self.builder.create_block("array.eq.cond");
+    let body_block = self.builder.create_block("array.eq.body");
+    let exit_block = self.builder.create_block("array.eq.exit");
+    self.builder.br(condition_block);
+
+    self.builder.position_at(condition_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let more = self.builder.lt(index, count_index);
+    self.builder.cond_br(more, body_block, exit_block);
+
+    self.builder.position_at(body_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let left_address = self.builder.add(left_pointer, offset, IrType::raw_ptr());
+    let right_address = self.builder.add(right_pointer, offset, IrType::raw_ptr());
+    let left_value = self.builder.load(left_address, element.clone());
+    let right_value = self.builder.load(right_address, element.clone());
+    let elements_equal = self.builder.eq(left_value, right_value);
+    let so_far = self.builder.load(all_equal_slot, IrType::Bool);
+    let all_equal = self.builder.and(so_far, elements_equal);
+    self.builder.store(all_equal, all_equal_slot);
+    let index = self.builder.load(cursor, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, cursor);
+    self.builder.br(condition_block);
+
+    self.builder.position_at(exit_block);
+    let all_equal = self.builder.load(all_equal_slot, IrType::Bool);
+    self.builder.store(all_equal, result_slot);
+    self.builder.br(done_block);
+
+    self.builder.position_at(done_block);
+    let equal = self.builder.load(result_slot, IrType::Bool);
+    Ok(match bin.operator {
+      BinaryOp::NotEq => self.builder.not(equal),
+      _ => equal,
+    })
+  }
+
+  /// Resolve the two rank-1 numeric arrays a dot or cross product takes, and
+  /// return their payload pointers, element type, and live counts.
+  #[allow(clippy::type_complexity)]
+  fn resolve_vector_operands(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+    operator: &str,
+  ) -> CompileResult<(ValueId, ValueId, IrType, ValueId, ValueId)> {
+    let (left_operand, right_operand) = self.resolve_array_binary_operands(bin, type_hint)?;
+    let (Some((left_descriptor, left_array_type)), Some((right_descriptor, right_array_type))) =
+      (left_operand, right_operand)
+    else {
+      return Err(CompileError::Generic(format!(
+        "{operator} needs two array operands; got '{}' and '{}'",
+        self.lookup_expr_type(&bin.left),
+        self.lookup_expr_type(&bin.right)
+      )));
+    };
+    let (element, left_rank) = match left_array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{left_array_type}'"),
+    };
+    let (right_element, right_rank) = match right_array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{right_array_type}'"),
+    };
+    if left_rank != 1 || right_rank != 1 || right_element != element {
+      return Err(CompileError::Generic(format!(
+        "{operator} needs two rank-1 arrays of the same element type; got '{left_array_type}' \
+         and '{right_array_type}'"
+      )));
+    }
+    let left_pointer = self.load_descriptor_word(left_descriptor, 1, "ptr", IrType::raw_ptr());
+    let right_pointer = self.load_descriptor_word(right_descriptor, 1, "ptr", IrType::raw_ptr());
+    let left_count = self.load_descriptor_extent(left_descriptor, 1, 1);
+    let right_count = self.load_descriptor_extent(right_descriptor, 1, 1);
+    Ok((
+      left_pointer,
+      right_pointer,
+      element,
+      left_count,
+      right_count,
+    ))
+  }
+
+  /// The dot product of two rank-1 arrays: the sum of the pairwise products,
+  /// carrying the product of the operand units (LDP-0003 §3.7).
+  ///
+  /// The count equality is the run-time length rule; the empty case is the
+  /// additive identity of the element type, so two empty arrays give `0`.
+  fn emit_array_dot(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+  ) -> CompileResult<ValueId> {
+    let operator = TypeChecker::operator_name(&bin.operator);
+    let (left_pointer, right_pointer, element, left_count, right_count) =
+      self.resolve_vector_operands(bin, type_hint, operator)?;
+    let equal = self.builder.eq(left_count, right_count);
+    self.builder.fail_unless(
+      equal,
+      format!(
+        "dot product requires equal element counts ({} vs {}; LDP-0003 §3.7)",
+        self.lookup_expr_type(&bin.left),
+        self.lookup_expr_type(&bin.right)
+      ),
+      bin.location.source_file.clone(),
+      bin.location.line as i64,
+      bin.location.col as i64,
+    );
+
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot take a dot product of '{element}': element size {element_size} is not positive"
+      )));
+    }
+    let zero = self.const_zero_of(&element)?;
+    let accumulator = self.builder.alloca(element.clone());
+    self.builder.store(zero, accumulator);
+    let cursor = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    let count = self.builder.bitcast(left_count, IrType::I64);
+    self.builder.store(zero_index, cursor);
+
+    let condition_block = self.builder.create_block("array.dot.cond");
+    let body_block = self.builder.create_block("array.dot.body");
+    let exit_block = self.builder.create_block("array.dot.exit");
+    self.builder.br(condition_block);
+
+    self.builder.position_at(condition_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let more = self.builder.lt(index, count);
+    self.builder.cond_br(more, body_block, exit_block);
+
+    self.builder.position_at(body_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let left_address = self.builder.add(left_pointer, offset, IrType::raw_ptr());
+    let right_address = self.builder.add(right_pointer, offset, IrType::raw_ptr());
+    let left_value = self.builder.load(left_address, element.clone());
+    let right_value = self.builder.load(right_address, element.clone());
+    let product = self.emit_int_mul(left_value, right_value, element.clone(), &bin.location);
+    let so_far = self.builder.load(accumulator, element.clone());
+    let sum = self.emit_int_add(so_far, product, element.clone(), &bin.location);
+    self.builder.store(sum, accumulator);
+    let index = self.builder.load(cursor, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, cursor);
+    self.builder.br(condition_block);
+
+    self.builder.position_at(exit_block);
+    Ok(self.builder.load(accumulator, element))
+  }
+
+  /// The cross product of two rank-1 arrays of exactly three elements each
+  /// (LDP-0003 §3.7). The result is a fresh three-element array; the units
+  /// multiply, which is the element operation's rule.
+  fn emit_array_cross(
+    &mut self,
+    bin: &BinaryExpr,
+    type_hint: Option<&IrType>,
+  ) -> CompileResult<ValueId> {
+    let operator = TypeChecker::operator_name(&bin.operator);
+    let (left_pointer, right_pointer, element, left_count, right_count) =
+      self.resolve_vector_operands(bin, type_hint, operator)?;
+
+    // Exactly three elements on both sides; the analyzer rejects a statically
+    // known length, so this is the run-time half of the same rule.
+    let three = self.builder.const_uint(IrType::U64, 3);
+    for count in [left_count, right_count] {
+      let is_three = self.builder.eq(count, three);
+      self.builder.fail_unless(
+        is_three,
+        "cross product requires exactly 3 elements on both sides (LDP-0003 §3.7)",
+        bin.location.source_file.clone(),
+        bin.location.line as i64,
+        bin.location.col as i64,
+      );
+    }
+
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot take a cross product of '{element}': element size {element_size} is not positive"
+      )));
+    }
+    // Read the six components once (1-based order a1..a3, b1..b3).
+    let mut left = Vec::with_capacity(3);
+    let mut right = Vec::with_capacity(3);
+    for component in 0..3i64 {
+      let offset = self
+        .builder
+        .const_int(IrType::I64, component * element_size);
+      let left_address = self.builder.add(left_pointer, offset, IrType::raw_ptr());
+      let right_address = self.builder.add(right_pointer, offset, IrType::raw_ptr());
+      left.push(self.builder.load(left_address, element.clone()));
+      right.push(self.builder.load(right_address, element.clone()));
+    }
+
+    // c1 = a2·b3 − a3·b2, c2 = a3·b1 − a1·b3, c3 = a1·b2 − a2·b1.
+    let mut components = Vec::with_capacity(3);
+    for (lhs, rhs) in [(1usize, 2usize), (2, 0), (0, 1)] {
+      let first = self.emit_int_mul(left[lhs], right[rhs], element.clone(), &bin.location);
+      let second = self.emit_int_mul(left[rhs], right[lhs], element.clone(), &bin.location);
+      components.push(self.emit_int_sub(first, second, element.clone(), &bin.location));
+    }
+
+    let extents = [three];
+    let (pointer_slot, count) = self.allocate_array_result(&extents, &element, &bin.location)?;
+    let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    for (component, value) in components.into_iter().enumerate() {
+      let offset = self
+        .builder
+        .const_int(IrType::I64, component as i64 * element_size);
+      let address = self.builder.add(result_pointer, offset, IrType::raw_ptr());
+      self.builder.store(value, address);
+    }
+    let result_type = IrType::dynamic_array(element, 1);
+    let result = self.build_array_result_descriptor(pointer_slot, &extents, count, 1, &result_type);
+    self.register_owned_temp_as(result, result_type);
+    Ok(result)
+  }
+
+  /// The additive identity of an array element type, used as the dot product's
+  /// initial accumulator (two empty arrays therefore yield `0`).
+  fn const_zero_of(&mut self, element: &IrType) -> CompileResult<ValueId> {
+    match element {
+      IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 => {
+        Ok(self.builder.const_int(element.clone(), 0))
+      }
+      IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64 => {
+        Ok(self.builder.const_uint(element.clone(), 0))
+      }
+      IrType::F16 | IrType::F32 | IrType::F64 => Ok(self.builder.const_float(element.clone(), 0.0)),
+      other => Err(CompileError::Generic(format!(
+        "'{other}' has no additive identity, so it cannot be a dot-product element type"
+      ))),
+    }
+  }
+
+  /// Matrix multiplication (LDP-0003 §3.7): rank-2 × rank-2 gives a rank-2
+  /// result, rank-2 × rank-1 gives a rank-1 result.
+  ///
+  /// The inner extents must agree; the check runs before any element is read.
+  /// A zero inner extent is valid and produces the additive identity, because
+  /// the inner sum is empty (the empty-sum convention).
+  fn emit_matrix_product(
+    &mut self,
+    left: &(ValueId, IrType),
+    right: &(ValueId, IrType),
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    let (left_descriptor, left_array_type) = left;
+    let (right_descriptor, right_array_type) = right;
+    let (element, left_rank) = match left_array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{left_array_type}'"),
+    };
+    let (right_element, right_rank) = match right_array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{right_array_type}'"),
+    };
+    if left_rank != 2
+      || !matches!(right_rank, 1 | 2)
+      || right_element != element
+      || !element.is_numeric()
+    {
+      return Err(CompileError::Generic(format!(
+        "matrix multiplication needs a rank-2 array times a rank-1 or rank-2 array of the \
+         same numeric element type; got '{}' and '{}'",
+        self.ir_type_to_source_spelling(left_array_type),
+        self.ir_type_to_source_spelling(right_array_type)
+      )));
+    }
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot multiply matrices of '{element}': element size {element_size} is not positive"
+      )));
+    }
+
+    let left_extents = self.load_descriptor_extents(*left_descriptor, 2);
+    let right_extents = self.load_descriptor_extents(*right_descriptor, right_rank);
+    let rows = left_extents[0];
+    let left_columns = left_extents[1];
+    let inner_extent = left_columns;
+    let right_inner = right_extents[0];
+    let inner_equal = self.builder.eq(inner_extent, right_inner);
+    self.builder.fail_unless(
+      inner_equal,
+      format!(
+        "matrix multiplication requires the left column extent to equal the right \
+         row/vector extent ('{}' times '{}'; LDP-0003 §3.7)",
+        self.ir_type_to_source_spelling(left_array_type),
+        self.ir_type_to_source_spelling(right_array_type)
+      ),
+      location.source_file.clone(),
+      location.line as i64,
+      location.col as i64,
+    );
+
+    let left_pointer = self.load_descriptor_word(*left_descriptor, 2, "ptr", IrType::raw_ptr());
+    let right_pointer =
+      self.load_descriptor_word(*right_descriptor, right_rank, "ptr", IrType::raw_ptr());
+    let element_size_value = self.builder.const_int(IrType::I64, element_size);
+    let rows_index = self.builder.bitcast(rows, IrType::I64);
+    let left_columns_index = self.builder.bitcast(left_columns, IrType::I64);
+    let inner_index = self.builder.bitcast(inner_extent, IrType::I64);
+
+    if right_rank == 1 {
+      // matrix × vector: one result element per matrix row.
+      let extents = [rows];
+      let (pointer_slot, count) = self.allocate_array_result(&extents, &element, location)?;
+      let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+      let row = self.builder.alloca(IrType::I64);
+      let zero_index = self.builder.const_int(IrType::I64, 0);
+      let one = self.builder.const_int(IrType::I64, 1);
+      self.builder.store(zero_index, row);
+      let condition = self.builder.create_block("matrix.vec.cond");
+      let body = self.builder.create_block("matrix.vec.body");
+      let exit = self.builder.create_block("matrix.vec.exit");
+      self.builder.br(condition);
+      self.builder.position_at(condition);
+      let index = self.builder.load(row, IrType::I64);
+      let more = self.builder.lt(index, rows_index);
+      self.builder.cond_br(more, body, exit);
+      self.builder.position_at(body);
+      let index = self.builder.load(row, IrType::I64);
+      let sum = self.emit_inner_sum(
+        left_pointer,
+        left_columns_index,
+        right_pointer,
+        None,
+        index,
+        None,
+        inner_index,
+        &element,
+        element_size_value,
+        location,
+      )?;
+      let offset = self.builder.mul(index, element_size_value, IrType::I64);
+      let address = self.builder.add(result_pointer, offset, IrType::raw_ptr());
+      self.builder.store(sum, address);
+      let index = self.builder.load(row, IrType::I64);
+      let next = self.builder.add(index, one, IrType::I64);
+      self.builder.store(next, row);
+      self.builder.br(condition);
+      self.builder.position_at(exit);
+      let result_type = IrType::dynamic_array(element, 1);
+      let result =
+        self.build_array_result_descriptor(pointer_slot, &extents, count, 1, &result_type);
+      self.register_owned_temp_as(result, result_type);
+      return Ok(result);
+    }
+
+    // matrix × matrix: one result element per (row, column) cell.
+    let columns = right_extents[1];
+    let columns_index = self.builder.bitcast(columns, IrType::I64);
+    let extents = [rows, columns];
+    let (pointer_slot, count) = self.allocate_array_result(&extents, &element, location)?;
+    let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    let row = self.builder.alloca(IrType::I64);
+    let column = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(zero_index, row);
+    let outer_condition = self.builder.create_block("matrix.outer.cond");
+    let outer_body = self.builder.create_block("matrix.outer.body");
+    let middle_condition = self.builder.create_block("matrix.mid.cond");
+    let middle_body = self.builder.create_block("matrix.mid.body");
+    let middle_exit = self.builder.create_block("matrix.mid.exit");
+    let outer_exit = self.builder.create_block("matrix.outer.exit");
+    self.builder.br(outer_condition);
+
+    self.builder.position_at(outer_condition);
+    let index = self.builder.load(row, IrType::I64);
+    let more_rows = self.builder.lt(index, rows_index);
+    self.builder.cond_br(more_rows, outer_body, outer_exit);
+
+    self.builder.position_at(outer_body);
+    self.builder.store(zero_index, column);
+    self.builder.br(middle_condition);
+
+    self.builder.position_at(middle_condition);
+    let index = self.builder.load(column, IrType::I64);
+    let more_columns = self.builder.lt(index, columns_index);
+    self.builder.cond_br(more_columns, middle_body, middle_exit);
+
+    self.builder.position_at(middle_body);
+    let row_value = self.builder.load(row, IrType::I64);
+    let column_value = self.builder.load(column, IrType::I64);
+    let sum = self.emit_inner_sum(
+      left_pointer,
+      left_columns_index,
+      right_pointer,
+      Some(columns_index),
+      row_value,
+      Some(column_value),
+      inner_index,
+      &element,
+      element_size_value,
+      location,
+    )?;
+    // Cell offset: (row * columns + column) * element size.
+    let cell = self.builder.mul(row_value, columns_index, IrType::I64);
+    let cell = self.builder.add(cell, column_value, IrType::I64);
+    let offset = self.builder.mul(cell, element_size_value, IrType::I64);
+    let address = self.builder.add(result_pointer, offset, IrType::raw_ptr());
+    self.builder.store(sum, address);
+    let index = self.builder.load(column, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, column);
+    self.builder.br(middle_condition);
+
+    self.builder.position_at(middle_exit);
+    let index = self.builder.load(row, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, row);
+    self.builder.br(outer_condition);
+
+    self.builder.position_at(outer_exit);
+    let result_type = IrType::dynamic_array(element, 2);
+    let result = self.build_array_result_descriptor(pointer_slot, &extents, count, 2, &result_type);
+    self.register_owned_temp_as(result, result_type);
+    Ok(result)
+  }
+
+  /// `transpose(m)`: a fresh compact rank-2 array with the two extents swapped
+  /// (LDP-0003 §3.7). The source is preserved; an owning element type is
+  /// deep-copied, so the result never aliases the source's buffers.
+  fn try_generate_array_transpose(&mut self, fn_call: &FnCall) -> CompileResult<ValueId> {
+    let Some(operand) = fn_call.arguments.first() else {
+      return Err(CompileError::Generic(
+        "`transpose` needs exactly one argument".to_string(),
+      ));
+    };
+    let type_str = self.lookup_expr_type(operand);
+    let Some((descriptor, array_type)) = self.dynamic_array_storage(operand)? else {
+      return Err(CompileError::Generic(format!(
+        "`transpose` needs a 2D array value; got '{type_str}'"
+      )));
+    };
+    let (element, rank) = match array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{array_type}'"),
+    };
+    if rank != 2 {
+      return Err(CompileError::Generic(format!(
+        "`transpose` needs a rank-2 array; '{type_str}' has rank {rank}"
+      )));
+    }
+    let extents = self.load_descriptor_extents(descriptor, 2);
+    let rows = extents[0];
+    let columns = extents[1];
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot transpose '{element}': element size {element_size} is not positive"
+      )));
+    }
+
+    let source_pointer = self.load_descriptor_word(descriptor, 2, "ptr", IrType::raw_ptr());
+    let result_extents = [columns, rows];
+    let (pointer_slot, count) =
+      self.allocate_array_result(&result_extents, &element, &fn_call.location)?;
+    let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    let rows_index = self.builder.bitcast(rows, IrType::I64);
+    let columns_index = self.builder.bitcast(columns, IrType::I64);
+    let element_size_value = self.builder.const_int(IrType::I64, element_size);
+    let copies_elements = self.type_owns_heap_data(&element);
+
+    let row = self.builder.alloca(IrType::I64);
+    let column = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(zero_index, row);
+
+    let outer_condition = self.builder.create_block("transpose.outer.cond");
+    let outer_body = self.builder.create_block("transpose.outer.body");
+    let middle_condition = self.builder.create_block("transpose.mid.cond");
+    let middle_body = self.builder.create_block("transpose.mid.body");
+    let middle_exit = self.builder.create_block("transpose.mid.exit");
+    let outer_exit = self.builder.create_block("transpose.outer.exit");
+    self.builder.br(outer_condition);
+
+    self.builder.position_at(outer_condition);
+    let index = self.builder.load(row, IrType::I64);
+    let more_rows = self.builder.lt(index, rows_index);
+    self.builder.cond_br(more_rows, outer_body, outer_exit);
+
+    self.builder.position_at(outer_body);
+    self.builder.store(zero_index, column);
+    self.builder.br(middle_condition);
+
+    self.builder.position_at(middle_condition);
+    let index = self.builder.load(column, IrType::I64);
+    let more_columns = self.builder.lt(index, columns_index);
+    self.builder.cond_br(more_columns, middle_body, middle_exit);
+
+    self.builder.position_at(middle_body);
+    let row_value = self.builder.load(row, IrType::I64);
+    let column_value = self.builder.load(column, IrType::I64);
+    // Source cell (row, column) at (row * columns + column).
+    let source_cell = self.builder.mul(row_value, columns_index, IrType::I64);
+    let source_cell = self.builder.add(source_cell, column_value, IrType::I64);
+    let source_offset = self
+      .builder
+      .mul(source_cell, element_size_value, IrType::I64);
+    let source_address = self
+      .builder
+      .add(source_pointer, source_offset, IrType::raw_ptr());
+    let value = self.builder.load(source_address, element.clone());
+    let value = if copies_elements {
+      self.emit_owned_value_copy(value, &element)
+    } else {
+      value
+    };
+    // Destination cell (column, row) at (column * rows + row).
+    let destination_cell = self.builder.mul(column_value, rows_index, IrType::I64);
+    let destination_cell = self.builder.add(destination_cell, row_value, IrType::I64);
+    let destination_offset = self
+      .builder
+      .mul(destination_cell, element_size_value, IrType::I64);
+    let destination_address =
+      self
+        .builder
+        .add(result_pointer, destination_offset, IrType::raw_ptr());
+    self.builder.store(value, destination_address);
+    let index = self.builder.load(column, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, column);
+    self.builder.br(middle_condition);
+
+    self.builder.position_at(middle_exit);
+    let index = self.builder.load(row, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, row);
+    self.builder.br(outer_condition);
+
+    self.builder.position_at(outer_exit);
+    let result_type = IrType::dynamic_array(element, 2);
+    let result =
+      self.build_array_result_descriptor(pointer_slot, &result_extents, count, 2, &result_type);
+    self.register_owned_temp_as(result, result_type);
+    Ok(result)
+  }
+
+  /// `determinant(m)`: the determinant of a square rank-2 floating-point
+  /// matrix (LDP-0003 §3.7).
+  ///
+  /// The elimination itself is the `Determinant` instruction, so every backend
+  /// produces the same bits. Squareness is checked here because a runtime
+  /// extent is only known once the descriptor exists; a statically known
+  /// non-square shape has already been rejected by semantic analysis.
+  fn try_generate_array_determinant(&mut self, fn_call: &FnCall) -> CompileResult<ValueId> {
+    let (descriptor, element) = self.matrix_operand(fn_call, "determinant")?;
+    Ok(self.builder.determinant(descriptor, element))
+  }
+
+  /// `inverse(m)`: the inverse of a square rank-2 floating-point matrix, as an
+  /// optional that is absent when a pivot is exactly zero (LDP-0003 §3.7).
+  fn try_generate_array_inverse(&mut self, fn_call: &FnCall) -> CompileResult<ValueId> {
+    let (descriptor, element) = self.matrix_operand(fn_call, "inverse")?;
+    let result_type = IrType::optional(IrType::dynamic_array(element.clone(), 2));
+    let result = self
+      .builder
+      .inverse(descriptor, element, result_type.clone());
+    // A present result owns a fresh descriptor, so the statement releases it
+    // unless a consumer claims it (`register_owned_temp_as` skips the absent
+    // case through the tag branch).
+    self.register_owned_temp_as(result, result_type);
+    Ok(result)
+  }
+
+  /// Resolve the single matrix operand of `determinant` / `inverse`: a rank-2
+  /// array of floating-point elements whose runtime shape is square.
+  ///
+  /// Returns the descriptor's address and the element type, positioned in a
+  /// block that runs only when the squareness check passed.
+  fn matrix_operand(
+    &mut self,
+    fn_call: &FnCall,
+    operation: &str,
+  ) -> CompileResult<(ValueId, IrType)> {
+    let Some(operand) = fn_call.arguments.first() else {
+      return Err(CompileError::Generic(format!(
+        "`{operation}` needs exactly one argument"
+      )));
+    };
+    let type_str = self.lookup_expr_type(operand);
+    let Some((descriptor, array_type)) = self.dynamic_array_storage(operand)? else {
+      return Err(CompileError::Generic(format!(
+        "`{operation}` needs a 2D array value; got '{type_str}'"
+      )));
+    };
+    let (element, rank) = match array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{array_type}'"),
+    };
+    if rank != 2 {
+      return Err(CompileError::Generic(format!(
+        "`{operation}` needs a rank-2 array; '{type_str}' has rank {rank}"
+      )));
+    }
+    if !matches!(element, IrType::F16 | IrType::F32 | IrType::F64) {
+      return Err(CompileError::Generic(format!(
+        "`{operation}` needs floating-point elements; '{element}' is not one \
+         (LDP-0003 §3.7)"
+      )));
+    }
+
+    let extents = self.load_descriptor_extents(descriptor, 2);
+    let square = self.builder.eq(extents[0], extents[1]);
+    let fail_block = self.builder.create_block("matrix.square.fail");
+    let ok_block = self.builder.create_block("matrix.square.ok");
+    self.builder.cond_br(square, ok_block, fail_block);
+
+    self.builder.position_at(fail_block);
+    self.emit_runtime_abort(&format!(
+      "ERROR at {}:{}:{}: `{operation}` requires a square matrix, but the runtime shape is \
+       not square (LDP-0003 §3.7)",
+      fn_call.location.source_file, fn_call.location.line, fn_call.location.col
+    ));
+
+    self.builder.position_at(ok_block);
+    Ok((descriptor, element))
+  }
+
+  /// The inner reduction `Σ_k left[row, k] · right[k]` of a matrix product.
+  ///
+  /// `right_columns` is `Some` for a rank-2 right operand (row-major stride) and
+  /// `None` for a rank-1 one (contiguous). An empty `inner` leaves the
+  /// accumulator at the additive identity, which is the empty-sum convention.
+  #[allow(clippy::too_many_arguments)]
+  fn emit_inner_sum(
+    &mut self,
+    left_pointer: ValueId,
+    left_columns: ValueId,
+    right_pointer: ValueId,
+    right_columns: Option<ValueId>,
+    row: ValueId,
+    column: Option<ValueId>,
+    inner: ValueId,
+    element: &IrType,
+    element_size: ValueId,
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    let zero = self.const_zero_of(element)?;
+    let accumulator = self.builder.alloca(element.clone());
+    self.builder.store(zero, accumulator);
+    let cursor = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(zero_index, cursor);
+
+    let condition = self.builder.create_block("matrix.inner.cond");
+    let body = self.builder.create_block("matrix.inner.body");
+    let exit = self.builder.create_block("matrix.inner.exit");
+    self.builder.br(condition);
+
+    self.builder.position_at(condition);
+    let index = self.builder.load(cursor, IrType::I64);
+    let more = self.builder.lt(index, inner);
+    self.builder.cond_br(more, body, exit);
+
+    self.builder.position_at(body);
+    let index = self.builder.load(cursor, IrType::I64);
+    // left[row, k] is at (row * left_columns + k) * element_size.
+    let left_cell = self.builder.mul(row, left_columns, IrType::I64);
+    let left_cell = self.builder.add(left_cell, index, IrType::I64);
+    let left_offset = self.builder.mul(left_cell, element_size, IrType::I64);
+    let left_address = self
+      .builder
+      .add(left_pointer, left_offset, IrType::raw_ptr());
+    let left_value = self.builder.load(left_address, element.clone());
+    // right[k, column] is at (k * right_columns + column) * element_size; a
+    // vector's element k is at k * element_size.
+    let right_cell = match (right_columns, column) {
+      (Some(columns), Some(column)) => {
+        let cell = self.builder.mul(index, columns, IrType::I64);
+        self.builder.add(cell, column, IrType::I64)
+      }
+      _ => index,
+    };
+    let right_offset = self.builder.mul(right_cell, element_size, IrType::I64);
+    let right_address = self
+      .builder
+      .add(right_pointer, right_offset, IrType::raw_ptr());
+    let right_value = self.builder.load(right_address, element.clone());
+
+    let product = self.emit_int_mul(left_value, right_value, element.clone(), location);
+    let so_far = self.builder.load(accumulator, element.clone());
+    let sum = self.emit_int_add(so_far, product, element.clone(), location);
+    self.builder.store(sum, accumulator);
+    let index = self.builder.load(cursor, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, cursor);
+    self.builder.br(condition);
+
+    self.builder.position_at(exit);
+    Ok(self.builder.load(accumulator, element.clone()))
+  }
+
+  /// Component-wise unary operation on an array (LDP-0003 §3.7).
+  fn try_generate_array_unary(&mut self, unary: &UnaryExpr) -> CompileResult<ValueId> {
+    let type_str = self.lookup_expr_type(&unary.operand);
+    let (descriptor, array_type) = match self.dynamic_array_storage(&unary.operand)? {
+      Some(storage) => storage,
+      None => ice!("array operand with type '{type_str}' has no storage to read"),
+    };
+    let (element, rank) = match array_type.dynamic_array_element_and_rank() {
+      Some((element, rank)) => (element.clone(), rank),
+      None => ice!("array operand has the non-array type '{array_type}'"),
+    };
+    let array_pointer = self.load_descriptor_word(descriptor, rank, "ptr", IrType::raw_ptr());
+    let extents = self.load_descriptor_extents(descriptor, rank);
+
+    let (pointer_slot, count) = self.allocate_array_result(&extents, &element, &unary.location)?;
+    let result_pointer = self.builder.load(pointer_slot, IrType::raw_ptr());
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot apply a unary operation element-wise to '{element}'"
+      )));
+    }
+    let cursor = self.builder.alloca(IrType::I64);
+    let zero_index = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    let count_index = self.builder.bitcast(count, IrType::I64);
+    self.builder.store(zero_index, cursor);
+
+    let condition_block = self.builder.create_block("array.unary.cond");
+    let body_block = self.builder.create_block("array.unary.body");
+    let exit_block = self.builder.create_block("array.unary.exit");
+    self.builder.br(condition_block);
+
+    self.builder.position_at(condition_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let more = self.builder.lt(index, count_index);
+    self.builder.cond_br(more, body_block, exit_block);
+
+    self.builder.position_at(body_block);
+    let index = self.builder.load(cursor, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let source_address = self.builder.add(array_pointer, offset, IrType::raw_ptr());
+    let value = self.builder.load(source_address, element.clone());
+    let result = match &unary.operator {
+      UnaryOp::Neg => self.emit_int_neg(value, element.clone(), &unary.location),
+      UnaryOp::Not => self.builder.not(value),
+      UnaryOp::Invert => self.builder.bit_not(value, element.clone()),
+      other => {
+        return Err(CompileError::Generic(format!(
+          "'{other:?}' is not a component-wise array operator"
+        )));
+      }
+    };
+    let result_address = self.builder.add(result_pointer, offset, IrType::raw_ptr());
+    self.builder.store(result, result_address);
+    let index = self.builder.load(cursor, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, cursor);
+    self.builder.br(condition_block);
+
+    self.builder.position_at(exit_block);
+    let result =
+      self.build_array_result_descriptor(pointer_slot, &extents, count, rank, &array_type);
+    self.register_owned_temp_as(result, array_type);
+    Ok(result)
   }
 
   /// Generate code for a unary expression, handling type queries and pointer operations.
@@ -5251,59 +12611,24 @@ impl<'a> IrGenerator<'a> {
         self.builder.const_string(&type_str)
       }
       UnaryOp::SizeOf => {
-        // `#size of` is always a compile-time storage size in bytes.
-        let type_str = self.lookup_expr_type(&unary.operand);
-        let size = self.compute_type_size(&type_str);
-        self.builder.const_uint(IrType::U64, size)
-      }
-      UnaryOp::CountOf => {
-        // `#count of` is the number of array elements (compile-time).
-        let type_str = self.lookup_expr_type(&unary.operand);
-        if type_str.contains('[') {
-          let count: u64 = self
-            .extract_array_dimensions(&type_str)
-            .iter()
-            .map(|d| *d as u64)
-            .product();
-          self.builder.const_uint(IrType::U64, count)
-        } else {
-          // `#count of` on non-array types is rejected in semantic analysis.
-          unreachable!(
-            "#count of on non-array type '{}' should have been rejected",
-            type_str
-          );
-        }
+        // `size of` reports the shallow content size in bytes (LDP-0003
+        // §4.2.14): `.elements × sizeof(T)` for an array, `.bytes` for `text`
+        // and `binary`. Other types keep the compile-time storage size.
+        Self::unwrap_or_panic(self.generate_size_of(&unary.operand), "`size of`")
       }
       UnaryOp::UnitOf => {
-        // Unit query: unit of x
-        // Returns the physical unit as a string
-        let unit_str = if let Some(manager) = &self.symbol_manager {
-          // Try to extract variable name from operand
-          if let Expr::Identifier(id) = &*unary.operand {
-            if let Ok(Some(symbol)) = manager.lookup_var_symbol(id.name()) {
-              symbol.physical_unit.clone().unwrap_or_else(|| {
-                eprintln!(
-                  "WARNING: `unit of` operator on variable '{}' with no physical unit \
-                     — defaulting to empty string",
-                  id.name()
-                );
-                "".to_string()
-              })
-            } else {
-              ice!(
-                "unit of operator applied to undefined variable '{}' — semantic analysis should have resolved all identifiers",
-                id.name()
-              );
-            }
-          } else {
-            ice!(
-              "unit of operator on non-identifier expression — semantic analysis should have validated operand types"
-            );
-          }
-        } else {
-          ice!(
-            "unit of operator requires symbol manager context — invariant violation in IR generation"
-          );
+        // The analyzer folds the operand's unit (it is the only pass with the
+        // array-shape table that `determinant`'s unit rule needs) and records
+        // the text by source location. IR generation must not recompute it
+        // (T-046, LDP-0003 §4.2.14).
+        let unit_str = match self
+          .symbol_manager
+          .and_then(|manager| manager.lookup_unit_of_fold(&unary.location))
+        {
+          Some(text) => text,
+          // No fold is recorded when the analyzer did not visit this node;
+          // fall back to the expression's recorded unit.
+          None => self.lookup_expr_unit(&unary.operand),
         };
         self.builder.const_string(&unit_str)
       }
@@ -5312,6 +12637,8 @@ impl<'a> IrGenerator<'a> {
         // Returns the address of the operand (must be lvalue)
         self.generate_pointer_to(&unary.operand)
       }
+      UnaryOp::RefTo => Self::unwrap_or_panic(self.generate_ref_to(&unary.operand), "`ref to`"),
+      UnaryOp::CopyOf => Self::unwrap_or_panic(self.generate_copy_of(&unary.operand), "`copy of`"),
       UnaryOp::ValueAt => {
         // Value-at (dereference): *x
         // Dereferences a pointer, determining target type.
@@ -5339,9 +12666,14 @@ impl<'a> IrGenerator<'a> {
               None
             }
           };
-          let load_type = actual_target
-            .clone()
-            .unwrap_or_else(|| resolved_type.cloned().unwrap_or(IrType::I64));
+          let load_type = match actual_target.clone().or_else(|| resolved_type.cloned()) {
+            Some(ty) => ty,
+            None => ice!(
+              "`value at` could not determine the pointee type: neither the pointer's IR type, \
+               the symbol table, nor the expression context supplied one — semantic analysis \
+               should have rejected this expression"
+            ),
+          };
           let target_type = resolved_type.cloned().unwrap_or_else(|| load_type.clone());
           // Load with the actual type, then bitcast to the target type if different
           let ptr_type = self.get_value_type(operand);
@@ -5388,15 +12720,16 @@ impl<'a> IrGenerator<'a> {
       UnaryOp::ValueOf => {
         // value of expr: unwrap an optional value
         let operand = self.generate_expr(&unary.operand);
+        let operand_is_temporary = self.is_statement_temp(operand);
         let opt_type = self.get_value_type(operand);
         if let IrType::Optional(inner) = &opt_type {
-          let struct_name = Self::optional_struct_name(inner);
+          let struct_name = crate::ir::optional_struct_name(inner);
           self.ensure_optional_struct(inner);
           let msg = format!(
             "unwrapped absent optional of type {}",
             self.ir_type_to_type_name_string(inner)
           );
-          self.builder.unwrap_optional(
+          let unwrapped = self.builder.unwrap_optional(
             operand,
             &struct_name,
             inner.as_ref().clone(),
@@ -5404,7 +12737,21 @@ impl<'a> IrGenerator<'a> {
             &unary.location.source_file,
             unary.location.line as i64,
             unary.location.col as i64,
-          )
+          );
+          // The payload of an optional rvalue dies with the statement, so an
+          // owning payload is read out as an independent value (LDP-0003
+          // §3.1.2).
+          if operand_is_temporary && self.type_owns_heap_data(inner) {
+            let copied = if matches!(inner.as_ref(), IrType::DynamicArray { .. }) {
+              let frames = self.copy_frames.clone();
+              self.emit_dynamic_array_deep_copy_guarded(unwrapped, inner, &frames)
+            } else {
+              self.emit_owned_value_copy(unwrapped, inner)
+            };
+            self.register_owned_temp_as(copied, inner.as_ref().clone());
+            return copied;
+          }
+          unwrapped
         } else {
           // Not an optional — pass through (semantic analysis should catch this)
           operand
@@ -5412,6 +12759,17 @@ impl<'a> IrGenerator<'a> {
       }
       // For other unary operators, generate operand and apply operation
       op => {
+        // A component-wise unary operation on an array (LDP-0003 §3.7) is
+        // resolved through the operand's storage, not as a scalar value.
+        if matches!(op, UnaryOp::Neg | UnaryOp::Not | UnaryOp::Invert) {
+          let operand_type = self.lookup_expr_type(&unary.operand);
+          if TypeInference::dynamic_array_rank(&operand_type).is_some() {
+            return Self::unwrap_or_panic(
+              self.try_generate_array_unary(unary),
+              "array unary operation",
+            );
+          }
+        }
         // Pass the resolved type down to the operand so a negated literal
         // (`-5`) infers its bit width from context instead of tripping the
         // bare-literal `ice!` (a literal alone has no self-evident width).
@@ -5419,6 +12777,136 @@ impl<'a> IrGenerator<'a> {
         self.generate_unary_op(operand, op, &unary.location)
       }
     }
+  }
+
+  /// Generate the shallow content size of an operand in bytes (LDP-0003 §4.2.14).
+  ///
+  /// Array → `.elements × sizeof(T)`; `text` → `.bytes` (encoded byte length,
+  /// not `.chars`); `binary` → `.bytes`. Other types keep the compile-time
+  /// storage size. A pure text literal is folded.
+  fn generate_size_of(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    // A pure text literal has a compile-time byte length.
+    if let Some(bytes) = Self::text_literal_byte_len(operand) {
+      return Ok(self.builder.const_uint(IrType::U64, bytes));
+    }
+
+    // A dynamic array's content size is a runtime fact: count × element size.
+    if let Some((count, element_size)) = self.try_load_dynamic_array_count(operand)? {
+      let element_size = self.builder.const_uint(IrType::U64, element_size);
+      return Ok(
+        self
+          .builder
+          .checked_mul(count, element_size, IrType::U64, String::new(), 0, 0),
+      );
+    }
+
+    let type_str = self.lookup_expr_type(operand);
+
+    // A reference is read through: `size of r` measures the target's content,
+    // not the 8-byte reference value (LDP-0003 §3.1.4).
+    let content_type = match TypeInference::strip_reference_prefix(&type_str) {
+      Some((_readonly, inner)) => inner,
+      None => type_str.as_str(),
+    };
+
+    if content_type == "text" || content_type == "binary" {
+      return Ok(self.generate_memory_content_bytes(operand, content_type));
+    }
+
+    if is_array_type_str(&type_str) {
+      ice!(
+        "`size of` on array expression with type '{}' has no descriptor to read",
+        type_str
+      );
+    }
+
+    // Scalars, structs, enums, and optionals keep their declared storage size,
+    // from the same ABI layout the storage uses. `compute_type_size` cannot
+    // answer for an aggregate — its table covers scalars and falls back to 8 —
+    // which silently reported 8 bytes for every struct.
+    if content_type == "unknown" {
+      ice!(
+        "`size of` reached IR generation with an untyped operand — semantic analysis should \
+         have rejected it"
+      );
+    }
+    let operand_ir_type = self.type_string_to_ir_type(content_type);
+    let size = match self.builder.module().type_size(&operand_ir_type) {
+      Some(size) => size,
+      None => ice!("`size of` has no ABI layout for '{content_type}' — every named type has one"),
+    };
+    Ok(self.builder.const_uint(IrType::U64, size))
+  }
+
+  /// The encoded byte length of a pure text literal, when it has no embedded
+  /// values. `None` means the operand has to be evaluated.
+  fn text_literal_byte_len(expr: &Expr) -> Option<u64> {
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    let Expr::StringLiteral(literal) = expr else {
+      return None;
+    };
+    let mut bytes = 0u64;
+    for part in &literal.parts {
+      match part {
+        crate::ast::definitions::StringPart::Text(text) => bytes += text.node.len() as u64,
+        crate::ast::definitions::StringPart::EmbeddedValue(_) => return None,
+      }
+    }
+    Some(bytes)
+  }
+
+  /// Load the `.bytes` word of a `text` or `binary` value (its content size).
+  ///
+  /// A storage operand keeps ownership of its data. An rvalue (a call result or
+  /// a string with embedded values) owns freshly allocated data that no variable
+  /// will release, so the query frees it after reading the length.
+  fn generate_memory_content_bytes(&mut self, operand: &Expr, type_name: &str) -> ValueId {
+    let ir_type = match type_name {
+      "text" => IrType::struct_ref("text"),
+      "binary" => IrType::struct_ref("binary"),
+      other => ice!("size of: unsupported content type '{other}'"),
+    };
+    let value = self.generate_expr_with_resolved_type(operand, Some(&ir_type));
+    // Read through a reference: the descriptor the query needs is the target's,
+    // not the 8-byte reference value (LDP-0003 §3.1.4).
+    let value = if let IrType::Reference { target } = self.get_value_type(value) {
+      self.load_reference_target(value, target.as_ref())
+    } else {
+      value
+    };
+    let value_type = self.get_value_type(value);
+    let (data_ptr, bytes) = match &value_type {
+      IrType::Ptr(_) => {
+        let bytes_field = self.builder.get_field_ptr(value, type_name, 1);
+        let bytes = self.builder.load(bytes_field, IrType::U64);
+        let ptr_field = self.builder.get_field_ptr(value, type_name, 0);
+        let ptr = self.builder.load(ptr_field, IrType::raw_ptr());
+        (ptr, bytes)
+      }
+      IrType::Struct { name } if name == type_name => {
+        let bytes = self.builder.extract_field(value, type_name, 1, IrType::U64);
+        let ptr = self
+          .builder
+          .extract_field(value, type_name, 0, IrType::raw_ptr());
+        (ptr, bytes)
+      }
+      other => ice!("size of: expected a '{type_name}' value, got '{other}'"),
+    };
+    // A reference borrows the origin's data, so the query never frees it.
+    let borrows = self.expr_borrows_text_data(operand)
+      || TypeInference::strip_reference_prefix(&self.lookup_expr_type(operand)).is_some();
+    if !borrows {
+      // An internally-copied temporary is this statement's to release; the free
+      // below is that release.
+      self.take_statement_temp(value);
+      self
+        .builder
+        .call_void_named("__lale_free_pointer", vec![data_ptr]);
+    }
+    bytes
   }
 
   /// Generate code for a unary operation (basic arithmetic/logic ops).
@@ -5436,9 +12924,10 @@ impl<'a> IrGenerator<'a> {
       UnaryOp::Invert => self.builder.bit_not(operand, operand_type),
       UnaryOp::TypeOf
       | UnaryOp::SizeOf
-      | UnaryOp::CountOf
       | UnaryOp::UnitOf
       | UnaryOp::PointerTo
+      | UnaryOp::RefTo
+      | UnaryOp::CopyOf
       | UnaryOp::ValueAt
       | UnaryOp::UnsafeBitcast
       | UnaryOp::ValueOf => {
@@ -5448,115 +12937,232 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
-  /// Compute the size of a type given its type string representation.
-  fn compute_type_size(&self, type_str: &str) -> u64 {
-    let base_type = self.extract_base_type(type_str);
-    let base_size = match base_type {
-      // Signed integers
-      "i8" => 1,
-      "i16" => 2,
-      "i32" => 4,
-      "i64" => 8,
-      // Unsigned integers
-      "u8" | "byte" => 1,
-      "u16" => 2,
-      "u32" => 4,
-      "u64" => 8,
-      // Floating point
-      "f16" => 2,
-      "f32" => 4,
-      "f64" => 8,
-      // Other types
-      "bool" => 1,
-      "char" => 4,
-      "text" => 24, // Text descriptor ({ptr, bytes, chars}: 8 + 8 + 8)
-      "pointer" => 8,
-      _ => 8, // Default for unknown types
-    };
-
-    // Arrays report their full storage size in bytes (element size × count).
-    if type_str.contains('[') {
-      let count: u64 = self
-        .extract_array_dimensions(type_str)
-        .iter()
-        .map(|d| *d as u64)
-        .product();
-      base_size * count
-    } else {
-      base_size
-    }
-  }
-
   /// Generate the address of a `ref` parameter argument at a call site.
   ///
   /// Lvalues (identifiers, array elements, struct fields) yield their storage
-  /// address directly. Non-lvalue expressions (literals, calls, arithmetic) are
+  /// address directly. An `inline` array field supplies its bytes through the
+  /// synthesised view descriptor, so the argument is that descriptor's address
+  /// (LDP-0003 §3.2.3). Non-lvalue expressions (literals, calls, arithmetic) are
   /// materialized into a temporary stack slot whose address is passed instead.
-  fn generate_ref_arg_address(&mut self, arg: &Expr) -> ValueId {
+  fn generate_ref_arg_address(&mut self, arg: &Expr, param_type: Option<&IrType>) -> ValueId {
+    if matches!(param_type, Some(IrType::DynamicArray { .. })) && self.is_inline_field_read(arg) {
+      let (slot, _descriptor_type) = Self::unwrap_or_panic(
+        self.inline_field_view_slot(arg),
+        "an inline field reference argument",
+      );
+      return slot;
+    }
     match arg {
+      // A struct's array field is stored as a descriptor *value*, not as a
+      // descriptor at its offset, so the field's address is not one. Materialise the
+      // descriptor copy the by-value path already uses and pass its address
+      // (LDP-0003 §2.1.2, §3.1.4). Element writes still reach the origin's buffer;
+      // a `ref` cannot resize, so a descriptor snapshot is sufficient.
+      Expr::MemberAccess(_) if matches!(param_type, Some(IrType::DynamicArray { .. })) => {
+        Self::unwrap_or_panic(self.generate_ref_to(arg), "a ref parameter field argument")
+      }
       Expr::Identifier(_) | Expr::ArrayIndex(_) | Expr::MemberAccess(_) => {
         self.generate_pointer_to(arg)
       }
       _ => {
         let value = self.generate_expr(arg);
         let ty = self.get_value_type(value);
-        let tmp = self.builder.alloca(ty);
+        let tmp = self.builder.alloca(ty.clone());
         self.builder.store(value, tmp);
+        // A temporary passed to a `ref` parameter remains the caller's: the
+        // callee only aliases it, so the end of the statement releases it
+        // (LDP-0003 §3.1.4). A value that is already registered (a call result)
+        // is released by that registration instead.
+        if matches!(ty, IrType::DynamicArray { .. }) && !self.is_statement_temp(value) {
+          self.register_owned_temp_as(value, ty);
+        }
         tmp
       }
     }
   }
 
-  /// Whether a by-value value of this IR type needs a recursive deep copy.
-  /// `str`, structs, enums, optionals, and vectors with aggregate elements do;
-  /// primitives and pointers are already bitwise/shallow.
-  fn needs_deep_copy(ty: &IrType) -> bool {
-    match ty {
-      IrType::Struct { .. } | IrType::Optional(_) => true,
-      IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
-        matches!(inner.as_ref(), IrType::Struct { .. } | IrType::Optional(_))
-      }
-      _ => false,
-    }
-  }
-
-  /// Copy the elements of `array_type` from `src_ptr` to `dst_ptr` (both in the
-  /// caller's frame). Primitive elements are copied bitwise; nested arrays recurse;
-  /// struct/`str`/optional/vector elements are recursively deep-copied.
-  fn copy_array_from_pointer(&mut self, src_ptr: ValueId, dst_ptr: ValueId, array_type: &IrType) {
-    let IrType::Array { element, size } = array_type else {
-      return;
+  /// The view-descriptor slot of an `inline` field read, plus its IR type.
+  fn inline_field_view_slot(&mut self, expr: &Expr) -> CompileResult<(ValueId, IrType)> {
+    let Expr::MemberAccess(access) = expr else {
+      return Err(CompileError::Generic(
+        "an inline field view requires a field access".to_string(),
+      ));
     };
-    let elem_size = self.ir_type_size(element);
-    for i in 0..*size {
-      let offset = self.builder.const_int(IrType::I64, (i as i64) * elem_size);
-      let src_elem = self.builder.add(src_ptr, offset, IrType::raw_ptr());
-      let dst_elem = self.builder.add(dst_ptr, offset, IrType::raw_ptr());
-      if matches!(element.as_ref(), IrType::Array { .. }) {
-        self.copy_array_from_pointer(src_elem, dst_elem, element);
-      } else {
-        let elem_val = self.builder.load(src_elem, (**element).clone());
-        let copied = if Self::needs_deep_copy(element) {
-          self.builder.deep_copy(elem_val, (**element).clone())
-        } else {
-          elem_val
-        };
-        self.builder.store(copied, dst_elem);
-      }
+    let object_type = self.lookup_expr_type(&access.object);
+    let Some(field_ir) = self.inline_field_ir_type(&object_type, &access.member.node) else {
+      return Err(CompileError::Generic(format!(
+        "'{}' is not an inline array field of '{object_type}'",
+        access.member.node
+      )));
+    };
+    self.inline_field_descriptor_slot(&access.object, &access.member.node, &field_ir)
+  }
+
+  /// Whether a by-value value of this IR type needs a recursive deep copy.
+  /// `str`, structs, enums, optionals, and descriptors do; primitives and
+  /// pointers are already bitwise/shallow.
+  fn needs_deep_copy(ty: &IrType) -> bool {
+    matches!(
+      ty,
+      IrType::Struct { .. } | IrType::Optional(_) | IrType::DynamicArray { .. }
+    )
+  }
+
+  /// Load the value a reference points at (LDP-0003 §3.1.4).
+  ///
+  /// A reference value is an 8-byte pointer to a copy of the target's
+  /// descriptor. For a dynamic array that descriptor pointer *is* the array
+  /// value (its `ptr` word is read from the descriptor, not from the reference
+  /// slot), so it passes through unchanged. `text` and `binary` are ordinary
+  /// in-register structs, so the descriptor copy is loaded into a value.
+  fn load_reference_target(&mut self, value: ValueId, target: &IrType) -> ValueId {
+    match target {
+      IrType::DynamicArray { .. } => value,
+      // A `ref of struct` points at the struct's storage, so the value is
+      // loaded from it; `text` / `binary` are the common case (LDP-0003 §3.1.4).
+      IrType::Struct { .. } => self.builder.load(value, target.clone()),
+      other => ice!(
+        "load_reference_target: unsupported reference target '{other}' — semantic analysis \
+         should have rejected this"
+      ),
     }
   }
 
-  /// Generate a by-value copy of an array argument at a call site.
+  /// If `value` is a reference, the value a consumer should read: the target
+  /// descriptor loaded from it, or the array descriptor pointer unchanged
+  /// (LDP-0003 §3.1.4).
+  fn read_through_reference(&mut self, value: ValueId, ty: &IrType) -> ValueId {
+    match ty {
+      IrType::Reference { target } => self.load_reference_target(value, target.as_ref()),
+      _ => value,
+    }
+  }
+
+  /// Generate `ref to x`: a reference value pointing at a **copy** of the
+  /// origin's descriptor (LDP-0003 §3.1.4). Every descriptor word is copied into
+  /// a frame slot; the payload is not copied and the slot owns nothing.
+  fn generate_ref_to(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    // `ref to s.values` is the explicit spelling of the reference an `inline`
+    // field read already produces, so return that view rather than copying its
+    // descriptor again (LDP-0003 §3.2.3).
+    if self.is_inline_field_read(operand) {
+      return self.inline_field_reference(operand);
+    }
+
+    // `text` / `binary`: copy the origin's descriptor into a frame slot and yield
+    // that slot's address. The descriptor is taken as a *value* rather than read
+    // back from the origin's address because the interpreter's memory model
+    // stores a nested aggregate as one entry: a `text` field of a struct is not
+    // three words at its offset, while a dedicated slot is. The bytes behind the
+    // descriptor stay the origin's; nothing is copied and nothing is released
+    // (LDP-0003 §3.1.4).
+    let operand_type_str = self.lookup_expr_type(operand);
+    let declared = self.type_string_to_ir_type(&operand_type_str);
+    if let IrType::Struct { name } = &declared
+      && (name == "text" || name == "binary")
+    {
+      let descriptor = self.try_generate_expr(operand)?;
+      let slot = self.builder.alloca(declared.clone());
+      self.builder.store(descriptor, slot);
+      return Ok(self.builder.bitcast(slot, IrType::reference(declared)));
+    }
+
+    let Some((origin, target_type)) = self.dynamic_array_storage(operand)? else {
+      return Err(CompileError::Generic(
+        "`ref to` requires stored array, `text`, or `binary` storage (LDP-0003 §3.1.4)".to_string(),
+      ));
+    };
+    let IrType::DynamicArray { rank, .. } = &target_type else {
+      return Err(CompileError::Generic(format!(
+        "`ref to` requires a dynamic array, got '{target_type}'"
+      )));
+    };
+    let fields = crate::ir::dynamic_array_descriptor_fields(*rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    let descriptor_copy = self.builder.alloca(target_type.clone());
+    for field in fields {
+      let word_type = if field.name == "ptr" {
+        IrType::raw_ptr()
+      } else {
+        IrType::U64
+      };
+      let source = self.add_descriptor_offset(origin, field.offset);
+      let word = self.builder.load(source, word_type);
+      let destination = self.add_descriptor_offset(descriptor_copy, field.offset);
+      self.builder.store(word, destination);
+    }
+    // The value of a reference is the descriptor copy's address, typed as a
+    // reference rather than a raw pointer so an unannotated binding infers
+    // `ref of T` and every read path sees the reference type. The two are the
+    // same 64-bit value, so this is a reinterpretation, not a conversion.
+    let reference_type = IrType::reference(target_type.clone());
+    Ok(self.builder.bitcast(descriptor_copy, reference_type))
+  }
+
+  /// Generate `copy of x`: an owning deep copy from an owning value or a
+  /// reference (LDP-0003 §3.1.4). The result is an owned array, `text`, or
+  /// `binary` value.
+  fn generate_copy_of(&mut self, operand: &Expr) -> CompileResult<ValueId> {
+    let type_str = self.lookup_expr_type(operand);
+    if type_str.is_empty() || type_str == "unknown" {
+      return Err(CompileError::Generic(
+        "`copy of` operand has no resolvable type".to_string(),
+      ));
+    }
+    let operand_type = self.type_string_to_ir_type(&type_str);
+    let target = match &operand_type {
+      IrType::Reference { target } => target.as_ref().clone(),
+      other => other.clone(),
+    };
+    // `text` / `binary`: load the descriptor (through the reference, if any) and
+    // deep-copy its buffer, so the result owns data independent of the origin.
+    if let IrType::Struct { name } = &target
+      && (name == "text" || name == "binary")
+    {
+      let value = self.try_generate_expr_with_resolved_type(operand, Some(&operand_type))?;
+      let value = if let IrType::Reference { target } = &operand_type {
+        self.load_reference_target(value, target.as_ref())
+      } else {
+        value
+      };
+      let copied = self.emit_owned_value_copy(value, &target);
+      // The copy owns its data. A binding claims it (`take_statement_temp`); an
+      // unbound use (an equality, say) is released at the end of its statement.
+      self.register_owned_temp_as(copied, target.clone());
+      return Ok(copied);
+    }
+    if !matches!(target, IrType::DynamicArray { .. }) {
+      return Err(CompileError::Generic(format!(
+        "`copy of` requires an array, `text`, `binary`, or a reference to one, got '{type_str}'"
+      )));
+    }
+    let value = self.try_generate_expr_with_resolved_type(operand, Some(&operand_type))?;
+    Ok(self.emit_dynamic_array_deep_copy(value, &target))
+  }
+
+  /// A binary-operator operand, read through a reference when it is one.
   ///
-  /// The caller allocates a fresh array on its stack, copies the elements from
-  /// the source, and returns a pointer to the copy. The callee therefore mutates
-  /// an isolated copy rather than the caller's original — by-value semantics
-  /// while arrays stay pointer-like in the IR.
-  fn generate_array_by_value_copy(&mut self, arg_expr: &Expr, array_type: &IrType) -> ValueId {
-    let src_ptr = self.generate_expr_with_resolved_type(arg_expr, Some(array_type));
-    let dst_ptr = self.builder.alloca(array_type.clone());
-    self.copy_array_from_pointer(src_ptr, dst_ptr, array_type);
-    dst_ptr
+  /// Concatenation consumes — and frees — its inputs, so a `text` reference,
+  /// whose bytes belong to the origin, contributes a **copy** instead of the
+  /// origin's buffer. Comparison and the other operators only read, so they take
+  /// the target value directly (LDP-0003 §3.1.4).
+  fn binary_operand_value(&mut self, value: ValueId, op: &BinaryOp) -> ValueId {
+    let reference_type = self.get_value_type(value);
+    let IrType::Reference { target } = &reference_type else {
+      return value;
+    };
+    let target_type = target.as_ref().clone();
+    let read = self.read_through_reference(value, &reference_type);
+    if matches!(op, BinaryOp::Append)
+      && matches!(&target_type, IrType::Struct { name } if name == "text")
+    {
+      self.builder.copy_text(read)
+    } else {
+      read
+    }
   }
 
   /// Generate code for pointer-to (&x) operation.
@@ -5573,63 +13179,54 @@ impl<'a> IrGenerator<'a> {
         }
       }
       Expr::ArrayIndex(arr_idx) => {
-        // Array element: compute and return address
-        let array_val = self.generate_expr(&arr_idx.array);
-
-        // Get array name for type information
-        let array_name = match &*arr_idx.array {
-          Expr::Identifier(id) => id.name(),
-          _ => "",
-        };
-
-        // Get element type
-        let element_type = self.get_array_element_type(array_name);
-
-        // Get dimensions
-        let dimensions = self.get_array_dimensions(array_name);
-
-        // Element size
-        let element_size = self.ir_type_size(&element_type);
-
-        // Compute offset (same logic as array access, but return address instead of loading)
-        let mut total_offset = self.builder.const_int(IrType::I64, 0);
-
-        for (dim_idx, index_expr) in arr_idx.indices.iter().enumerate() {
-          let index_val = self.generate_expr_with_resolved_type(index_expr, Some(&IrType::I64));
-          let idx_type = self.get_value_type(index_val);
-
-          // Convert 1-based to 0-based
-          let one_typed = match idx_type.clone() {
-            IrType::I32 => self.builder.const_int(IrType::I32, 1),
-            IrType::I64 => self.builder.const_int(IrType::I64, 1),
-            IrType::U32 => self.builder.const_uint(IrType::U32, 1),
-            IrType::U64 => self.builder.const_uint(IrType::U64, 1),
-            _ => self.builder.const_int(IrType::I64, 1),
-          };
-
-          let zero_based_index = self.builder.sub(index_val, one_typed, idx_type.clone());
-
-          // Compute stride
-          let mut stride = 1i64;
-          for dim in dimensions.iter().skip(dim_idx + 1) {
-            stride *= dim;
-          }
-
-          // Convert to i64 for offset computation
-          let zero_based_i64 = if idx_type.clone() == IrType::I64 {
-            zero_based_index
-          } else {
-            self.builder.bitcast(zero_based_index, IrType::I64)
-          };
-
-          let stride_const = self.builder.const_int(IrType::I64, stride);
-          let dim_offset = self.builder.mul(zero_based_i64, stride_const, IrType::I64);
-
-          total_offset = self.builder.add(total_offset, dim_offset, IrType::I64);
+        // A dynamic array takes the element address from its descriptor, with
+        // the same per-dimension bounds checks a read or write performs. A
+        // jagged chain recurses into the inner descriptors.
+        if let Some((descriptor, array_type)) = Self::unwrap_or_panic(
+          self.dynamic_array_operand_storage(&arr_idx.array),
+          "resolving a dynamic-array operand",
+        ) {
+          let (address, _value_type) = Self::unwrap_or_panic(
+            self.dynamic_array_index_walk(
+              descriptor,
+              &array_type,
+              &arr_idx.indices,
+              &arr_idx.location,
+            ),
+            "pointer to a dynamic-array element",
+          );
+          return address;
         }
 
+        // Fixed-array element (an `inline` struct field): compute and return the
+        // address from the value's IR type. A stored field arrives as an address
+        // (`ptr<[N x T]>`); an in-register value has no address to take.
+        let array_val = self.generate_expr(&arr_idx.array);
+        let operand_ty = self.get_value_type(array_val);
+        let array_ty = match &operand_ty {
+          IrType::Array { .. } => {
+            ice!(
+              "pointer to an element of an in-register fixed array: a temporary has no \
+               address (LDP-0003 §3.2.1)"
+            );
+          }
+          IrType::Ptr(inner) if matches!(inner.as_ref(), IrType::Array { .. }) => {
+            inner.as_ref().clone()
+          }
+          other => {
+            ice!("pointer to an indexed value requires an array, got '{other}'");
+          }
+        };
+
+        // Same index computation, extents, and bounds checks as a read or write
+        // of the same element (LDP-0003 §3.2.4).
+        let (linear_index, element_type) = Self::unwrap_or_panic(
+          self.fixed_array_linear_index(&array_ty, &arr_idx.indices, &arr_idx.location),
+          "pointer to a fixed-array element",
+        );
+        let element_size = self.ir_type_size(&element_type);
         let size_const = self.builder.const_int(IrType::I64, element_size);
-        let offset = self.builder.mul(total_offset, size_const, IrType::I64);
+        let offset = self.builder.mul(linear_index, size_const, IrType::I64);
 
         // Return pointer to element
         self.builder.add(array_val, offset, IrType::raw_ptr())
@@ -5639,24 +13236,40 @@ impl<'a> IrGenerator<'a> {
         let obj_ptr = self.generate_pointer_to(&member_access.object);
         let member_name = &member_access.member.node;
 
-        for (type_name, layout) in self.type_layouts.iter() {
-          if let Some(field_idx) = layout.field_names.iter().position(|f| f == member_name) {
-            let field_offset = (0..field_idx)
-              .map(|i| self.ir_type_size(&layout.field_types[i]))
-              .sum::<i64>();
-            if field_offset == 0 {
-              return self
-                .builder
-                .get_field_ptr(obj_ptr, type_name.clone(), field_idx as u32);
+        // The field belongs to the object's own type; a name-based scan over
+        // every layout can pick an unrelated struct that shares the name
+        // (LDP-0003 §2.1.8).
+        let object_type = self.lookup_expr_type(&member_access.object);
+        let resolved = if self.type_layouts.contains_key(&object_type) {
+          self.layout_field_of(&IrType::struct_ref(&object_type), member_name)
+        } else {
+          None
+        };
+        let (field_idx, type_name) = match resolved {
+          Some((index, _, name)) => (index, name),
+          None => {
+            let mut found = None;
+            for (type_name, layout) in self.type_layouts.iter() {
+              if let Some(field_idx) = layout.field_names.iter().position(|f| f == member_name) {
+                found = Some((field_idx as u32, type_name.clone()));
+                break;
+              }
             }
-            let offset_val = self.builder.const_int(IrType::I64, field_offset);
-            return self.builder.add(obj_ptr, offset_val, IrType::raw_ptr());
+            match found {
+              Some(found) => found,
+              None => ice!(
+                "generate_pointer_to: field '{}' not found in any type layout",
+                member_name
+              ),
+            }
           }
+        };
+        let field_offset = self.struct_field_offset(&type_name, field_idx as usize);
+        if field_offset == 0 {
+          return self.builder.get_field_ptr(obj_ptr, type_name, field_idx);
         }
-        ice!(
-          "generate_pointer_to: field '{}' not found in any type layout",
-          member_name
-        );
+        let offset_val = self.builder.const_int(IrType::I64, field_offset);
+        self.builder.add(obj_ptr, offset_val, IrType::raw_ptr())
       }
       _ => {
         // Non-lvalue: semantic analysis should have rejected pointer-to on non-lvalue expressions
@@ -5917,6 +13530,32 @@ impl<'a> IrGenerator<'a> {
         src_value
       }
 
+      // A reference value is an 8-byte pointer to a descriptor copy
+      // (LDP-0003 §3.1.4). `ref to` yields an address and a reference variable
+      // loads one, so the two representations convert without an operation.
+      (Ptr(_), Reference { .. }) | (Reference { .. }, Ptr(_)) => src_value,
+
+      // A fixed array (`[N x T]`, an `inline` struct field) is pointer-like: the
+      // address of its elements *is* the value. An array literal arrives as
+      // `ptr<[N x T]>` and converts with no operation; `BuildStruct` then reads
+      // the elements into the struct's value (LDP-0003 §3.2.1). Scoped to the
+      // identical array type — a generic `ptr<T> -> T` would accept values this
+      // model cannot represent.
+      (Ptr(inner), target @ Array { .. }) if **inner == *target => src_value,
+
+      // An enum variant value converts to its enum type. Both layouts place the
+      // discriminant at offset 0 and the payload from offset 8, so the variant is
+      // written at the start of an enum-sized slot and read back as the enum value;
+      // the bytes past the variant stay unspecified but are never read (every read
+      // goes through the active variant's layout). LDP-0003 §2.1.2.
+      (Struct { name: source }, Struct { name: target })
+        if self.is_enum_variant_type(source, target) =>
+      {
+        let slot = self.builder.alloca(target_type.clone());
+        self.builder.store(src_value, slot);
+        self.builder.load(slot, target_type.clone())
+      }
+
       // Conversions that should have been caught by semantic analysis
       _ => {
         ice!(
@@ -5926,6 +13565,34 @@ impl<'a> IrGenerator<'a> {
         );
       }
     }
+  }
+
+  /// True when `variant` is `<enum_name>__<variant>` for a variant of `enum_name`.
+  fn is_enum_variant_type(&self, variant: &str, enum_name: &str) -> bool {
+    self.enum_variants.get(enum_name).is_some_and(|variants| {
+      variants
+        .iter()
+        .any(|(name, _)| variant == format!("{enum_name}__{name}"))
+    })
+  }
+
+  /// The source spelling of an enum type named by an IR type, if it is one.
+  ///
+  /// Accepts both the enum itself (`Shape`) and a variant value
+  /// (`Shape__Named`), because a value can pass through either representation
+  /// (T-044).
+  fn enum_source_type_of(&self, ty: &IrType) -> Option<String> {
+    let IrType::Struct { name } = ty else {
+      return None;
+    };
+    if self.enum_types.contains(name) {
+      return Some(name.clone());
+    }
+    self
+      .enum_types
+      .iter()
+      .find(|enum_name| self.is_enum_variant_type(name, enum_name))
+      .cloned()
   }
 
   /// Get the bit width of an integer type.
@@ -6082,9 +13749,141 @@ impl<'a> IrGenerator<'a> {
   /// is owned elsewhere (a variable, struct field, or array element), so that
   /// string concatenation must operate on a copy rather than the shared original.
   fn expr_borrows_text_data(&self, expr: &Expr) -> bool {
+    Self::expr_is_owned_place(expr)
+  }
+
+  /// True when an expression denotes a *place* whose heap data is owned by
+  /// something other than the expression itself: a variable, a struct field, or
+  /// an array element.
+  ///
+  /// Such a value may not be handed to a consumer that frees it (string
+  /// concatenation, a returned slot, a variable binding) without copying first,
+  /// because the owner keeps its buffers (LDP-0003 §3.1.2).
+  fn expr_is_owned_place(expr: &Expr) -> bool {
     match expr {
       Expr::Identifier(_) | Expr::MemberAccess(_) | Expr::ArrayIndex(_) => true,
-      Expr::Grouped(inner) => self.expr_borrows_text_data(inner),
+      Expr::Grouped(inner) => Self::expr_is_owned_place(inner),
+      _ => false,
+    }
+  }
+
+  /// True when an expression reads an owning value **out of stored storage**
+  /// rather than producing a fresh one: a variable, a field, an element, or
+  /// `value of` such a place.
+  ///
+  /// A binding from such a read must deep-copy, because the storage keeps the
+  /// buffer (LDP-0003 §3.1.1).
+  fn expr_reads_stored_owning_value(expr: &Expr) -> bool {
+    match expr {
+      Expr::Identifier(_) | Expr::MemberAccess(_) | Expr::ArrayIndex(_) => true,
+      Expr::Grouped(inner) => Self::expr_reads_stored_owning_value(inner),
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::ValueOf) => {
+        Self::expr_reads_stored_owning_value(&un.operand)
+      }
+      _ => false,
+    }
+  }
+
+  /// True when an expression designates a struct value whose fields are stored
+  /// **at real addresses**: a variable, a field of such a value, or an element
+  /// of a stored array.
+  ///
+  /// A struct-typed field is flattened at its ABI offset (its own fields follow
+  /// the same rule), so `o.inner.values` addresses the inline bytes. An rvalue
+  /// (`make().values`) has no address.
+  fn is_addressable_struct_object(expr: &Expr) -> bool {
+    match expr {
+      Expr::Identifier(_) => true,
+      Expr::MemberAccess(member) => Self::is_addressable_struct_object(&member.object),
+      Expr::ArrayIndex(index) => Self::is_addressable_struct_object(&index.array),
+      Expr::Grouped(inner) => Self::is_addressable_struct_object(inner),
+      _ => false,
+    }
+  }
+
+  /// Deep-copy an optional value: copy the payload when it is present and
+  /// rebuild the optional around the copy (LDP-0003 §3.1.1).
+  ///
+  /// The payload copy receives the enclosing partial-copy frames, so an
+  /// allocation failure inside it releases everything already built
+  /// (LDP-0003 Annex B).
+  fn emit_optional_deep_copy_guarded(
+    &mut self,
+    value: ValueId,
+    inner: &IrType,
+    cleanup: &[CopyCleanup],
+  ) -> ValueId {
+    let optional_type = IrType::optional(inner.clone());
+    let struct_name = self.ensure_optional_struct(inner);
+    let present = self
+      .builder
+      .extract_field(value, &struct_name, 0, IrType::Bool);
+    let payload = self
+      .builder
+      .extract_field(value, &struct_name, 1, inner.clone());
+
+    let slot = self.builder.alloca(optional_type.clone());
+    let copy_block = self.builder.create_block("optional.copy");
+    let none_block = self.builder.create_block("optional.none");
+    let merge = self.builder.create_block("optional.merge");
+    self.builder.cond_br(present, copy_block, none_block);
+
+    self.builder.position_at(copy_block);
+    let copied = self.emit_owned_value_copy_guarded(payload, inner, cleanup);
+    let some = self.builder.some(copied);
+    self.builder.store(some, slot);
+    self.builder.br(merge);
+
+    self.builder.position_at(none_block);
+    let none = self.build_optional_none(inner);
+    self.builder.store(none, slot);
+    self.builder.br(merge);
+
+    self.builder.position_at(merge);
+    self.builder.load(slot, optional_type)
+  }
+
+  /// Whether a `return` expression moves a local's heap buffers to the caller
+  /// instead of copying them (LDP-0003 §3.1.2).
+  ///
+  /// Only a plain identifier bound to a local that owns heap data moves: a
+  /// parameter is caller-owned and a global is never moved-from, so neither is
+  /// a move source, and a field or element is owned by its container.
+  fn return_moves_local(&self, expr: &Expr) -> bool {
+    match expr {
+      Expr::Identifier(id) if id.path.len() == 1 => match self.lookup_var(id.name()) {
+        Some(info) => {
+          info.global_id.is_none()
+            && self.type_owns_heap_data(&info.var_type)
+            && !self.borrowed_bindings.contains(&info.allocation)
+        }
+        None => false,
+      },
+      Expr::Grouped(inner) => self.return_moves_local(inner),
+      _ => false,
+    }
+  }
+
+  /// True when evaluating `expr` yields a value whose heap data is owned by a
+  /// dynamic array's payload, so a consumer that takes ownership must deep-copy
+  /// it first (LDP-0003 §3.1.1).
+  ///
+  /// Indexing a dynamic array returns the element *value*: for an owning element
+  /// type (`text`, a struct with an owning field, an owning optional) that value
+  /// still points at the array's buffer, which the array destroys. Binding it to
+  /// a variable, storing it in another slot, or returning it therefore copies
+  /// it. Only an element type that owns heap data can borrow — a scalar-only
+  /// element is a complete value in its words.
+  fn expr_borrows_dynamic_array_element(&self, expr: &Expr) -> bool {
+    match expr {
+      Expr::ArrayIndex(index) => match self.dynamic_array_operand_type(&index.array) {
+        Some(IrType::DynamicArray { element, .. }) => self.type_owns_heap_data(&element),
+        _ => false,
+      },
+      // A field of a borrowed element (and of a borrowed element's field) is
+      // borrowed as well.
+      Expr::MemberAccess(member) => self.expr_borrows_dynamic_array_element(&member.object),
+      Expr::Grouped(inner) => self.expr_borrows_dynamic_array_element(inner),
       _ => false,
     }
   }
@@ -6106,13 +13905,36 @@ impl<'a> IrGenerator<'a> {
           } else {
             Some(self.type_string_to_ir_type(&type_str))
           };
+
+          // A dynamic array is rendered from its descriptor's storage: extents
+          // are runtime facts, so formatting runs a real loop (§3.4). Resolve
+          // the storage before generating a value, so an rvalue is evaluated
+          // exactly once and a field read is not mistaken for an address.
+          if let Some((element, rank)) = resolved.as_ref().and_then(Self::array_view) {
+            let descriptor = Self::unwrap_or_panic(
+              self.dynamic_array_storage(expr),
+              "resolving dynamic-array storage for an embedded value",
+            )
+            .map(|(address, _)| address);
+            let descriptor = match descriptor {
+              Some(address) => address,
+              None => ice!("an embedded array value has no storage to render"),
+            };
+            let array_str = self.format_dynamic_array_value(descriptor, element, rank);
+            parts_values.push(array_str);
+            continue;
+          }
+
           let value = self.generate_expr_with_resolved_type(expr, resolved.as_ref());
 
           if !type_str.is_empty() && self.enum_types.contains(&type_str) {
             let enum_type = self.type_string_to_ir_type(&type_str);
             let enum_alloc = self.builder.alloca(enum_type);
             self.builder.store(value, enum_alloc);
-            let dispatch_name = format!("__lale_enum_name_{}", type_str);
+            // The same representation `debug` uses (`Variant(args)`), not just the
+            // variant name: an embedded value stands for the whole value, and the
+            // name alone drops the payload (T-022).
+            let dispatch_name = format!("__lale_enum_fmt_{}", type_str);
             let dispatch_result =
               self
                 .builder
@@ -6131,15 +13953,34 @@ impl<'a> IrGenerator<'a> {
             continue;
           }
 
+          // A dynamic array's value is its descriptor address; its extents are
+          // runtime facts, so it is formatted by a runtime loop (§3.4). A
+          // reference reads through to its array target (LDP-0003 §3.1.4).
+          // The dynamic-array case was handled above.
+
           let value_type = self.get_value_type(value);
+          // A reference to text is read through, and its bytes belong to the
+          // origin, so the concatenation gets a copy (LDP-0003 §3.1.4).
+          if let IrType::Reference { target } = &value_type
+            && matches!(target.as_ref(), IrType::Struct { name } if name == "text")
+          {
+            let loaded = self.load_reference_target(value, target.as_ref());
+            parts_values.push(self.builder.copy_text(loaded));
+            continue;
+          }
           let text_value = match &value_type {
             IrType::Struct { name } if name == "text" => {
-              // A text value whose backing data is owned elsewhere (variable,
-              // struct field, array element) must be deep-copied so `concat`
-              // frees the copy instead of the shared original. Temporary str
-              // values (fn results, literals, conversions) own their data and
-              // are consumed directly by `concat`.
-              if self.expr_borrows_text_data(expr.as_ref()) {
+              // A text value copied off a statement temporary is owned by this
+              // statement; concatenation consumes it directly. A text value
+              // whose backing data is owned elsewhere (variable, struct field,
+              // array element) must be deep-copied so `concat` frees the copy
+              // instead of the shared original. Temporary str values (fn
+              // results, literals, conversions) own their data and are consumed
+              // directly by `concat`.
+              if self.is_statement_temp(value) {
+                self.take_statement_temp(value);
+                value
+              } else if self.expr_borrows_text_data(expr.as_ref()) {
                 self.builder.copy_text(value)
               } else {
                 value
@@ -6175,6 +14016,46 @@ impl<'a> IrGenerator<'a> {
     result
   }
 
+  /// True when `name` is the **simple** name of an enum variant constructor
+  /// (`Named` for `Shape__Named`). Such a call constructs a compound value and
+  /// follows the constructor ownership rules.
+  fn is_variant_constructor_name(&self, name: &str) -> bool {
+    self
+      .enum_variants
+      .values()
+      .any(|variants| variants.iter().any(|(variant, _)| variant == name))
+  }
+
+  /// Settle the ownership of one argument to a type constructor.
+  ///
+  /// A constructor builds its result directly from the values it receives, so an
+  /// owning argument is **moved** into the constructed value rather than copied.
+  /// That is sound for an rvalue (a literal, a call result): the new value takes
+  /// over buffers nothing else refers to. It is not sound for a **place** (a
+  /// variable, a field, an element), which keeps its own buffers; moving would
+  /// leave the constructed value and the place sharing one allocation that both
+  /// later release (LDP-0003 §3.1.1). A place is therefore copied, exactly as a
+  /// by-value parameter passed from a place is copied.
+  fn move_into_constructor(
+    &mut self,
+    value: ValueId,
+    arg: &Expr,
+    cleanup: &[CopyCleanup],
+  ) -> ValueId {
+    if !Self::expr_is_owned_place(arg) {
+      self.take_statement_temp(value);
+      return value;
+    }
+    let ty = self.get_value_type(value);
+    if self.type_owns_heap_data(&ty) {
+      let mut frames = self.copy_frames.clone();
+      frames.extend_from_slice(cleanup);
+      self.emit_owned_value_copy_guarded(value, &ty, &frames)
+    } else {
+      value
+    }
+  }
+
   /// Generate code for a function call.
   fn generate_fn_call_expr(&mut self, fn_call: &FnCall, resolved_type: Option<&IrType>) -> ValueId {
     // Enum-variant access (`Shape.Point`) and module-qualified access
@@ -6188,6 +14069,23 @@ impl<'a> IrGenerator<'a> {
     // Resolve suite-qualified function names so calls to suite helpers emit a
     // call to the mangled function the analyzer registered.
     let fn_name = self.resolve_suite_fn_name(&fn_name);
+
+    // `transpose` is a built-in array operation with no function symbol.
+    if fn_name == "transpose" {
+      return Self::unwrap_or_panic(self.try_generate_array_transpose(fn_call), "`transpose`");
+    }
+
+    // `determinant` / `inverse` are built-in matrix operations with no function
+    // symbol (LDP-0003 §3.7).
+    if fn_name == "determinant" {
+      return Self::unwrap_or_panic(
+        self.try_generate_array_determinant(fn_call),
+        "`determinant`",
+      );
+    }
+    if fn_name == "inverse" {
+      return Self::unwrap_or_panic(self.try_generate_array_inverse(fn_call), "`inverse`");
+    }
 
     // Pre-lookup: try to find parameter types before generating arguments,
     // so that literal arguments get the correct resolved type.
@@ -6208,10 +14106,6 @@ impl<'a> IrGenerator<'a> {
             .type_layouts
             .get(name)
             .map(|layout| layout.field_types.clone()),
-          // Vector constructors: vec2/vec3/vec4 take N x inner_type arguments
-          IrType::Vec2(inner) => Some(vec![inner.as_ref().clone(); 2]),
-          IrType::Vec3(inner) => Some(vec![inner.as_ref().clone(); 3]),
-          IrType::Vec4(inner) => Some(vec![inner.as_ref().clone(); 4]),
           _ => None,
         })
       })
@@ -6231,8 +14125,21 @@ impl<'a> IrGenerator<'a> {
 
     // Generate code for each argument, with type context if available.
     // `ref` parameters take the address of the caller's variable (or a temporary);
-    // by-value array parameters make a caller-side copy and pass a pointer to it.
+    // by-value array parameters take an owned descriptor value.
+    //
+    // A type constructor builds its result directly from the incoming field
+    // values rather than deep-copying them, so an owning argument is moved into
+    // the constructed value. An enum variant constructor is one too, but it is
+    // named by the variant (`Named`), while its layout is keyed by the variant
+    // type (`Shape__Named`).
+    let moves_arguments =
+      self.type_layouts.contains_key(&fn_name) || self.is_variant_constructor_name(&fn_name);
     let mut arg_values = Vec::new();
+    // A constructor copies each owning place-argument, so a failure while
+    // copying a later argument must release the copies already made
+    // (LDP-0003 Annex B). Moved rvalues are the caller's temporaries and stay
+    // out of the chain.
+    let mut argument_frames: Vec<CopyCleanup> = Vec::new();
     for (i, arg) in fn_call.arguments.iter().enumerate() {
       let resolved = pre_param_types.as_ref().and_then(|pts| pts.get(i));
       let is_ref = pre_param_modes
@@ -6240,13 +14147,57 @@ impl<'a> IrGenerator<'a> {
         .and_then(|modes| modes.get(i))
         .is_some_and(|mode| mode.is_ref());
       if is_ref {
-        arg_values.push(self.generate_ref_arg_address(arg));
-      } else if let Some(array_type) = resolved
-        && matches!(array_type, IrType::Array { .. })
+        arg_values.push(self.generate_ref_arg_address(arg, resolved));
+      } else if let Some(IrType::Optional(inner)) = resolved
+        && matches!(inner.as_ref(), IrType::DynamicArray { .. })
       {
-        arg_values.push(self.generate_array_by_value_copy(arg, array_type));
+        // An optional-array parameter takes the descriptor inside the optional
+        // payload. Build that value under the same ownership rules as an
+        // `array of T?` binding: a literal is constructed in place, a stored
+        // value is copied, and an owned rvalue is moved (LDP-0003 §3.1.2).
+        let optional_type = IrType::Optional(inner.clone());
+        let value = Self::unwrap_or_panic(
+          self.build_optional_dynamic_array_value(&optional_type, inner, arg),
+          "optional-array argument",
+        );
+        // The callee owns the argument now; do not release it here.
+        self.take_statement_temp(value);
+        arg_values.push(value);
+      } else if let Some(dynamic_type @ IrType::DynamicArray { .. }) = resolved {
+        // By-value parameter: the callee takes ownership of the descriptor it
+        // receives (its frame cleanup releases it). An lvalue argument is
+        // deep-copied so the caller keeps its payload; an rvalue is moved, which
+        // is the one-allocation promise of LDP-0003 §3.1.2 ("Passing by value —
+        // rvalue moves, lvalue copies"). A variable argument yields the
+        // descriptor's address, so load it into a value here.
+        let arg_value = self.generate_expr_with_resolved_type(arg, resolved);
+        let arg_value = if matches!(self.get_value_type(arg_value), IrType::Ptr(_)) {
+          self.builder.load(arg_value, dynamic_type.clone())
+        } else {
+          arg_value
+        };
+        let arg_value = if self.is_dynamic_array_lvalue(arg) {
+          self.emit_dynamic_array_deep_copy(arg_value, dynamic_type)
+        } else {
+          // The callee owns the argument now; do not release it here.
+          self.take_statement_temp(arg_value);
+          arg_value
+        };
+        arg_values.push(arg_value);
       } else {
-        arg_values.push(self.generate_expr_with_resolved_type(arg, resolved));
+        let value = self.generate_expr_with_resolved_type(arg, resolved);
+        let value = if moves_arguments {
+          let owned_place = Self::expr_is_owned_place(arg);
+          let ty = self.get_value_type(value);
+          let value = self.move_into_constructor(value, arg, &argument_frames);
+          if owned_place && self.type_owns_heap_data(&ty) {
+            argument_frames.push(CopyCleanup::Value { value, ty });
+          }
+          value
+        } else {
+          value
+        };
+        arg_values.push(value);
       }
     }
 
@@ -6259,7 +14210,11 @@ impl<'a> IrGenerator<'a> {
       {
         // The database has the authoritative qualified name
         // For imported functions, use simple name; otherwise use qualified name from database
-        if linkage.to_lowercase() == "import" && !fn_name.starts_with("__lale_") {
+        let linkage = linkage.to_lowercase();
+        // An imported C symbol and a C-ABI export are both addressed by their
+        // plain names in the IR: the export's DB key stays mangled because it
+        // also scopes the function's parameters (LDP-0003 §3.3).
+        if (linkage == "import" || linkage == "export_c") && !fn_name.starts_with("__lale_") {
           // Imported C function - use simple name, because C does not support function overloading
           // Exception: __lale_ prefixed functions are Lale stdlib stubs that use qualified names
           fn_name.clone()
@@ -6298,23 +14253,6 @@ impl<'a> IrGenerator<'a> {
         } else if fn_name == "binary" && fn_call.arguments.len() == 2 {
           // Special case: binary(ptr, bytes) constructor - return binary struct
           (IrType::struct_ref("binary"), None)
-        } else if fn_name == "vec2" || fn_name == "vec3" || fn_name == "vec4" {
-          // Built-in vector constructor — infer the inner type from the resolved
-          // context (e.g. `vec2 of str`), otherwise default to f64.
-          let inner = match resolved_type {
-            Some(IrType::Vec2(i)) | Some(IrType::Vec3(i)) | Some(IrType::Vec4(i)) => {
-              i.as_ref().clone()
-            }
-            _ => IrType::F64,
-          };
-          let vec_ty = if fn_name == "vec2" {
-            IrType::vec2(inner)
-          } else if fn_name == "vec3" {
-            IrType::vec3(inner)
-          } else {
-            IrType::vec4(inner)
-          };
-          (vec_ty, None)
         } else if fn_name == "__lale_timestamp" {
           // Runtime timestamp hook — an extern returning a text (declared in builtins).
           (IrType::struct_ref("text"), None)
@@ -6397,31 +14335,33 @@ impl<'a> IrGenerator<'a> {
       }
     }
 
-    // Special handling for vec2/vec3/vec4 constructors
-    if ((fn_name == "vec2" && fn_call.arguments.len() == 2)
-      || (fn_name == "vec3" && fn_call.arguments.len() == 3)
-      || (fn_name == "vec4" && fn_call.arguments.len() == 4))
-      && final_args.len() == fn_call.arguments.len()
+    // A contracted import (LDP-0003 §3.3.2) returns a bare C pointer. The Lale
+    // value is built here from that pointer and the extent arguments the
+    // declaration binds, so no marshalling layer exists at the boundary.
+    if let Some(contract) = self
+      .builder
+      .module()
+      .extern_func(&qualified_fn_name)
+      .and_then(|extern_func| extern_func.ffi_return.clone())
     {
-      let inner = match &return_type {
-        IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => *inner.clone(),
-        _ => IrType::F64,
-      };
-
-      return match fn_name.as_str() {
-        "vec2" => self.builder.build_vec2(final_args[0], final_args[1], inner),
-        "vec3" => self
-          .builder
-          .build_vec3(final_args[0], final_args[1], final_args[2], inner),
-        "vec4" => self.builder.build_vec4(
-          final_args[0],
-          final_args[1],
-          final_args[2],
-          final_args[3],
-          inner,
+      let raw_pointer = self.builder.call_named_at(
+        &qualified_fn_name,
+        final_args.clone(),
+        IrType::raw_ptr(),
+        &fn_call.location.source_file,
+        fn_call.location.line as i64,
+        fn_call.location.col as i64,
+      );
+      return Self::unwrap_or_panic(
+        self.materialize_ffi_return(
+          &contract,
+          raw_pointer,
+          &final_args,
+          &return_type,
+          &fn_call.location,
         ),
-        _ => unreachable!(),
-      };
+        "FFI return",
+      );
     }
 
     // Emit the function call using qualified name
@@ -6466,6 +14406,286 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// Build the Lale value a contracted foreign call returns (LDP-0003 §3.3.2).
+  ///
+  /// The foreign symbol produced `raw`, a bare pointer. The declaration says how
+  /// to interpret it: `ref` / `readonly ref` wraps the buffer non-owningly,
+  /// `copy` deep-copies it into Lale-owned storage. The extent words are the
+  /// runtime values of the call arguments the declaration names (`of n
+  /// elements`, `of n bytes`, `of n chars`).
+  fn materialize_ffi_return(
+    &mut self,
+    contract: &FfiReturnSpec,
+    raw: ValueId,
+    args: &[ValueId],
+    declared_type: &IrType,
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    let bound_argument = |index: u32, what: &str| -> CompileResult<ValueId> {
+      args.get(index as usize).copied().ok_or_else(|| {
+        CompileError::Generic(format!(
+          "FFI return binds {what} to parameter {index}, but the call has {} argument(s)",
+          args.len()
+        ))
+      })
+    };
+
+    match &contract.shape {
+      FfiReturnShape::Array { rank, extents } => {
+        let (element, declared_rank) =
+          declared_type
+            .dynamic_array_element_and_rank()
+            .ok_or_else(|| {
+              CompileError::Generic(format!(
+                "an FFI array return must produce an array value, got '{declared_type}'"
+              ))
+            })?;
+        if declared_rank != *rank {
+          ice!(
+            "FFI return contract declares rank {rank} but the call's type '{declared_type}' \
+             has rank {declared_rank}"
+          );
+        }
+        let array_type = IrType::dynamic_array(element.clone(), *rank);
+        let extent_values = extents
+          .iter()
+          .map(|index| bound_argument(*index, "an extent"))
+          .collect::<CompileResult<Vec<_>>>()?;
+        let count = self.emit_product(&extent_values, location);
+        self.emit_ffi_pointer_contract_checks(raw, count, location);
+        // A rank-1 `ref` preserves the returned pointer verbatim at any count
+        // (F1.07): the program needs it to release the buffer with the library's
+        // own deallocator. Every other zero-product result nulls the
+        // descriptor's `ptr`: a rectangular empty shape has no word in which to
+        // keep a pointer, and a `copy` never adopts the library's buffer. A
+        // non-null pointer at a rectangular zero-product shape is the foreign
+        // side's contract breach; it is dropped, never freed (F1.03).
+        let pointer = match contract.mode {
+          FfiReturnMode::Ref { .. } if *rank == 1 => raw,
+          _ => self.select_nonempty_pointer(raw, count),
+        };
+        let descriptor =
+          self.build_foreign_array_descriptor(&array_type, pointer, &extent_values)?;
+        match contract.mode {
+          // The library retains the original, so Lale owns an independent copy.
+          FfiReturnMode::Copy => Ok(self.emit_dynamic_array_deep_copy(descriptor, &array_type)),
+          // Non-owning: the program releases the buffer with the library's own
+          // deallocator, never `free` (§3.3.2).
+          FfiReturnMode::Ref { .. } => Ok(self.reference_to_descriptor(descriptor, array_type)),
+        }
+      }
+      FfiReturnShape::Text { chars } => {
+        let chars_value = bound_argument(*chars, "`chars`")?;
+        self.emit_ffi_pointer_contract_checks(raw, chars_value, location);
+        let bytes_value = self.emit_ffi_text_scan(raw, chars_value, location)?;
+        let target = IrType::struct_ref("text");
+        let descriptor = self
+          .builder
+          .build_struct_value("text", vec![raw, bytes_value, chars_value]);
+        Ok(self.ffi_owned_or_reference(contract.mode, descriptor, target))
+      }
+      FfiReturnShape::Binary { bytes } => {
+        let bytes_value = bound_argument(*bytes, "`bytes`")?;
+        self.emit_ffi_pointer_contract_checks(raw, bytes_value, location);
+        let target = IrType::struct_ref("binary");
+        let descriptor = self
+          .builder
+          .build_struct_value("binary", vec![raw, bytes_value]);
+        Ok(self.ffi_owned_or_reference(contract.mode, descriptor, target))
+      }
+    }
+  }
+
+  /// `copy` hands the descriptor to Lale ownership; `ref` stores it in a frame
+  /// slot and yields a reference to that copy (LDP-0003 §3.3.2, §3.1.4).
+  fn ffi_owned_or_reference(
+    &mut self,
+    mode: FfiReturnMode,
+    descriptor: ValueId,
+    target: IrType,
+  ) -> ValueId {
+    match mode {
+      FfiReturnMode::Copy => self.builder.deep_copy(descriptor, target),
+      FfiReturnMode::Ref { .. } => self.reference_to_descriptor(descriptor, target),
+    }
+  }
+
+  /// Enforce the FFI return pointer contract (LDP-0003 §3.3.2).
+  ///
+  /// `(NULL, n > 0)` is a contract violation for every shape: a non-empty result
+  /// must address a buffer, so the runtime rejects it rather than reading
+  /// through null. A zero-count result may carry either null or a real pointer,
+  /// and the shape rules decide what the descriptor keeps (see
+  /// `select_nonempty_pointer`).
+  fn emit_ffi_pointer_contract_checks(
+    &mut self,
+    raw: ValueId,
+    count: ValueId,
+    location: &SourceLocation,
+  ) {
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_empty = self.builder.eq(count, zero);
+    let address = self.builder.ptr_to_int(raw);
+    let null_address = self.builder.const_int(IrType::I64, 0);
+    let is_null = self.builder.eq(address, null_address);
+
+    // A non-empty result must not be null: `is_empty || !is_null`.
+    let non_null = self.builder.not(is_null);
+    let allowed = self.builder.or(is_empty, non_null);
+    self.builder.fail_unless(
+      allowed,
+      "FFI return: the foreign function returned a null pointer for a non-empty result \
+       (LDP-0003 §3.3.2)",
+      location.source_file.as_str(),
+      location.line as i64,
+      location.col as i64,
+    );
+  }
+
+  /// The pointer word of an array result that owns nothing when empty: `raw`
+  /// when the result has elements, null when its extent product is zero.
+  ///
+  /// A rectangular zero-product shape (F1.03) has no descriptor word in which a
+  /// pointer could be kept and released, so a stray non-null return is dropped —
+  /// never freed, never a crash. A zero-product `copy` likewise owns no payload,
+  /// so keeping the library's pointer would make an owning value alias a foreign
+  /// buffer and free it at scope exit.
+  fn select_nonempty_pointer(&mut self, raw: ValueId, count: ValueId) -> ValueId {
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_empty = self.builder.eq(count, zero);
+    let slot = self.builder.alloca(IrType::raw_ptr());
+    let empty_block = self.builder.create_block("ffi.return.empty");
+    let live_block = self.builder.create_block("ffi.return.live");
+    let merge_block = self.builder.create_block("ffi.return.merge");
+    self.builder.cond_br(is_empty, empty_block, live_block);
+
+    self.builder.position_at(empty_block);
+    let null = self.builder.const_null();
+    self.builder.store(null, slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(live_block);
+    self.builder.store(raw, slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(merge_block);
+    self.builder.load(slot, IrType::raw_ptr())
+  }
+
+  /// Wrap a descriptor value in a non-owning reference: the reference is the
+  /// address of a frame copy, and the payload stays the origin's (LDP-0003
+  /// §3.1.4). Used for an FFI `ref` return, whose buffer is the library's.
+  fn reference_to_descriptor(&mut self, descriptor: ValueId, target: IrType) -> ValueId {
+    let slot = self.builder.alloca(target.clone());
+    self.builder.store(descriptor, slot);
+    self.builder.bitcast(slot, IrType::reference(target))
+  }
+
+  /// Build a dynamic-array descriptor value from a foreign pointer and the
+  /// call's extent arguments. No payload is allocated: the pointer names the
+  /// foreign buffer (LDP-0003 §3.3.2). Rank 1's spare `capacity` word equals the
+  /// count, because a foreign buffer has no room to grow in place.
+  fn build_foreign_array_descriptor(
+    &mut self,
+    array_type: &IrType,
+    ptr: ValueId,
+    extents: &[ValueId],
+  ) -> CompileResult<ValueId> {
+    let IrType::DynamicArray { rank, .. } = array_type else {
+      ice!("build_foreign_array_descriptor called with non-array type '{array_type}'");
+    };
+    let rank = *rank;
+    let fields = crate::ir::dynamic_array_descriptor_fields(rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    if extents.len() as u64 != rank {
+      ice!(
+        "FFI array return binds {} extent(s) for rank {rank}",
+        extents.len()
+      );
+    }
+    let first_extent = *extents
+      .first()
+      .ok_or_else(|| CompileError::Generic("an FFI array return binds no extent".to_string()))?;
+    let mut words = Vec::with_capacity(fields.len());
+    for field in fields {
+      let word = match field.name.as_str() {
+        "ptr" => ptr,
+        "rank" => self.builder.const_uint(IrType::U64, rank),
+        "count" => first_extent,
+        "capacity" => first_extent,
+        name if name.starts_with("count_") => {
+          let dimension = match name["count_".len()..].parse::<usize>() {
+            Ok(dimension) if dimension >= 1 => dimension,
+            _ => ice!("malformed dynamic-array descriptor field '{name}'"),
+          };
+          *extents.get(dimension - 1).ok_or_else(|| {
+            CompileError::Generic(format!(
+              "descriptor field '{name}' has no extent ({} supplied for rank {rank})",
+              extents.len()
+            ))
+          })?
+        }
+        name => ice!("unexpected dynamic-array descriptor field '{name}' for rank {rank}"),
+      };
+      words.push(word);
+    }
+    Ok(
+      self
+        .builder
+        .build_dynamic_array_value(array_type.clone(), words),
+    )
+  }
+
+  /// Declare the FFI text scan hook if needed and ask it for the byte length of
+  /// the first `chars` code points (LDP-0003 §3.3.2). The hook answers
+  /// `chars == 0` without dereferencing the pointer.
+  fn emit_ffi_text_scan(
+    &mut self,
+    ptr: ValueId,
+    chars: ValueId,
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    const HOOK: &str = "__lale_text_scan_bytes";
+    if !self.builder.module().has_extern_func(HOOK) {
+      self
+        .builder
+        .module_mut()
+        .add_extern_func(crate::ir::ExternFunc::new(
+          HOOK,
+          vec![IrType::raw_ptr(), IrType::U64],
+          IrType::U64,
+        ));
+    }
+    Ok(self.builder.call_named_at(
+      HOOK,
+      vec![ptr, chars],
+      IrType::U64,
+      &location.source_file,
+      location.line as i64,
+      location.col as i64,
+    ))
+  }
+
+  /// Whether an expression denotes existing array storage (an lvalue) rather than
+  /// a temporary. A by-value parameter deep-copies an lvalue argument and moves
+  /// an rvalue one (LDP-0003 §3.1.2).
+  fn is_dynamic_array_lvalue(&self, expr: &Expr) -> bool {
+    match expr {
+      Expr::Identifier(_) | Expr::ArrayIndex(_) => true,
+      // `.dimensions` on an array is a freshly owned temporary, not storage;
+      // a user field of that name is ordinary storage.
+      Expr::MemberAccess(access) => {
+        !(access.member.node == "dimensions"
+          && is_array_type_str(&self.lookup_expr_type(&access.object)))
+      }
+      Expr::Grouped(inner) => self.is_dynamic_array_lvalue(inner),
+      _ => false,
+    }
+  }
+
   /// Universal qualified name lookup without fallbacks
   /// Finds any function by matching argument types to build a qualified name.
   /// This works for all functions (builtins, stdlib, user-defined), not just builtins.
@@ -6499,8 +14719,12 @@ impl<'a> IrGenerator<'a> {
       return None;
     }
 
-    // Build the qualified name (e.g., __lale_i64_to_str)
-    let qualified_name = format!("{}_{}", unqualified_name, arg_types.join("_"));
+    // Build the qualified name (e.g., __lale_i64_to_str). The components go
+    // through the shared sanitiser so a call target matches the (sanitised)
+    // definition name and stays tokenizer-safe in printed IR.
+    let arg_type_refs: Vec<&str> = arg_types.iter().map(String::as_str).collect();
+    let qualified_name =
+      crate::semantic_analysis::QualifiedFunctionName::new(unqualified_name, arg_type_refs).0;
 
     if self
       .builder
@@ -6553,12 +14777,55 @@ impl<'a> IrGenerator<'a> {
       IrType::Char => "char".to_string(),
       IrType::Ptr(_) => "pointer".to_string(),
       IrType::Array { .. } => "array".to_string(),
+      IrType::DynamicArray { .. } => "array".to_string(),
+      IrType::Reference { .. } => "ref of array".to_string(),
       IrType::Void => "void".to_string(),
       IrType::Struct { name } => name.clone(),
       IrType::Optional(inner) => format!("{}?", self.ir_type_to_type_name_string(inner)),
-      IrType::Vec2(_) => "vec2".to_string(),
-      IrType::Vec3(_) => "vec3".to_string(),
-      IrType::Vec4(_) => "vec4".to_string(),
+    }
+  }
+
+  /// Render an IR type as the source-level spelling used by type strings.
+  ///
+  /// Unlike [`Self::ir_type_to_type_name_string`], arrays keep their element and
+  /// extents, so the result can be fed back to `is_array_type_str`,
+  /// `extract_array_dimensions`, and the dynamic-array helpers.
+  fn ir_type_to_source_spelling(&self, ir_type: &IrType) -> String {
+    match ir_type {
+      IrType::Array { .. } => {
+        // The IR nests arrays innermost-size-last; the rendered source spelling
+        // lists extents outermost first, so collect sizes while descending and
+        // append them after the base type.
+        let mut sizes = Vec::new();
+        let mut current = ir_type;
+        while let IrType::Array { element, size } = current {
+          sizes.push(*size);
+          current = element;
+        }
+        let dimensions: String = sizes.iter().map(|size| format!("[{size}]")).collect();
+        format!("{}{dimensions}", self.ir_type_to_source_spelling(current))
+      }
+      IrType::DynamicArray { element, rank } => {
+        let prefix = if *rank > 1 {
+          format!("{rank}D ")
+        } else {
+          String::new()
+        };
+        format!(
+          "{prefix}array of {}",
+          self.ir_type_to_source_spelling(element)
+        )
+      }
+      // The optional marker needs the *full* inner spelling: an array's short
+      // name is the bare word `array`, which no type parser accepts, and the
+      // resize paths read the inner spelling back to recover the element type.
+      IrType::Optional(inner) => {
+        format!("{}?", self.ir_type_to_source_spelling(inner))
+      }
+      IrType::Reference { target } => {
+        format!("ref of {}", self.ir_type_to_source_spelling(target))
+      }
+      other => self.ir_type_to_type_name_string(other),
     }
   }
 
@@ -6602,109 +14869,27 @@ impl<'a> IrGenerator<'a> {
     self.builder.call_named(name, vec![], return_type)
   }
 
-  /// Convert a type name to an IR type.
+  /// Convert a type name to an IR type (delegates to the pure mapping).
   fn type_name_to_ir_type(&self, type_name: &TypeName) -> IrType {
-    let mut base = match &type_name.base_type {
-      BaseType::U8 => IrType::U8,
-      BaseType::I8 => IrType::I8,
-      BaseType::U16 => IrType::U16,
-      BaseType::I16 => IrType::I16,
-      BaseType::U32 => IrType::U32,
-      BaseType::I32 => IrType::I32,
-      BaseType::U64 => IrType::U64,
-      BaseType::I64 => IrType::I64,
-      BaseType::F16 => IrType::F16,
-      BaseType::F32 => IrType::F32,
-      BaseType::F64 => IrType::F64,
-      BaseType::Bool => IrType::Bool,
-      BaseType::Text => IrType::struct_ref("text"), // "text" is a type defined in builtins.lale
-      BaseType::Byte => IrType::Byte,
-      BaseType::Char => IrType::U32,
-      BaseType::Pointer => IrType::raw_ptr(),
-      BaseType::Vec2 => {
-        let inner = type_name
-          .inner_type
-          .as_ref()
-          .map(|t| self.base_type_to_ir_type(t))
-          .unwrap_or_else(|| ice!("vec2 type missing inner_type — incomplete type definition"));
-        IrType::vec2(inner)
-      }
-      BaseType::Vec3 => {
-        let inner = type_name
-          .inner_type
-          .as_ref()
-          .map(|t| self.base_type_to_ir_type(t))
-          .unwrap_or_else(|| ice!("vec3 type missing inner_type — incomplete type definition"));
-        IrType::vec3(inner)
-      }
-      BaseType::Vec4 => {
-        let inner = type_name
-          .inner_type
-          .as_ref()
-          .map(|t| self.base_type_to_ir_type(t))
-          .unwrap_or_else(|| ice!("vec4 type missing inner_type — incomplete type definition"));
-        IrType::vec4(inner)
-      }
-      BaseType::Custom(name) => {
-        // Custom types (records) are represented as struct values directly
-        IrType::struct_ref(name)
-      }
-    };
-
-    // Handle array dimensions if present
-    for dim_expr in type_name.array_dimensions.iter().rev() {
-      // Extract the dimension size from the expression (should be a literal)
-      let size = match dim_expr {
-        Expr::UintLiteral(lit) => lit.value,
-        Expr::IntLiteral(lit) => lit.value as u64,
-        _ => {
-          ice!(
-            "Array dimension is not a compile-time constant — semantic analysis should have validated array dimensions"
-          );
-        }
-      };
-      base = IrType::array(base, size);
-    }
-
-    // Wrap in Optional if the type is marked optional
-    if type_name.is_optional {
-      base = IrType::optional(base);
-    }
-
-    base
+    type_name_to_ir_type_free(type_name)
   }
 
-  /// Convert a bare BaseType to an IR type (without TypeName wrapper).
-  fn base_type_to_ir_type(&self, base_type: &BaseType) -> IrType {
-    match base_type {
-      BaseType::U8 => IrType::U8,
-      BaseType::I8 => IrType::I8,
-      BaseType::U16 => IrType::U16,
-      BaseType::I16 => IrType::I16,
-      BaseType::U32 => IrType::U32,
-      BaseType::I32 => IrType::I32,
-      BaseType::U64 => IrType::U64,
-      BaseType::I64 => IrType::I64,
-      BaseType::F16 => IrType::F16,
-      BaseType::F32 => IrType::F32,
-      BaseType::F64 => IrType::F64,
-      BaseType::Bool => IrType::Bool,
-      BaseType::Text => IrType::struct_ref("text"),
-      BaseType::Byte => IrType::Byte,
-      BaseType::Char => IrType::U32,
-      BaseType::Pointer => IrType::raw_ptr(),
-      // Vec2/3/4 should use type_name_to_ir_type (needs inner_type from TypeName).
-      // If reached here, the caller passed a bare Vec2 BaseType without context.
-      BaseType::Vec2 => {
-        ice!("bare vec2 reached base_type_to_ir_type — use type_name_to_ir_type instead")
-      }
-      BaseType::Vec3 => {
-        ice!("bare vec3 reached base_type_to_ir_type — use type_name_to_ir_type instead")
-      }
-      BaseType::Vec4 => {
-        ice!("bare vec4 reached base_type_to_ir_type — use type_name_to_ir_type instead")
-      }
-      BaseType::Custom(name) => IrType::struct_ref(name),
+  /// ABI byte offset of a struct field, shared with the interpreter's layout so
+  /// `ir_gen` and the runtime agree (LDP-0003).
+  fn struct_field_offset(&self, type_name: &str, field_idx: usize) -> i64 {
+    match self.builder.module().struct_layout(type_name) {
+      Some(layout) => match layout.offsets.get(field_idx) {
+        Some(offset) => *offset as i64,
+        None => ice!(
+          "struct_field_offset: field index {} out of range for struct '{}'",
+          field_idx,
+          type_name
+        ),
+      },
+      None => ice!(
+        "struct_field_offset: layout for struct '{}' unavailable",
+        type_name
+      ),
     }
   }
 
@@ -6712,26 +14897,24 @@ impl<'a> IrGenerator<'a> {
   fn ir_type_size(&self, ty: &IrType) -> i64 {
     match ty {
       IrType::Array { element, size } => self.ir_type_size(element) * (*size as i64),
-      IrType::Struct { name } => {
-        if let Some(layout) = self.type_layouts.get(name) {
-          layout
-            .field_types
-            .iter()
-            .map(|ft| self.ir_type_size(ft))
-            .sum()
-        } else {
-          ice!("ir_type_size: struct '{}' not found in type_layouts", name);
-        }
-      }
+      IrType::Struct { name } => match self.builder.module().type_size(ty) {
+        Some(size) => size as i64,
+        None => ice!("ir_type_size: struct '{}' layout unavailable", name),
+      },
       IrType::I8 | IrType::U8 | IrType::Byte | IrType::Bool => 1,
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
+      IrType::Reference { .. } => 8,
       IrType::Void => 0,
-      IrType::Optional(_) => 16, // 8 bytes for tag (is_some boolean) + 8 bytes for value
-      IrType::Vec2(inner) => self.ir_type_size(inner) * 2,
-      IrType::Vec3(inner) => self.ir_type_size(inner) * 3,
-      IrType::Vec4(inner) => self.ir_type_size(inner) * 4,
+      IrType::Optional(_) => match self.builder.module().type_size(ty) {
+        Some(size) => size as i64,
+        None => ice!("ir_type_size: optional layout unavailable for '{:?}'", ty),
+      },
+      IrType::DynamicArray { rank, .. } => match crate::ir::dynamic_array_descriptor_size(*rank) {
+        Some(bytes) => bytes as i64,
+        None => ice!("ir_type_size: invalid dynamic-array rank {rank}"),
+      },
     }
   }
 
@@ -6771,11 +14954,13 @@ impl<'a> IrGenerator<'a> {
     self.builder.start_function(name, return_type, linkage);
   }
 
-  /// Extract the base type from a type string.
-  /// Examples: "i32" -> "i32", "i32[5]" -> "i32", "f64[3][3]" -> "f64"
+  /// The scalar spelling used for the storage-size lookup.
+  ///
+  /// Array types are handled before this helper is reached, so the result is the
+  /// input itself (trimmed): examples `i32` → `i32`, `array of i32` → the whole
+  /// spelling.
   fn extract_base_type<'b>(&self, type_str: &'b str) -> &'b str {
-    // Find the position of the first bracket
-    type_str.split('[').next().unwrap_or(type_str).trim()
+    type_str.trim()
   }
 
   /// Public version of extract_base_type for testing
@@ -6812,6 +14997,13 @@ impl<'a> IrGenerator<'a> {
       "char" => IrType::U32,
       "ptr" | "pointer" => IrType::raw_ptr(),
       other => {
+        // A reference type keeps its source spelling (`ref of array of i32`,
+        // `readonly ref of ...`); the wrapper is part of the value's type
+        // (LDP-0003 §3.1.4). Strip it first so the target's spelling is parsed
+        // by the same rules as an owning value.
+        if let Some((_readonly, inner)) = TypeInference::strip_reference_prefix(other) {
+          return IrType::reference(self.type_string_to_ir_type(inner));
+        }
         // Check if this is a custom struct type (registered via type layouts)
         if self.type_layouts.contains_key(other) || self.enum_types.contains(other) {
           return IrType::struct_ref(other);
@@ -6820,41 +15012,16 @@ impl<'a> IrGenerator<'a> {
         if let Some(inner) = other.strip_suffix('?') {
           return IrType::Optional(Box::new(self.type_string_to_ir_type(inner)));
         }
-        // Handle vector types: "vec3<f64>" → Vec3(F64)
-        if let Some(inner) = other.strip_prefix("vec2<")
-          && let Some(inner_type) = inner.strip_suffix('>')
+        // Handle array types: `array of T` / `ND array of T`, including the
+        // nested jagged `array of array of T` (LDP-0003 §4.2).
+        if let Some(inner) = other.strip_prefix("array of ") {
+          return IrType::dynamic_array(self.type_string_to_ir_type(inner), 1);
+        }
+        if let Some(space) = other.find("D array of ")
+          && let Ok(rank) = other[..space].parse::<u64>()
         {
-          return IrType::vec2(self.type_string_to_ir_type(inner_type));
-        }
-        if let Some(inner) = other.strip_prefix("vec3<")
-          && let Some(inner_type) = inner.strip_suffix('>')
-        {
-          return IrType::vec3(self.type_string_to_ir_type(inner_type));
-        }
-        if let Some(inner) = other.strip_prefix("vec4<")
-          && let Some(inner_type) = inner.strip_suffix('>')
-        {
-          return IrType::vec4(self.type_string_to_ir_type(inner_type));
-        }
-        // Bare vector types without inner type — semantic analysis should have inserted the inner type
-        if other == "vec2" {
-          ice!(
-            "Bare 'vec2' type string without inner type — semantic analysis should have resolved this"
-          );
-        }
-        if other == "vec3" {
-          ice!(
-            "Bare 'vec3' type string without inner type — semantic analysis should have resolved this"
-          );
-        }
-        if other == "vec4" {
-          ice!(
-            "Bare 'vec4' type string without inner type — semantic analysis should have resolved this"
-          );
-        }
-        // Handle array types: "f64[5]", "i32[3][4]"
-        if other.contains('[') && other.ends_with(']') {
-          return self.array_type_string_to_ir_type(other);
+          let inner = &other[space + "D array of ".len()..];
+          return IrType::dynamic_array(self.type_string_to_ir_type(inner), rank);
         }
         // "unknown" is a sentinel from lookup_expr_type — callers should guard before here
         if other == "unknown" {
@@ -6868,52 +15035,6 @@ impl<'a> IrGenerator<'a> {
         );
       }
     }
-  }
-
-  /// Extract array dimensions from a type string.
-  /// Examples: "i32[5]" -> vec![5], "f64[3][4]" -> vec![3, 4]
-  pub fn extract_array_dimensions_pub(&self, type_str: &str) -> Vec<i64> {
-    self.extract_array_dimensions(type_str)
-  }
-
-  /// Convert an array type string like "f64[5]" or "i32[3][4]" to IrType.
-  fn array_type_string_to_ir_type(&self, type_str: &str) -> IrType {
-    let base_end = type_str.find('[').unwrap_or(type_str.len());
-    let base = &type_str[..base_end];
-    let base_type = self.type_string_to_ir_type(base);
-    let dims = self.extract_array_dimensions(type_str);
-    let mut result = base_type;
-    for dim in dims.iter().rev() {
-      result = IrType::array(result, *dim as u64);
-    }
-    result
-  }
-
-  /// Extract array dimensions from a type string.
-  /// Examples: "i32[5]" -> vec![5], "f64[3][4]" -> vec![3, 4]
-  fn extract_array_dimensions(&self, type_str: &str) -> Vec<i64> {
-    let mut dimensions = Vec::new();
-    let mut current = String::new();
-    let mut in_bracket = false;
-
-    for ch in type_str.chars() {
-      match ch {
-        '[' => in_bracket = true,
-        ']' => {
-          if in_bracket && !current.is_empty() {
-            if let Ok(dim) = current.parse::<i64>() {
-              dimensions.push(dim);
-            }
-            current.clear();
-          }
-          in_bracket = false;
-        }
-        _ if in_bracket => current.push(ch),
-        _ => {}
-      }
-    }
-
-    dimensions
   }
 
   /// Recursively unwrap an array type to its innermost (non-array) element type.
@@ -6934,69 +15055,200 @@ impl<'a> IrGenerator<'a> {
     dims
   }
 
-  /// Get the innermost element type from an array variable name.
+  /// The IR type of an `inline` array field of `object_type`.
   ///
-  /// Prefers the IR scope, which carries the accurate `IrType` for parameters,
-  /// locals, and globals. The symbol table's `lookup_var_type` only resolves the
-  /// current scope (Global during IR generation), so it misses function parameters.
-  fn get_array_element_type(&self, array_name: &str) -> IrType {
-    if let Some(var_info) = self.lookup_var(array_name)
-      && let IrType::Array { .. } = &var_info.var_type
-    {
-      return Self::innermost_array_element(&var_info.var_type);
+  /// Only an `inline` field has a fixed `IrType::Array` in a struct layout —
+  /// every other array-valued field is gated or a descriptor — so the layout is
+  /// the authority here (LDP-0003 §3.2.1).
+  fn inline_field_ir_type(&self, object_type: &str, field: &str) -> Option<IrType> {
+    let layout = self.type_layouts.get(object_type)?;
+    let index = layout.field_names.iter().position(|name| name == field)?;
+    match layout.field_types.get(index) {
+      Some(field_type @ IrType::Array { .. }) => Some(field_type.clone()),
+      _ => None,
     }
-    if let Some(manager) = &self.symbol_manager
-      && let Some(type_str) = manager.lookup_var_type(array_name)
-    {
-      let base_type = self.extract_base_type(&type_str);
-      return self.type_string_to_ir_type(base_type);
-    }
-    IrType::I64
   }
 
-  /// Get array dimensions (outermost first) from an array variable name.
-  fn get_array_dimensions(&self, array_name: &str) -> Vec<i64> {
-    if let Some(var_info) = self.lookup_var(array_name)
-      && let IrType::Array { .. } = &var_info.var_type
-    {
-      return Self::array_dimensions_from_ir_type(&var_info.var_type);
-    }
-    if let Some(manager) = &self.symbol_manager
-      && let Some(type_str) = manager.lookup_var_type(array_name)
-    {
-      return self.extract_array_dimensions(&type_str);
-    }
-    Vec::new()
+  /// Render the source spelling of an `inline` field's reference type:
+  /// `ref of array of i32`, or `ref of 2D array of f64` (LDP-0003 §3.2.2).
+  fn fixed_array_reference_spelling(&self, field_ir: &IrType) -> String {
+    let rank = Self::array_dimensions_from_ir_type(field_ir).len();
+    let element = Self::innermost_array_element(field_ir);
+    let prefix = if rank > 1 {
+      format!("{rank}D ")
+    } else {
+      String::new()
+    };
+    format!(
+      "ref of {prefix}array of {}",
+      self.ir_type_to_source_spelling(&element)
+    )
   }
 
-  /// Compute the offset (in elements) for array indexing.
-  /// Handles multi-dimensional arrays using row-major order.
-  /// Converts 1-based indices (Lale convention) to 0-based offsets (memory convention).
-  fn compute_array_offset(
-    &mut self,
-    indices: &[Expr],
-    dimensions: &[i64],
-    location: &SourceLocation,
-  ) -> ValueId {
-    let mut total_offset = self.builder.const_int(IrType::I64, 0);
-
-    for (dim_idx, index_expr) in indices.iter().enumerate() {
-      let index_val = self.generate_expr_with_resolved_type(index_expr, Some(&IrType::I64));
-
-      // Bounds check: verify 1..length (Lale uses 1-based indexing)
-      if dim_idx < dimensions.len() {
-        let dim_size = self.builder.const_int(IrType::I64, dimensions[dim_idx]);
-        self.builder.bounds_check(
-          index_val,
-          dim_size,
-          "array index out of bounds",
-          location.source_file.clone(),
-          location.line as i64,
-          location.col as i64,
-        );
+  /// True when `expr` is a read of an `inline` array field.
+  fn is_inline_field_read(&self, expr: &Expr) -> bool {
+    match expr {
+      Expr::MemberAccess(acc) => {
+        let object_type = self.lookup_expr_type(&acc.object);
+        self
+          .inline_field_ir_type(&object_type, &acc.member.node)
+          .is_some()
       }
+      Expr::Grouped(inner) => self.is_inline_field_read(inner),
+      _ => false,
+    }
+  }
 
-      // Convert 1-based index to 0-based: subtract 1
+  /// Materialise a **view descriptor** over an `inline` field's bytes
+  /// (LDP-0003 §3.2.2): `{ ptr = field address, rank = N, count_i = extents }`,
+  /// with `capacity` equal to the count at rank 1.
+  ///
+  /// The descriptor lives in a frame slot and owns nothing — the bytes remain
+  /// the struct's, so it is never destroyed. A stored struct supplies its typed
+  /// field pointer; an rvalue struct's in-register array value is first placed
+  /// in a fixed-array slot so the descriptor has something to address.
+  ///
+  /// Returns the slot (a `ptr<array<…>>`) and the descriptor's IR type.
+  fn inline_field_descriptor_slot(
+    &mut self,
+    object: &Expr,
+    field_name: &str,
+    field_ir: &IrType,
+  ) -> CompileResult<(ValueId, IrType)> {
+    let object_type = self.lookup_expr_type(object);
+    let Some(field_index) = self.type_layouts.get(&object_type).and_then(|layout| {
+      layout
+        .field_names
+        .iter()
+        .position(|name| name == field_name)
+    }) else {
+      return Err(CompileError::Generic(format!(
+        "field '{field_name}' of '{object_type}' has no layout entry; cannot build its view"
+      )));
+    };
+
+    let field_address = if Self::is_addressable_struct_object(object) {
+      let base = self.generate_pointer_to(object);
+      let typed_ptr =
+        self
+          .builder
+          .get_field_ptr_typed(base, object_type, field_index as u32, field_ir.clone());
+      self.builder.bitcast(typed_ptr, IrType::raw_ptr())
+    } else {
+      // An rvalue struct has no address: materialise the field's value in a
+      // slot and point the descriptor at it, for the statement's lifetime.
+      let object_value = self.try_generate_expr_with_resolved_type(object, None)?;
+      let field_value = self.builder.extract_field(
+        object_value,
+        &object_type,
+        field_index as u32,
+        field_ir.clone(),
+      );
+      let slot = self.builder.alloca(field_ir.clone());
+      self.builder.store(field_value, slot);
+      self.builder.bitcast(slot, IrType::raw_ptr())
+    };
+
+    let dims = Self::array_dimensions_from_ir_type(field_ir);
+    let rank = dims.len() as u64;
+    let element = Self::innermost_array_element(field_ir);
+    let descriptor_type = IrType::dynamic_array(element, rank);
+    let Some(fields) = crate::ir::dynamic_array_descriptor_fields(rank) else {
+      ice!("inline field view: no descriptor layout for rank {rank}");
+    };
+
+    let slot = self.builder.alloca(descriptor_type.clone());
+    for field in fields {
+      let word = match field.name.as_str() {
+        "ptr" => field_address,
+        "rank" => self.builder.const_uint(IrType::U64, rank),
+        "capacity" => match dims.first() {
+          Some(count) => self.builder.const_uint(IrType::U64, *count as u64),
+          None => ice!("inline field view: a rankless array has no capacity"),
+        },
+        name if name.starts_with("count") => {
+          // Rank 1 names its single word `count`; a rectangular rank names
+          // them `count_1` … `count_N` (ABI §3.2).
+          let dimension = if name == "count" {
+            1
+          } else {
+            match name
+              .strip_prefix("count_")
+              .map(|index| index.parse::<usize>())
+            {
+              Some(Ok(dimension)) => dimension,
+              _ => {
+                return Err(CompileError::Generic(format!(
+                  "inline field view: malformed descriptor word '{name}'"
+                )));
+              }
+            }
+          };
+          let extent = match dimension.checked_sub(1).and_then(|index| dims.get(index)) {
+            Some(extent) => *extent,
+            None => ice!("inline field view: no extent {dimension} for rank {rank}"),
+          };
+          self.builder.const_uint(IrType::U64, extent as u64)
+        }
+        other => {
+          return Err(CompileError::Generic(format!(
+            "unexpected descriptor word '{other}' for an inline field view"
+          )));
+        }
+      };
+      let target = self.add_descriptor_offset(slot, field.offset);
+      self.builder.store(word, target);
+    }
+    Ok((slot, descriptor_type))
+  }
+
+  /// The `Reference` value for an `inline` field read (LDP-0003 §3.2.2).
+  fn inline_field_reference(&mut self, expr: &Expr) -> CompileResult<ValueId> {
+    let Expr::MemberAccess(access) = expr else {
+      return Err(CompileError::Generic(
+        "an inline field view requires a field access".to_string(),
+      ));
+    };
+    let object_type = self.lookup_expr_type(&access.object);
+    let Some(field_ir) = self.inline_field_ir_type(&object_type, &access.member.node) else {
+      return Err(CompileError::Generic(format!(
+        "'{}' is not an inline array field of '{object_type}'",
+        access.member.node
+      )));
+    };
+    let (slot, descriptor_type) =
+      self.inline_field_descriptor_slot(&access.object, &access.member.node, &field_ir)?;
+    Ok(
+      self
+        .builder
+        .bitcast(slot, IrType::reference(descriptor_type)),
+    )
+  }
+
+  /// Compile the 0-based row-major element index of a fixed-array access and
+  /// emit the per-dimension bounds checks.
+  ///
+  /// The index is in elements, not bytes, so both representations of a fixed
+  /// array (an address, or an in-register value) share one computation: an
+  /// address multiplies by the element size and adds, while a value extracts
+  /// the element directly. The checks are 1-based against the compile-time
+  /// extents, exactly as the fixed-array path has always performed them.
+  fn fixed_array_linear_index(
+    &mut self,
+    array_ty: &IrType,
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) -> CompileResult<(ValueId, IrType)> {
+    let element_type = Self::innermost_array_element(array_ty);
+    let dimensions = Self::array_dimensions_from_ir_type(array_ty);
+
+    let mut total = self.builder.const_int(IrType::I64, 0);
+    let mut index_values = Vec::with_capacity(indices.len());
+    for (dim_idx, index_expr) in indices.iter().enumerate() {
+      let index_val = self.try_generate_expr_with_resolved_type(index_expr, Some(&IrType::I64))?;
+      index_values.push(index_val);
+
+      // Convert 1-based index to 0-based, in the index's own type.
       let idx_type = self.get_value_type(index_val);
       let one_typed = match idx_type.clone() {
         IrType::I32 => self.builder.const_int(IrType::I32, 1),
@@ -7005,28 +15257,19 @@ impl<'a> IrGenerator<'a> {
         IrType::U64 => self.builder.const_uint(IrType::U64, 1),
         _ => self.builder.const_int(IrType::I64, 1),
       };
-
       let zero_based_index = self.builder.sub(index_val, one_typed, idx_type.clone());
 
-      // Compute stride for this dimension
-      // For dimension i, stride = product of dimensions[i+1..n]
+      // For dimension i, the stride is the product of dimensions[i+1..n].
       let mut stride = 1i64;
       for dim in dimensions.iter().skip(dim_idx + 1) {
         stride *= dim;
       }
 
-      // Convert zero_based_index to i64 for offset computation
-      // Properly extend based on signedness
       let zero_based_i64 = match idx_type.clone() {
         IrType::I64 => zero_based_index,
         IrType::U64 => self.builder.bitcast(zero_based_index, IrType::I64),
-        IrType::I32 => {
-          // Sign extend i32 to i64
-
-          self.builder.sext(zero_based_index, IrType::I64)
-        }
+        IrType::I32 => self.builder.sext(zero_based_index, IrType::I64),
         IrType::U32 => {
-          // Zero extend u32 to i64 (bitcast to i32 first, then zext)
           let as_i32 = self.builder.bitcast(zero_based_index, IrType::I32);
           self.builder.zext(as_i32, IrType::I64)
         }
@@ -7050,12 +15293,24 @@ impl<'a> IrGenerator<'a> {
 
       let stride_const = self.builder.const_int(IrType::I64, stride);
       let dim_offset = self.builder.mul(zero_based_i64, stride_const, IrType::I64);
-
-      // Add to total offset
-      total_offset = self.builder.add(total_offset, dim_offset, IrType::I64);
+      total = self.builder.add(total, dim_offset, IrType::I64);
     }
 
-    total_offset
+    for (dim_idx, index_val) in index_values.iter().enumerate() {
+      if dim_idx < dimensions.len() {
+        let dim_size = self.builder.const_int(IrType::I64, dimensions[dim_idx]);
+        self.builder.bounds_check(
+          *index_val,
+          dim_size,
+          "array index out of bounds",
+          location.source_file.clone(),
+          location.line as i64,
+          location.col as i64,
+        );
+      }
+    }
+
+    Ok((total, element_type))
   }
 
   /// Generate constructor function for a type.
@@ -7070,7 +15325,11 @@ impl<'a> IrGenerator<'a> {
 
     for field in &type_def.fields {
       field_names.push(field.name.node.clone());
-      let ir_type = self.type_name_to_ir_type(&field.field_type);
+      let ir_type = if field.is_inline {
+        inline_field_ir_type(&field.field_type)
+      } else {
+        self.type_name_to_ir_type(&field.field_type)
+      };
 
       // Store all field types directly (including str by value)
       field_types.push(ir_type.clone());
@@ -7114,7 +15373,11 @@ impl<'a> IrGenerator<'a> {
     let mut field_values = Vec::new();
     for (field_idx, field) in type_def.fields.iter().enumerate() {
       let field_name = field.name.node.clone();
-      let field_ir_type = self.type_name_to_ir_type(&field.field_type);
+      let field_ir_type = if field.is_inline {
+        inline_field_ir_type(&field.field_type)
+      } else {
+        self.type_name_to_ir_type(&field.field_type)
+      };
       let is_text_field = matches!(&field_ir_type, IrType::Struct { name } if name == "text");
 
       // For text fields, the parameter is Ptr(str) because strings are
@@ -7192,16 +15455,23 @@ impl<'a> IrGenerator<'a> {
       return;
     }
 
-    // Compute the maximum field count across all variants (including discriminant)
-    // and register the enum type name itself as a struct with that many fields
-    // so the interpreter can load/store enum values correctly.
-    let max_fields = 1
-      + enum_def
-        .variants
-        .iter()
-        .map(|v| v.fields.len())
-        .max()
-        .unwrap_or(0);
+    // Size the payload region in **bytes**, not in field count. Every variant places
+    // its discriminant at offset 0 and its payload from offset 8, and each payload
+    // field starts on a word boundary (the variant struct is word-aligned, T-044),
+    // so a region that is at least as large as the widest variant's payload is
+    // enough. Every field read and write goes through the active variant's own
+    // layout.
+    let mut max_payload_bytes: u64 = 0;
+    for variant in &enum_def.variants {
+      let mut bytes: u64 = 0;
+      for field in &variant.fields {
+        let ir_type = self.type_name_to_ir_type(&field.type_annotation);
+        bytes = crate::ir::module::align_up(bytes, 8);
+        bytes += self.ir_type_size(&ir_type).max(0) as u64;
+      }
+      max_payload_bytes = max_payload_bytes.max(bytes);
+    }
+    let max_fields = 1 + (max_payload_bytes.div_ceil(8)) as usize;
     let enum_struct_fields: Vec<(String, IrType)> = (0..max_fields)
       .map(|i| (format!("__f{}", i), IrType::I64))
       .collect();
@@ -7222,19 +15492,21 @@ impl<'a> IrGenerator<'a> {
     for (disc_idx, variant) in enum_def.variants.iter().enumerate() {
       let variant_type_name = format!("{}__{}", enum_name, variant.name.node);
 
-      // Build the qualified constructor name (matching find_qualified_function_by_args)
+      // Build the qualified constructor name (matching the name the analyzer
+      // registered in the symbol table: source spellings, sanitised by the shared
+      // mangler). An IR type name is not the symbol-table spelling — a
+      // `2D array of f64` field would render as `2D array<f64>` — so the source
+      // spelling has to come from the annotation itself.
       let param_type_names: Vec<String> = variant
         .fields
         .iter()
-        .map(|f| {
-          let ir_type = self.type_name_to_ir_type(&f.type_annotation);
-          self.ir_type_to_type_name_string(&ir_type)
-        })
+        .map(|f| TypeInference::type_name_to_string(&f.type_annotation))
         .collect();
       let qualified_ctor_name = if param_type_names.is_empty() {
         variant_type_name.clone()
       } else {
-        format!("{}_{}", variant_type_name, param_type_names.join("_"))
+        let param_refs: Vec<&str> = param_type_names.iter().map(String::as_str).collect();
+        crate::semantic_analysis::QualifiedFunctionName::new(&variant_type_name, param_refs).0
       };
 
       // Build layout for variant fields (field 0 = __discriminant: i64)
@@ -7252,10 +15524,14 @@ impl<'a> IrGenerator<'a> {
         struct_fields.push((field.name.node.clone(), ir_type.clone()));
       }
 
-      // Add the variant struct definition to the IR module
+      // Add the variant struct definition to the IR module. Its payload fields are
+      // word-aligned so the enum's fixed eight-byte-word slot can represent every
+      // one of them: a field at a non-multiple-of-8 offset would be invisible to a
+      // flat (word-indexed) load of the enum (T-044).
       let mut struct_def = crate::ir::module::StructDef::new(variant_type_name.clone());
       struct_def.fields = struct_fields;
       struct_def.field_units = field_units.clone();
+      struct_def.word_aligned = true;
       self.builder.module_mut().add_struct(struct_def);
 
       // Store the layout for later use in field access
@@ -7350,12 +15626,10 @@ impl<'a> IrGenerator<'a> {
           let param_names: Vec<String> = variant
             .fields
             .iter()
-            .map(|f| {
-              let ir_type = self.type_name_to_ir_type(&f.type_annotation);
-              self.ir_type_to_type_name_string(&ir_type)
-            })
+            .map(|f| TypeInference::type_name_to_string(&f.type_annotation))
             .collect();
-          format!("{}_{}", simple_name, param_names.join("_"))
+          let param_refs: Vec<&str> = param_names.iter().map(String::as_str).collect();
+          crate::semantic_analysis::QualifiedFunctionName::new(simple_name, param_refs).0
         };
 
         let wrapper_prev_func = self.builder.get_current_func();
@@ -7390,14 +15664,11 @@ impl<'a> IrGenerator<'a> {
               .find(|f| f.id == func)
             && let Some(param) = fn_def.params.get(field_idx)
           {
-            if is_text_field {
-              let loaded = self
-                .builder
-                .load(param.value_id, IrType::struct_ref("text"));
-              wrapper_args.push(loaded);
-            } else {
-              wrapper_args.push(param.value_id);
-            }
+            // A `text` parameter is a `ptr<text>` in both the wrapper and the
+            // qualified constructor, so it is forwarded unchanged. Loading it here
+            // passed a `text` value where the constructor expects the pointer, and
+            // the constructor's own `load` then read garbage (T-044, T-022).
+            wrapper_args.push(param.value_id);
           }
         }
 
@@ -7724,48 +15995,6 @@ impl<'a> IrGenerator<'a> {
     self.builder.concat(result, close_alloc)
   }
 
-  /// Format a vector value (Vec2/Vec3/Vec4) as a string like "vec3(x, y, z)".
-  fn format_vec_value(&mut self, value: ValueId, dim: u32, inner: &IrType) -> ValueId {
-    // Extract vector components
-    let components: Vec<ValueId> = (0..dim)
-      .map(|i| self.builder.extract_vec_element(value, i, inner.clone()))
-      .collect();
-
-    // Build prefix like "vec2(" or "vec3("
-    let prefix_str = match dim {
-      2 => "vec2(".to_string(),
-      3 => "vec3(".to_string(),
-      4 => "vec4(".to_string(),
-      _ => "vec?(".to_string(),
-    };
-    let prefix = self.builder.const_string(&prefix_str);
-    let prefix_alloc = self.builder.alloca(IrType::struct_ref("text"));
-    self.builder.store(prefix, prefix_alloc);
-
-    let mut result = prefix_alloc;
-
-    // Format each component and join with ", "
-    for (i, comp) in components.iter().enumerate() {
-      if i > 0 {
-        let sep = self.builder.const_string(", ");
-        let sep_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(sep, sep_alloc);
-        result = self.builder.concat(result, sep_alloc);
-      }
-      let comp_str = self.value_to_text_ptr(*comp, inner, false);
-      result = self.builder.concat(result, comp_str);
-    }
-
-    // Closing paren
-    let close = self.builder.const_string(")");
-    let close_alloc = self.builder.alloca(IrType::struct_ref("text"));
-    self.builder.store(close, close_alloc);
-    result = self.builder.concat(result, close_alloc);
-
-    // Return as Ptr(str)
-    result
-  }
-
   /// Format an array (pointed to by `array_ptr`) as a bracketed, comma-separated
   /// list like `[1, 2, 3]`. Nested arrays are formatted recursively.
   fn format_array_value(&mut self, array_ptr: ValueId, array_type: &IrType) -> ValueId {
@@ -7816,6 +16045,452 @@ impl<'a> IrGenerator<'a> {
     let close_alloc = self.builder.alloca(IrType::struct_ref("text"));
     self.builder.store(close, close_alloc);
     self.builder.concat(result, close_alloc)
+  }
+
+  /// Format a fixed-array **value** as `[a, b, c]`, nested by dimension.
+  ///
+  /// The complement of [`format_array_value`](Self::format_array_value), which
+  /// reads an array through its address: an `inline` field read out of an
+  /// rvalue struct lives in a register, so each element is extracted from the
+  /// value instead (LDP-0003 §3.2.1). The extents are compile-time constants, so
+  /// the sequence is unrolled; `cursor` carries the flat row-major position
+  /// across the recursion.
+  fn format_fixed_array_value(
+    &mut self,
+    value: ValueId,
+    dims: &[i64],
+    element: &IrType,
+    cursor: &mut i64,
+  ) -> ValueId {
+    let open = self.builder.const_string("[");
+    let open_alloc = self.builder.alloca(IrType::struct_ref("text"));
+    self.builder.store(open, open_alloc);
+    let mut result = open_alloc;
+
+    // An array type always has at least one dimension; the recursion peels one
+    // per level and only reaches the element at the innermost level.
+    let extent = match dims.split_first() {
+      Some((first, _)) => *first,
+      None => ice!("fixed-array formatting requires at least one dimension"),
+    };
+    for i in 0..extent {
+      if i > 0 {
+        let sep = self.builder.const_string(", ");
+        let sep_alloc = self.builder.alloca(IrType::struct_ref("text"));
+        self.builder.store(sep, sep_alloc);
+        result = self.builder.concat(result, sep_alloc);
+      }
+      let piece = if dims.len() > 1 {
+        self.format_fixed_array_value(value, &dims[1..], element, cursor)
+      } else {
+        let index = self.builder.const_int(IrType::I64, *cursor);
+        *cursor += 1;
+        let elem_val = self
+          .builder
+          .extract_array_element(value, index, element.clone());
+        if matches!(element, IrType::Struct { name } if name == "text") {
+          // The element's data is shared with the struct, so copy before the
+          // concatenation consumes it.
+          let copied = self.builder.copy_text(elem_val);
+          let alloc = self.builder.alloca(IrType::struct_ref("text"));
+          self.builder.store(copied, alloc);
+          alloc
+        } else {
+          self.value_to_text_ptr(elem_val, element, false)
+        }
+      };
+      result = self.builder.concat(result, piece);
+    }
+
+    let close = self.builder.const_string("]");
+    let close_alloc = self.builder.alloca(IrType::struct_ref("text"));
+    self.builder.store(close, close_alloc);
+    self.builder.concat(result, close_alloc)
+  }
+
+  /// Format a dynamic array as plain `write` / embedding text (LDP-0003 §3.4):
+  /// `[1, 2, 3]`, with nested brackets for a rectangular rank.
+  ///
+  /// The descriptor's extents are runtime values, so the elements are emitted by
+  /// a real IR loop (counter slot, condition/body/exit blocks, back-edge) and
+  /// each element is concatenated into an accumulator `text` slot. §3.4 is
+  /// explicit for rank 1 (`[]` for empty, `[0]` for a one-element zero array);
+  /// it is silent on nested rows, so a rectangular rank nests brackets exactly
+  /// as the source literal that constructs it (`[[1, 2], [3, 4]]`).
+  fn format_dynamic_array_value(
+    &mut self,
+    descriptor: ValueId,
+    element: &IrType,
+    rank: u64,
+  ) -> ValueId {
+    let (counts, strides) = self.dynamic_array_counts_and_strides(descriptor, rank);
+    let accumulator = self.builder.alloca(IrType::struct_ref("text"));
+    // Each dimension (including the outermost) writes its own brackets.
+    let seed = self.builder.const_string("");
+    self.builder.store(seed, accumulator);
+    let zero = self.builder.const_int(IrType::I64, 0);
+    self.emit_dynamic_array_dimension(
+      descriptor,
+      element,
+      &counts,
+      &strides,
+      rank,
+      0,
+      zero,
+      accumulator,
+    );
+    self.builder.load(accumulator, IrType::struct_ref("text"))
+  }
+
+  /// Format a dynamic array as §3.4's JSON debug value:
+  /// `{"type": "i32", "unit": "", "dimensions": [3], "values": [1, 2, 3]}`.
+  ///
+  /// The type and unit appear once for the whole array, and `values` is the flat
+  /// row-major element list, so `dimensions` alone distinguishes shapes (for
+  /// example `[3, 0]` with `"values": []`).
+  fn format_dynamic_array_json(
+    &mut self,
+    descriptor: ValueId,
+    element: &IrType,
+    rank: u64,
+    unit: &str,
+  ) -> ValueId {
+    let (counts, _strides) = self.dynamic_array_counts_and_strides(descriptor, rank);
+    let accumulator = self.builder.alloca(IrType::struct_ref("text"));
+    let open = self.builder.const_string("{");
+    self.builder.store(open, accumulator);
+
+    let type_label = self.builder.const_string("\"type\": \"");
+    self.concat_into(accumulator, type_label);
+    // The element type is stated once for the whole array. A jagged element is
+    // itself an array, so its source spelling (`array of i32`) is the truthful
+    // label; the flat spelling `array` would lose the element type.
+    let element_type_name = if matches!(element, IrType::DynamicArray { .. }) {
+      self.ir_type_to_source_spelling(element)
+    } else {
+      self.ir_type_to_type_name_string(element)
+    };
+    let element_type_val = self.builder.const_string(element_type_name);
+    self.concat_into(accumulator, element_type_val);
+    let unit_label = self.builder.const_string("\", \"unit\": \"");
+    self.concat_into(accumulator, unit_label);
+    let unit_val = self.builder.const_string(unit);
+    self.concat_into(accumulator, unit_val);
+    let dimensions_open = self.builder.const_string("\", \"dimensions\": [");
+    self.concat_into(accumulator, dimensions_open);
+    for (dimension, count) in counts.iter().enumerate() {
+      if dimension > 0 {
+        let separator = self.builder.const_string(", ");
+        self.concat_into(accumulator, separator);
+      }
+      let text = self.value_to_text_ptr(*count, &IrType::I64, false);
+      self.concat_into(accumulator, text);
+    }
+    let values_open = self.builder.const_string("], \"values\": [");
+    self.concat_into(accumulator, values_open);
+    self.emit_flat_dynamic_array_values(descriptor, element, &counts, accumulator);
+    let close = self.builder.const_string("]}");
+    self.concat_into(accumulator, close);
+    self.builder.load(accumulator, IrType::struct_ref("text"))
+  }
+
+  /// Load a dynamic array's per-dimension extents and their row-major strides.
+  ///
+  /// Both are runtime `i64` values read from the descriptor (`count` at rank 1,
+  /// `count_i` for a rectangular rank). The stride of dimension `i` is the
+  /// product of the extents after it, so a flat index is
+  /// `sum((index_i - 1) * stride_i)`.
+  fn dynamic_array_counts_and_strides(
+    &mut self,
+    descriptor: ValueId,
+    rank: u64,
+  ) -> (Vec<ValueId>, Vec<ValueId>) {
+    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
+      Some(fields) => fields,
+      None => ice!("dynamic array has no descriptor layout for rank {rank}"),
+    };
+    let mut counts = Vec::with_capacity(rank as usize);
+    for dimension in 1..=rank {
+      let field_name = if rank == 1 {
+        "count".to_string()
+      } else {
+        format!("count_{dimension}")
+      };
+      let offset = match fields.iter().find(|field| field.name == field_name) {
+        Some(field) => field.offset,
+        None => ice!("dynamic-array descriptor for rank {rank} has no '{field_name}' field"),
+      };
+      let address = self.add_descriptor_offset(descriptor, offset);
+      let word = self.builder.load(address, IrType::U64);
+      counts.push(self.builder.bitcast(word, IrType::I64));
+    }
+    let mut strides = vec![self.builder.const_int(IrType::I64, 1); rank as usize];
+    for dimension in (0..rank as usize).rev() {
+      if dimension + 1 < rank as usize {
+        strides[dimension] =
+          self
+            .builder
+            .mul(strides[dimension + 1], counts[dimension + 1], IrType::I64);
+      }
+    }
+    (counts, strides)
+  }
+
+  /// Emit one dimension of the plain array format into `accumulator`.
+  ///
+  /// Each level writes its own brackets and loops over its extent; a deeper
+  /// dimension recurses with the flat element index of its first element. A
+  /// zero extent therefore renders as `[]` without allocating or looping.
+  #[allow(clippy::too_many_arguments)] // the recursive emitter needs the shared descriptor, type, extents, and accumulator
+  fn emit_dynamic_array_dimension(
+    &mut self,
+    descriptor: ValueId,
+    element: &IrType,
+    counts: &[ValueId],
+    strides: &[ValueId],
+    rank: u64,
+    dimension: u64,
+    base: ValueId,
+    accumulator: ValueId,
+  ) {
+    let open = self.builder.const_string("[");
+    self.concat_into(accumulator, open);
+
+    let count = counts[dimension as usize];
+    let counter = self.builder.alloca(IrType::I64);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(one, counter);
+
+    let condition = self
+      .builder
+      .create_block(format!("format.array.{dimension}.cond"));
+    let body = self
+      .builder
+      .create_block(format!("format.array.{dimension}.body"));
+    let separator_block = self
+      .builder
+      .create_block(format!("format.array.{dimension}.sep"));
+    let element_block = self
+      .builder
+      .create_block(format!("format.array.{dimension}.element"));
+    let exit = self
+      .builder
+      .create_block(format!("format.array.{dimension}.exit"));
+    self.builder.br(condition);
+
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::I64);
+    let more = self.builder.le(index, count);
+    self.builder.cond_br(more, body, exit);
+
+    self.builder.position_at(body);
+    let index = self.builder.load(counter, IrType::I64);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let after_first = self.builder.gt(index, one);
+    self
+      .builder
+      .cond_br(after_first, separator_block, element_block);
+
+    self.builder.position_at(separator_block);
+    let separator = self.builder.const_string(", ");
+    self.concat_into(accumulator, separator);
+    self.builder.br(element_block);
+
+    self.builder.position_at(element_block);
+    let index = self.builder.load(counter, IrType::I64);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let zero_based = self.builder.sub(index, one, IrType::I64);
+    if dimension + 1 == rank {
+      let flat_index = self.builder.add(base, zero_based, IrType::I64);
+      // A nested array element is a descriptor stored in this array's payload,
+      // so it is formatted from its address, recursively, exactly like the
+      // literal that constructed it (`[[1, 2], [3]]`, LDP-0003 §2.1.7/§3.4).
+      let text = if let IrType::DynamicArray {
+        element: inner,
+        rank: inner_rank,
+      } = element
+      {
+        let address = self.dynamic_array_flat_element_address(descriptor, element, flat_index);
+        self.format_dynamic_array_value(address, inner, *inner_rank)
+      } else {
+        let value = self.load_flat_dynamic_array_element(descriptor, element, flat_index);
+        self.format_dynamic_array_element(value, element)
+      };
+      self.concat_into(accumulator, text);
+    } else {
+      let stride = strides[dimension as usize];
+      let step = self.builder.mul(zero_based, stride, IrType::I64);
+      let child_base = self.builder.add(base, step, IrType::I64);
+      self.emit_dynamic_array_dimension(
+        descriptor,
+        element,
+        counts,
+        strides,
+        rank,
+        dimension + 1,
+        child_base,
+        accumulator,
+      );
+    }
+    let index = self.builder.load(counter, IrType::I64);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+
+    self.builder.position_at(exit);
+    let close = self.builder.const_string("]");
+    self.concat_into(accumulator, close);
+  }
+
+  /// Emit the flat row-major values of a dynamic array into `accumulator`.
+  ///
+  /// Used by the debug form's `values` list. Element text that is not already
+  /// JSON-safe (a character or a vector, for example) is wrapped in double
+  /// quotes, so the value list stays valid JSON.
+  fn emit_flat_dynamic_array_values(
+    &mut self,
+    descriptor: ValueId,
+    element: &IrType,
+    counts: &[ValueId],
+    accumulator: ValueId,
+  ) {
+    let mut total = self.builder.const_int(IrType::I64, 1);
+    for count in counts {
+      total = self.builder.mul(total, *count, IrType::I64);
+    }
+
+    let counter = self.builder.alloca(IrType::I64);
+    let one = self.builder.const_int(IrType::I64, 1);
+    self.builder.store(one, counter);
+
+    let condition = self.builder.create_block("format.values.cond");
+    let body = self.builder.create_block("format.values.body");
+    let separator_block = self.builder.create_block("format.values.sep");
+    let element_block = self.builder.create_block("format.values.element");
+    let exit = self.builder.create_block("format.values.exit");
+    self.builder.br(condition);
+
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::I64);
+    let more = self.builder.le(index, total);
+    self.builder.cond_br(more, body, exit);
+
+    self.builder.position_at(body);
+    let index = self.builder.load(counter, IrType::I64);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let after_first = self.builder.gt(index, one);
+    self
+      .builder
+      .cond_br(after_first, separator_block, element_block);
+
+    self.builder.position_at(separator_block);
+    let separator = self.builder.const_string(", ");
+    self.concat_into(accumulator, separator);
+    self.builder.br(element_block);
+
+    self.builder.position_at(element_block);
+    let index = self.builder.load(counter, IrType::I64);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let flat_index = self.builder.sub(index, one, IrType::I64);
+    if let IrType::DynamicArray {
+      element: inner,
+      rank: inner_rank,
+    } = element
+    {
+      // A jagged element is a nested descriptor in this array's payload; its
+      // value list nests one more JSON array (§3.4 is silent on jagged shapes,
+      // so the nesting mirrors the source literal).
+      let address = self.dynamic_array_flat_element_address(descriptor, element, flat_index);
+      let open = self.builder.const_string("[");
+      self.concat_into(accumulator, open);
+      let (inner_counts, _) = self.dynamic_array_counts_and_strides(address, *inner_rank);
+      self.emit_flat_dynamic_array_values(address, inner, &inner_counts, accumulator);
+      let close = self.builder.const_string("]");
+      self.concat_into(accumulator, close);
+    } else {
+      let value = self.load_flat_dynamic_array_element(descriptor, element, flat_index);
+      let quote = matches!(element, IrType::Char)
+        || matches!(element, IrType::Struct { name } if name == "text");
+      if quote {
+        let open_quote = self.builder.const_string("\"");
+        self.concat_into(accumulator, open_quote);
+      }
+      let text = self.format_dynamic_array_element(value, element);
+      self.concat_into(accumulator, text);
+      if quote {
+        let close_quote = self.builder.const_string("\"");
+        self.concat_into(accumulator, close_quote);
+      }
+    }
+    let index = self.builder.load(counter, IrType::I64);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+
+    self.builder.position_at(exit);
+  }
+
+  /// The address of the flat element at `flat_index` (0-based).
+  fn dynamic_array_flat_element_address(
+    &mut self,
+    descriptor: ValueId,
+    element: &IrType,
+    flat_index: ValueId,
+  ) -> ValueId {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot format a dynamic array of '{element}': the element size is not positive");
+    }
+    let size = self.builder.const_int(IrType::I64, element_size);
+    let byte_offset = self.builder.mul(flat_index, size, IrType::I64);
+    let payload_address = self.add_descriptor_offset(descriptor, 0);
+    let payload = self.builder.load(payload_address, IrType::raw_ptr());
+    self.builder.add(payload, byte_offset, IrType::raw_ptr())
+  }
+
+  /// The address of the flat element at `flat_index` (0-based).
+  fn load_flat_dynamic_array_element(
+    &mut self,
+    descriptor: ValueId,
+    element: &IrType,
+    flat_index: ValueId,
+  ) -> ValueId {
+    let address = self.dynamic_array_flat_element_address(descriptor, element, flat_index);
+    self.builder.load(address, element.clone())
+  }
+
+  /// Render one element of a dynamic array as text.
+  ///
+  /// A pointer element is rendered as its address (a pointer has no textual
+  /// form of its own; scalar `write` does not accept one either). Every other
+  /// supported scalar is handled by `value_to_text_ptr`, so an element renders
+  /// exactly as the same value does on its own.
+  fn format_dynamic_array_element(&mut self, value: ValueId, element: &IrType) -> ValueId {
+    if matches!(element, IrType::Ptr(_)) {
+      let address = self.builder.bitcast(value, IrType::U64);
+      self.value_to_text_ptr(address, &IrType::U64, false)
+    } else if matches!(element, IrType::Struct { name } if name == "text") {
+      // A `text` element's bytes are owned by the array's buffer. `concat` frees
+      // the text it consumes, so it must consume a copy: the same isolation the
+      // fixed-array formatter applies to its `text` elements.
+      let copied = self.builder.copy_text(value);
+      self.value_to_text_ptr(copied, element, false)
+    } else {
+      self.value_to_text_ptr(value, element, false)
+    }
+  }
+
+  /// Append `part` to the text held in `accumulator`.
+  ///
+  /// `Concat` consumes its operands' data (it frees what they own), so the
+  /// previous accumulator text and the part's text are released as the new
+  /// string is built.
+  fn concat_into(&mut self, accumulator: ValueId, part: ValueId) {
+    let current = self.builder.load(accumulator, IrType::struct_ref("text"));
+    let combined = self.builder.concat(current, part);
+    self.builder.store(combined, accumulator);
   }
 
   /// Generate a JSON representation of a struct value.
@@ -8039,6 +16714,32 @@ impl<'a> IrGenerator<'a> {
         self.builder.store(text_val, alloc);
         alloc
       }
+      // A fixed array's value form is flat and in-register, so it is rendered by
+      // extracting each element rather than through a pointer
+      // (LDP-0003 §3.2.1).
+      IrType::Array { .. } => {
+        let dims = Self::array_dimensions_from_ir_type(value_type);
+        let element = Self::innermost_array_element(value_type);
+        let mut cursor = 0i64;
+        self.format_fixed_array_value(value, &dims, &element, &mut cursor)
+      }
+      // A dynamic array renders from its descriptor; the extents are runtime
+      // facts, so a loop walks the payload (LDP-0003 §3.4). The value may be a
+      // descriptor or its address (an enum payload field is a register value, a
+      // variable is an address).
+      IrType::DynamicArray { element, rank } => {
+        let address = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+          value
+        } else {
+          let slot = self.builder.alloca(value_type.clone());
+          self.builder.store(value, slot);
+          slot
+        };
+        let text = self.format_dynamic_array_value(address, element, *rank);
+        let alloc = self.builder.alloca(IrType::struct_ref("text"));
+        self.builder.store(text, alloc);
+        alloc
+      }
       IrType::Char => {
         let i32_val = self.builder.bitcast(value, IrType::I32);
         let text_val = self.builder.call_named(
@@ -8069,16 +16770,6 @@ impl<'a> IrGenerator<'a> {
           .builder
           .call_named(&dispatch_name, vec![enum_alloc], IrType::struct_ref("text"))
       }
-      IrType::Vec2(inner) | IrType::Vec3(inner) | IrType::Vec4(inner) => {
-        // Format vector as vecN(x, y, [z, [w]])
-        let dim = match value_type {
-          IrType::Vec2(_) => 2,
-          IrType::Vec3(_) => 3,
-          IrType::Vec4(_) => 4,
-          _ => unreachable!(),
-        };
-        self.format_vec_value(value, dim, inner)
-      }
       _ => {
         // Composite type: generate JSON representation
         if let IrType::Struct { name } = value_type
@@ -8093,6 +16784,2245 @@ impl<'a> IrGenerator<'a> {
         alloc
       }
     }
+  }
+
+  /// True when a variable of this type takes its initial value from an array
+  /// literal written straight into its destination slot, instead of being
+  /// generated as a temporary value (see `try_generate_var_def`).
+  ///
+  /// An optional dynamic array is included: its literal is built at the inner
+  /// array type and then wrapped (LDP-0003 §2.1.8, Annex B).
+  fn is_array_literal_target(ty: &IrType) -> bool {
+    match ty {
+      IrType::DynamicArray { .. } => true,
+      IrType::Optional(inner) => matches!(inner.as_ref(), IrType::DynamicArray { .. }),
+      _ => false,
+    }
+  }
+
+  /// Initialize a dynamic array's descriptor and payload from a literal.
+  ///
+  /// `allocation` is the descriptor's storage: `ptr` at offset 0, `rank` at 8,
+  /// then one `count_i` word per dimension from offset 16 (LDP-0003 §4.2.4,
+  /// ABI §3.2). Rank 1 additionally carries `capacity`; a rectangular rank has
+  /// no capacity because it is always compact. The payload holds
+  /// `product(count_i)` element slots in row-major order, and a zero extent in
+  /// any dimension produces a null `ptr` with no payload allocation (the
+  /// zero-product rule).
+  fn initialize_dynamic_array_from_literal(
+    &mut self,
+    allocation: ValueId,
+    element: &IrType,
+    rank: u64,
+    arr_lit: &ArrayLiteral,
+    outer: &[CopyCleanup],
+    stack_payload: Option<ValueId>,
+  ) -> CompileResult<()> {
+    // The new `[fill N elements with v]` form states its own count and fills a
+    // rank-1 array (LDP-0003 §4.2.13).
+    if let (Some(count_expr), Some(value_expr)) = (&arr_lit.fill_count, &arr_lit.fill) {
+      if rank != 1 {
+        return Err(CompileError::Generic(
+          "fill initialises a rank-1 array; a multi-dimensional array needs a nested list"
+            .to_string(),
+        ));
+      }
+      return self.initialize_dynamic_array_fill(
+        allocation,
+        element,
+        count_expr,
+        value_expr,
+        outer,
+        stack_payload,
+      );
+    }
+    // A rank-N uniform fill (`of 3 by 4 elements filled with v`) states its extents
+    // in `fill_dims`; the value is replicated row-major over the whole block.
+    if arr_lit.fill.is_some() && !arr_lit.fill_dims.is_empty() {
+      return self.initialize_dynamic_array_fill_rank_n(
+        allocation,
+        element,
+        rank,
+        arr_lit,
+        outer,
+        stack_payload,
+      );
+    }
+    // The literal's shape gives the per-dimension extents and the flat,
+    // row-major element list. A rectangular type promises one compact block,
+    // so ragged rows are a compile error here even if a produce site other
+    // than a `var` declaration reached code generation.
+    let (extents, elements) = Self::rectangular_literal_shape(rank, arr_lit)?;
+    let count = if extents.contains(&0) {
+      0
+    } else {
+      extents
+        .iter()
+        .try_fold(1u64, |acc, extent| acc.checked_mul(*extent))
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic array payload of {extents:?} elements overflows u64"
+          ))
+        })?
+    };
+
+    // The descriptor layout is shared with the ABI, so offsets come from the one
+    // canonical field table rather than being spelled here.
+    let fields = crate::ir::dynamic_array_descriptor_fields(rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    let field_offset = |name: &str| -> CompileResult<u64> {
+      fields
+        .iter()
+        .find(|field| field.name == name)
+        .map(|field| field.offset)
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic-array descriptor for rank {rank} has no '{name}' field"
+          ))
+        })
+    };
+
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot store elements of type '{element}' in a dynamic array: the element size is not positive"
+      )));
+    }
+    let element_size = element_size as u64;
+
+    let payload_is_stack = stack_payload.is_some();
+    let payload = if count == 0 {
+      // Zero-product shape: a null `ptr` and no payload allocation (§4.2.4).
+      self.builder.const_null()
+    } else if let Some(slot) = stack_payload {
+      // Count-never-changes stack lowering (LDP-0003 §6.1.3): the frame slot is
+      // the payload; no heap allocation is made.
+      slot
+    } else {
+      if !self.builder.module().has_extern_func("__lale_malloc_u64") {
+        return Err(CompileError::Generic(
+          "`__lale_malloc_u64` is not declared in this module, so a dynamic array payload \
+           cannot be allocated"
+            .to_string(),
+        ));
+      }
+      let bytes = count.checked_mul(element_size).ok_or_else(|| {
+        CompileError::Generic(format!(
+          "dynamic array payload of {count} elements × {element_size} bytes overflows u64"
+        ))
+      })?;
+      let size = self.builder.const_uint(IrType::U64, bytes);
+      self.emit_checked_alloc_at(
+        size,
+        "building an array literal",
+        Some(arr_lit.location.source_file.clone()),
+        arr_lit.location.line as i64,
+        arr_lit.location.col as i64,
+        outer,
+      )?
+    };
+
+    if count != 0 {
+      for (index, elem_expr) in elements.iter().enumerate() {
+        let offset = self
+          .builder
+          .const_int(IrType::I64, (index as i64) * element_size as i64);
+        let elem_ptr = self.builder.add(payload, offset, IrType::raw_ptr());
+        // Elements are stored in order, so a failure while building element `k`
+        // has to release the `k` already stored and this payload
+        // (LDP-0003 Z3.17).
+        let mut frames = outer.to_vec();
+        let stored = self.builder.const_int(IrType::I64, index as i64);
+        frames.push(CopyCleanup::Elements {
+          payload,
+          count: stored,
+          element: (*element).clone(),
+          payload_is_stack,
+        });
+        let saved_copy_frames = std::mem::replace(&mut self.copy_frames, frames.clone());
+        let elem_result = self.generate_dynamic_array_element_value(elem_expr, element, &frames);
+        self.copy_frames = saved_copy_frames;
+        let elem_val = elem_result?;
+        let value_type = self.get_value_type(elem_val);
+        if value_type != *element {
+          return Err(CompileError::Generic(format!(
+            "dynamic array literal element {} has type '{value_type}', but the array's element type is '{element}' — use an explicit `as` conversion",
+            index + 1
+          )));
+        }
+        // A literal element is an rvalue this frame owns, so it is moved into
+        // the new buffer. When it reads another array's element instead, the
+        // value only borrows that array's payload, so the new buffer gets its
+        // own copy (LDP-0003 §3.1.1).
+        let borrowed = self.expr_borrows_dynamic_array_element(elem_expr);
+        let elem_val = if self.type_owns_heap_data(element) && borrowed {
+          self.emit_owned_value_copy_guarded(elem_val, element, &frames)
+        } else {
+          elem_val
+        };
+        if !borrowed {
+          // The new buffer owns the element now (LDP-0003 §3.1.1).
+          self.take_statement_temp(elem_val);
+        }
+        self.builder.store(elem_val, elem_ptr);
+      }
+    }
+
+    self.builder.store(payload, allocation);
+    let rank_word = self.builder.const_uint(IrType::U64, rank);
+    let rank_addr = self.add_descriptor_offset(allocation, field_offset("rank")?);
+    self.builder.store(rank_word, rank_addr);
+    for (dimension, extent) in extents.iter().enumerate() {
+      let field_name = if rank == 1 {
+        "count".to_string()
+      } else {
+        format!("count_{}", dimension + 1)
+      };
+      let count_word = self.builder.const_uint(IrType::U64, *extent);
+      let count_addr = self.add_descriptor_offset(allocation, field_offset(&field_name)?);
+      self.builder.store(count_word, count_addr);
+    }
+    // A rank-1 descriptor carries `capacity`; a rectangular descriptor has no
+    // capacity word (a compact array's capacity is its count).
+    if fields.iter().any(|field| field.name == "capacity") {
+      let capacity_word = self.builder.const_uint(IrType::U64, count);
+      let capacity_addr = self.add_descriptor_offset(allocation, field_offset("capacity")?);
+      self.builder.store(capacity_word, capacity_addr);
+    }
+    Ok(())
+  }
+
+  /// Build one element value of a dynamic-array literal.
+  ///
+  /// A nested array literal (the jagged form, `[[1, 2], [3]]`) is constructed
+  /// into a scratch descriptor slot and returned as a descriptor value; storing
+  /// it into the outer payload transfers ownership of its own buffer and inner
+  /// elements to the outer array (LDP-0003 §2.1.7). Every other element is
+  /// generated with the declared element type as its context.
+  fn generate_dynamic_array_element_value(
+    &mut self,
+    expr: &Expr,
+    element: &IrType,
+    outer: &[CopyCleanup],
+  ) -> CompileResult<ValueId> {
+    let inner_literal = match expr {
+      Expr::ArrayLiteral(literal) => Some(literal),
+      Expr::Grouped(grouped) => match grouped.as_ref() {
+        Expr::ArrayLiteral(literal) => Some(literal),
+        _ => None,
+      },
+      _ => None,
+    };
+    if let (
+      IrType::DynamicArray {
+        element: inner,
+        rank,
+      },
+      Some(literal),
+    ) = (element, inner_literal)
+    {
+      let slot = self.builder.alloca(element.clone());
+      self.initialize_dynamic_array_from_literal(slot, inner, *rank, literal, outer, None)?;
+      return Ok(self.builder.load(slot, element.clone()));
+    }
+    self.try_generate_expr_with_resolved_type(expr, Some(element))
+  }
+
+  /// Initialise a rank-1 dynamic array from the new `[fill N elements with v]`
+  /// form. The count is a runtime value; the element expression is evaluated
+  /// once and stored at every index. A zero count stores a null payload and does
+  /// not evaluate the element expression (§2.1.2).
+  /// Coerce a fill clause's value to the array's element type.
+  ///
+  /// A fill value must have the element type (§2.1.2). One case looks like a
+  /// mismatch but is not: a variant constructor returns “a value of the enum
+  /// type” (`lale.md` § Variant Constructors), while its IR value keeps the
+  /// variant struct type until it is converted. A declaration already performs
+  /// that conversion (`var x as Thing = Nothing`), so the fill performs it too —
+  /// no `as` is needed for a value that already has the element type.
+  fn coerce_fill_value(&mut self, value: ValueId, element: &IrType) -> CompileResult<ValueId> {
+    let value_type = self.get_value_type(value);
+    if value_type == *element {
+      return Ok(value);
+    }
+    if let IrType::Struct { name: element_name } = element
+      && let IrType::Struct { name: value_name } = &value_type
+      && self.is_enum_variant_type(value_name, element_name)
+    {
+      return Ok(self.generate_type_conversion(value, value_type, element.clone()));
+    }
+    Err(CompileError::Generic(format!(
+      "dynamic array fill value has type '{value_type}', but the array's element type is '{element}' — use an explicit `as` conversion"
+    )))
+  }
+
+  /// Generate a single value for a uniform fill (rank-1 and rectangular forms).
+  fn initialize_dynamic_array_fill(
+    &mut self,
+    allocation: ValueId,
+    element: &IrType,
+    count_expr: &Expr,
+    value_expr: &Expr,
+    outer: &[CopyCleanup],
+    stack_payload: Option<ValueId>,
+  ) -> CompileResult<()> {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot store elements of type '{element}' in a dynamic array: the element size is not positive"
+      )));
+    }
+    let fields = crate::ir::dynamic_array_descriptor_fields(1).ok_or_else(|| {
+      CompileError::Generic("no dynamic-array descriptor layout for rank 1".to_string())
+    })?;
+    let field_offset = |name: &str| -> CompileResult<u64> {
+      fields
+        .iter()
+        .find(|f| f.name == name)
+        .map(|f| f.offset)
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic-array descriptor for rank 1 has no '{name}' field"
+          ))
+        })
+    };
+
+    let count = self.generate_expr_with_resolved_type(count_expr, Some(&IrType::U64));
+    let count_ty = self.get_value_type(count);
+    let count = if count_ty == IrType::U64 {
+      count
+    } else {
+      self.generate_type_conversion(count, count_ty, IrType::U64)
+    };
+
+    // rank, count, and capacity are the same in both branches; only the `ptr`
+    // word differs (null for a zero count, the payload address otherwise).
+    let rank_off = field_offset("rank")?;
+    let count_off = field_offset("count")?;
+    let capacity_off = field_offset("capacity")?;
+    let rank_word = self.builder.const_uint(IrType::U64, 1);
+    let rank_addr = self.add_descriptor_offset(allocation, rank_off);
+    self.builder.store(rank_word, rank_addr);
+    let count_addr = self.add_descriptor_offset(allocation, count_off);
+    self.builder.store(count, count_addr);
+    let capacity_addr = self.add_descriptor_offset(allocation, capacity_off);
+    self.builder.store(count, capacity_addr);
+
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let is_zero = self.builder.eq(count, zero);
+    let zero_block = self.builder.create_block("fill.zero");
+    let nonzero = self.builder.create_block("fill.nonzero");
+    let done = self.builder.create_block("fill.done");
+    self.builder.cond_br(is_zero, zero_block, nonzero);
+
+    self.builder.position_at(zero_block);
+    let null_ptr = self.builder.const_null();
+    self.builder.store(null_ptr, allocation);
+    self.builder.br(done);
+
+    self.builder.position_at(nonzero);
+    let saved_copy_frames = std::mem::replace(&mut self.copy_frames, outer.to_vec());
+    let value_result = self.generate_dynamic_array_element_value(value_expr, element, outer);
+    self.copy_frames = saved_copy_frames;
+    let value = value_result?;
+    let value = self.coerce_fill_value(value, element)?;
+    // A seed read from stored storage is borrowed: the per-slot copies and the
+    // release below must not touch the origin, so the fill takes its own value
+    // (LDP-0003 §3.1.1).
+    let value =
+      if self.type_owns_heap_data(element) && Self::expr_reads_stored_owning_value(value_expr) {
+        self.emit_owned_value_copy(value, element)
+      } else {
+        value
+      };
+    // Materialise an owning seed once before the copy loop: a literal `text`
+    // seed carries its bytes inline, and extracting the data pointer per
+    // iteration would allocate a fresh temporary string on every copy.
+    let value = if self.type_owns_heap_data(element) {
+      let seed_slot = self.builder.alloca(element.clone());
+      self.builder.store(value, seed_slot);
+      self.builder.load(seed_slot, element.clone())
+    } else {
+      value
+    };
+    let elem_size = self.builder.const_uint(IrType::U64, element_size as u64);
+    let payload_is_stack = stack_payload.is_some();
+    let payload = if let Some(slot) = stack_payload {
+      // Count-never-changes stack lowering (LDP-0003 §6.1.3): the frame slot is
+      // the payload; no heap allocation is made.
+      slot
+    } else {
+      if !self.builder.module().has_extern_func("__lale_malloc_u64") {
+        return Err(CompileError::Generic(
+          "`__lale_malloc_u64` is not declared in this module, so a dynamic array payload \
+           cannot be allocated"
+            .to_string(),
+        ));
+      }
+      let bytes = self
+        .builder
+        .checked_mul(count, elem_size, IrType::U64, String::new(), 0, 0);
+      self.emit_checked_alloc_at(bytes, "building a filled array", None, 0, 0, outer)?
+    };
+
+    // Loop: for i in 0..count, store the value at payload + i * element_size.
+    let counter = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, counter);
+    let header = self.builder.create_block("fill.loop");
+    let body = self.builder.create_block("fill.body");
+    let exit = self.builder.create_block("fill.exit");
+    self.builder.br(header);
+
+    self.builder.position_at(header);
+    let i = self.builder.load(counter, IrType::U64);
+    let less = self.builder.lt(i, count);
+    self.builder.cond_br(less, body, exit);
+
+    self.builder.position_at(body);
+    let i_val = self.builder.load(counter, IrType::U64);
+    let offset = self.builder.mul(i_val, elem_size, IrType::U64);
+    let elem_ptr = self.builder.add(payload, offset, IrType::raw_ptr());
+    // Every slot must own an independent payload when the element type owns
+    // heap data: storing the shared seed in N slots would alias N values onto
+    // one buffer, which the per-element destructor would then free N times. The
+    // seed itself is only read here — it belongs to the expression that
+    // produced it (LDP-0003 §3.1.1). A failing copy releases the slots already
+    // filled and the payload (Annex B).
+    let mut frames = outer.to_vec();
+    frames.push(CopyCleanup::Elements {
+      payload,
+      count: i_val,
+      element: element.clone(),
+      payload_is_stack,
+    });
+    let slot_value = if self.type_owns_heap_data(element) {
+      self.emit_owned_value_copy_guarded(value, element, &frames)
+    } else {
+      value
+    };
+    self.builder.store(slot_value, elem_ptr);
+    let one = self.builder.const_uint(IrType::U64, 1);
+    let next = self.builder.add(i_val, one, IrType::U64);
+    self.builder.store(next, counter);
+    self.builder.br(header);
+
+    self.builder.position_at(exit);
+    self.builder.store(payload, allocation);
+    // The seed owns its own buffer. Every slot received an independent deep
+    // copy, so the seed's buffer is no longer needed — release it here, on the
+    // non-zero path only (a zero count never evaluates the seed, and a
+    // statement-end release cannot name a value a skipped branch never defined).
+    // A descriptor *value* must be materialised in a slot first, because the
+    // destructor takes an address (`Destroy` rejects a descriptor value).
+    if self.type_owns_heap_data(element) {
+      self.release_owned_temp(value, element.clone());
+    }
+    self.builder.br(done);
+
+    self.builder.position_at(done);
+    Ok(())
+  }
+
+  /// `of d1 by … by dN elements filled with v` — one compact row-major block,
+  /// with a deep copy of the value per element (LDP-0003 §2.1.2, §2.1.7).
+  fn initialize_dynamic_array_fill_rank_n(
+    &mut self,
+    allocation: ValueId,
+    element: &IrType,
+    rank: u64,
+    arr_lit: &ArrayLiteral,
+    outer: &[CopyCleanup],
+    stack_payload: Option<ValueId>,
+  ) -> CompileResult<()> {
+    let Some(value_expr) = arr_lit.fill.as_deref() else {
+      return Err(CompileError::Generic(
+        "a rank-N fill clause has no fill value".to_string(),
+      ));
+    };
+    let dim_exprs = &arr_lit.fill_dims;
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot store elements of type '{element}' in a dynamic array: the element size is not positive"
+      )));
+    }
+    let fields = crate::ir::dynamic_array_descriptor_fields(rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    let field_offset = |name: &str| -> CompileResult<u64> {
+      fields
+        .iter()
+        .find(|f| f.name == name)
+        .map(|f| f.offset)
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic-array descriptor for rank {rank} has no '{name}' field"
+          ))
+        })
+    };
+
+    let rank_off = field_offset("rank")?;
+    let rank_word = self.builder.const_uint(IrType::U64, rank);
+    let rank_addr = self.add_descriptor_offset(allocation, rank_off);
+    self.builder.store(rank_word, rank_addr);
+
+    // Each extent is stored in its own descriptor word. The zero check comes
+    // **before** the product, so a huge extent next to a zero one cannot trap
+    // (LDP-0003 §2.1.7): the product is only formed when every extent is nonzero.
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let mut counts: Vec<ValueId> = Vec::with_capacity(dim_exprs.len());
+    let mut any_zero = self.builder.const_bool(false);
+    for (index, dim_expr) in dim_exprs.iter().enumerate() {
+      let count = self.generate_expr_with_resolved_type(dim_expr, Some(&IrType::U64));
+      let count_ty = self.get_value_type(count);
+      let count = if count_ty == IrType::U64 {
+        count
+      } else {
+        self.generate_type_conversion(count, count_ty, IrType::U64)
+      };
+      let name = format!("count_{}", index + 1);
+      let off = field_offset(&name)?;
+      let addr = self.add_descriptor_offset(allocation, off);
+      self.builder.store(count, addr);
+      let is_zero = self.builder.eq(count, zero);
+      any_zero = self.builder.or(any_zero, is_zero);
+      counts.push(count);
+    }
+
+    let zero_block = self.builder.create_block("fill.zero");
+    let nonzero = self.builder.create_block("fill.nonzero");
+    let done = self.builder.create_block("fill.done");
+    self.builder.cond_br(any_zero, zero_block, nonzero);
+
+    self.builder.position_at(zero_block);
+    let null_ptr = self.builder.const_null();
+    self.builder.store(null_ptr, allocation);
+    self.builder.br(done);
+
+    self.builder.position_at(nonzero);
+    // Every extent is nonzero here, so the product cannot be zero; a product that
+    // overflows u64 is a clean failure before any allocation.
+    let mut product = self.builder.const_uint(IrType::U64, 1);
+    for count in &counts {
+      product = self
+        .builder
+        .checked_mul(product, *count, IrType::U64, String::new(), 0, 0);
+    }
+    let saved_copy_frames = std::mem::replace(&mut self.copy_frames, outer.to_vec());
+    let value_result = self.generate_dynamic_array_element_value(value_expr, element, outer);
+    self.copy_frames = saved_copy_frames;
+    let value = value_result?;
+    let value = self.coerce_fill_value(value, element)?;
+    // A seed read from stored storage is borrowed: the per-slot copies and the
+    // release below must not touch the origin, so the fill takes its own value
+    // (LDP-0003 §3.1.1).
+    let value =
+      if self.type_owns_heap_data(element) && Self::expr_reads_stored_owning_value(value_expr) {
+        self.emit_owned_value_copy(value, element)
+      } else {
+        value
+      };
+    // Materialise an owning seed once before the copy loop: a literal `text`
+    // seed carries its bytes inline, and extracting the data pointer per
+    // iteration would allocate a fresh temporary string on every copy.
+    let value = if self.type_owns_heap_data(element) {
+      let seed_slot = self.builder.alloca(element.clone());
+      self.builder.store(value, seed_slot);
+      self.builder.load(seed_slot, element.clone())
+    } else {
+      value
+    };
+    if !self.builder.module().has_extern_func("__lale_malloc_u64") && stack_payload.is_none() {
+      return Err(CompileError::Generic(
+        "`__lale_malloc_u64` is not declared in this module, so a dynamic array payload \
+         cannot be allocated"
+          .to_string(),
+      ));
+    }
+    let elem_size = self.builder.const_uint(IrType::U64, element_size as u64);
+    let payload_is_stack = stack_payload.is_some();
+    let payload = if let Some(slot) = stack_payload {
+      // Count-never-changes stack lowering (LDP-0003 §6.1.3): the frame slot is
+      // the payload; no heap allocation is made.
+      slot
+    } else {
+      let bytes = self
+        .builder
+        .checked_mul(product, elem_size, IrType::U64, String::new(), 0, 0);
+      self.emit_checked_alloc_at(bytes, "building a filled array", None, 0, 0, outer)?
+    };
+
+    let counter = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, counter);
+    let header = self.builder.create_block("fill.loop");
+    let body = self.builder.create_block("fill.body");
+    let exit = self.builder.create_block("fill.exit");
+    self.builder.br(header);
+
+    self.builder.position_at(header);
+    let i = self.builder.load(counter, IrType::U64);
+    let less = self.builder.lt(i, product);
+    self.builder.cond_br(less, body, exit);
+
+    self.builder.position_at(body);
+    let i_val = self.builder.load(counter, IrType::U64);
+    let offset = self.builder.mul(i_val, elem_size, IrType::U64);
+    let elem_ptr = self.builder.add(payload, offset, IrType::raw_ptr());
+    let slot_value = if self.type_owns_heap_data(element) {
+      let mut frames = outer.to_vec();
+      frames.push(CopyCleanup::Elements {
+        payload,
+        count: i_val,
+        element: element.clone(),
+        payload_is_stack,
+      });
+      self.emit_owned_value_copy_guarded(value, element, &frames)
+    } else {
+      value
+    };
+    self.builder.store(slot_value, elem_ptr);
+    let one = self.builder.const_uint(IrType::U64, 1);
+    let next = self.builder.add(i_val, one, IrType::U64);
+    self.builder.store(next, counter);
+    self.builder.br(header);
+
+    self.builder.position_at(exit);
+    self.builder.store(payload, allocation);
+    if self.type_owns_heap_data(element) {
+      self.release_owned_temp(value, element.clone());
+    }
+    self.builder.br(done);
+
+    self.builder.position_at(done);
+    Ok(())
+  }
+
+  /// Derive a rectangular literal's per-dimension extents and its flat,
+  /// row-major element list.
+  ///
+  /// Every level below the innermost must be an array literal, and siblings at
+  /// the same depth must have equal length — the invariants that let the
+  /// payload be one compact row-major block. Semantic analysis reports ragged
+  /// rows for a declared rectangular type; the same shape is verified again so
+  /// a literal reaching code generation from another position (a return, say)
+  /// fails with a compile error instead of being truncated.
+  fn rectangular_literal_shape<'e>(
+    rank: u64,
+    arr_lit: &'e ArrayLiteral,
+  ) -> CompileResult<(Vec<u64>, Vec<&'e Expr>)> {
+    let mut extents = vec![arr_lit.elements.len() as u64];
+    let mut level: Vec<&'e Expr> = arr_lit.elements.iter().collect();
+    for depth in 1..rank {
+      let mut extent = 0u64;
+      let mut have_extent = false;
+      let mut next: Vec<&'e Expr> = Vec::new();
+      for expr in &level {
+        let Expr::ArrayLiteral(inner) = expr else {
+          return Err(CompileError::Generic(format!(
+            "a {rank}D dynamic array initialiser must nest array literals {rank} levels deep; \
+             an element at depth {depth} is not an array literal"
+          )));
+        };
+        let length = inner.elements.len() as u64;
+        if !have_extent {
+          extent = length;
+          have_extent = true;
+        } else if extent != length {
+          return Err(CompileError::Generic(
+            "rectangular array initialiser has rows of differing lengths; \
+             a rectangular type requires equal extents in every dimension"
+              .to_string(),
+          ));
+        }
+        next.extend(inner.elements.iter());
+      }
+      // A dimension with no rows has extent zero: the product is then zero and
+      // the descriptor takes the zero-product shape.
+      extents.push(extent);
+      level = next;
+    }
+    Ok((extents, level))
+  }
+
+  /// The compile-time constant of a dynamic-array initialiser, for a global's
+  /// static initialiser (LDP-0003 §2.1.6).
+  ///
+  /// The constant keeps the literal's nesting (`[[1, 2], [3, 4]]` for rank 2), so
+  /// the printed IR renders a folded global exactly like the source literal that
+  /// produced it. `None` means some part is not a compile-time constant — a
+  /// runtime element, a runtime fill count, or an element type with no constant
+  /// spelling — and module load keeps the runtime construction path.
+  ///
+  /// There is no size cap: §2.1.6 requires every constant global to be static,
+  /// so a large literal is folded like any other (the compiler's memory cost is
+  /// the program author's choice).
+  fn dynamic_array_constant(
+    &self,
+    element: &IrType,
+    rank: u64,
+    arr_lit: &ArrayLiteral,
+  ) -> Option<Constant> {
+    let _phase = crate::compiler_oom::PhaseGuard::enter("folding a module-level initialiser");
+    // `[fill N elements with v]` is rank-1 and needs a constant count and value.
+    if let (Some(count_expr), Some(value_expr)) = (&arr_lit.fill_count, &arr_lit.fill) {
+      if rank != 1 {
+        return None;
+      }
+      let count = match self.eval_const_typed(count_expr, Some(&IrType::U64)) {
+        EvalResult::Value(ConstValue::Uint(count)) => count,
+        EvalResult::Value(ConstValue::Int(count)) if count >= 0 => count as u64,
+        _ => return None,
+      };
+      // A zero-count fill does not evaluate its element expression, so it folds
+      // without needing that expression to be constant.
+      if count == 0 {
+        return Some(Constant::Array(Vec::new()));
+      }
+      let value = self.element_constant(value_expr, element)?;
+      return Some(Constant::Array(vec![value; count as usize]));
+    }
+    if arr_lit.fill.is_some() {
+      return None;
+    }
+    // The declared shape gives the extents. A ragged or mis-nested literal is
+    // already a compile error, so a malformed shape stays on the runtime path
+    // here rather than folding something the type does not describe.
+    let (extents, flat) = match Self::rectangular_literal_shape(rank, arr_lit) {
+      Ok(shape) => shape,
+      Err(_) => return None,
+    };
+    let count = if extents.contains(&0) {
+      0
+    } else {
+      extents
+        .iter()
+        .try_fold(1u64, |product, extent| product.checked_mul(*extent))?
+    };
+    if flat.len() as u64 != count {
+      return None;
+    }
+    self.nested_literal_constant(element, rank, arr_lit)
+  }
+
+  /// The constant for one level of a rectangular initialiser.
+  fn nested_literal_constant(
+    &self,
+    element: &IrType,
+    rank: u64,
+    arr_lit: &ArrayLiteral,
+  ) -> Option<Constant> {
+    if rank > 1 {
+      let mut rows = Vec::with_capacity(arr_lit.elements.len());
+      for row in &arr_lit.elements {
+        let inner = match row {
+          Expr::ArrayLiteral(inner) => inner,
+          Expr::Grouped(grouped) => match grouped.as_ref() {
+            Expr::ArrayLiteral(inner) => inner,
+            _ => return None,
+          },
+          _ => return None,
+        };
+        rows.push(self.nested_literal_constant(element, rank - 1, inner)?);
+      }
+      return Some(Constant::Array(rows));
+    }
+    let mut values = Vec::with_capacity(arr_lit.elements.len());
+    for value in &arr_lit.elements {
+      values.push(self.element_constant(value, element)?);
+    }
+    Some(Constant::Array(values))
+  }
+
+  /// The constant for one element expression of the declared element type.
+  ///
+  /// A `text` element is its bytes (materialised in static storage), a struct
+  /// element is its constructor call folded field by field, and a read out of a
+  /// folded aggregate already has that element's constant spelling — so an
+  /// owning element type folds as completely as a scalar one (LDP-0003 §2.1.6).
+  fn element_constant(&self, expr: &Expr, ty: &IrType) -> Option<Constant> {
+    let expr = match expr {
+      Expr::Grouped(inner) => inner.as_ref(),
+      other => other,
+    };
+    // A read out of a constant aggregate: `m[2]` is a row, `pts[2]` is a struct
+    // value. The constant already has the element's shape; only an aggregate
+    // declared type can take it (a scalar read folds through `eval_const`).
+    if matches!(expr, Expr::ArrayIndex(_) | Expr::MemberAccess(_))
+      && let Some(constant) = self.constant_aggregate(expr)
+    {
+      // A constant whose element shape matches an aggregate declared type.
+      let fits = matches!(
+        (&constant, ty),
+        (Constant::Array(_), IrType::DynamicArray { .. })
+          | (
+            Constant::Struct(_) | Constant::Variant { .. },
+            IrType::Struct { .. }
+          )
+      );
+      if fits {
+        return Some(constant);
+      }
+    }
+    // `value of o` over a folded optional aggregate yields that payload. An
+    // absent optional would abort at runtime, so it has no constant.
+    if let Expr::Unary(un) = expr
+      && matches!(un.operator, UnaryOp::ValueOf)
+      && let Some(Constant::Optional(Some(payload))) = self.constant_aggregate(&un.operand)
+    {
+      let fits = matches!(
+        (payload.as_ref(), ty),
+        (Constant::Array(_), IrType::DynamicArray { .. })
+          | (
+            Constant::Struct(_) | Constant::Variant { .. },
+            IrType::Struct { .. }
+          )
+      );
+      if fits {
+        return Some(*payload);
+      }
+    }
+    match ty {
+      IrType::Struct { name } if name == "text" => {
+        let Expr::StringLiteral(literal) = expr else {
+          return None;
+        };
+        let mut text = String::new();
+        for part in &literal.parts {
+          match part {
+            StringPart::Text(chunk) => text.push_str(&chunk.node),
+            // An embedded value would need the runtime's number formatting.
+            StringPart::EmbeddedValue(_) => return None,
+          }
+        }
+        Some(Constant::String(text))
+      }
+      // An enum value is written as a variant constructor under an explicit
+      // `as Enum` conversion: `Nothing as Thing`, `Named("x") as Thing`.
+      IrType::Struct { name } if self.enum_types.contains(name) => {
+        self.enum_variant_constant(expr, name)
+      }
+      IrType::Struct { name } => {
+        // A struct value is written as its constructor call: `Person("ann", 30)`.
+        let Expr::FnCallExpr(call) = expr else {
+          return None;
+        };
+        if call.target.node.len() != 1 || call.target.node[0] != *name {
+          return None;
+        }
+        let fields = self.builder.module().struct_def(name)?.fields.clone();
+        if fields.len() != call.arguments.len() {
+          return None;
+        }
+        let mut values = Vec::with_capacity(fields.len());
+        for ((field_name, field_ty), argument) in fields.iter().zip(&call.arguments) {
+          values.push((
+            field_name.clone(),
+            self.element_constant(argument, field_ty)?,
+          ));
+        }
+        Some(Constant::Struct(values))
+      }
+      // A nested dynamic array is the jagged form (LDP-0003); it folds through
+      // the same literal path as a top-level array global. An identifier seeds
+      // the value from another constant array global. An optional has no
+      // constant spelling yet, and an inline fixed-array field has no
+      // single-value representation to fold into.
+      IrType::DynamicArray { element, rank } => match expr {
+        Expr::ArrayLiteral(literal) => self.dynamic_array_constant(element, *rank, literal),
+        Expr::Identifier(id) => self.array_global_constant(id.name(), ty),
+        _ => None,
+      },
+      IrType::Optional(inner) => match expr {
+        // `nothing` is the absent optional. Its payload is never read, so no
+        // inner constant is needed (LDP-0003 §2.1.6).
+        Expr::NothingExpr => Some(Constant::Optional(None)),
+        other => self
+          .element_constant(other, inner)
+          .map(|value| Constant::Optional(Some(Box::new(value)))),
+      },
+      IrType::Array { .. } | IrType::Void => None,
+      _ => {
+        if let Expr::CharLiteral(literal) = expr {
+          // A `char` is its code point in the IR (a `u32`), so a character
+          // literal folds into any integer element type.
+          return Self::scalar_constant(&ConstValue::Uint(literal.value as u64), ty);
+        }
+        match self.eval_const_typed(expr, Some(ty)) {
+          EvalResult::Value(value) => Self::scalar_constant(&value, ty),
+          EvalResult::Unknown | EvalResult::Trap => None,
+        }
+      }
+    }
+  }
+
+  /// The static initialiser of another constant module-level array
+  /// (`var copy as array of T = seed`).
+  ///
+  /// The analyzer admits this form only when `seed` is never reassigned or
+  /// aliased anywhere in the program, so its declared initial value is its value
+  /// at every use. The folder therefore copies that constant (LDP-0003 §2.1.6).
+  fn array_global_constant(&self, name: &str, expected: &IrType) -> Option<Constant> {
+    let info = self.lookup_var(name)?;
+    let global = self.builder.module().global(info.global_id?)?;
+    if &global.ty != expected || !matches!(global.ty, IrType::DynamicArray { .. }) {
+      return None;
+    }
+    global.initializer.clone()
+  }
+
+  /// The constant for one enum value: a variant constructor under an explicit
+  /// conversion to the enum type (LDP-0003 §2.1.6).
+  ///
+  /// The variant's IR type carries the discriminant at field 0 and the payload
+  /// fields after it, so the constant names that type and copies the fields by
+  /// name. Materialisation then lays it out with the variant's own offsets.
+  fn enum_variant_constant(&self, expr: &Expr, enum_name: &str) -> Option<Constant> {
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    // A typed element position supplies the enum type, so the explicit
+    // `as Enum` conversion is optional here (an array literal still needs it,
+    // because a literal has no element type of its own). When present, the
+    // conversion must name this same enum.
+    let operand = match expr {
+      Expr::Conversion(conversion) => {
+        if TypeInference::type_name_to_string(&conversion.target_type) != enum_name {
+          return None;
+        }
+        let mut inner = &*conversion.operand;
+        while let Expr::Grouped(grouped) = inner {
+          inner = grouped;
+        }
+        inner
+      }
+      other => other,
+    };
+    let (variant_name, arguments): (&str, &[Expr]) = match operand {
+      Expr::Identifier(id) => (id.name(), &[]),
+      Expr::FnCallExpr(call) => {
+        let name = call.target.node.last()?;
+        (name.as_str(), call.arguments.as_slice())
+      }
+      _ => return None,
+    };
+    let discriminant = self
+      .enum_variants
+      .get(enum_name)?
+      .iter()
+      .find(|(name, _)| name == variant_name)?
+      .1;
+    let variant_type = format!("{enum_name}__{variant_name}");
+    let fields = self
+      .builder
+      .module()
+      .struct_def(&variant_type)?
+      .fields
+      .clone();
+    // Field 0 is `__discriminant`; the rest are the payload, in declaration
+    // order.
+    let payload = fields.get(1..)?;
+    if payload.len() != arguments.len() {
+      return None;
+    }
+    let mut values = Vec::with_capacity(fields.len());
+    values.push((
+      "__discriminant".to_string(),
+      Constant::Int(discriminant as i64),
+    ));
+    for ((field_name, field_ty), argument) in payload.iter().zip(arguments) {
+      values.push((
+        field_name.clone(),
+        self.element_constant(argument, field_ty)?,
+      ));
+    }
+    Some(Constant::Variant {
+      variant_type,
+      fields: values,
+    })
+  }
+
+  /// Map a folded scalar onto the constant form its declared type stores.
+  ///
+  /// A numeric literal may reach an element of a different numeric type (Lale
+  /// infers a literal's type from its context), so the conversion happens here
+  /// rather than at materialisation time.
+  fn scalar_constant(value: &ConstValue, ty: &IrType) -> Option<Constant> {
+    let is_unsigned = matches!(ty, IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64);
+    match (ty, value) {
+      (IrType::Bool, ConstValue::Bool(value)) => Some(Constant::Bool(*value)),
+      (IrType::F16 | IrType::F32 | IrType::F64, ConstValue::Float(bits)) => {
+        Some(Constant::Float(f64::from_bits(*bits)))
+      }
+      (IrType::F16 | IrType::F32 | IrType::F64, ConstValue::Int(value)) => {
+        Some(Constant::Float(*value as f64))
+      }
+      (IrType::F16 | IrType::F32 | IrType::F64, ConstValue::Uint(value)) => {
+        Some(Constant::Float(*value as f64))
+      }
+      (_, ConstValue::Int(value)) => Some(if is_unsigned {
+        Constant::Uint(*value as u64)
+      } else {
+        Constant::Int(*value)
+      }),
+      (_, ConstValue::Uint(value)) => Some(if is_unsigned {
+        Constant::Uint(*value)
+      } else {
+        Constant::Int(*value as i64)
+      }),
+      _ => None,
+    }
+  }
+
+  /// Address of a descriptor field: `allocation + offset`.
+  fn add_descriptor_offset(&mut self, allocation: ValueId, offset: u64) -> ValueId {
+    let offset = self.builder.const_int(IrType::I64, offset as i64);
+    self.builder.add(allocation, offset, IrType::raw_ptr())
+  }
+
+  /// Emit `Destroy` for a dynamic array, freeing owning elements first.
+  ///
+  /// The descriptor's own `Destroy` releases the element buffer. When the
+  /// element type owns heap data (`text`, a struct/optional/vector with an
+  /// owning component), every element is recursively destroyed first through
+  /// `Instruction::Destroy { value, ty }` (the interpreter's per-value
+  /// destructor), then the buffer is released as before. `value` is the
+  /// descriptor's address at every call site (a variable slot, a global, or a
+  /// materialised temporary).
+  fn emit_dynamic_array_destroy(&mut self, value: ValueId, ty: IrType) {
+    if let IrType::DynamicArray { element, rank } = &ty
+      && self.type_owns_heap_data(element)
+    {
+      let element = (**element).clone();
+      let rank = *rank;
+      self.emit_dynamic_array_element_destroy_loop(value, &element, rank);
+    }
+    self.builder.destroy(value, ty);
+  }
+
+  /// Destroy every element of the array whose descriptor lives at `descriptor`.
+  fn emit_dynamic_array_element_destroy_loop(
+    &mut self,
+    descriptor: ValueId,
+    element: &IrType,
+    rank: u64,
+  ) {
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot destroy elements of '{element}': element size {element_size} is not positive");
+    }
+    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank {rank}"),
+    };
+    let ptr_offset = match fields.iter().find(|field| field.name == "ptr") {
+      Some(field) => field.offset,
+      None => ice!("dynamic-array descriptor for rank {rank} has no 'ptr' field"),
+    };
+    let payload_address = self.add_descriptor_offset(descriptor, ptr_offset);
+    let payload = self.builder.load(payload_address, IrType::raw_ptr());
+    let count = self.load_dynamic_array_count_i64(descriptor, rank);
+
+    let counter = self.builder.alloca(IrType::I64);
+    let zero = self.builder.const_int(IrType::I64, 0);
+    self.builder.store(zero, counter);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+
+    let condition = self.builder.create_block("destroy.elements.cond");
+    let body = self.builder.create_block("destroy.elements.body");
+    let exit = self.builder.create_block("destroy.elements.exit");
+    self.builder.br(condition);
+
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::I64);
+    let more = self.builder.lt(index, count);
+    self.builder.cond_br(more, body, exit);
+
+    self.builder.position_at(body);
+    let index = self.builder.load(counter, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let address = self.builder.add(payload, offset, IrType::raw_ptr());
+    if matches!(element, IrType::DynamicArray { .. }) {
+      // A nested array is a descriptor stored inline in the payload. Destroy it
+      // through its address so the recursion reaches its own elements and
+      // buffer; a loaded descriptor value owns no addressable payload.
+      self.emit_dynamic_array_destroy(address, element.clone());
+    } else {
+      let value = self.builder.load(address, element.clone());
+      self.builder.destroy(value, element.clone());
+    }
+    let index = self.builder.load(counter, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+
+    self.builder.position_at(exit);
+  }
+
+  /// Deep-copy a dynamic array value, copying owning elements one at a time.
+  ///
+  /// `source` is a descriptor value (a by-value parameter, a loaded variable, or
+  /// a returned global) or a descriptor address (a nested element of a jagged
+  /// array); a pointer is loaded first. Non-owning element types keep the
+  /// word-level `DeepCopy` path. An owning element type gets a fresh buffer whose
+  /// elements are each copied in turn, recursing through a nested array element
+  /// so a jagged copy never aliases an inner row. The zero-product shape stays a
+  /// null `ptr` with no allocation.
+  fn emit_dynamic_array_deep_copy(&mut self, source: ValueId, array_type: &IrType) -> ValueId {
+    self.emit_dynamic_array_deep_copy_guarded(source, array_type, &[])
+  }
+
+  /// [`Self::emit_dynamic_array_deep_copy`] carrying the enclosing partial
+  /// copies, so a failed allocation anywhere in the recursion releases them
+  /// before the abort (LDP-0003 Z3.17).
+  fn emit_dynamic_array_deep_copy_guarded(
+    &mut self,
+    source: ValueId,
+    array_type: &IrType,
+    outer: &[CopyCleanup],
+  ) -> ValueId {
+    let IrType::DynamicArray { element, rank } = array_type else {
+      ice!("emit_dynamic_array_deep_copy called with non-array type '{array_type}'");
+    };
+    // A pointer source is a descriptor address; a reference source is a pointer
+    // too (the reference value). Load the descriptor value so both the
+    // word-level copy and the per-element loop see the same shape.
+    let source = match self.get_value_type(source) {
+      IrType::Ptr(_) | IrType::Reference { .. } => self.builder.load(source, array_type.clone()),
+      _ => source,
+    };
+    // A non-owning element type needs no per-element copy, so the word-level
+    // `DeepCopy` is enough — but only when this copy stands alone. Inside an
+    // enclosing copy it must still be built element by element: the enclosing
+    // partial payload has to be releasable if one of these allocations fails
+    // (LDP-0003 Annex B, Z3.17).
+    if !self.type_owns_heap_data(element) && outer.is_empty() {
+      return self.builder.deep_copy(source, array_type.clone());
+    }
+    let element = (**element).clone();
+    let rank = *rank;
+
+    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank {rank}"),
+    };
+    let descriptor_name = array_type.to_string();
+    let mut words = Vec::with_capacity(fields.len());
+    for (index, _field) in fields.iter().enumerate() {
+      let word_type = if index == 0 {
+        IrType::raw_ptr()
+      } else {
+        IrType::U64
+      };
+      words.push(
+        self
+          .builder
+          .extract_field(source, &descriptor_name, index as u32, word_type),
+      );
+    }
+    let source_payload = words[0];
+
+    let mut count: Option<ValueId> = None;
+    for (index, field) in fields.iter().enumerate() {
+      if field.name == "count" || field.name.starts_with("count_") {
+        count = Some(match count {
+          None => words[index],
+          Some(product) => {
+            self
+              .builder
+              .checked_mul(product, words[index], IrType::U64, String::new(), 0, 0)
+          }
+        });
+      }
+    }
+    let count = match count {
+      Some(count) => count,
+      None => ice!("dynamic-array descriptor for rank {rank} has no count field"),
+    };
+
+    let element_size = self.ir_type_size(&element);
+    if element_size <= 0 {
+      ice!("cannot deep-copy elements of '{element}': element size {element_size} is not positive");
+    }
+
+    // Allocate the destination payload, preserving the zero-product shape: a
+    // zero count keeps a null pointer and allocates nothing.
+    let payload_slot = self.builder.alloca(IrType::raw_ptr());
+    let zero_count = self.builder.const_uint(IrType::U64, 0);
+    let is_empty = self.builder.eq(count, zero_count);
+    let empty_block = self.builder.create_block("dyncopy.empty");
+    let alloc_block = self.builder.create_block("dyncopy.alloc");
+    let merge_block = self.builder.create_block("dyncopy.merge");
+    self.builder.cond_br(is_empty, empty_block, alloc_block);
+
+    self.builder.position_at(empty_block);
+    let null = self.builder.const_null();
+    self.builder.store(null, payload_slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(alloc_block);
+    if !self.builder.module().has_extern_func("__lale_malloc_u64") {
+      ice!(
+        "`__lale_malloc_u64` is not declared in this module, so a dynamic array copy \
+         cannot allocate its payload"
+      );
+    }
+    let element_size_u64 = self.builder.const_uint(IrType::U64, element_size as u64);
+    let bytes = self
+      .builder
+      .checked_mul(count, element_size_u64, IrType::U64, String::new(), 0, 0);
+    let allocation = match self.emit_checked_alloc_at(bytes, "copying an array", None, 0, 0, outer)
+    {
+      Ok(allocation) => allocation,
+      // The only failure is a module without `__lale_malloc_u64`, which the check
+      // above already rejects, so reaching this is a compiler bug.
+      Err(error) => ice!("cannot allocate a dynamic-array copy: {error}"),
+    };
+    self.builder.store(allocation, payload_slot);
+    self.builder.br(merge_block);
+
+    self.builder.position_at(merge_block);
+    let destination_payload = self.builder.load(payload_slot, IrType::raw_ptr());
+
+    let counter = self.builder.alloca(IrType::I64);
+    let zero = self.builder.const_int(IrType::I64, 0);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+    let count = self.builder.bitcast(count, IrType::I64);
+    self.builder.store(zero, counter);
+
+    let condition = self.builder.create_block("dyncopy.cond");
+    let body = self.builder.create_block("dyncopy.body");
+    let exit = self.builder.create_block("dyncopy.exit");
+    self.builder.br(condition);
+
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::I64);
+    let more = self.builder.lt(index, count);
+    self.builder.cond_br(more, body, exit);
+
+    self.builder.position_at(body);
+    let index = self.builder.load(counter, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let source_address = self.builder.add(source_payload, offset, IrType::raw_ptr());
+    // This frame's own partial copy, plus the enclosing ones, is what an
+    // element's allocation failure has to release: `index` elements are already
+    // stored, and the element being copied now is not.
+    let mut frames = outer.to_vec();
+    frames.push(CopyCleanup::Elements {
+      payload: destination_payload,
+      count: index,
+      element: element.clone(),
+      payload_is_stack: false,
+    });
+    let copied = if matches!(element, IrType::DynamicArray { .. }) {
+      // Recurse through the inner descriptor's address so an owning innermost
+      // element (text in a nested array) is copied too, never aliased.
+      self.emit_dynamic_array_deep_copy_guarded(source_address, &element, &frames)
+    } else {
+      let value = self.builder.load(source_address, element.clone());
+      self.emit_owned_value_copy_guarded(value, &element, &frames)
+    };
+    let destination_address = self
+      .builder
+      .add(destination_payload, offset, IrType::raw_ptr());
+    self.builder.store(copied, destination_address);
+    let index = self.builder.load(counter, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+
+    self.builder.position_at(exit);
+    let mut destination_words = words;
+    destination_words[0] = destination_payload;
+    self
+      .builder
+      .build_dynamic_array_value(array_type.clone(), destination_words)
+  }
+
+  /// Deep-copy an in-register value, recursing through dynamic-array fields
+  /// with `emit_dynamic_array_deep_copy` so an owning element type (`text`, a
+  /// nested array, a struct with an owning field) is copied element by element
+  /// instead of being aliased (LDP-0003 §3.1.1).
+  ///
+  /// The interpreter's `DeepCopy` copies a descriptor's payload word by word,
+  /// which is complete only for a scalar element type; when an aggregate holds
+  /// a descriptor field, the type-directed copy has to happen here.
+  fn emit_owned_value_copy(&mut self, value: ValueId, ty: &IrType) -> ValueId {
+    let frames = self.copy_frames.clone();
+    self.emit_owned_value_copy_guarded(value, ty, &frames)
+  }
+
+  /// [`Self::emit_owned_value_copy`] carrying the enclosing partial copies, so a
+  /// failing `text` / `binary` copy releases them before the abort — the same
+  /// cleanup the array-payload allocation runs (LDP-0003 Annex B).
+  fn emit_owned_value_copy_guarded(
+    &mut self,
+    value: ValueId,
+    ty: &IrType,
+    cleanup: &[CopyCleanup],
+  ) -> ValueId {
+    match ty {
+      IrType::DynamicArray { .. } => self.emit_dynamic_array_deep_copy_guarded(value, ty, cleanup),
+      IrType::Optional(inner) if self.type_owns_heap_data(inner) => {
+        self.emit_optional_deep_copy_guarded(value, inner, cleanup)
+      }
+      IrType::Struct { name } if name == "text" || name == "binary" => {
+        self.emit_checked_bytes_copy(value, name, cleanup)
+      }
+      // An enum value's field list depends on its **active variant**, so the
+      // copy dispatches on the discriminant and rebuilds the variant, exactly as
+      // the destructor does (T-044). Keeping it compiled lets a failing payload
+      // copy run the enclosing cleanup chain (LDP-0003 Annex B).
+      IrType::Struct { name } if self.enum_variants.contains_key(name) => {
+        let cases: EnumVariantFields = self
+          .enum_variant_payload_fields(name)
+          .into_iter()
+          .map(|(variant, index, fields)| {
+            let owning = fields
+              .iter()
+              .filter(|(_, field_ty)| self.type_owns_heap_data(field_ty))
+              .cloned()
+              .collect::<Vec<_>>();
+            (variant, index, owning)
+          })
+          .filter(|(_, _, owning)| !owning.is_empty())
+          .collect();
+        if cases.is_empty() {
+          // No variant owns a buffer, so the word copy is complete.
+          return self.builder.deep_copy(value, ty.clone());
+        }
+
+        let enum_type = IrType::struct_ref(name);
+        let slot = self.builder.alloca(enum_type.clone());
+        self.builder.store(value, slot);
+        let disc = self
+          .builder
+          .extract_field(value, name.as_str(), 0u32, IrType::I64);
+        let done = self.builder.create_block("copy.enum.done");
+        for (variant, index, owning) in cases {
+          let variant_ty = format!("{name}__{variant}");
+          let index_value = self.builder.const_int(IrType::I64, index as i64);
+          let is_this = self.builder.eq(disc, index_value);
+          let case = self.builder.create_block(format!("copy.enum.{variant}"));
+          let next = self
+            .builder
+            .create_block(format!("copy.enum.{variant}.next"));
+          self.builder.cond_br(is_this, case, next);
+          self.builder.position_at(case);
+
+          let all_fields: Vec<(u32, IrType)> = match self.builder.module().struct_def(&variant_ty) {
+            Some(def) => def
+              .fields
+              .iter()
+              .enumerate()
+              .map(|(position, (_, field_ty))| (position as u32, field_ty.clone()))
+              .collect(),
+            None => ice!("no struct definition for '{variant_ty}' while copying an enum"),
+          };
+          let variant_value = self.builder.load(slot, IrType::struct_ref(&variant_ty));
+          let mut frames = cleanup.to_vec();
+          let mut rebuilt = Vec::with_capacity(all_fields.len());
+          for (field_index, field_ty) in all_fields {
+            let field =
+              self
+                .builder
+                .extract_field(variant_value, &variant_ty, field_index, field_ty.clone());
+            if owning.iter().any(|(owned, _)| *owned == field_index) {
+              let copied = self.emit_owned_value_copy_guarded(field, &field_ty, &frames);
+              frames.push(CopyCleanup::Value {
+                value: copied,
+                ty: field_ty.clone(),
+              });
+              rebuilt.push(copied);
+            } else {
+              rebuilt.push(field);
+            }
+          }
+          let copied = self.builder.build_struct_value(&variant_ty, rebuilt);
+          self.builder.store(copied, slot);
+          self.builder.br(done);
+          self.builder.position_at(next);
+        }
+        self.builder.br(done);
+        self.builder.position_at(done);
+        self.builder.load(slot, enum_type)
+      }
+      IrType::Struct { name } => {
+        let fields: Vec<(String, IrType)> = match self.builder.module().struct_def(name) {
+          Some(def) => def.fields.clone(),
+          None => ice!("no struct definition for '{name}' while copying its value"),
+        };
+        let mut copied = Vec::with_capacity(fields.len());
+        // A field copied earlier must be released if a later field's copy
+        // fails, so each owning field joins the cleanup chain before the next
+        // one is attempted (LDP-0003 Annex B).
+        let mut frames = cleanup.to_vec();
+        for (index, (_, field_ty)) in fields.iter().enumerate() {
+          let field = self
+            .builder
+            .extract_field(value, name, index as u32, field_ty.clone());
+          let copied_field = self.emit_owned_value_copy_guarded(field, field_ty, &frames);
+          if self.type_owns_heap_data(field_ty) {
+            frames.push(CopyCleanup::Value {
+              value: copied_field,
+              ty: field_ty.clone(),
+            });
+          }
+          copied.push(copied_field);
+        }
+        self.builder.build_struct_value(name, copied)
+      }
+      _ => self.builder.deep_copy(value, ty.clone()),
+    }
+  }
+
+  /// Deep-copy a `text` / `binary` value into a **fresh, checked** buffer.
+  ///
+  /// `DeepCopy` allocates inside the interpreter, where an allocation failure
+  /// cannot run the enclosing partial-copy cleanup. Spelling the copy out —
+  /// allocate, copy the bytes, terminate, rebuild the value — makes it a
+  /// compiled check, so a failure releases `cleanup` before the abort and
+  /// `--alloc-fail-at` can reach it (LDP-0003 Annex B, Z3.17).
+  fn emit_checked_bytes_copy(
+    &mut self,
+    value: ValueId,
+    name: &str,
+    cleanup: &[CopyCleanup],
+  ) -> ValueId {
+    let is_text = name == "text";
+    let source = self
+      .builder
+      .extract_field(value, name, 0, IrType::raw_ptr());
+    let bytes = self.builder.extract_field(value, name, 1, IrType::U64);
+    let chars = is_text.then(|| self.builder.extract_field(value, name, 2, IrType::U64));
+
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let one = self.builder.const_uint(IrType::U64, 1);
+    // `text` is null-terminated at `ptr[bytes]` (ABI §3); `binary` is exact.
+    let total = if is_text {
+      self.builder.add(bytes, one, IrType::U64)
+    } else {
+      bytes
+    };
+    let operation = format!("copying a {name} value");
+    let allocation = match self.emit_checked_alloc_at(total, &operation, None, 0, 0, cleanup) {
+      Ok(allocation) => allocation,
+      // The only failure is a module without `__lale_malloc_u64`, which every
+      // module that owns heap data declares.
+      Err(error) => ice!("cannot allocate a {name} copy: {error}"),
+    };
+
+    // Byte-by-byte: the IR carries no memcpy an arbitrary module is guaranteed to
+    // define, and this keeps the copy self-contained.
+    let counter = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, counter);
+    let condition = self.builder.create_block("bytescopy.cond");
+    let body = self.builder.create_block("bytescopy.body");
+    let exit = self.builder.create_block("bytescopy.exit");
+    self.builder.br(condition);
+
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::U64);
+    let more = self.builder.lt(index, bytes);
+    self.builder.cond_br(more, body, exit);
+
+    self.builder.position_at(body);
+    let index = self.builder.load(counter, IrType::U64);
+    let source_address = self.builder.add(source, index, IrType::raw_ptr());
+    let byte = self.builder.load(source_address, IrType::U8);
+    let index = self.builder.load(counter, IrType::U64);
+    let destination_address = self.builder.add(allocation, index, IrType::raw_ptr());
+    self.builder.store(byte, destination_address);
+    let index = self.builder.load(counter, IrType::U64);
+    let next = self.builder.add(index, one, IrType::U64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+
+    self.builder.position_at(exit);
+    if is_text {
+      let end = self.builder.add(allocation, bytes, IrType::raw_ptr());
+      let terminator = self.builder.const_uint(IrType::U8, 0);
+      self.builder.store(terminator, end);
+    }
+
+    let mut copied = vec![allocation, bytes];
+    if let Some(chars) = chars {
+      copied.push(chars);
+    }
+    self.builder.build_struct_value(name, copied)
+  }
+
+  /// Clear a descriptor in place so it denotes the zero-product shape: a null
+  /// `ptr` and zero extents. Used when a returned local's payload transfers to
+  /// the caller — the slot is dead from that point on, and a fully cleared
+  /// descriptor keeps every later destructor (and its element loop) a no-op.
+  fn emit_dynamic_array_clear_descriptor(&mut self, descriptor: ValueId, rank: u64) {
+    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank {rank}"),
+    };
+    let null = self.builder.const_null();
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    for field in fields {
+      let address = self.add_descriptor_offset(descriptor, field.offset);
+      if field.name == "ptr" {
+        self.builder.store(null, address);
+      } else {
+        self.builder.store(zero, address);
+      }
+    }
+  }
+
+  /// Load the live element count (product of the extent words) from a descriptor
+  /// address, as `i64`.
+  ///
+  /// Destructors read descriptors that may still be in their initial, zeroed
+  /// state (a loop body's `var` slot before its first construction), where the
+  /// memory model materialises an unset word as a plain integer. Loading the
+  /// extents as `i64` keeps the count comparable in the same value space as the
+  /// loop counter, so a zeroed descriptor never needs an integer variant
+  /// conversion it cannot express.
+  fn load_dynamic_array_count_i64(&mut self, descriptor: ValueId, rank: u64) -> ValueId {
+    let fields = match crate::ir::dynamic_array_descriptor_fields(rank) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank {rank}"),
+    };
+    let mut count: Option<ValueId> = None;
+    for field in fields
+      .iter()
+      .filter(|field| field.name == "count" || field.name.starts_with("count_"))
+    {
+      let address = self.add_descriptor_offset(descriptor, field.offset);
+      let word = self.builder.load(address, IrType::I64);
+      count = Some(match count {
+        None => word,
+        Some(product) => self.builder.mul(product, word, IrType::I64),
+      });
+    }
+    match count {
+      Some(count) => count,
+      None => ice!("dynamic-array descriptor for rank {rank} has no count field"),
+    }
+  }
+
+  /// Emit a run-time abort: write `message` to stderr, then exit with code 1.
+  ///
+  /// This is the same two-call shape `assert` uses outside a test case, so the
+  /// failure is real IR and an AOT backend produces it identically — no
+  /// interpreter-only path is involved.
+  fn emit_runtime_abort(&mut self, message: &str) {
+    let text = self.builder.const_string(message.to_string());
+    let ptr = self.builder.text_get_ptr(text);
+    let length = self.builder.text_get_bytes(text);
+    let fd = self.builder.const_int(IrType::I32, 2);
+    self
+      .builder
+      .call_named("write", vec![fd, ptr, length], IrType::I64);
+    let code = self.builder.const_int(IrType::I32, 1);
+    self.builder.call_void_named("__lale_exit", vec![code]);
+  }
+
+  /// Copy an owning array value into an `inline` field's own bytes:
+  /// `s.values = other` (LDP-0003 §3.2.1).
+  ///
+  /// The right side is evaluated once. Its element count is checked against the
+  /// declared extent product **before** any element is written, so a mismatch
+  /// aborts with the field untouched. Inline element types own nothing in 1.0.0
+  /// (§3.2.4), so the copy is element-wise and shallow. A value the statement
+  /// owns — a literal, or an rvalue such as `copy of s2.values` — is released
+  /// after the copy; a borrowed origin is left alone.
+  fn emit_inline_field_whole_assignment(
+    &mut self,
+    field_address: ValueId,
+    field_ir: &IrType,
+    dynamic_type: &IrType,
+    field_name: &str,
+    value: &Expr,
+    location: &SourceLocation,
+  ) -> CompileResult<()> {
+    let IrType::DynamicArray { element, rank } = dynamic_type else {
+      return Err(CompileError::Generic(format!(
+        "an inline field copy needs an array type, got '{dynamic_type}'"
+      )));
+    };
+    let dims = Self::array_dimensions_from_ir_type(field_ir);
+    let expected: u64 = dims.iter().map(|extent| *extent as u64).product();
+
+    // The source descriptor's address: a named array, an element, a reference,
+    // a `.dimensions` result (borrowed), or a materialised rvalue.
+    let (source_address, owned_source) = match self.dynamic_array_storage(value)? {
+      Some((address, _storage_type)) => (address, false),
+      None => {
+        let owned = self.generate_owned_dynamic_array_value(value, dynamic_type)?;
+        let slot = self.builder.alloca(dynamic_type.clone());
+        self.builder.store(owned, slot);
+        (slot, true)
+      }
+    };
+
+    let source_count = self.load_dynamic_array_count_i64(source_address, *rank);
+    let expected_value = self.builder.const_int(IrType::I64, expected as i64);
+    let mismatched = self.builder.ne(source_count, expected_value);
+    let fail_block = self.builder.create_block("inline.field.shape.fail");
+    let copy_block = self.builder.create_block("inline.field.shape.ok");
+    self.builder.cond_br(mismatched, fail_block, copy_block);
+
+    self.builder.position_at(fail_block);
+    let description = if dims.len() > 1 {
+      let rendered = dims
+        .iter()
+        .map(|extent| extent.to_string())
+        .collect::<Vec<_>>()
+        .join(" by ");
+      format!("{rendered} elements")
+    } else {
+      format!("{expected} element(s)")
+    };
+    self.emit_runtime_abort(&format!(
+      "ERROR at {}:{}:{}: inline field '{field_name}' declares {description}, but the assigned \
+       array has a different element count",
+      location.source_file, location.line, location.col
+    ));
+
+    self.builder.position_at(copy_block);
+    let fields = match crate::ir::dynamic_array_descriptor_fields(*rank) {
+      Some(fields) => fields,
+      None => ice!("no dynamic-array descriptor layout for rank {rank}"),
+    };
+    let ptr_offset = match fields.iter().find(|field| field.name == "ptr") {
+      Some(field) => field.offset,
+      None => ice!("dynamic-array descriptor for rank {rank} has no 'ptr' field"),
+    };
+    let payload_address = self.add_descriptor_offset(source_address, ptr_offset);
+    let payload = self.builder.load(payload_address, IrType::raw_ptr());
+
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      ice!("cannot copy elements of '{element}': element size {element_size} is not positive");
+    }
+    let counter = self.builder.alloca(IrType::I64);
+    let zero = self.builder.const_int(IrType::I64, 0);
+    self.builder.store(zero, counter);
+    let one = self.builder.const_int(IrType::I64, 1);
+    let stride = self.builder.const_int(IrType::I64, element_size);
+
+    let condition = self.builder.create_block("inline.field.copy.cond");
+    let body = self.builder.create_block("inline.field.copy.body");
+    let exit = self.builder.create_block("inline.field.copy.exit");
+    self.builder.br(condition);
+
+    self.builder.position_at(condition);
+    let index = self.builder.load(counter, IrType::I64);
+    let more = self.builder.lt(index, expected_value);
+    self.builder.cond_br(more, body, exit);
+
+    self.builder.position_at(body);
+    let index = self.builder.load(counter, IrType::I64);
+    let offset = self.builder.mul(index, stride, IrType::I64);
+    let source_element = self.builder.add(payload, offset, IrType::raw_ptr());
+    let element_value = self.builder.load(source_element, element.as_ref().clone());
+    let destination = self.builder.add(field_address, offset, IrType::raw_ptr());
+    self.builder.store(element_value, destination);
+    let index = self.builder.load(counter, IrType::I64);
+    let next = self.builder.add(index, one, IrType::I64);
+    self.builder.store(next, counter);
+    self.builder.br(condition);
+
+    self.builder.position_at(exit);
+
+    if owned_source {
+      self.emit_dynamic_array_destroy(source_address, dynamic_type.clone());
+    }
+    Ok(())
+  }
+
+  /// Whether a value of this type owns heap data of its own.
+  ///
+  /// Ownership matters in two places. A dynamic array's element type owns
+  /// buffers when it needs per-element copy and destruction (LDP-0003
+  /// §3.1.2): `text`, `binary`, a struct with an owning field, a nested array, an
+  /// owning optional, or a vector with an owning component. A returned local
+  /// of such a type hands its buffers to the caller instead of letting the
+  /// frame cleanup free them (LDP-0003 §3.1.2). A scalar-only struct, a scalar
+  /// optional, or a scalar aggregate owns nothing and is safe under a word-level
+  /// buffer copy/destroy.
+  fn type_owns_heap_data(&self, ty: &IrType) -> bool {
+    match ty {
+      IrType::DynamicArray { .. } => true,
+      IrType::Struct { name } => {
+        if name == "text" || name == "binary" {
+          return true;
+        }
+        // See `type_owns_dynamic_array`: an enum's ownership is a property of its
+        // variants, not of its word slot (T-044).
+        if self.enum_variants.contains_key(name) {
+          return self
+            .enum_variant_payload_fields(name)
+            .iter()
+            .any(|(_, _, fields)| {
+              fields
+                .iter()
+                .any(|(_, field_ty)| self.type_owns_heap_data(field_ty))
+            });
+        }
+        self.builder.module().struct_def(name).is_some_and(|def| {
+          def
+            .fields
+            .iter()
+            .any(|(_, field_ty)| self.type_owns_heap_data(field_ty))
+        })
+      }
+      IrType::Optional(inner) => self.type_owns_heap_data(inner),
+      IrType::Array { element, .. } => self.type_owns_heap_data(element),
+      _ => false,
+    }
+  }
+
+  /// Where a returned dynamic array's payload lives.
+  ///
+  /// A local (or a by-value parameter copy) transfers to the caller. A global —
+  /// including an imported global — is shared storage, so the return copies it.
+  /// Anything else is an rvalue this frame already owns and moves out as-is.
+  fn dynamic_array_return_source(&mut self, expr: &Expr) -> DynamicArrayReturnSource {
+    match expr {
+      Expr::Identifier(id) if id.path.len() == 1 => {
+        let name = id.name();
+        if let Some(info) = self.lookup_var(name) {
+          if matches!(info.var_type, IrType::DynamicArray { .. }) {
+            return match info.global_id {
+              Some(_) => DynamicArrayReturnSource::Global,
+              // A switch payload binding views the enum's payload; the enum keeps
+              // it, so the return copies (T-044).
+              None if self.borrowed_bindings.contains(&info.allocation) => {
+                DynamicArrayReturnSource::Borrowed
+              }
+              None => DynamicArrayReturnSource::Local(info.allocation),
+            };
+          }
+          return DynamicArrayReturnSource::OwnedRvalue;
+        }
+        // Not in scope: an imported global of array type is shared storage, so
+        // it is copied, never moved-from.
+        if self.lookup_imported_global(name).is_some() {
+          return DynamicArrayReturnSource::Global;
+        }
+        DynamicArrayReturnSource::OwnedRvalue
+      }
+      Expr::Grouped(inner) => self.dynamic_array_return_source(inner),
+      // `.dimensions` builds a fresh owning array, so returning it transfers its
+      // payload. Every other member access and every index reaches a value owned
+      // by its container, so the return copies rather than moving the container's
+      // payload (LDP-0003 §3.1.2).
+      Expr::MemberAccess(access)
+        if access.member.node == "dimensions"
+          && is_array_type_str(&self.lookup_expr_type(&access.object)) =>
+      {
+        DynamicArrayReturnSource::OwnedRvalue
+      }
+      Expr::ArrayIndex(_) | Expr::MemberAccess(_) => DynamicArrayReturnSource::Borrowed,
+      // `value of o` reads the payload out of a stored optional, so the
+      // descriptor still belongs to `o`; a temporary optional's payload is
+      // already an independent copy (`ValueOf` copies it).
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::ValueOf) => {
+        if Self::expr_is_owned_place(&un.operand) {
+          DynamicArrayReturnSource::Borrowed
+        } else {
+          DynamicArrayReturnSource::OwnedRvalue
+        }
+      }
+      _ => DynamicArrayReturnSource::OwnedRvalue,
+    }
+  }
+
+  /// Element and rank of an array value, reading through a reference
+  /// (LDP-0003 §3.1.4). `None` for every other type.
+  fn array_view(ty: &IrType) -> Option<(&IrType, u64)> {
+    ty.dynamic_array_element_and_rank()
+  }
+
+  /// The IR type of a dynamic-array operand used as an index target (or read as
+  /// an array value).
+  ///
+  /// A variable (local or global), a reference to an array, a **partial** index
+  /// that lands on a rectangular row or plane (LDP-0003 §2.1.7), or a stored
+  /// inner array (`rows[1]` of a jagged array). A call result is not storage: it
+  /// is materialised by `dynamic_array_operand_storage` when code is generated
+  /// for it.
+  fn dynamic_array_operand_type(&self, expr: &Expr) -> Option<IrType> {
+    match expr {
+      Expr::Identifier(id) => {
+        let info = self.lookup_var(id.name())?;
+        let ty = match &info.var_type {
+          IrType::Reference { target } => target.as_ref().clone(),
+          other => other.clone(),
+        };
+        matches!(ty, IrType::DynamicArray { .. }).then_some(ty)
+      }
+      Expr::Grouped(inner) => self.dynamic_array_operand_type(inner),
+      Expr::ArrayIndex(index) => {
+        let base = self.dynamic_array_operand_type(&index.array)?;
+        let ty = Self::index_type_after_indices(&base, index.indices.len())?;
+        matches!(ty, IrType::DynamicArray { .. }).then_some(ty)
+      }
+      Expr::MemberAccess(_) => {
+        // A reference-typed field reads as its target array without a copy
+        // (LDP-0003 §3.1.4). Owning array fields stay gated in semantic
+        // analysis, so only the reference spelling reaches here.
+        let type_str = self.lookup_expr_type(expr);
+        if type_str.is_empty() || type_str == "unknown" {
+          return None;
+        }
+        let ty = self.type_string_to_ir_type(&type_str);
+        let target = match ty {
+          IrType::Reference { target } => *target,
+          other => other,
+        };
+        matches!(target, IrType::DynamicArray { .. }).then_some(target)
+      }
+      _ => None,
+    }
+  }
+
+  /// The IR type reached by applying `index_count` indices to `ty`.
+  ///
+  /// A rectangular layer indexed partially leaves a lower-rank array of the same
+  /// element type; a full layer descends into the element and continues with any
+  /// remaining indices. Returns `None` when an index is applied past a scalar.
+  fn index_type_after_indices(ty: &IrType, index_count: usize) -> Option<IrType> {
+    let mut ty = ty.clone();
+    let mut remaining = index_count;
+    while remaining > 0 {
+      let IrType::DynamicArray { element, rank } = ty else {
+        return None;
+      };
+      let rank = rank as usize;
+      if remaining < rank {
+        return Some(IrType::dynamic_array(
+          (*element).clone(),
+          (rank - remaining) as u64,
+        ));
+      }
+      remaining -= rank;
+      ty = *element;
+    }
+    Some(ty)
+  }
+
+  /// Walk a chain of indices over one or more dynamic-array layers.
+  ///
+  /// `descriptor` is the outermost descriptor's address. Each layer consumes its
+  /// own rank of indices, with a per-dimension bounds check. Consuming **fewer**
+  /// than the rank is a rectangular partial index: `m[i]` designates the stored
+  /// row or plane (LDP-0003 §2.1.7), so a borrowed rank-reduced descriptor is
+  /// synthesised in a frame slot — its `ptr` points into the origin's payload
+  /// and it owns nothing. A full layer descends into the element and continues
+  /// when further indices remain; only a nested (jagged) element type can be
+  /// indexed again. The result is the address and type of the denoted value: a
+  /// scalar address for a full index, or a `DynamicArray` for a partial index.
+  fn dynamic_array_index_walk(
+    &mut self,
+    descriptor: ValueId,
+    array_type: &IrType,
+    indices: &[Expr],
+    location: &SourceLocation,
+  ) -> CompileResult<(ValueId, IrType)> {
+    let mut current = descriptor;
+    let mut current_type = array_type.clone();
+    let mut consumed = 0usize;
+    while consumed < indices.len() {
+      let IrType::DynamicArray { element, rank } = &current_type else {
+        return Err(CompileError::Generic(format!(
+          "`[...]` was applied past the innermost element type '{current_type}'"
+        )));
+      };
+      let element = (**element).clone();
+      let rank = *rank;
+      let remaining = indices.len() - consumed;
+      if (remaining as u64) < rank {
+        let mut index_values = Vec::with_capacity(remaining);
+        for index_expr in &indices[consumed..] {
+          index_values
+            .push(self.try_generate_expr_with_resolved_type(index_expr, Some(&IrType::I64))?);
+        }
+        return self.dynamic_array_partial_descriptor(
+          current,
+          &element,
+          rank,
+          &index_values,
+          location,
+        );
+      }
+      let mut index_values = Vec::with_capacity(rank as usize);
+      for index_expr in &indices[consumed..consumed + rank as usize] {
+        index_values
+          .push(self.try_generate_expr_with_resolved_type(index_expr, Some(&IrType::I64))?);
+      }
+      let address = self.dynamic_array_element_address_values(
+        current,
+        &element,
+        rank,
+        &index_values,
+        location,
+      )?;
+      consumed += rank as usize;
+      current_type = element;
+      current = address;
+    }
+    Ok((current, current_type))
+  }
+
+  /// Check one index of a rectangular access, naming the whole shape.
+  ///
+  /// The failure prints the consumed indices as a list and every dimension of
+  /// the origin, so `m[2][5]` on a `3 by 4` matrix reports
+  /// `index=[2, 5], dimensions=[3, 4]` rather than the bare extent it compared
+  /// against (LDP-0003 §2.1.4, Z2.04).
+  fn emit_index_list_bounds_check(
+    &mut self,
+    index: ValueId,
+    extent: ValueId,
+    indices: &[ValueId],
+    dimensions: &[ValueId],
+    location: &SourceLocation,
+  ) {
+    use crate::ir::RenderPart;
+    let mut parts = vec![RenderPart::Text(format!(
+      "ERROR at {}:{}:{}: array index out of bounds (index=[",
+      location.source_file, location.line, location.col
+    ))];
+    for (position, value) in indices.iter().enumerate() {
+      if position > 0 {
+        parts.push(RenderPart::Text(", ".to_string()));
+      }
+      parts.push(RenderPart::Value(*value));
+    }
+    parts.push(RenderPart::Text("], dimensions=[".to_string()));
+    for (position, value) in dimensions.iter().enumerate() {
+      if position > 0 {
+        parts.push(RenderPart::Text(", ".to_string()));
+      }
+      parts.push(RenderPart::Value(*value));
+    }
+    parts.push(RenderPart::Text("])".to_string()));
+    self.builder.bounds_check_with_parts(index, extent, parts);
+  }
+
+  /// Synthesise a borrowed descriptor for a rectangular partial index.
+  ///
+  /// `m[i]` on a `2D array of T` designates the stored row: one contiguous block
+  /// inside the origin's payload (LDP-0003 §2.1.7). The result is a rank-reduced
+  /// descriptor whose `ptr` is the row/plane start and whose extents are the
+  /// origin's remaining `count_i` words. It owns nothing — the payload belongs
+  /// to the origin — so it is never registered as a statement temporary and must
+  /// never be destroyed. A rank-1 result reports the synthetic
+  /// `capacity == count` (§3.5.3).
+  fn dynamic_array_partial_descriptor(
+    &mut self,
+    descriptor: ValueId,
+    element: &IrType,
+    rank: u64,
+    index_values: &[ValueId],
+    location: &SourceLocation,
+  ) -> CompileResult<(ValueId, IrType)> {
+    let consumed = index_values.len() as u64;
+    if consumed == 0 || consumed >= rank {
+      return Err(CompileError::Generic(format!(
+        "a partial index of a {rank}D array must consume 1..{rank} indices, got {consumed}"
+      )));
+    }
+    let fields = crate::ir::dynamic_array_descriptor_fields(rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    let field_offset = |name: &str| -> CompileResult<u64> {
+      fields
+        .iter()
+        .find(|field| field.name == name)
+        .map(|field| field.offset)
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic-array descriptor for rank {rank} has no '{name}' field"
+          ))
+        })
+    };
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot index a dynamic array of '{element}': the element size is not positive"
+      )));
+    }
+
+    // Every extent is loaded once: the bounds diagnostic below names the whole
+    // shape, and the offset and stride arithmetic reuse the same words.
+    let mut counts: Vec<ValueId> = Vec::with_capacity(rank as usize);
+    for dimension in 1..=rank {
+      let count_field = format!("count_{dimension}");
+      let count_address = self.add_descriptor_offset(descriptor, field_offset(&count_field)?);
+      counts.push(self.builder.load(count_address, IrType::U64));
+    }
+
+    // Offset of the sub-block start, in elements: the row-major position of the
+    // consumed indices, scaled by the product of the remaining extents.
+    let mut offset: Option<ValueId> = None;
+    for (dimension, index_val) in index_values.iter().enumerate() {
+      let count = counts[dimension];
+      self.emit_index_list_bounds_check(*index_val, count, index_values, &counts, location);
+      let index_i64 = self.index_value_as_i64(*index_val)?;
+      let one = self.builder.const_int(IrType::I64, 1);
+      let zero_based = self.builder.sub(index_i64, one, IrType::I64);
+      offset = Some(match offset {
+        None => zero_based,
+        Some(accumulated) => {
+          let count_i64 = self.builder.bitcast(count, IrType::I64);
+          let scaled = self.builder.mul(accumulated, count_i64, IrType::I64);
+          self.builder.add(scaled, zero_based, IrType::I64)
+        }
+      });
+    }
+    let offset = match offset {
+      Some(offset) => offset,
+      None => {
+        return Err(CompileError::Generic(
+          "a partial index requires at least one index".to_string(),
+        ));
+      }
+    };
+
+    let mut remaining_extents = Vec::with_capacity((rank - consumed) as usize);
+    let mut stride: Option<ValueId> = None;
+    for dimension in (consumed + 1)..=rank {
+      let count = counts[(dimension - 1) as usize];
+      remaining_extents.push(count);
+      stride = Some(match stride {
+        None => count,
+        Some(product) => self.builder.mul(product, count, IrType::U64),
+      });
+    }
+    let stride = match stride {
+      Some(stride) => stride,
+      None => {
+        return Err(CompileError::Generic(
+          "a partial index must leave at least one dimension".to_string(),
+        ));
+      }
+    };
+    let stride_i64 = self.builder.bitcast(stride, IrType::I64);
+    let start_element = self.builder.mul(offset, stride_i64, IrType::I64);
+    let size = self.builder.const_int(IrType::I64, element_size);
+    let byte_offset = self.builder.mul(start_element, size, IrType::I64);
+    let payload_address = self.add_descriptor_offset(descriptor, field_offset("ptr")?);
+    let payload = self.builder.load(payload_address, IrType::raw_ptr());
+    // A zero-product origin (or a zero remaining extent) has no elements to
+    // address; adding a byte offset to a null `ptr` is not a pointer operation.
+    // Keep the sub-block start null in that case, so an empty row stays an empty
+    // row (LDP-0003 §2.1.7). The check uses the extent product, which is always
+    // an integer, so it never compares a pointer with a null value.
+    let start_slot = self.builder.alloca(IrType::raw_ptr());
+    let zero_extent = self.builder.const_uint(IrType::U64, 0);
+    let is_empty = self.builder.eq(stride, zero_extent);
+    let null_block = self.builder.create_block("dynpartial.null");
+    let add_block = self.builder.create_block("dynpartial.add");
+    let merge_block = self.builder.create_block("dynpartial.merge");
+    self.builder.cond_br(is_empty, null_block, add_block);
+    self.builder.position_at(null_block);
+    let null = self.builder.const_null();
+    self.builder.store(null, start_slot);
+    self.builder.br(merge_block);
+    self.builder.position_at(add_block);
+    let computed = self.builder.add(payload, byte_offset, IrType::raw_ptr());
+    self.builder.store(computed, start_slot);
+    self.builder.br(merge_block);
+    self.builder.position_at(merge_block);
+    let start = self.builder.load(start_slot, IrType::raw_ptr());
+
+    let partial_rank = rank - consumed;
+    let partial_type = IrType::dynamic_array(element.clone(), partial_rank);
+    let slot = self.builder.alloca(partial_type.clone());
+    let partial_fields =
+      crate::ir::dynamic_array_descriptor_fields(partial_rank).ok_or_else(|| {
+        CompileError::Generic(format!(
+          "no dynamic-array descriptor layout for rank {partial_rank}"
+        ))
+      })?;
+    let partial_offset = |name: &str| -> CompileResult<u64> {
+      partial_fields
+        .iter()
+        .find(|field| field.name == name)
+        .map(|field| field.offset)
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic-array descriptor for rank {partial_rank} has no '{name}' field"
+          ))
+        })
+    };
+    self.builder.store(start, slot);
+    let rank_word = self.builder.const_uint(IrType::U64, partial_rank);
+    let rank_address = self.add_descriptor_offset(slot, partial_offset("rank")?);
+    self.builder.store(rank_word, rank_address);
+    if partial_rank == 1 {
+      let count = remaining_extents[0];
+      let count_address = self.add_descriptor_offset(slot, partial_offset("count")?);
+      self.builder.store(count, count_address);
+      let capacity_address = self.add_descriptor_offset(slot, partial_offset("capacity")?);
+      self.builder.store(count, capacity_address);
+    } else {
+      for (dimension, extent) in remaining_extents.iter().enumerate() {
+        let field = format!("count_{}", dimension + 1);
+        let address = self.add_descriptor_offset(slot, partial_offset(&field)?);
+        self.builder.store(*extent, address);
+      }
+    }
+    Ok((slot, partial_type))
+  }
+
+  /// Address of an element from already-generated index values.
+  ///
+  /// `descriptor` is the address of the descriptor. Every dimension's index is
+  /// checked against its live `count_i` word with the same 1-based bound the
+  /// fixed-array path emits, then the row-major offset
+  /// `((i1-1)*c2 + (i2-1))*c3 + ...` is scaled by the element size (LDP-0003
+  /// §4.2.3/§4.2.4). A rank-1 array reduces to the previous
+  /// `ptr + (index - 1) * sizeof(T)` form. This is the shared core of expression
+  /// indexing, the jagged index walk, and the formatting loop, whose index is a
+  /// runtime counter rather than a source expression.
+  fn dynamic_array_element_address_values(
+    &mut self,
+    descriptor: ValueId,
+    element: &IrType,
+    rank: u64,
+    index_values: &[ValueId],
+    location: &SourceLocation,
+  ) -> CompileResult<ValueId> {
+    if index_values.len() as u64 != rank {
+      return Err(CompileError::Generic(format!(
+        "a {rank}D dynamic array takes exactly {rank} indices, got {}",
+        index_values.len()
+      )));
+    }
+
+    let fields = crate::ir::dynamic_array_descriptor_fields(rank).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "no dynamic-array descriptor layout for rank {rank}"
+      ))
+    })?;
+    let field_offset = |name: &str| -> CompileResult<u64> {
+      fields
+        .iter()
+        .find(|field| field.name == name)
+        .map(|field| field.offset)
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic-array descriptor for rank {rank} has no '{name}' field"
+          ))
+        })
+    };
+    let ptr_offset = field_offset("ptr")?;
+
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return Err(CompileError::Generic(format!(
+        "cannot index a dynamic array of '{element}': the element size is not positive"
+      )));
+    }
+
+    // Load every extent once: a rectangular failure names the whole shape, and
+    // the offset arithmetic below reuses the same words (LDP-0003 §2.1.4).
+    let mut counts: Vec<ValueId> = Vec::with_capacity(rank as usize);
+    for dimension in 1..=rank {
+      let count_field = if rank == 1 {
+        "count".to_string()
+      } else {
+        format!("count_{dimension}")
+      };
+      let count_offset = field_offset(&count_field)?;
+      let count_addr = self.add_descriptor_offset(descriptor, count_offset);
+      counts.push(self.builder.load(count_addr, IrType::U64));
+    }
+
+    // Row-major accumulation: offset = offset * count_i + (index_i - 1). The
+    // count multiplied in at dimension i is that dimension's own extent, which
+    // is exactly the stride of the dimension before it.
+    let mut offset: Option<ValueId> = None;
+    for (dimension, index_val) in index_values.iter().enumerate() {
+      let count = counts[dimension];
+      if rank == 1 {
+        // Rank 1 keeps the pre-rectangular single-value diagnostic (§2.1.4).
+        self.builder.bounds_check(
+          *index_val,
+          count,
+          "array index out of bounds",
+          location.source_file.clone(),
+          location.line as i64,
+          location.col as i64,
+        );
+      } else {
+        self.emit_index_list_bounds_check(*index_val, count, index_values, &counts, location);
+      }
+
+      // Lale indexes from 1; memory is 0-based.
+      let index_i64 = self.index_value_as_i64(*index_val)?;
+      let one = self.builder.const_int(IrType::I64, 1);
+      let zero_based = self.builder.sub(index_i64, one, IrType::I64);
+      offset = Some(match offset {
+        None => zero_based,
+        Some(accumulated) => {
+          let count_i64 = self.builder.bitcast(count, IrType::I64);
+          let scaled = self.builder.mul(accumulated, count_i64, IrType::I64);
+          self.builder.add(scaled, zero_based, IrType::I64)
+        }
+      });
+    }
+    let offset = offset.ok_or_else(|| {
+      CompileError::Generic(format!(
+        "indexing a {rank}D dynamic array requires at least one index"
+      ))
+    })?;
+
+    let size = self.builder.const_int(IrType::I64, element_size);
+    let byte_offset = self.builder.mul(offset, size, IrType::I64);
+
+    let payload_addr = self.add_descriptor_offset(descriptor, ptr_offset);
+    let payload = self.builder.load(payload_addr, IrType::raw_ptr());
+    Ok(self.builder.add(payload, byte_offset, IrType::raw_ptr()))
+  }
+
+  /// Widen or reinterpret an integer index value as `i64`.
+  ///
+  /// Mirrors the conversions the fixed-array path applies before multiplying by
+  /// the element size. A non-integer index is a semantic-analysis invariant
+  /// violation, so it is a compile error rather than a silent default.
+  fn index_value_as_i64(&mut self, value: ValueId) -> CompileResult<ValueId> {
+    let ty = self.get_value_type(value);
+    Ok(match ty {
+      IrType::I64 => value,
+      IrType::I32 | IrType::I16 | IrType::I8 => self.builder.sext(value, IrType::I64),
+      IrType::U64 => self.builder.bitcast(value, IrType::I64),
+      IrType::U32 => {
+        let as_i32 = self.builder.bitcast(value, IrType::I32);
+        self.builder.zext(as_i32, IrType::I64)
+      }
+      IrType::U16 => {
+        let as_i16 = self.builder.bitcast(value, IrType::I16);
+        self.builder.zext(as_i16, IrType::I64)
+      }
+      IrType::U8 => {
+        let as_i8 = self.builder.bitcast(value, IrType::I8);
+        self.builder.zext(as_i8, IrType::I64)
+      }
+      other => {
+        return Err(CompileError::Generic(format!(
+          "array index has non-integer type '{other}'"
+        )));
+      }
+    })
   }
 
   /// Initialize an array allocation with values from an array literal.
@@ -8181,7 +19111,10 @@ impl<'a> IrGenerator<'a> {
   /// For [[1,2], [3,4]], returns [2 x i32] (inner array type)
   fn infer_array_type_from_literal(&self, arr_lit: &ArrayLiteral) -> IrType {
     if arr_lit.elements.is_empty() {
-      return IrType::I32; // Default fallback
+      ice!(
+        "infer_array_type_from_literal: an empty literal has no element type — semantic \
+         analysis must supply the array type"
+      );
     }
 
     if let Expr::ArrayLiteral(inner_lit) = &arr_lit.elements[0] {
@@ -8196,7 +19129,10 @@ impl<'a> IrGenerator<'a> {
         Expr::UintLiteral(_) => IrType::array(IrType::U32, arr_lit.elements.len() as u64),
         Expr::FloatLiteral(_) => IrType::array(IrType::F64, arr_lit.elements.len() as u64),
         Expr::BoolLiteral(_) => IrType::array(IrType::Bool, arr_lit.elements.len() as u64),
-        _ => IrType::array(IrType::I32, arr_lit.elements.len() as u64),
+        _ => ice!(
+          "infer_array_type_from_literal: the first element is not a literal, so the element \
+           type cannot be inferred — semantic analysis must supply the array type"
+        ),
       }
     }
   }
@@ -8253,19 +19189,17 @@ impl<'a> IrGenerator<'a> {
 
   /// Generate code for fill pattern: [value fill count]
   fn generate_array_fill(&mut self, value_expr: &Expr, resolved_type: Option<&IrType>) -> ValueId {
-    let elem_type = if let Some(IrType::Array { element, .. }) = resolved_type {
-      element.as_ref().clone()
-    } else {
-      IrType::I64
+    let Some(IrType::Array { element, size }) = resolved_type else {
+      ice!(
+        "generate_array_fill: a fill requires a resolved array type — semantic analysis must \
+         supply it"
+      );
     };
+    let elem_type = element.as_ref().clone();
     let value = self.generate_expr_with_resolved_type(value_expr, Some(&elem_type));
 
     // Count comes from the resolved array type, not from the fill syntax.
-    let count = if let Some(IrType::Array { size, .. }) = resolved_type {
-      *size
-    } else {
-      1
-    };
+    let count = *size;
 
     // Create array type
     let array_type = IrType::array(elem_type.clone(), count);
@@ -8288,6 +19222,25 @@ impl<'a> IrGenerator<'a> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// A rendered dynamic-array type string must map back to the descriptor type
+  /// rather than reaching the "unknown type" internal error (LDP-0003).
+  #[test]
+  fn dynamic_array_type_string_maps_to_descriptor_type() {
+    let generator = IrGenerator::new("test");
+    assert_eq!(
+      generator.type_string_to_ir_type("array of i32"),
+      IrType::dynamic_array(IrType::I32, 1)
+    );
+    assert_eq!(
+      generator.type_string_to_ir_type("2D array of f64"),
+      IrType::dynamic_array(IrType::F64, 2)
+    );
+    assert_eq!(
+      generator.type_string_to_ir_type("array of array of i32"),
+      IrType::dynamic_array(IrType::dynamic_array(IrType::I32, 1), 1)
+    );
+  }
 
   #[test]
   fn test_collect_stdlib_nonexistent_path() {

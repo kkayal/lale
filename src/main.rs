@@ -49,6 +49,7 @@
 //! lale run program.lale --no-color
 //! ```
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::error::Error;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
@@ -76,6 +77,58 @@ use lale::{LaleParser, Rule};
 
 mod builtins;
 mod parity;
+
+/// Global allocator wrapper for the `lale` binary.
+///
+/// Every request goes through [`lale::compiler_oom::note_allocation`] first so
+/// the hidden test injection can fail a chosen allocation. A request that
+/// `System` cannot serve is reported with a fixed message and a defined exit
+/// status instead of Rust's default allocator abort (LDP-0003 §2.1.6).
+struct CompilerAllocator;
+
+// SAFETY: every method delegates to `System` after the OOM hook; the hook
+// terminates the process instead of returning a null pointer to the caller.
+#[global_allocator]
+static COMPILER_ALLOCATOR: CompilerAllocator = CompilerAllocator;
+
+unsafe impl GlobalAlloc for CompilerAllocator {
+  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    lale::compiler_oom::note_allocation();
+    // SAFETY: `layout` is valid per the allocator contract; `System` adds no
+    // requirements of its own.
+    let ptr = unsafe { System.alloc(layout) };
+    if ptr.is_null() {
+      lale::compiler_oom::report_out_of_memory(lale::compiler_oom::active_phase());
+    }
+    ptr
+  }
+
+  unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+    lale::compiler_oom::note_allocation();
+    // SAFETY: see `alloc`.
+    let ptr = unsafe { System.alloc_zeroed(layout) };
+    if ptr.is_null() {
+      lale::compiler_oom::report_out_of_memory(lale::compiler_oom::active_phase());
+    }
+    ptr
+  }
+
+  unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    // SAFETY: the caller passes a pointer from this allocator with its layout.
+    unsafe { System.dealloc(ptr, layout) }
+  }
+
+  unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    lale::compiler_oom::note_allocation();
+    // SAFETY: the caller passes a pointer from this allocator with its layout
+    // and a valid new size per the GlobalAlloc contract.
+    let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+    if new_ptr.is_null() {
+      lale::compiler_oom::report_out_of_memory(lale::compiler_oom::active_phase());
+    }
+    new_ptr
+  }
+}
 
 /// Extract just the filename from a path, or return the path as-is if it's "-"
 fn display_filename(path: &str) -> String {
@@ -186,6 +239,16 @@ enum Command {
     /// Disable the standard-library analysis cache
     #[arg(long, default_value_t = false)]
     no_stdlib_cache: bool,
+
+    /// Test facility: make the n-th heap allocation fail (1-based), exercising
+    /// the compiled allocation-failure checks and their cleanup (LDP-0003 Z3.17)
+    #[arg(long, hide = true)]
+    alloc_fail_at: Option<u64>,
+
+    /// Test facility: print the full matrix-elimination trace, one line per
+    /// pivot selection and per elimination update (LDP-0003 P1.12)
+    #[arg(long, hide = true)]
+    dump_pivots: bool,
   },
 
   /// Run test suites from the source file
@@ -256,6 +319,16 @@ enum Command {
     /// the case name.
     #[arg(long)]
     filter: Vec<String>,
+
+    /// Test facility: make the n-th heap allocation fail (1-based), exercising
+    /// the compiled allocation-failure checks and their cleanup (LDP-0003 Z3.17)
+    #[arg(long, hide = true)]
+    alloc_fail_at: Option<u64>,
+
+    /// Test facility: print the full matrix-elimination trace, one line per
+    /// pivot selection and per elimination update (LDP-0003 P1.12)
+    #[arg(long, hide = true)]
+    dump_pivots: bool,
   },
 
   /// Run the differential parity harness across registered backends
@@ -290,6 +363,9 @@ enum Command {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+  // Arm the hidden compiler-OOM test hook before any further allocation.
+  lale::compiler_oom::arm_from_env();
+
   // Show hint if no arguments and stdin is piped
   let has_args = std::env::args().len() > 1;
   if !has_args && !io::stdin().is_terminal() {
@@ -327,6 +403,8 @@ fn main() -> Result<(), Box<dyn Error>> {
       roundtrip,
       redirect_diagnostics_to_stdout,
       no_stdlib_cache,
+      alloc_fail_at,
+      dump_pivots,
     } => {
       let stdlib_parsed = StdlibLevel::parse(&stdlib).unwrap_or_else(|e| {
         eprintln!("{}", format!("Error: {}", e).red());
@@ -352,6 +430,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         roundtrip,
         redirect_diagnostics_to_stdout,
         no_stdlib_cache,
+        alloc_fail_at,
+        dump_pivots,
       )?;
     }
     Command::Test {
@@ -371,6 +451,8 @@ fn main() -> Result<(), Box<dyn Error>> {
       redirect_diagnostics_to_stdout,
       filter,
       no_stdlib_cache,
+      alloc_fail_at,
+      dump_pivots,
     } => {
       let stdlib_parsed = StdlibLevel::parse(&stdlib).unwrap_or_else(|e| {
         eprintln!("{}", format!("Error: {}", e).red());
@@ -396,6 +478,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         roundtrip,
         redirect_diagnostics_to_stdout,
         no_stdlib_cache,
+        alloc_fail_at,
+        dump_pivots,
       )?;
     }
     Command::Parity {
@@ -445,6 +529,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// - `checked_overflow`: Whether integer overflow traps (true by default)
 /// - `redirect_diagnostics_to_stdout`: Whether program diagnostics
 ///   (`log`/`warn`/`debug`/`alert`) go to stdout instead of stderr
+/// - `dump_pivots`: Print the matrix-elimination trace (test facility)
 #[allow(clippy::too_many_arguments)]
 fn compile_and_execute(
   source_file: &str,
@@ -463,6 +548,8 @@ fn compile_and_execute(
   roundtrip: bool,
   redirect_diagnostics_to_stdout: bool,
   no_stdlib_cache: bool,
+  alloc_fail_at: Option<u64>,
+  dump_pivots: bool,
 ) -> Result<(), Box<dyn Error>> {
   // Read source: from stdin if "-", otherwise from file
   let (input, display_name) = if source_file == "-" {
@@ -505,8 +592,16 @@ fn compile_and_execute(
     println!("\n======\n");
   }
 
-  // Build the AST from parse tree
-  let program = build_program(pairs, source_file)?;
+  // Build the AST from parse tree. A build error carries its declaration's
+  // `file:line:col`; print it directly instead of routing it through
+  // `?`, whose `Result` termination would wrap it in `Error: "…"`.
+  let program = match build_program(pairs, source_file) {
+    Ok(program) => program,
+    Err(message) => {
+      eprintln!("{}", message.red());
+      process::exit(1);
+    }
+  };
 
   // Optionally print the AST
   if print_ast {
@@ -574,17 +669,19 @@ fn compile_and_execute(
     "text",
     SourceLocation::dummy(),
     vec![
-      ("ptr".to_string(), "pointer".to_string(), None, false),
+      ("ptr".to_string(), "pointer".to_string(), None, false, false),
       (
         "bytes".to_string(),
         "u64".to_string(),
         Some("<bytes>".to_string()),
+        false,
         false,
       ),
       (
         "chars".to_string(),
         "u64".to_string(),
         Some("<chars>".to_string()),
+        false,
         false,
       ),
     ],
@@ -628,6 +725,11 @@ fn compile_and_execute(
   let mut root_warnings = Vec::new();
   let mut root_defined_symbols = std::collections::HashMap::new();
   let mut root_used_symbols = std::collections::HashSet::new();
+  // Diagnostics from dependency modules. They are reported with the module's
+  // own path; dropping them let a `use`d module bypass the escape, freeze, unit,
+  // and element-type rules (§8.2.1 D6).
+  let mut module_error_messages = Vec::new();
+  let mut module_warning_messages = Vec::new();
 
   let canonical_source = match source_path.canonicalize() {
     Ok(p) => p,
@@ -659,6 +761,26 @@ fn compile_and_execute(
       root_warnings = analyzer.get_warnings().to_vec();
       root_defined_symbols = analyzer.get_defined_symbols().clone();
       root_used_symbols = analyzer.get_used_symbols().clone();
+    } else {
+      let module_display = module_id.path().display().to_string();
+      for error in analyzer.get_errors() {
+        module_error_messages.push(format!(
+          "{}:{}:{}: semantic error: {}",
+          module_display,
+          error.line(),
+          error.col(),
+          error.message
+        ));
+      }
+      for warning in analyzer.get_warnings() {
+        module_warning_messages.push(format!(
+          "{}:{}:{}: Compile-time warning: {}",
+          module_display,
+          warning.line(),
+          warning.col(),
+          warning.message
+        ));
+      }
     }
   }
 
@@ -681,8 +803,13 @@ fn compile_and_execute(
     print_symbol_tables_owned(&owned_analyzer, &display_name, use_color);
   }
 
-  // Print any errors that occurred during analysis
-  if !owned_analyzer.is_valid() {
+  // Print any errors that occurred during analysis. A dependency module's
+  // diagnostics are reported against that module's path, before the root's.
+  let root_valid = owned_analyzer.is_valid();
+  for message in &module_error_messages {
+    eprintln!("{}", message.red());
+  }
+  if !root_valid {
     for error in owned_analyzer.get_errors() {
       eprintln!(
         "{}",
@@ -696,10 +823,15 @@ fn compile_and_execute(
         .red()
       );
     }
+  }
+  if !module_error_messages.is_empty() || !root_valid {
     process::exit(1);
   }
 
   // Print any warnings that occurred during analysis
+  for message in &module_warning_messages {
+    eprintln!("{}", message.yellow());
+  }
   for warning in owned_analyzer.get_warnings() {
     eprintln!(
       "{}",
@@ -828,6 +960,11 @@ fn compile_and_execute(
 
   // Execute the IR module using the interpreter
   lale::interpreter::set_color_enabled(use_color);
+  lale::interpreter::set_dump_pivots(dump_pivots);
+  if let Some(index) = alloc_fail_at {
+    // Test facility: cap the allocator so the compiled failure checks run.
+    lale::interpreter::arm_alloc_failure(index);
+  }
   match lale::interpreter::execute_module(&ir_module, is_debug) {
     Ok(exit_code) => {
       if exit_code != 0 {

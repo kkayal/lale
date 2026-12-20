@@ -157,8 +157,12 @@ fn test_expr_unit_power_unitless() {
 fn test_power_fractional_cube_root() {
   // Cube root of m³ → m (the fractional exponent simplifies to an integer).
   let code = r#"
-var V as f64 in <m³> = 2.0
-var r as f64 in <m> = V ^ (1.0 / 3.0)
+fn check() returns nothing
+    var V as f64 in <m³> = 2.0
+    var r as f64 in <m> = V ^ (1.0 / 3.0)
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -373,7 +377,13 @@ var result as bool = a or b
 
 #[test]
 fn test_power_unitless_exponent_accepted() {
-  let code = r#"var x as i64 = 5<m> ^ 2"#;
+  let code = r#"
+fn check() returns nothing
+    var x as i64 = 5<m> ^ 2
+end fn
+
+check()
+"#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
 }
@@ -423,8 +433,12 @@ var x as i64 = invert y
 #[test]
 fn test_typeof_returns_unitless() {
   let code = r#"
-var x as i64 in <m> = 5
-var t as text = #type of x
+fn check() returns nothing
+    var x as i64 in <m> = 5
+    var t as text = #type of x
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
@@ -433,8 +447,12 @@ var t as text = #type of x
 #[test]
 fn test_sizeof_returns_unitless() {
   let code = r#"
-var x as i64 in <m> = 5
-var s as i64 = #size of x
+fn check() returns nothing
+    var x as i64 in <m> = 5
+    var s as i64 = size of x
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
@@ -443,8 +461,12 @@ var s as i64 = #size of x
 #[test]
 fn test_unitof_returns_unitless() {
   let code = r#"
-var x as i64 in <m> = 5
-var u as text = #unit of x
+fn check() returns nothing
+    var x as i64 in <m> = 5
+    var u as text = #unit of x
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
@@ -548,9 +570,13 @@ fn add(a as f64, b as f64) returns f64
   return a + b
 end fn
 
-var x as f64 = 10
-var y as f64 = 5
-var result as f64 = add(x, y)
+fn check() returns nothing
+    var x as f64 = 10
+    var y as f64 = 5
+    var result as f64 = add(x, y)
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
@@ -563,9 +589,13 @@ fn scale(value as f64, factor as f64) returns f64
   return value * factor
 end fn
 
-var distance as f64 = 100 <m>
-var factor as f64 = 2
-var result as f64 in <m> = scale(distance, factor)
+fn check() returns nothing
+    var distance as f64 = 100 <m>
+    var factor as f64 = 2
+    var result as f64 in <m> = scale(distance, factor)
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
@@ -593,8 +623,12 @@ fn identity(x as f64) returns f64
   return x
 end fn
 
-var distance as f64 = 100 <m>
-var result as f64 in <m> = identity(distance)
+fn check() returns nothing
+    var distance as f64 = 100 <m>
+    var result as f64 in <m> = identity(distance)
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
@@ -623,9 +657,13 @@ fn getDistance(speed as f64 in <m/s>, time as f64 in <s>) returns f64 in <m>
   return speed * time
 end fn
 
-var s as f64 = 10 <m/s>
-var t as f64 = 5 <s>
-var d as f64 in <m> = getDistance(s, t)
+fn check() returns nothing
+    var s as f64 = 10 <m/s>
+    var t as f64 = 5 <s>
+    var d as f64 in <m> = getDistance(s, t)
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
@@ -786,9 +824,13 @@ fn scale(value as f64 in <m>, factor as f64) returns f64 in <m>
     return value * factor
 end fn
 
-var v as f64 = 10 <m>
-var f as f64 = 2
-var result as f64 in <m> = scale(v, f)
+fn check() returns nothing
+    var v as f64 = 10 <m>
+    var f as f64 = 2
+    var result as f64 in <m> = scale(v, f)
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
@@ -913,7 +955,7 @@ var c as i64 = b + 5<s>
 
 #[test]
 fn test_array_literal_unit() {
-  let code = r#"var arr as i64[3] = [1<m>, 2<m>, 3<m>]"#;
+  let code = r#"var arr as array of i64 = [1<m>, 2<m>, 3<m>]"#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
 }
@@ -927,7 +969,13 @@ fn test_parenthesized_expression_preserves_unit() {
 
 #[test]
 fn test_append_with_dimensionless() {
-  let code = r#"var x as text = "hello" ~ "world""#;
+  let code = r#"
+fn check() returns nothing
+    var x as text = "hello" ~ "world"
+end fn
+
+check()
+"#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
 }
@@ -972,7 +1020,13 @@ fn test_string_literal_is_dimensionless() {
 
 #[test]
 fn test_compiler_constant_is_dimensionless() {
-  let code = r#"var x as text = #source_file"#;
+  let code = r#"
+fn check() returns nothing
+    var x as text = #source_file
+end fn
+
+check()
+"#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid());
 }
@@ -1049,8 +1103,12 @@ fn test_type_field_read_infers_unit() {
 type Data
     val as f64 in <m>
 end type
-var d as Data = Data(5.0 <m>)
-var v as f64 = d.val
+fn check() returns nothing
+    var d as Data = Data(5.0 <m>)
+    var v as f64 = d.val
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -1082,8 +1140,12 @@ type Physics
     dist as f64 in <m>
     time as f64 in <s>
 end type
-var p as Physics = Physics(10.0 <m>, 2.0 <s>)
-var speed as f64 = p.dist / p.time
+fn check() returns nothing
+    var p as Physics = Physics(10.0 <m>, 2.0 <s>)
+    var speed as f64 = p.dist / p.time
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Mixed units should work correctly");
@@ -1116,4 +1178,58 @@ var d as Data = Data(5.0)
   if !analyzer.is_valid() {
     assert!(has_error_containing(&analyzer, "unit mismatch"));
   }
+}
+
+// ==================== ARRAY INTROSPECTION UNITS (LDP-0003 §4.2.14) ====================
+
+#[test]
+fn test_elements_carries_elements_unit() {
+  let code = r#"
+var xs as array of i32 = [1, 2]
+var n as u64 in <m> = xs.elements
+"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(has_error_containing(&analyzer, "Unit mismatch"));
+}
+
+#[test]
+fn test_dimensions_carries_elements_unit() {
+  let code = r#"
+var grid as 2D array of i32 = [[1, 2], [3, 4]]
+var d as array of u64 in <m> = grid.dimensions
+"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(has_error_containing(&analyzer, "Unit mismatch"));
+}
+
+#[test]
+fn test_size_of_carries_bytes_unit() {
+  let code = r#"
+var xs as array of i32 = [1, 2]
+var s as u64 in <m> = size of xs
+"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(has_error_containing(&analyzer, "Unit mismatch"));
+}
+
+#[test]
+fn test_array_introspection_accepts_matching_units() {
+  let code = r#"
+var xs as array of i32 = [1, 2]
+
+fn check() returns nothing
+    var n as u64 in <elements> = xs.elements
+    var d as array of u64 in <elements> = xs.dimensions
+    var s as u64 in <bytes> = size of xs
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "matching units must be accepted: {:?}",
+    analyzer.get_errors()
+  );
 }

@@ -1,14 +1,14 @@
 ---
 number: LDP-0003
 title: Dynamic Arrays and Views
-status: draft
+status: accepted
 scope: language
 milestone: 1.0.0
 author: Kağan Kayal
-decided-by: null
+decided-by: Kağan Kayal
 created: 2026-11-10
-decided: null
-implemented: null
+decided: 2026-11-27
+implemented: null # 1.0.0 array/reference layer delivered 2026-11-27; views are 2.0.0 — see Status notes
 supersedes: null
 superseded-by: null
 docs-touched:
@@ -62,9 +62,9 @@ The version plan (§6.2) lists what lands in which version.
 
 The **type notation** is part of this document: how the array type is
 spelled, and where the element count is written (§2.1.9--§2.1.13). It was
-reviewed separately --- `doc/array_type.md` keeps the full rationale and
-the rejected alternatives, and is now a historic record --- and it is
-merged here in full.
+reviewed separately and is merged here in full; the earlier standalone
+rationale document has been retired, with its surviving arguments folded
+into §2.1.9 and §2.1.11.
 
 ### 1.1 The idea
 
@@ -164,29 +164,41 @@ var primes as array of i32 = [2, 3, 5, 7, 11]        // 5 elements
 // Explicit empty array: [] means zero elements
 var empty as array of i32 = []
 
-// Uniform fill: the fill says how many elements, then the value
-var zeros as array of f64 = [fill 1000 elements with 0.0]
+// Uniform fill: the extent clause says how many, `filled with` says what
+var zeros as array of f64 of 1000 elements filled with 0
+var grid as 2D array of f64 of 3 by 4 elements filled with 0
 ```
 
-There is exactly **one** source of truth for the element count: an
-ordinary initializer states it itself --- by how many elements it lists,
-or by the `N elements` of a `fill` --- so there is no second count to
-disagree with it, and the old "declared 6, literal 5" mismatch cannot
-arise (§2.1.10). A zero-product rectangular declaration states the shape
+There is exactly **one** source of truth for the element count. An
+initialiser that lists elements states it by how many it lists; a uniform
+fill states it in the extent clause. A count can therefore never disagree
+with a value (§2.1.10), and the old "declared 6, literal 5" mismatch
+cannot arise. A zero-product rectangular declaration states the shape
 explicitly and has no element values to initialise (§2.1.11).
 
-**Fill evaluation.** `[fill N elements with expr]` evaluates `N` exactly
-once. If `N == 0`, the fill produces an empty array and **does not
-evaluate `expr` at all**. If `N > 0`, it evaluates `expr` exactly once
-and replicates the result into every element.
-For `N > 0`, an element type that owns its buffer (a nested array,
-`text`, `binary`, or a struct owning one) gets a **deep copy** of the
-evaluated result in each element, so the elements are independent.
+The fill is a **declaration clause, never an expression**: it has no
+brackets, it cannot appear inside another expression, and it cannot be
+assigned. Where a uniform array is needed in expression position --- as an
+argument, a return value, or an assignment --- bind it to a variable first.
+
+**Fill evaluation.** `of N elements filled with expr` evaluates `N`
+exactly once. When every extent is nonzero, it evaluates `expr` exactly
+once and replicates the result into every element --- for a rank-`r`
+rectangular array, over the whole block in row-major order. An element
+type that owns its buffer (a nested array, `text`, `binary`, or a struct
+owns one of these) gets a **deep copy** of the evaluated result in each
+element, so the elements are independent.
+
+A **statically** zero extent with `filled with` is a compile-time error:
+no element exists to be initialised, so the clause can never run. A count
+that is zero only at run time yields the empty array and **does not
+evaluate `expr`**.
 
 **`[]` is the empty-array literal.** `[0]` is a one-element array
 containing zero, and `[0, 0]` a two-element array --- the element list
 means exactly what it lists. There is no special reservation and no need
-to spell a one-element zero with a fill. Nesting is unambiguous: `[]` is
+to spell a one-element zero with a fill --- a one-element fill is written
+`of 1 elements filled with 0`. Nesting is unambiguous: `[]` is
 empty and `[[0]]` is a 1 × 1 matrix containing zero.
 
 When an array must start uninitialised, the `unsafe` declaration states
@@ -194,7 +206,9 @@ that explicitly --- and since there is no value to read a count from,
 the count is written after the type (§2.1.11):
 
 ```lale
-unsafe decl buffer as array of i32 of 1000 elements   // the programmer must fill it before reading
+fn reserve() returns nothing
+    unsafe decl buffer as array of i32 of 1000 elements   // the programmer must fill it before reading
+end fn
 ```
 
 That declaration creates an array whose `.elements` is **1000 immediately**
@@ -205,11 +219,48 @@ element before use is the programmer's obligation, not a compiler
 guarantee. A systems language must allow this, and it is explicitly
 marked `unsafe`.
 
+At **module scope**, `unsafe decl` is restricted to a **zero-product shape**:
+module-level storage is static data, so a nonzero payload would have to be
+allocated when the program loads (§2.1.6). The declaration above is therefore a
+compile error at module scope and must stay inside a function;
+`unsafe decl m as 2D array of i32 of 3 by 0 elements` is accepted there because
+it has no element slots.
+
+Because `unsafe decl` requests uninitialised storage, it cannot also
+supply a fill: `unsafe decl b as array of i32 of 1000 elements filled
+with 0` is a compile error.
+
 In 1.0.0 `unsafe decl` is restricted to **cleanup-free element types**.
 If the element type itself needs destruction --- a nested array, `text`,
 `binary`, an optional, or a struct containing any of these --- an
 uninitialised element's garbage bytes could be followed by the
 destructor, so such a declaration is rejected (§8.1.2).
+
+**Optional arrays.** The marker binds to the **outermost** array: `array of
+i32?` is an optional array of `i32`, and `array of array of i32?` an optional
+outer jagged array. An element type cannot carry the marker, so an array whose
+elements are optional has no spelling in 1.0.0.
+
+An optional array is built from `nothing` or from an array value, which is
+wrapped automatically: `var o as array of i32? = nothing` and
+`var o as array of i32? = [1, 2, 3]` are complete initialisations. `has value` /
+`has no value` test presence, `value of` unwraps a present optional, and
+`o == nothing` / `o != nothing` are the expression forms of the same test
+(either operand order). An optional array type is accepted wherever an owning
+array type is accepted:
+local and global declarations, by-value parameters, returns, and struct fields.
+A module-level optional array follows §2.1.6 --- its initialiser must be a
+compile-time constant. §3.1.2 states the copy, move, reassignment, and
+destruction rules.
+
+**Assignment wraps too.** Initialisation and assignment follow the same rule,
+so a non-optional value assigned to an optional target is wrapped rather than
+stored raw: `o = [4, 5]` makes `o` present with that payload, exactly as the
+declaration `var o as array of i32? = [4, 5]` does. The target's presence flag
+is therefore never overwritten by a payload word. Assigning an optional value
+(`o = p`, `o = nothing`) stores it as it stands. The same rule applies to every
+optional target: a local or imported variable, a `ref` parameter, a struct
+field (including a nested field path), and an array element.
 
 #### 2.1.3 Element count, dimensions, and capacity
 
@@ -228,7 +279,8 @@ value, not an alias to the descriptor, so modifying that returned array
 does not modify the source array. Even an empty rank-1 array has one
 dimension: its `.dimensions` value has one element, `0`. For a jagged
 nested array, `.dimensions` reports only the outer array's extent; it
-does not imply a rectangular shape for the nested rows.
+does not imply a rectangular shape for the nested rows. `xs.rank` is a
+unitless `u64` --- the number of dimensions, not a count of elements.
 
 There are **no `count of` or `capacity of` operators**. The source-level
 properties `.elements`, `.dimensions`, `.rank`, `.ptr`, and (rank 1 only)
@@ -283,8 +335,17 @@ write numbers[1]   // 10 — the first element
 write numbers[5]   // 50 — the last element
 ```
 
-An index and a loop counter are **`u64`**, the same width as the
-descriptor's element-count fields. `.elements` and `.capacity` carry the
+Any **integer** type is a valid subscript: `u64` is the canonical count type
+(the descriptor's element-count fields), but `u8`/`u16`/`u32`, `i8`/`i16`/
+`i32`, and `i64` are accepted too, and the access widens the value to the
+comparison width. `byte` is a raw octet, deliberately not a number, so it is
+not a subscript type. A non-integer subscript is rejected:
+
+```text
+ERROR at program.lale:3:9: array index must have an integer type, not 'f64'
+```
+
+`.elements` and `.capacity` carry the
 `<elements>` unit --- a count of elements --- and a loop counter over an array **infers that same unit
 from its `to` bound** (`loop var i as u64 from 1 to xs.elements` makes `i`
 a count of elements), following the ordinary rule that a binding without
@@ -307,7 +368,7 @@ For a rectangular array the diagnostic lists every index against every
 extent, for example a `3 × 4` matrix indexed out of bounds at `m[2][5]`:
 
 ```text
-ERROR at program.lale:4:12: array index out of bounds (index=[2,5], dimensions=[3,4])
+ERROR at program.lale:4:12: array index out of bounds (index=[2, 5], dimensions=[3, 4])
 ```
 
 Multidimensional indexing (`m[2][3]`) checks each index against its
@@ -324,7 +385,7 @@ as scalars (`ARCHITECTURE.md §5.13`):
 
 ```lale
 var temps as array of f64 in <K> = [273.15, 300.0, 310.5]
-var positions as array of f64 in <m> = [fill 10 elements with 0.0]
+var positions as array of f64 of 10 elements filled with 0 in <m>
 ```
 
 Every element carries the array's unit through reads and writes ---
@@ -481,7 +542,7 @@ Consequences:
   rectangular array has no spare capacity, any shape change --- including
   growing or shrinking one dimension by one --- reallocates the entire
   compact block and moves every surviving element. For a large matrix,
-  `grow dimension 1 of m by 1 = row` is `O(m.elements)`, not `O(columns)`;
+  `grow dimension 1 of m by row` is `O(m.elements)`, not `O(columns)`;
   repeated one-dimension growth is therefore quadratic (§6.1.4). A hot path
   that grows a dimension repeatedly is better served by a jagged
   `array of array of T` (whose outer array grows in amortised `O(1)`) or
@@ -533,9 +594,16 @@ separate fixed-size C-layout form (§3.2.1).
 An array grows with `grow` and shrinks with `shrink`:
 
 ```lale
-grow xs by 2 = [7, 8]   // append [7, 8]; count increases by 2
-shrink xs by 3          // drop the last 3 elements; count decreases by 3
+grow xs by [7, 8]                      // append two elements; the value supplies the count
+grow xs by 3 elements filled with 0    // append three zeros; the clause supplies the count
+shrink xs by 3                          // drop the last 3 elements; count decreases by 3
 ```
+
+`grow` takes either a **value** --- an array of the element type, whose
+element count is the amount --- or a **uniform fill** clause. There is no
+separate amount for a value: a second count would be a second source of
+truth (§2.1.10), so `grow xs by 3 = [7, 8]` is not part of the language,
+and no amount can be stated without a value.
 
 `grow` and `shrink` need an **owning** binding: a `ref` parameter may
 mutate elements but cannot resize the caller's array (§3.1.1).
@@ -544,45 +612,47 @@ mutate elements but cannot resize the caller's array (§3.1.1).
 selected dimensions of rectangular arrays. For a rectangular array,
 the operation changes the live count of the selected dimension while
 preserving the rank. It does not change the type. The spelling is
-`grow dimension d of m by k = init` and `shrink dimension d of m by k`,
-where `d` is a compile-time constant in `1 .. rank`; a rank-1 array keeps
-`grow m by k` / `shrink m by k`. A rectangular array
+`grow dimension d of m by <value>`, `grow dimension d of m by k elements
+filled with v`, and `shrink dimension d of m by k`, where `d` is a
+compile-time constant in `1 .. rank`; a rank-1 array keeps
+`grow m by <value>`, `grow m by k elements filled with v`, and
+`shrink m by k`. A rectangular array
 has no spare capacity (§2.1.7), so resizing any dimension reallocates the
 entire element buffer. Surviving elements move to their corresponding
 multidimensional indices in the fresh compact row-major block; elements
 that fall outside the new shape are destructed exactly once, and new
 slots are initialized according to the rules below.
 
-- The amount is `u64 in <elements>`. A literal amount infers that type
-  and unit from the `by` context --- `grow xs by 2` means
-  `2 as u64 in <elements>` --- the same literal inference as
-  `var a as u32 = 5`. Lale has no implicit numeric conversion, so a
-  `u32` variable must be widened explicitly ---
-  `grow xs by (n as u64)` --- exactly as for every other numeric
-  operation (§2.1.3). Because the type is unsigned, a **negative amount
-  cannot be expressed**: a negative literal is a compile-time type
-  error, and no well-typed runtime expression can be negative. `grow`
-  / `shrink` never silently reverse direction, and there is no runtime
-  negative-amount failure.
+- **The uniform clause states the amount.** In `grow xs by N elements
+filled with v`, `N` is `u64 in <elements>`. A literal amount infers
+  that type and unit from the `by` context --- `grow xs by 3 elements
+filled with 0` means `3 as u64 in <elements>` --- the same literal
+  inference as `var a as u32 = 5`. Lale has no implicit numeric
+  conversion, so a `u32` variable must be widened explicitly ---
+  `grow xs by (n as u64) elements filled with 0` --- exactly as for
+  every other numeric operation (§2.1.3). Because the type is unsigned,
+  a **negative amount cannot be expressed**: a negative literal is a
+  compile-time type error, and no well-typed runtime expression can be
+  negative. `grow` / `shrink` never silently reverse direction, and
+  there is no runtime negative-amount failure. In the value form the
+  amount is the value's element count, so no amount is written.
 
-- **Ordinary `grow` initialisation.** A rank-1 `grow` is followed by an
-  initialiser for exactly the new elements, because Lale requires
-  complete initialisation: `grow xs by 2 = [7, 8]` supplies two values,
-  and `grow xs by 3 = [fill 3 elements with 0]` fills three new elements
-  uniformly. The fill states its count like every other initialiser
-  (§2.1.11), so the amount is named twice here (a nit in §8.1.4). A
-  statically known count mismatch is a compile-time error. For
-  rectangular growth, the initialiser supplies the new block directly: it
-  is a rank-`r` array whose extent along the grown dimension `d` is `k`,
-  and whose extent along every other dimension equals the array's current
-  extent in that dimension. For `k == 1` the singleton extent along `d`
-  may be omitted, so the initialiser is written as a single `(r-1)`-dimensional
+- **The value form supplies the new elements.** A rank-1 `grow` appends
+  exactly the value's elements, because Lale requires complete
+  initialisation: `grow xs by [7, 8]` appends two elements. The amount is
+  the value's element count, so there is no count to state separately and
+  none that can disagree with it. For rectangular growth, the value
+  supplies the new block directly: it is a rank-`r` array whose extent
+  along the grown dimension `d` is the added extent, and whose extent
+  along every other dimension equals the array's current extent in that
+  dimension. For `k == 1` the singleton extent along `d`
+  may be omitted, so the value is written as a single `(r-1)`-dimensional
   slice (adding a row requires a slice of `.dimensions[2]` elements,
   adding a column a slice of `.dimensions[1]` elements, and so on). A
-  statically known mismatch is a compile-time error. The zero-extent exceptions below take
-  precedence over initializer evaluation and shape checking. A `grow`
-  whose initializer evaluates to `nothing` is **skipped** in the
-  ordinary case --- no failure is involved (Annex B).
+  statically known shape mismatch is a compile-time error. The
+  zero-extent exceptions below take precedence over element copying and
+  shape checking. A `grow` whose value evaluates to `nothing` is
+  **skipped** in the ordinary case --- no failure is involved (Annex B).
 
 - **Shrinking drops and destructs elements.** No initializer is needed.
   Every removed element is destructed exactly once; a `text`, `binary`,
@@ -603,7 +673,21 @@ slots are initialized according to the rules below.
   once, as specified above. The old block is released only after all
   surviving elements have been safely transferred.
 
-- `grow xs by 0` and `shrink xs by 0` are **no-ops**.
+- `grow xs by []` and `shrink xs by 0` are **no-ops**. A uniform clause
+  whose amount is zero only at run time is a no-op as well: the value is
+  not evaluated. A **statically** zero amount in the uniform form
+  (`grow xs by 0 elements filled with v`) is a compile error --- there is
+  no element to fill, so the initialiser can never run:
+
+  ```text
+  ERROR at program.lale:4:5: nothing to fill: a statically zero `grow` adds
+  no element, so `filled with` can never run; remove the resize or supply a
+  nonzero count (LDP-0003 §2.1.8)
+  ```
+
+  The value form stays a no-op because there the amount _is_ the value's
+  element count, and `[]` spells an empty value rather than a fill that
+  cannot run.
 
 - For a rank-1 array or jagged row, `shrink xs by n` with `n` greater
   than `xs.elements` is a **failure** (it never silently underflows the
@@ -613,53 +697,51 @@ slots are initialized according to the rules below.
 
 - **Zero extents in rectangular arrays.** If a dimension resize adds a
   slice whose element count is zero because another extent is zero, the
-  operation changes the shape only: it does not evaluate or shape-check
-  `init`, does no element copies or destruction, and allocates no payload
-  buffer. If a resize changes a zero-element rectangular array into a
-  non-empty array, the newly added slice must be supplied by an explicit
-  initialiser: Lale 1.0.0 has no built-in default element value, and the
-  supplied `init` expression is evaluated and shape-checked against the
-  newly added slice. Because extents are runtime values, a resize that
-  adds a non-empty slice to a zero-element rectangular array is a runtime
-  failure when the initialiser's shape does not match; if the compiler can
-  prove the mismatch from static shape information, it may diagnose it at
-  compile time. The failure occurs before the target is modified.
+  operation changes the shape only: it does no element copies or
+  destruction, allocates no payload buffer, and does not evaluate or
+  shape-check a uniform clause's value. This is the one place where a
+  fill whose result can never be used is accepted: the declaration rule
+  (§2.1.2) rejects a statically zero extent, because a declaration exists
+  to initialise, whereas a resize exists to change the shape and stands
+  alone. In the **value** form the value is already evaluated, because its
+  shape _is_ the amount, so an empty-shaped value is the natural spelling.
+  If a resize changes a zero-element rectangular array into a non-empty
+  array, the newly added slice must be supplied by a value or a uniform
+  fill: Lale 1.0.0 has no built-in default element value, and the supplied
+  value is checked against the newly added slice. Because extents are
+  runtime values, a resize that adds a non-empty slice to a zero-element
+  rectangular array is a runtime failure when the value's shape does not
+  match; if the compiler can prove the mismatch from static shape
+  information, it may diagnose it at compile time. The failure occurs
+  before the target is modified.
 
-  The zero-extent cases override the ordinary initializer evaluation order
-  below. The normal initializer-count check is for rank-1 growth;
-  rectangular growth checks the initializer against the new-block shape of
-  §8.1.2. This exception does not change ordinary initialization for
-  resizes that add a non-empty slice to a non-empty rectangular array.
+  The zero-extent cases override the ordinary evaluation order below. This
+  exception does not change ordinary initialisation for resizes that add a
+  non-empty slice to a non-empty rectangular array.
 
-- **Evaluation order (normative).** For an ordinary rank-1 `grow xs by n = init`
-  --- that is, not one of the zero-extent rectangular cases above ---
-  (1) evaluate `n` exactly once;
+- **Evaluation order (normative).** For an ordinary rank-1 value-form
+  `grow xs by v` --- that is, not one of the zero-extent rectangular cases
+  above --- (1) evaluate `v` exactly once; (2) if `v` evaluates to
+  `nothing`, the grow is **skipped**; (3) if the value has no elements,
+  the grow is a **no-op**; (4) otherwise the buffer may be (re)allocated,
+  and the new `count` / buffer is committed last. There is no count to
+  compare against: the value is the count. A failure at any step aborts
+  and leaves the **target array** `xs` unchanged (never corrupted); side
+  effects performed while evaluating `v` are not undone.
 
-  (2) if `n == 0`, the grow is a **no-op** and `init` is **not**
-  evaluated; (3) otherwise evaluate `init` exactly once; (4) if
-  `init` evaluates to `nothing`, the grow is **skipped**; (5)
-  otherwise the initialiser's element count must equal `n` --- a
-  statically known mismatch is a compile-time error, a runtime
-  mismatch a failure; (6) only after steps 1--5 succeed may the
-  buffer be (re)allocated, and the new `count` / buffer is
-  committed last. A failure at any step aborts and leaves the
-  **target array** `xs` unchanged (never corrupted); side effects
-  performed while evaluating `n` or the initialiser are not
-  undone.
+  For the uniform clause `grow xs by n elements filled with v`:
+  (1) evaluate `n` exactly once; (2) if `n` is zero at run time, the grow
+  is a **no-op** and `v` is **not** evaluated; (3) otherwise evaluate `v`
+  exactly once and replicate it, deep-copying per element when the element
+  type owns a buffer; (4) only after steps 1--3 succeed may the buffer be
+  (re)allocated, and the new `count` / buffer is committed last. A
+  statically zero `n` is a compile error (§2.1.2).
 
-  A rectangular `grow dimension d of m by k = init` follows the same
-  shape: (1) evaluate `k` exactly once; (2) if `k == 0`, the grow is a
-  **no-op** and `init` is **not** evaluated; (3) if the added block has
-  zero element slots because another extent is zero, the operation
-  changes the shape only --- `init` is **not** evaluated or shape-checked
-  (§2.1.8); (4) otherwise evaluate `init` exactly once; (5) if `init`
-  evaluates to `nothing`, the grow is **skipped**; (6) otherwise `init`'s
-  rank and shape must match the new block (extent `k` along `d`, the
-  current extents along every other dimension) --- a statically known
-  mismatch is a compile-time error, a runtime mismatch a failure; (7)
-  only after steps 1--6 succeed may the new buffer be allocated and the
-  shape committed last. A failure leaves `m` unchanged; side effects of
-  evaluating `k` or `init` are not undone.
+  A rectangular resize follows the same shape, with the added extent taken
+  from the value's shape in the value form and from `n` in the clause
+  form. The zero-extent rule above overrides both: when the added block
+  has zero element slots, a clause value is not evaluated and the shape
+  changes only.
 
   A rank-1 `shrink xs by n` evaluates `n` once, then checks
   `n ≤ xs.elements`, then destructs the dropped elements and lowers
@@ -681,25 +763,25 @@ slots are initialized according to the rules below.
   failure; recoverable failure (`may fail`) is deferred (Annex B,
   §6.2).
 
-- Growing a **nested** array (`grow rows[1] by 2 = …`) follows the
+- Growing a **nested** array (`grow rows[1] by [x]`) follows the
   same rules for the inner array and leaves the outer array untouched,
   because each inner array owns its own buffer (§2.1.7).
 
 - An indexed expression used as a **mutation target** ---
-  `grow rows[1] by 2` or `rows[1] = row` --- designates the **stored**
+  `grow rows[1] by [x]` or `rows[1] = row` --- designates the **stored**
   element, never a temporary copy produced by an ordinary read
   (§8.1.2).
 
 - An **array-valued struct field** is a mutation target like any
-  owning binding: `grow s.items by 2` and `s.items[1] = v` operate on
+  owning binding: `grow s.items by [x]` and `s.items[1] = v` operate on
   the field's stored array, subject to the same freeze rule (§3.1.4,
   §3.5.5).
 
-- For **rank-1** `grow xs by n = f()`, a runtime `n` and a runtime-count
-  initializer produce a **failure** when the initializer's element count
-  differs from `n` (§8.1.2). Rectangular growth instead validates the
-  initializer against the selected slice shape when that initializer is
-  applicable; the zero-extent exceptions above take precedence.
+- For the **value** form there is no count to mismatch: the amount is the
+  value's element count, and rectangular growth validates the value's
+  shape against the selected slice. Only the uniform clause relates a
+  written amount to the values produced, and there the clause is
+  authoritative.
 
 - If a deep copy must allocate several buffers (for a nested array)
   and an allocation fails partway, the buffers already allocated for
@@ -712,8 +794,9 @@ The array type is written **`array of T`**. The bracketed forms no
 longer spell a _type_ --- `i32[5]` and `[i32]` are not ways to write it
 --- while brackets keep their value roles: **indexing** (`xs[i]`) and
 **value literals** (`[1, 2, 3]`, with `[]` the empty literal). A _type_ therefore contains no brackets, and a
-_value_ still does. (The full rationale,
-including every rejected alternative, is kept in `doc/array_type.md`.)
+_value_ still does. (`array of` is one two-word constructor, like
+`pointer to` and `vec2 of`, so a chain such as `ref of array of i32`
+nests right by construction and needs no associativity rule.)
 
 `of` is part of a **two-word constructor**, like `pointer to`:
 `array of`, `ref of`, and `view of` each take a **type** as their
@@ -758,7 +841,7 @@ values, so they state it explicitly:
 
 | Construct                                   | Element values? | Why the count or shape is explicit                                   |
 | ------------------------------------------- | --------------- | -------------------------------------------------------------------- |
-| `[fill 10 elements with 0]`                 | yes (uniform)   | a uniform value says nothing about _how many_                        |
+| `of 10 elements filled with 0`              | yes (uniform)   | a uniform value says nothing about _how many_                        |
 | `unsafe decl b as array of T of n elements` | no              | uninitialised storage is requested explicitly                        |
 | `var m as 2D array of T of 0 by 5 elements` | no; zero slots  | the zero-product shape is complete and needs no element initialisers |
 | `inline array of T of n elements`           | no              | the count is the C array dimension (§3.2.1)                          |
@@ -769,18 +852,24 @@ The clause uses bytes for `binary` and chars for `text`:
 (see §3.3.2).
 
 The rule is that the count goes wherever the value can carry it: into
-the value for a `fill`, and otherwise into the declaration, after the
-type, as an **extent clause**. A safe declaration may omit an element
-initializer only when the product of the stated extents is zero: there
-are no element slots left uninitialised. If the product is nonzero, the
-ordinary complete-initialisation rule still applies; absent an
-initializer, such storage requires `unsafe decl`. The clause reads
+the value when that value is a **list**, and otherwise into the
+declaration, after the type, as an **extent clause**. A safe declaration
+may omit an element initialiser only when the product of the stated
+extents is zero: there are no element slots left uninitialised. If the
+product is nonzero, the ordinary complete-initialisation rule still
+applies; absent an initialiser, such storage requires `unsafe decl`. The
+clause reads
 `of N elements` --- a **noun phrase**, so it is unambiguously a count
 --- and more than one dimension reads `of 5 by 3 elements` (§2.1.12). An
 extent may be a runtime expression (`of n elements`), and `elements` is
 a suffix word, so it needs a word boundary (`elementsX` stays a different
 identifier). Lale has no reserved words, so `array`, `of`, `elements`,
-and `by` remain ordinary identifiers.
+`by`, and `filled` remain ordinary identifiers.
+
+A uniform fill adds its value to that same clause: `of 10 elements
+filled with 0`. The second `of` cannot be confused with the type's `of`,
+because in a type `of` is always preceded by a kind keyword (`array`,
+`vec2`, `ref`, …), never by a plain type name.
 
 For a rectangular declaration with zero total elements, the explicit
 extent clause itself supplies the complete value shape, for example
@@ -790,10 +879,11 @@ form with a nonzero product still requires an initializer or `unsafe
 decl`.
 
 Rejected spellings, and why: `count 5` (`array of i32 count 5`) reads
-unnaturally; `[fill with 10 times 0]` reads as multiplication;
-`[fill 10 times with 0]` reads as _repeat the fill_. A fill therefore
-always states its count --- `[fill with 0]` is not kept, because it
-would read its count from the declaration, a second source of truth.
+unnaturally; `10 times 0` reads as multiplication, and `fill 10 times
+with 0` as _repeat the fill_. A count-less fill --- `of elements filled
+with 0` --- is not kept either: a fill without a count cannot know how
+many elements to create, and reading the count from somewhere else would
+be a second source of truth.
 
 #### 2.1.12 The rank prefix and nested array types
 
@@ -804,7 +894,7 @@ live elements in each dimension is a runtime property. A rank-prefixed
 array stores one contiguous block of exactly the product of its
 dimension counts in compact row-major order. This dense live layout is
 the representation exposed through `ptr` for C interoperability; there
-is no spare capacity (§2.1.7).
+is no spare capacity (§2.1.3, §6.1.1).
 
 The nested spelling `array of array of T` is **allowed and has different
 semantics**: it is a jagged array whose rows are independent dynamic
@@ -1117,6 +1207,23 @@ Notes:
   **transitions to owned heap storage** and is an ordinary owned array
   from then on. Where the bytes live stays an implementation detail;
   these ownership consequences are the observable part.
+- **Optional arrays.** An optional array is `nothing` or one owned
+  descriptor. A present payload follows the ordinary rules above: binding
+  or assigning from an **lvalue** deep-copies (the copy is independent),
+  an **rvalue** --- a literal, a call result, or an owning array returned
+  through an optional result --- is moved, and by-value parameter passing
+  follows the same lvalue-copies / rvalue-moves rule. Reassignment releases
+  the previous payload after the new value is ready, so `a = b` is safe
+  when `a` is present; `a = nothing` releases the payload and leaves the
+  optional absent. Destruction frees only a present payload. `value of`
+  follows the same rule: a stored optional is deep-copied, an rvalue
+  optional is unwrapped by move. A `ref` cannot target an optional array
+  (`ref of array of T?` is rejected, §3.1.4): an absent optional has no
+  descriptor to point at.
+- **Enum variant payloads.** A variant payload is an ordinary field for these
+  rules: an array-typed payload --- or a struct payload that contains an array
+  --- is deep-copied when a variant value is bound or assigned, moves with the
+  variant on transfer, and is destroyed exactly once with it.
 
 #### 3.1.3 Local vs global lifetime
 
@@ -1160,6 +1267,12 @@ mirroring `view of view of T` (§3.5.6): the element of `ref of` may not
 itself be a `ref`. The diagnostic names the fix, and allowing it later
 is additive.
 
+A `ref` also cannot target an **optional** array: `ref of array of T?`, and
+a **parameter** declared `ref xs as array of T?`, are both rejected. An
+absent optional has no descriptor to point at, and its presence can change
+under the reference, so aliasing one would break the freeze rule (§2.1.11,
+§3.1.1).
+
 **The value.** A reference to an array, `text`, or `binary` that Lale
 already owns is created with `ref to`, the analogue of `pointer to`:
 
@@ -1197,6 +1310,24 @@ descriptor is copied, element writes still go through the copied `ptr`, and
 rebinding `xs` inside `g` changes only the local copy. A caller supplies
 a reference value explicitly (`g(ref to xs)`); an owning array is not
 implicitly converted to a reference.
+
+**A `ref` parameter requires an addressable argument.** Because the callee
+writes through the parameter, the argument must be storage the caller still
+owns after the call: a variable, a field, an element, a forwarded `ref`
+parameter, or a string literal (whose bytes live in static storage). A call
+result, an array literal, and any other temporary are rejected --- every
+write the callee performed through the parameter would be silently
+discarded:
+
+```text
+ERROR at program.lale:6:6: Argument 1 for parameter 'xs' must be a variable,
+field, element, or string literal: a `ref` parameter aliases the caller's
+storage, and this expression is a temporary (LDP-0003 §3.1.1, §3.1.4)
+```
+
+`copy of x` is the explicit exception. It asks for an independent value,
+and the call owns that copy, so `zero_first(copy of s.values)` is the
+scratch-buffer idiom: the callee's writes are meant to be discarded.
 
 **`copy of x` --- the reverse of `ref to x`.** Neither direction is
 implicit. `ref to x` makes a reference from an owning value; `copy of x`
@@ -1304,6 +1435,15 @@ The check is **transitive through `type` values**: a struct that
 contains such a reference is itself marked, so returning that struct or
 storing it in a global is a compile error. §3.5.5 applies the same
 boundary to ranged views.
+
+**Suite storage.** A test suite reuses Lale's two-scope model: inside a
+suite, the suite scope plays the role of the global scope, and each test
+case is a function (`lale.md` § Testing, `ARCHITECTURE.md §4.5.7c`).
+“Stored in a global” therefore covers a **suite-level variable**: returning
+or storing a reference-carrying value there is rejected by the same rule,
+for the same reason — the value would outlive the case that produced its
+origin. Suite storage is also isolated: a suite cannot see another suite's
+variables or functions, so no other suite can reach such a value either.
 
 These four prohibitions are deliberate restrictions, not the final
 word. A later version may relax them with **provenance / lifetime
@@ -1425,7 +1565,7 @@ end type
 `inline array of i32 of 3 elements` lays out three **contiguous** inline
 `i32`s (12 bytes) with the alignment of `i32` --- byte-for-byte
 identical to the C array **member** `int values[3]`. The extent must be
-a **compile-time constant**; a runtime count is the deferred flexible
+a **positive compile-time constant**; a runtime count is the deferred flexible
 form below. The **enclosing** struct is C-compatible only when its
 **complete** layout --- field offsets, padding, alignment, and every
 field's type --- is verified against the target ABI (§4.2.3, §4.2.5), not
@@ -1629,6 +1769,36 @@ export C fn bad(xs as array of i32) returns i32
     ...
 end fn
 ```
+
+**Which types may cross a C-ABI export.** The declaration _is_ the C
+signature, so every parameter and the return must have a C layout of its own.
+The permitted set is:
+
+- `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64` --- the
+  fixed-width integers and floats, whose C equivalents are the `stdint.h`
+  types and `float` / `double`;
+- `byte` --- an octet (`uint8_t`);
+- `bool` --- a one-byte `_Bool`-compatible value;
+- `pointer` --- a C `void *` (Lale has only raw pointers);
+- a user-defined `type` whose every field is permitted and which is not
+  recursive. An `inline array of T of n elements` field is permitted when `T`
+  is: its elements are contiguous, so it is a C array member. The field
+  types, layout, and calling convention must match the foreign declaration;
+  the compiler checks the Lale side only.
+
+A declared physical unit on a permitted scalar does not change its C type; the
+unit remains a Lale-side check. Everything else is rejected: `array of T` (a
+descriptor), `text` / `binary` (fat pointers; the import direction has its own
+`ref` / `copy` rules, §3.3.2), `T?` (a packed `{ is_present, value }` struct),
+enums (a tag plus a variant payload), references (`ref of T`, a Lale handle),
+`f16` (no portable C type), `char` (a 4-byte Unicode scalar value, not C
+`char`), and a `type` with an owning field (its buffer may be freed only by
+Lale's allocator). Passing an array to C takes two explicit parameters, a
+`pointer` and an element count.
+
+The **byte-level layout** of these types --- sizes, alignments, padding, and
+the parameter/return registers --- is fixed by `ABI_SPECIFICATION.md §4`; this
+section fixes which types may cross, not their representation.
 
 ```lale
 // ✅ Lale → C: the caller passes the data pointer and the count explicitly (§4.2.5).
@@ -2362,22 +2532,36 @@ individual operation explicitly defines it.
 The following are the core contracts for the existing vector operations
 and the rectangular matrix operations in this proposal:
 
-| Operation                                                                                                    | Array operands and required shape                                                                                              | Result and checks                                                                                                                                                                                         |
-| ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Component-wise unary operation                                                                               | Any rank supported by the corresponding scalar operator                                                                        | Same rank and dimensions; element operation determines result type and unit                                                                                                                               |
-| Element-wise binary operation explicitly defined for arrays (for example, existing component-wise `+` / `-`) | Same rank and identical dimensions; element types must satisfy the corresponding scalar operator                               | Same shape; scalar type and unit rules apply; mismatched shapes are rejected                                                                                                                              |
-| Scalar-array multiplication, `s * a` or `a * s`                                                              | Scalar plus an array of any supported rank; element types must satisfy scalar multiplication rules                             | Same array shape; scalar multiplication rules determine element type and unit                                                                                                                             |
-| Dot product, `u ⋅ v` or `dot(u, v)`                                                                          | Two rank-1 arrays with equal `.elements` and the same supported numeric element type                                           | Scalar carrying the product of the operands' units; two equal empty arrays give `0` in the product unit (for two `<m>` arrays, `<m²>`), since the unit comes from the operand types, not any element      |
-| Cross product, `u ⨯ v` or `cross(u, v)`                                                                      | Two rank-1 numeric arrays, each with exactly 3 elements and the same supported numeric element type                            | Rank-1 result with 3 elements; units multiply. Length other than 3 is rejected statically when known, otherwise at runtime                                                                                |
-| Matrix multiplication                                                                                        | Two rank-2 numeric rectangular arrays with left column extent equal to right row extent                                        | Rank-2 result with shape `(left rows, right columns)`; scalar multiplication and addition rules determine element type and units                                                                          |
-| Matrix × vector                                                                                              | One rank-2 numeric rectangular array and one rank-1 numeric array with the matrix's column extent equal to the vector's length | Rank-1 result whose length is the matrix's row extent; scalar multiplication and addition rules determine element type and units                                                                          |
-| `transpose`                                                                                                  | One rank-2 rectangular array                                                                                                   | Rank-2 result with the two extents swapped; element type and unit unchanged                                                                                                                               |
-| `determinant`                                                                                                | One square rank-2 floating-point rectangular array (equal extents)                                                             | Scalar; the result unit is the element unit raised to the square extent `n` (dimensionless elements give a unitless result); see prose for the runtime-extent rule                                        |
-| `inverse`                                                                                                    | One square rank-2 floating-point rectangular array (equal extents)                                                             | Rank-2 result with the same shape; a singular matrix returns `nothing`, so the result type is the optional form of the rank-2 floating-point array; the result unit is the reciprocal of the element unit |
+| Operation                                                                   | Array operands and required shape                                                                                              | Result and checks                                                                                                                                                                                         |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Component-wise unary operation                                              | Any rank supported by the corresponding scalar operator                                                                        | Same rank and dimensions; element operation determines result type and unit                                                                                                                               |
+| Element-wise binary operation explicitly defined for arrays (`+`, `-`, `%`) | Same rank and identical dimensions; element types must satisfy the corresponding scalar operator                               | Same shape; scalar type and unit rules apply; mismatched shapes are rejected                                                                                                                              |
+| Hadamard division, `a ⊘ b`                                                  | Two arrays of the same rank and identical dimensions with the same numeric element type                                        | Same shape; scalar division rules determine element type and unit; a zero divisor traps. `/` is scalar-only, so this is the only array-quotient spelling                                                  |
+| Scalar-array multiplication, `s * a` or `a * s`                             | Scalar plus an array of any supported rank; element types must satisfy scalar multiplication rules                             | Same array shape; scalar multiplication rules determine element type and unit                                                                                                                             |
+| Dot product, `u ⋅ v` or `dot(u, v)`                                         | Two rank-1 arrays with equal `.elements` and the same supported numeric element type                                           | Scalar carrying the product of the operands' units; two equal empty arrays give `0` in the product unit (for two `<m>` arrays, `<m²>`), since the unit comes from the operand types, not any element      |
+| Cross product, `u ⨯ v` or `cross(u, v)`                                     | Two rank-1 numeric arrays, each with exactly 3 elements and the same supported numeric element type                            | Rank-1 result with 3 elements; units multiply. Length other than 3 is rejected statically when known, otherwise at runtime                                                                                |
+| Matrix multiplication                                                       | Two rank-2 numeric rectangular arrays with left column extent equal to right row extent                                        | Rank-2 result with shape `(left rows, right columns)`; scalar multiplication and addition rules determine element type and units                                                                          |
+| Matrix × vector                                                             | One rank-2 numeric rectangular array and one rank-1 numeric array with the matrix's column extent equal to the vector's length | Rank-1 result whose length is the matrix's row extent; scalar multiplication and addition rules determine element type and units                                                                          |
+| `transpose`                                                                 | One rank-2 rectangular array                                                                                                   | Rank-2 result with the two extents swapped; element type and unit unchanged                                                                                                                               |
+| `determinant`                                                               | One square rank-2 floating-point rectangular array (equal extents)                                                             | Scalar; the result unit is the element unit raised to the square extent `n` (dimensionless elements give a unitless result); see prose for the runtime-extent rule                                        |
+| `inverse`                                                                   | One square rank-2 floating-point rectangular array (equal extents)                                                             | Rank-2 result with the same shape; a singular matrix returns `nothing`, so the result type is the optional form of the rank-2 floating-point array; the result unit is the reciprocal of the element unit |
 
 The scalar operation `s ⋅ t` remains the existing scalar multiplication
 operation and follows ordinary scalar type and unit rules; the array dot
 product is the rank-1 operation in the table above.
+
+Division follows the same explicit split. Scalars divide with `/` (or `÷`).
+Two arrays divide **element-wise** only with `⊘` (U+2298 CIRCLED DIVISION
+SLASH), the Hadamard division: each element of the left array is divided by the
+matching element of the right one.
+Plain `/` between two arrays is rejected, because matrix division is not a
+standard operation and readers of MATLAB or Julia would take `a / b` for a
+matrix solve; Lale exposes the inverse explicitly (`inverse(m)`) and keeps `*`
+as the matrix product. There is no implicit broadcasting: both operands need
+the same shape, checked at compile time when it is statically known and at run
+time otherwise. Dividing an array by a scalar is written as multiplication by
+the reciprocal, `a * (1 / s)`, because only `*` pairs a scalar with an array
+and `⊘` requires two arrays.
 
 These are array operations, not operations on a hidden vector/matrix
 wrapper: the semantic analyser selects the rule from the operands' ranks,
@@ -2606,7 +2790,9 @@ a length-`m` vector of zeros (the additive identity) in the product of
 the operand units, and a `0 × 0` matrix multiplied by an empty vector
 produces a length-0 vector. `*` therefore never means an element-wise
 product between two array operands; it denotes matrix multiplication for
-these rank combinations only.
+these rank combinations only. For the same reason, `/` between two arrays is
+rejected: the element-wise quotient has its own spelling, `⊘`, and a matrix
+solve is written with `inverse`.
 
 These matrix and component-wise contracts apply to **rectangular** arrays
 only. A jagged `array of array of T` is a rank-1 array whose elements are
@@ -2644,6 +2830,10 @@ with this design's array implementation; their supported operations are
 migrated to array-aware operations with the checks above.
 
 ## 4. Implementation boundary
+
+> **Status (2026-11-22):** this section is the historical gap list that drove the
+> implementation. All items except the ranged-view layer and `may fail` are
+> implemented; §8 records the settled decisions and their rationale.
 
 ### 4.1 Implementation gaps
 
@@ -2732,9 +2922,10 @@ the freeze-tracking pass that makes them reference-safe.
 - **The `C` modifier** --- the export grammar, and making an
   `export C fn` symbol a plain C name.
 
-### 4.2 Planned specification changes (apply on approval)
+### 4.2 Specification changes (applied with acceptance)
 
-None of the following is applied until the design is approved.
+These changes to the companion documents were applied when the design was
+accepted (2026-11-27). They are kept here as the record of what changed and why.
 
 #### 4.2.1 `ARCHITECTURE.md §5.2` --- add a `#### Declared capabilities` subsection
 
@@ -2861,6 +3052,11 @@ The boundary is specified in two layers, not as an automatic conversion:
 2. **The declared foreign signature** --- the actual C parameters and
    return type, as written in the `import fn signature` / `export C fn`
    declaration.
+
+The **export-C type set** is stated normatively in §3.3, not repeated here;
+`ABI_SPECIFICATION.md §4` fixes the layout of those types and points back at
+§3.3. The import direction keeps its own mapping and the `ref` / `copy` return
+contracts below.
 
 There is no third "marshalling" layer --- no automatic machinery that
 converts a Lale value into a different foreign form --- that expands one
@@ -3014,6 +3210,10 @@ rule before it is supported.
 - Document the array type: 1-based indexing, complete initialisation,
   `.elements`, `.dimensions`, units, `grow` / `shrink`, and the
   value-semantics rules.
+- Document array division: `⊘` is the element-wise (Hadamard) quotient of two
+  identically shaped arrays; `/` is scalar-only, because Lale has no matrix
+  division, and dividing an array by a scalar is written as multiplication by
+  the reciprocal (§3.7).
 - Document the read-only source properties --- `ptr`, `rank`, `.elements`,
   `.dimensions`, and `.capacity` for a rank-1 array (`ptr`, `rank`,
   `.elements`, and `.dimensions` for a rectangular array, with no
@@ -3056,7 +3256,8 @@ rule before it is supported.
   the rank prefix, the extent clause, and the count idiom. Today
   `lale.md` documents only the bracketed spellings.
 - Rewrite the existing array examples: `i32[10]` → `array of i32`;
-  `[fill with 42]` → `[fill 10 elements with 42]`;
+  `i32[1000]` with a fill → `array of i32 of 10 elements filled with 42`
+  (the uniform fill is the extent clause plus `filled with`, §4.2.13);
   `unsafe decl buffer as i32[1000]` →
   `unsafe decl buffer as array of i32 of 1000 elements`; the
   diagnostic `length=5` / `count=5` → `elements=5` (§4.2.13, §4.2.14).
@@ -3203,10 +3404,14 @@ array-type and extent rules; the rest is still to add.
 - Extend `return_type` for an `import fn signature`: an optional `ref`
   / `copy` / `readonly ref` before the type, followed by the extent
   clause. A `copy` return is only valid on an imported declaration.
-- Add the `grow` / `shrink` statements: `grow xs by n = initialiser`
-  and `shrink xs by n`, plus the rectangular forms
-  `grow dimension d of m by k = initialiser` and
-  `shrink dimension d of m by k`, with `by` and `dimension` contextual.
+- Add the `grow` / `shrink` statements: `grow xs by <value>` and
+  `grow xs by n elements filled with v`, plus the rectangular forms
+  `grow dimension d of m by <value>` /
+  `grow dimension d of m by k elements filled with v`, and
+  `shrink xs by n` / `shrink dimension d of m by k`, with `by`,
+  `elements`, `filled`, and `dimension` contextual. There is no
+  explicit-count form (`grow xs by n = value`): in the value form the
+  value _is_ the count.
   Do **not** add `may fail` in 1.0.0 (deferred, Annex B); if the grammar
   accepts it early, semantic analysis must reject it with a clear message.
 - Replace `#size of` with a runtime `size of` operator, and remove
@@ -3262,12 +3467,16 @@ ERROR: type mismatch in argument 1 of `sum`
 
 #### 4.2.13 `ARCHITECTURE.md §5.10` --- the array initialiser's value grammar
 
-`[fill with 0]` becomes `[fill 10 elements with 0]`. A `fill` states its
-own count (§2.1.11), because otherwise it would read the count from the
-declaration --- a second source of truth. A zero-count fill does not
-evaluate its expression (§2.1.2). `[]` is the explicit empty-array
-literal, and `[0]` is a one-element zero array.
-This is **expression** syntax, not a type change.
+The uniform fill is a **declaration clause**, not an expression:
+`var xs as array of i32 of 10 elements filled with 0` (§2.1.2). The
+bracketed forms `[fill N elements with v]` and `[fill with v]` are
+removed, and a fill cannot appear in expression position at all. A fill
+states its count in the extent clause (§2.1.11), because a single uniform
+value says nothing about how many; a statically zero extent is a compile
+error, and a count that is zero only at run time does not evaluate the
+value (§2.1.2). `[]` is the explicit empty-array literal, and `[0]` is a
+one-element zero array.
+This is **value** syntax, not a type change.
 
 #### 4.2.14 Diagnostics and operators --- element count and shape
 
@@ -3310,7 +3519,7 @@ functions, types --- and their properties) and type representation, the
 IR type and serialisation, the interpreter's memory manager, the ABI
 specification, the type predicates that test for `[`, the diagnostic
 vocabulary, and the tests / examples that use the bracketed forms.
-`doc/array_type.md` §8.2 is the historic record.
+The LDP-0003 phase notes are the historic record.
 
 #### 4.2.16 `builtins.lale` / IR --- read-only descriptor fields
 
@@ -3563,36 +3772,36 @@ the whole compact block (§2.1.7), so a dimension grow or shrink is
 
 ### 6.2 Version plan
 
-| Feature                                                                                   | Planned for      | Notes                                                                                                                            |
-| ----------------------------------------------------------------------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Dynamic array type `array of T` (runtime count)                                           | Lale 1.0.0       | one array type for every count                                                                                                   |
-| Array type notation `array of T`; rank prefix `2D` / `3D`                                 | Lale 1.0.0       | brackets never spell a type; `[]` is the empty literal (§2.1.9, §2.1.12)                                                         |
-| Complete initialisation, bounds checking                                                  | Lale 1.0.0       | core correctness guarantees                                                                                                      |
-| Deep-copy value semantics; `ref` / `copy`                                                 | Lale 1.0.0       | ownership rules per §3.1.2                                                                                                       |
-| Compiler-managed array memory (auto-free)                                                 | Lale 1.0.0       | as `text` / `binary`                                                                                                             |
-| `grow` / `shrink` / `by` resizing                                                         | Lale 1.0.0       | arrays are dynamic; resizing is intrinsic                                                                                        |
-| `inline array of T of n elements` fixed struct fields                                     | Lale 1.0.0       | C-compatible layout                                                                                                              |
-| References (`ref of T`: arrays, `text`, `binary`; `inline` fields, FFI `ref`, `ref to x`) | Lale 1.0.0       | whole-range, non-owning; the 1.0.0 half of non-owning access                                                                     |
-| `readonly` references                                                                     | Lale 1.0.0       | declared capability modifier (§3.1.4); replaces `const ref`                                                                      |
-| `readonly` views                                                                          | Lale 2.0.0       | the same modifier on `view of T`                                                                                                 |
-| FFI ownership `ref` / `copy` / `readonly ref`                                             | Lale 1.0.0       | C → Lale direction                                                                                                               |
-| Array rendering (§3.4)                                                                    | Lale 1.0.0       | plain `write`, JSON `debug`                                                                                                      |
-| View rendering (§3.4)                                                                     | Lale 2.0.0       | the same rules applied to a view                                                                                                 |
-| "Count never changes" stack lowering (best-effort)                                        | Lale 1.0.0       | optimisation only; never a semantic promise                                                                                      |
-| Ranged **views** (`view of T`, `xs[a to b]`)                                              | Lale 2.0.0       | sub-range windows; the deferred part of non-owning access                                                                        |
-| Freeze rule for references                                                                | Lale 1.0.0       | `grow` / `shrink` / reassignment of an array; reassignment of `text` / `binary`                                                  |
-| Freeze rule for ranged views                                                              | Lale 2.0.0       | `shrink` / reassignment only; a view survives growth                                                                             |
-| Recoverable allocation failure (`may fail`)                                               | later version    | 1.0.0 is abort-only on failure; adding it later is additive                                                                      |
-| `inline array of T of len elements` (flexible field)                                      | later version    | needs variable-sized-struct semantics                                                                                            |
-| `view of view of T`                                                                       | later version    | additive, non-breaking                                                                                                           |
-| Compiler-inferred read-only references (`ARCHITECTURE.md §5.14d`)                         | Lale 2.0.0       | inference, not declaration                                                                                                       |
-| Escaping references via provenance / lifetime analysis                                    | later version    | additive relaxation of the 1.0.0 "references never escape" rule (§3.1.4, §8.1.2)                                                 |
-| Zero-copy + own at the FFI boundary                                                       | Lale 2.0.0       | `unsafe`, additive                                                                                                               |
-| `usize` / `isize` (pointer-sized integers)                                                | Lale 2.0.0       | 1.0.0 FFI uses `u64`/`i64` (roadmap §1)                                                                                          |
-| Rectangular multidimensional arrays                                                       | Lale 1.0.0       | contiguous row-major live block; per-dimension counts, no spare capacity; reshape moves survivors and destructs dropped elements |
-| Jagged nested arrays (`array of array of T`)                                              | Lale 1.0.0       | explicit nested form; rows may differ in size                                                                                    |
-| Replacing specialised vector and matrix data types with arrays                            | Lale 1.0.0       | migrate supported operations to shape-checked array operators; audit literals, ABI, and existing programs                        |
-| Generics                                                                                  | separate concern | needed for "any element type", independent of this design                                                                        |
+| Feature                                                                                   | Planned for                           | Notes                                                                                                                            |
+| ----------------------------------------------------------------------------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Dynamic array type `array of T` (runtime count)                                           | Lale 1.0.0                            | one array type for every count                                                                                                   |
+| Array type notation `array of T`; rank prefix `2D` / `3D`                                 | Lale 1.0.0                            | brackets never spell a type; `[]` is the empty literal (§2.1.9, §2.1.12)                                                         |
+| Complete initialisation, bounds checking                                                  | Lale 1.0.0                            | core correctness guarantees                                                                                                      |
+| Deep-copy value semantics; `ref` / `copy`                                                 | Lale 1.0.0                            | ownership rules per §3.1.2                                                                                                       |
+| Compiler-managed array memory (auto-free)                                                 | Lale 1.0.0                            | as `text` / `binary`                                                                                                             |
+| `grow` / `shrink` / `by` resizing                                                         | Lale 1.0.0                            | arrays are dynamic; resizing is intrinsic                                                                                        |
+| `inline array of T of n elements` fixed struct fields                                     | Lale 1.0.0                            | C-compatible layout                                                                                                              |
+| References (`ref of T`: arrays, `text`, `binary`; `inline` fields, FFI `ref`, `ref to x`) | Lale 1.0.0                            | whole-range, non-owning; the 1.0.0 half of non-owning access                                                                     |
+| `readonly` references                                                                     | Lale 1.0.0                            | declared capability modifier (§3.1.4); replaces `const ref`                                                                      |
+| `readonly` views                                                                          | Lale 2.0.0                            | the same modifier on `view of T`                                                                                                 |
+| FFI ownership `ref` / `copy` / `readonly ref`                                             | Lale 1.0.0                            | C → Lale direction                                                                                                               |
+| Array rendering (§3.4)                                                                    | Lale 1.0.0                            | plain `write`, JSON `debug`                                                                                                      |
+| View rendering (§3.4)                                                                     | Lale 2.0.0                            | the same rules applied to a view                                                                                                 |
+| "Count never changes" stack lowering (best-effort)                                        | Lale 1.0.0 (best-effort; implemented) | optimisation only; never a semantic promise; not part of the 1.0.0 language contract                                             |
+| Ranged **views** (`view of T`, `xs[a to b]`)                                              | Lale 2.0.0                            | sub-range windows; the deferred part of non-owning access                                                                        |
+| Freeze rule for references                                                                | Lale 1.0.0                            | `grow` / `shrink` / reassignment of an array; reassignment of `text` / `binary`                                                  |
+| Freeze rule for ranged views                                                              | Lale 2.0.0                            | `shrink` / reassignment only; a view survives growth                                                                             |
+| Recoverable allocation failure (`may fail`)                                               | later version                         | 1.0.0 is abort-only on failure; adding it later is additive                                                                      |
+| `inline array of T of len elements` (flexible field)                                      | later version                         | needs variable-sized-struct semantics                                                                                            |
+| `view of view of T`                                                                       | later version                         | additive, non-breaking                                                                                                           |
+| Compiler-inferred read-only references (`ARCHITECTURE.md §5.14d`)                         | Lale 2.0.0                            | inference, not declaration                                                                                                       |
+| Escaping references via provenance / lifetime analysis                                    | later version                         | additive relaxation of the 1.0.0 "references never escape" rule (§3.1.4, §8.1.2)                                                 |
+| Zero-copy + own at the FFI boundary                                                       | Lale 2.0.0                            | `unsafe`, additive                                                                                                               |
+| `usize` / `isize` (pointer-sized integers)                                                | Lale 2.0.0                            | 1.0.0 FFI uses `u64`/`i64` (roadmap §1)                                                                                          |
+| Rectangular multidimensional arrays                                                       | Lale 1.0.0                            | contiguous row-major live block; per-dimension counts, no spare capacity; reshape moves survivors and destructs dropped elements |
+| Jagged nested arrays (`array of array of T`)                                              | Lale 1.0.0                            | explicit nested form; rows may differ in size                                                                                    |
+| Replacing specialised vector and matrix data types with arrays                            | Lale 1.0.0                            | migrate supported operations to shape-checked array operators; audit literals, ABI, and existing programs                        |
+| Generics                                                                                  | separate concern                      | needed for "any element type", independent of this design                                                                        |
 
 The layering is deliberate: 1.0.0 ships **owned arrays plus a narrow
 whole-range reference**, and defers **ranged views**, **recoverable
@@ -3647,7 +3856,7 @@ ignored).
    white-box; the black-box test is the clean message.
 2. **Diagnostic matching is substring, not full text.** Line/column
    numbers differ between backends. Assert the invariant fragments, e.g.
-   `index=[2,5]`, `dimensions=[3,4]`, `elements=5`, and the fix-naming
+   `index=[2, 5]`, `dimensions=[3, 4]`, `elements=5`, and the fix-naming
    lines of §4.2.12 / §3.7.
 3. **Compile-error tests assert rejection and the named fix.** E.g. the
    jagged-operand diagnostic must contain both `array of array of i32`
@@ -3668,11 +3877,6 @@ fn counted_zero() returns i32
     return 0
 end fn
 
-fn counted_init() returns i32
-    eval_count = eval_count + 1
-    return 0
-end fn
-
 fn counted_2x2() returns 2D array of i32
     eval_count = eval_count + 1
     return [[9, 9], [8, 8]]
@@ -3683,41 +3887,36 @@ fn try_read(n as u64) returns array of i32?
     if n == 1
         return nothing
     end if
-    var xs as array of i32 = [fill n elements with 0]
-    return xs
-end fn
-
-fn try_read_wrong(n as u64) returns array of i32?
-    eval_count = eval_count + 1
-    var xs as array of i32 = [fill n + 1 elements with 0]
+    var xs as array of i32 of n elements filled with 0
     return xs
 end fn
 ```
 
 `eval_count` is read after the operation; the expected count is part of
 each test. Reset `eval_count` to zero before each test that uses it, so an
-expected count does not depend on which tests ran earlier. Z3.15 uses
-`try_read_wrong`, which returns an array whose count differs from `n`, to
-exercise the count-mismatch failure.
+expected count does not depend on which tests ran earlier. With the value
+form there is no count to mismatch, so the old count-mismatch fixture is
+gone; a rectangular shape mismatch is covered by Z3.05.
 
 ---
 
 ### 7.2 Group Z1 — Rank-1 zero semantics
 
-Shared fixtures (reset before each test): `var e as array of i32 = []`; `var a as array of i32 = [1, 2, 3]`.
+Shared fixtures (reset before each test): `var e as array of i32 = []`; `var a as array of i32 = [1, 2, 3]`; `var one as array of i32 = [0]`.
 
-| ID    | Action                                                                                  | Expected                                                                                                                                                                                | Tier |
-| ----- | --------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
-| Z1.01 | read `.elements`, `.capacity`, `.rank`, `.dimensions` of the shared `e` (=[ ])          | `0`, `0`, `1`, `[0]` (a one-element array containing zero — **not** `[]`)                                                                                                               | A    |
-| Z1.02 | `debug []` vs `debug [0]`                                                               | `{"dimensions": [0], "values": []}` vs `{"dimensions": [1], "values": [0]}`                                                                                                             | A    |
-| Z1.03 | `var z as array of i32 = [fill 0 elements with counted_zero()]`; then read `eval_count` | `z.elements == 0`; **`eval_count == 0`** — the fill expression is never evaluated                                                                                                       | A    |
-| Z1.04 | `grow e by 0 = [counted_zero()]` on an empty array; read `eval_count`                   | no-op: `e.elements == 0`; `eval_count == 0` (initializer not evaluated)                                                                                                                 | A    |
-| Z1.05 | `shrink e by 0` on an empty array                                                       | no-op, no failure                                                                                                                                                                       | A    |
-| Z1.06 | using the shared `a` (=[1, 2, 3]): `grow a by 2 = [4, 5]`; `shrink a by 5`              | `a.elements == 0`; after the grow `a.capacity >= 5`, and `shrink` preserves that capacity unchanged — `a` may have a non-null `ptr`; **no valid element access exists** (`a[1]` aborts) | A    |
-| Z1.07 | `shrink a by 4` when `a.elements == 3`                                                  | abort; message names the shrink and the count; substring `elements=3`                                                                                                                   | A    |
-| Z1.08 | `loop var i as u64 from 1 to e.elements` over an empty array                            | zero iterations, no bounds failure                                                                                                                                                      | A    |
-| Z1.09 | `[] == []` ; `[0] == []` ; `[0] == [0]`                                                 | true; false; true (counts compared first)                                                                                                                                               | A    |
-| Z1.10 | reset `a` to `[7]`, then `grow a by 2 = [counted_zero(), counted_zero()]`               | one evaluation **per listed element** — for a literal list the values are already evaluated, so `eval_count == 2` and result is `[7, 0, 0]`                                             | A    |
+| ID     | Action                                                                                                        | Expected                                                                                                                                                                                | Tier |
+| ------ | ------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| Z1.01  | read `.elements`, `.capacity`, `.rank`, `.dimensions` of the shared `e` (=[ ])                                | `0`, `0`, `1`, `[0]` (a one-element array containing zero — **not** `[]`)                                                                                                               | A    |
+| Z1.02  | `debug e` vs `debug one` (the shared fixtures; an array literal has no element type of its own)               | `{"dimensions": [0], "values": []}` vs `{"dimensions": [1], "values": [0]}`                                                                                                             | A    |
+| Z1.03  | `var z as array of i32 of n elements filled with counted_zero()` with `n == 0` at run time; read `eval_count` | `z.elements == 0`; **`eval_count == 0`** — a run-time zero count never evaluates the fill value                                                                                         | A    |
+| Z1.03b | `var z as array of i32 of 0 elements filled with counted_zero()`                                              | compile error: a statically zero extent leaves nothing to fill (§2.1.2)                                                                                                                 | A    |
+| Z1.04  | `grow e by (n as u64) elements filled with counted_zero()` with `n == 0`; read `eval_count`                   | no-op: `e.elements == 0`; `eval_count == 0` (a run-time zero count does not evaluate the value)                                                                                         | A    |
+| Z1.05  | `shrink e by 0` on an empty array                                                                             | no-op, no failure                                                                                                                                                                       | A    |
+| Z1.06  | using the shared `a` (=[1, 2, 3]): `grow a by [4, 5]`; `shrink a by 5`                                        | `a.elements == 0`; after the grow `a.capacity >= 5`, and `shrink` preserves that capacity unchanged — `a` may have a non-null `ptr`; **no valid element access exists** (`a[1]` aborts) | A    |
+| Z1.07  | `shrink a by 4` when `a.elements == 3`                                                                        | abort; message names the shrink and the count (substrings `cannot shrink by 4` and `3 elements`)                                                                                        | A    |
+| Z1.08  | `loop var i as u64 from 1 to e.elements` over an empty array                                                  | zero iterations, no bounds failure                                                                                                                                                      | A    |
+| Z1.09  | `e == e` ; `one == e` ; `one == one`                                                                          | true; false; true (counts compared first)                                                                                                                                               | A    |
+| Z1.10  | reset `a` to `[7]`, then `grow a by [counted_zero(), counted_zero()]`                                         | one evaluation **per listed element** — for a literal list the values are already evaluated, so `eval_count == 2` and result is `[7, 0, 0]`                                             | A    |
 
 ---
 
@@ -3735,8 +3934,8 @@ var no_both    as 2D array of i32 of 0 by 0 elements
 | ----- | ----------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ---- |
 | Z2.01 | `no_columns.elements`, `no_columns.dimensions`, `no_columns.rank` | `0`; `[3, 0]`; `2` — **shape survives** although the payload is empty                                                               | A    |
 | Z2.02 | `no_columns[1]` — selecting one index of a 3×0 matrix             | valid: a rank-1 value with `.elements == 0`, `.dimensions == [0]`                                                                   | A    |
-| Z2.03 | `no_columns[1][1]`                                                | abort: the inner access is to a rank-1 row with zero elements — `index=1, elements=0`                                               | A    |
-| Z2.04 | `no_rows[1]`                                                      | abort: `index=[1], dimensions=[0,5]` — the matrix has no first row                                                                  | A    |
+| Z2.03 | `no_columns[1][1]`                                                | abort: a full index of a 3×0 matrix lists the whole shape — `index=[1, 1], dimensions=[3, 0]`                                       | A    |
+| Z2.04 | `no_rows[1]`                                                      | abort: `index=[1], dimensions=[0, 5]` — the matrix has no first row                                                                 | A    |
 | Z2.05 | `no_both.dimensions`, `no_both.elements`                          | `[0, 0]`; `0`                                                                                                                       | A    |
 | Z2.06 | `debug no_columns`                                                | `{"type": "i32", "unit": "", "dimensions": [3, 0], "values": []}` — dimensions distinguish it from `0 by 5`                         | A    |
 | Z2.07 | `2D array of i32 of 5 elements` (rank 2, one extent)              | compile error                                                                                                                       | A    |
@@ -3756,39 +3955,37 @@ var m30 as 2D array of i32 of 3 by 0 elements
 var m05 as 2D array of i32 of 0 by 5 elements
 var m22 as 2D array of i32 = [[1, 2], [3, 4]]
 var m22_text as 2D array of text = [["a", "b"], ["c", "d"]]
-var xs as array of i32 = [7]                // Z3.14, Z3.15 (reset per test)
+var xs as array of i32 = [7]                // Z3.14 (reset per test)
 ```
 
 **Zero-slot growth (shape-only).** The central rule: when the added
 slice contains zero element slots because _another_ extent is zero, the
 initializer is neither evaluated nor shape-checked.
 
-| ID    | Action                                                                     | Expected                                                                                                                                                                                                    | Tier |
-| ----- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
-| Z3.01 | `grow dimension 1 of m30 by 1 = [counted_zero()]`                          | shape becomes `[4, 0]`; `.elements == 0`; **`eval_count == 0`** — the added row has zero columns, so the initializer is skipped entirely                                                                    | A    |
-| Z3.02 | `grow dimension 2 of m05 by 2 = counted_init()`                            | shape becomes `[0, 7]`; `eval_count == 0` (added block is 0×2 → zero slots)                                                                                                                                 | A    |
-| Z3.03 | `grow dimension 1 of m22 by 0 = counted_init()`                            | no-op: shape stays `[2, 2]`; `eval_count == 0` (k == 0 short-circuits)                                                                                                                                      | A    |
-| Z3.04 | `grow dimension 2 of m30 by 2 = [[1, 2], [3, 4], [5, 6]]`                  | the added block is 3×2 (**nonzero slots**) — initializer _is_ evaluated and shape-checked; result `[[1, 2], [3, 4], [5, 6]]` (m30 was 3×0 → result 3×2 holding the initializer)                             | A    |
-| Z3.05 | Same as Z3.04 but initializer shaped 2×3                                   | shape mismatch — a compile-time error when statically provable (literal extents), otherwise a runtime failure; abort before any modification                                                                | A    |
-| Z3.06 | `grow dimension 1 of m22 by 1 = [7, 8]` (singleton-slice omission, k == 1) | result `[[1, 2], [3, 4], [7, 8]]` — the initializer is a single rank-1 slice of `.dimensions[2]` elements                                                                                                   | A    |
-| Z3.07 | `grow dimension 2 of m22 by 1 = [7, 8]`                                    | result `[[1, 2, 7], [3, 4, 8]]` — growing columns appends a column (2×2 → 2×3), not replaces one                                                                                                            | A    |
-| Z3.08 | `grow dimension 1 of m22 by 2 = [[9, 9], [8, 8]]`                          | result `[[1,2],[3,4],[9,9],[8,8]]` — k > 1 takes a rank-2 `2×2` initializer                                                                                                                                 | A    |
-| Z3.09 | `shrink dimension 2 of m22_text by 2`                                      | shape `[2, 0]`; `.elements == 0`; payload released (ptr null); all four removed `text` elements destructed exactly once (white-box, leak detector)                                                          | WB   |
-| Z3.10 | `shrink dimension 2 of m05 by 3`                                           | shape `[0, 2]` — amount checked against the **selected dimension's extent (5)**, not the total `.elements (0)`; succeeds                                                                                    | A    |
-| Z3.11 | `shrink dimension 1 of m22 by 3`                                           | abort: 3 > extent 2; message names the dimension and extent                                                                                                                                                 | A    |
-| Z3.12 | `shrink dimension 1 of m30 by 0`                                           | no-op                                                                                                                                                                                                       | A    |
-| Z3.13 | `grow dimension 2 of m22 by 1 = [9, 9]`; `shrink dimension 2 of m22 by 1`  | values return to `[[1, 2], [3, 4]]` exactly (verifies the _result_; `i32` cannot distinguish move from copy — proving move semantics needs a resource-owning type under a white-box allocator, as in Z3.09) | A    |
+| ID    | Action                                                                                    | Expected                                                                                                                                                                                                    | Tier |
+| ----- | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| Z3.01 | `grow dimension 1 of m30 by 2 elements filled with counted_zero()`                        | shape becomes `[5, 0]`; `.elements == 0`; **`eval_count == 0`** — the added rows have zero columns, so the value is skipped entirely                                                                        | A    |
+| Z3.02 | `grow dimension 2 of m05 by 2 elements filled with counted_zero()`                        | shape becomes `[0, 7]`; `eval_count == 0` (added block is 0×2 → zero slots)                                                                                                                                 | A    |
+| Z3.03 | `grow dimension 1 of m22 by (n as u64) elements filled with counted_zero()` with `n == 0` | no-op: shape stays `[2, 2]`; `eval_count == 0` (a run-time zero count short-circuits)                                                                                                                       | A    |
+| Z3.04 | `grow dimension 2 of m30 by [[1, 2], [3, 4], [5, 6]]`                                     | the added block is 3×2 (**nonzero slots**) — the value is shape-checked and its elements moved in; result `[[1, 2], [3, 4], [5, 6]]` (m30 was 3×0 → result 3×2)                                             | A    |
+| Z3.05 | Same as Z3.04 but the value is shaped 2×2 (`[[1, 2], [3, 4]]`) — dimension 1 is 2, not 3  | shape mismatch — a compile-time error when statically provable (as here), otherwise a runtime failure; abort before any modification                                                                        | A    |
+| Z3.06 | `grow dimension 1 of m22 by [7, 8]` (singleton-slice omission)                            | result `[[1, 2], [3, 4], [7, 8]]` — the value is a single rank-1 slice of `.dimensions[2]` elements                                                                                                         | A    |
+| Z3.07 | `grow dimension 2 of m22 by [7, 8]`                                                       | result `[[1, 2, 7], [3, 4, 8]]` — growing columns appends a column (2×2 → 2×3), not replaces one                                                                                                            | A    |
+| Z3.08 | `grow dimension 1 of m22 by [[9, 9], [8, 8]]`                                             | result `[[1,2],[3,4],[9,9],[8,8]]` — a rank-2 `2×2` value adds two rows                                                                                                                                     | A    |
+| Z3.09 | `shrink dimension 2 of m22_text by 2`                                                     | shape `[2, 0]`; `.elements == 0`; payload released (ptr null); all four removed `text` elements destructed exactly once (white-box, leak detector)                                                          | WB   |
+| Z3.10 | `shrink dimension 2 of m05 by 3`                                                          | shape `[0, 2]` — amount checked against the **selected dimension's extent (5)**, not the total `.elements (0)`; succeeds                                                                                    | A    |
+| Z3.11 | `shrink dimension 1 of m22 by 3`                                                          | abort: 3 > extent 2; message names the dimension and extent                                                                                                                                                 | A    |
+| Z3.12 | `shrink dimension 1 of m30 by 0`                                                          | no-op                                                                                                                                                                                                       | A    |
+| Z3.13 | `grow dimension 2 of m22 by [9, 9]`; `shrink dimension 2 of m22 by 1`                     | values return to `[[1, 2], [3, 4]]` exactly (verifies the _result_; `i32` cannot distinguish move from copy — proving move semantics needs a resource-owning type under a white-box allocator, as in Z3.09) | A    |
 
 **Conditional growth (Annex B):**
 
-| ID     | Action                                                                                                                                       | Expected                                                                                                                                                                              | Tier |
-| ------ | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
-| Z3.14  | `grow xs by 1 = try_read(1)` (`try_read(1)` returns `nothing`)                                                                               | grow **skipped**, no failure, `xs` unchanged; **`eval_count == 1`** — the initializer was evaluated once and returned `nothing`                                                       | A    |
-| Z3.15  | `grow xs by 2 = try_read_wrong(2)` (returns a 3-element array, not 2)                                                                        | runtime failure on the count mismatch; abort with the expected diagnostic                                                                                                             | A    |
-| Z3.15w | `grow xs by 2 = try_read_wrong(2)` (white-box)                                                                                               | the initializer is evaluated **exactly once** (`eval_count == 1`) and `xs` is not modified before the failure                                                                         | WB   |
-| Z3.16  | Atomicity: `eval_count` after a **successful** `grow dimension 2 of m22 by 2 = counted_2x2()`                                                | initializer evaluated **exactly once** (`eval_count == 1`)                                                                                                                            | A    |
-| Z3.17  | Partial-copy cleanup (white-box): deep-copy a nested `array of array of i32` under an artificial allocation cap                              | already-allocated copy buffers are released before the abort; no double-free (leak detector / ASAN run)                                                                               | WB   |
-| Z3.18  | Survivor-move (white-box): grow a `2×2` matrix of dynamically-constructed `text` (each owning heap bytes) by one column, then shrink it back | surviving `text` payloads keep their identity (same backing bytes, not re-derived or double-freed); removed elements destructed exactly once (instrumented allocator / leak detector) | WB   |
+| ID    | Action                                                                                                                                       | Expected                                                                                                                                                                              | Tier |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| Z3.14 | `grow xs by try_read(1)` (`try_read(1)` returns `nothing`)                                                                                   | grow **skipped**, no failure, `xs` unchanged; **`eval_count == 1`** — the value was evaluated once and returned `nothing`                                                             | A    |
+| Z3.16 | Atomicity: `eval_count` after a **successful** `grow dimension 2 of m22 by counted_2x2()`                                                    | the value is evaluated **exactly once** (`eval_count == 1`)                                                                                                                           | A    |
+| Z3.17 | Partial-copy cleanup (white-box): deep-copy a nested `array of array of i32` under an artificial allocation cap                              | already-allocated copy buffers are released before the abort; no double-free (leak detector / ASAN run)                                                                               | WB   |
+| Z3.18 | Survivor-move (white-box): grow a `2×2` matrix of dynamically-constructed `text` (each owning heap bytes) by one column, then shrink it back | surviving `text` payloads keep their identity (same backing bytes, not re-derived or double-freed); removed elements destructed exactly once (instrumented allocator / leak detector) | WB   |
 
 Tier **WB** = white-box: run under the interpreter's leak detector or an
 instrumented allocator; these cannot be asserted from Lale source.
@@ -3811,10 +4008,10 @@ instrumented allocator; these cannot be asserted from Lale source.
 Fixtures:
 
 ```lale
-var a20 as 2D array of f64 in <m> of 2 by 0 elements   // 2×0, metres
-var a03 as 2D array of f64 in <s> of 0 by 3 elements   // 0×3, seconds
-var a30 as 2D array of f64 in <m> of 3 by 0 elements   // 3×0, metres
-var a23 as 2D array of f64 in <m> of 2 by 3 elements   // 2×3, metres
+var a20 as 2D array of f64 of 2 by 0 elements in <m>   // 2×0, metres
+var a03 as 2D array of f64 of 0 by 3 elements in <s>   // 0×3, seconds
+var a30 as 2D array of f64 of 3 by 0 elements in <m>   // 3×0, metres
+var a23 as 2D array of f64 of 2 by 3 elements in <m>   // 2×3, metres
 var e_m  as array of f64 in <m> = []                  // empty vector, metres
 var e_s  as array of f64 in <s> = []                  // empty vector, seconds
 var e_t  as array of text = []                        // empty vector, text
@@ -3826,8 +4023,8 @@ var z00  as 2D array of f64 of 0 by 0 elements        // 0×0, dimensionless
 | M1.01 | `a20 * a03`                                                                       | `2 × 3` matrix of zeros; `.dimensions == [2, 3]`; each zero carries the **product unit `<m·s>`** (verify with `#unit of` at compile time); the empty-sum convention, not a shape error                                 | A    |
 | M1.02 | `a03 * a30` (0×3 times 3×0)                                                       | `0 × 0` result, retaining the shape                                                                                                                                                                                    | A    |
 | M1.03 | Shape mismatch **with** a zero: `a20 * a23` (`2×0` times `2×3`)                   | compile-time error (both shapes statically known) — zero is a valid inner extent, **not a wildcard**; the left column extent (0) must equal the right row extent (2)                                                   | A    |
-| M1.04 | `dot(e_m, e_m)`                                                                   | `0.0` in `<m²>` (the **product unit**, not the element unit); two empty arrays of equal count are valid dot operands                                                                                                   | A    |
-| M1.05 | `dot(e_m, e_s)`                                                                   | `0.0` in `<m·s>` (the product unit); two empty arrays with different units are valid dot operands — units multiply, the empty case does not waive unit propagation                                                     | A    |
+| M1.04 | `e_m dot e_m`                                                                     | `0.0` in `<m²>` (the **product unit**, not the element unit); two empty arrays of equal count are valid dot operands                                                                                                   | A    |
+| M1.05 | `e_m dot e_s`                                                                     | `0.0` in `<m·s>` (the **product unit**); two empty arrays with different units are valid dot operands — units multiply, the empty case does not waive unit propagation                                                 | A    |
 | M1.06 | `a20 * e_m` (2×0 matrix × length-0 vector)                                        | length-2 vector of zeros in **`<m²>`** (matrix `<m>` × vector `<m>` — element units multiply); inner extent 0 == vector length 0 ✓                                                                                     | A    |
 | M1.07 | A `0 × 0` matrix × an empty vector                                                | length-0 vector                                                                                                                                                                                                        | A    |
 | M1.08 | `transpose` of a `3 × 0` matrix                                                   | `0 × 3`; `.dimensions == [0, 3]`; a fresh array value with an **empty** payload (null `ptr`, no allocation) — not a newly allocated block (source preserved)                                                           | A    |
@@ -3835,8 +4032,8 @@ var z00  as 2D array of f64 of 0 by 0 elements        // 0×0, dimensionless
 | M1.10 | `determinant(z00)` (dimensionless)                                                | `1.0` — the empty product                                                                                                                                                                                              | A    |
 | M1.11 | `inverse(z00)`                                                                    | the optional result holds the `0 × 0` matrix itself — **not** `nothing`                                                                                                                                                | A    |
 | M1.12 | `determinant` of a `0×0` matrix in `<m>` declared with a **static** extent clause | accepted (the extent is a compile-time constant, satisfying the unit rule); result unit is `U⁰` = dimensionless. This exercises the boundary of the deliberate over-rejection, which applies only to _runtime_ extents | A    |
-| M1.13 | `cross(e_m, e_m)`                                                                 | rejected — length ≠ 3, and the empty case does not waive it                                                                                                                                                            | A    |
-| M1.14 | `dot(e_m, e_t)`                                                                   | rejected — element type mismatch (`f64` vs `text`); the empty case does not waive element-type checking                                                                                                                | A    |
+| M1.13 | `e_m cross e_m`                                                                   | rejected — length ≠ 3, and the empty case does not waive it                                                                                                                                                            | A    |
+| M1.14 | `e_m dot e_t`                                                                     | rejected — element type mismatch (`f64` vs `text`); the empty case does not waive element-type checking                                                                                                                | A    |
 
 ---
 
@@ -3854,6 +4051,10 @@ Each asserts a **compile error** whose diagnostic contains the named fix
 | M2.05 | `2D array of f64 in <K>` parameter with runtime extent, `determinant(m)` inside the function | both fixes: dimensionless elements, or a compile-time-constant extent              |
 | M2.06 | Element-wise `+` of a `2×3` and a `3×2` (statically known)                                   | identical-dimensions rule                                                          |
 | M2.07 | `ref xs as view of array of i32` parameter                                                   | "a view is already a non-owning handle"; points to `readonly view`                 |
+
+**M2.07 is deferred** with the ranged-view layer: `view of T` is itself rejected
+as unimplemented in 1.0.0 (§4.1, §6.2), so the row becomes testable only when
+views land.
 
 ---
 
@@ -3881,34 +4082,35 @@ backends. Consequences:
    demands. The numerical results and pivot decisions are the contract;
    the trace is the tool used to check them.
 
-| ID    | Fixture                                                                      | Expected                                                                                                                                                                                                                                                                                                                       | Tier                               |
-| ----- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------- |
-| P1.01 | `[[1, 2], [2, 4]]`                                                           | singular: exactly-zero pivot after elimination; `inverse` → `nothing`; `determinant` → exactly `0.0`                                                                                                                                                                                                                           | A                                  |
-| P1.02 | **Underflow cornerstone:** `diag(1e-308, 1e-308)` in `f64`                   | pivots are `1e-308 ≠ 0` → **invertible**; `inverse` returns the optional matrix `diag(1e308, 1e308)`; `determinant` computes to `0.0` (the product underflows) even though the matrix is _not_ singular. This proves "zero pivot, not zero determinant, is the singularity test"                                               | A (classification) / C (bit-exact) |
-| P1.03 | Tie: `[[1, 2], [1, -3]]` — column-1 entries tie at magnitude 1               | lowest row index wins (no swap). Result: inverse/det correct bit-for-bit. White-box companion: the shared routine reports pivot row 1                                                                                                                                                                                          | C / WB                             |
-| P1.04 | Opposite-sign tie: `[[1, 0], [-1, 5]]`                                       | same as P1.03; the tie-break must not compare signed values (magnitude tie, `abs(1) == abs(-1)`)                                                                                                                                                                                                                               | C / WB                             |
-| P1.05 | 3-cycle permutation matrix `[[0, 1, 0], [0, 0, 1], [1, 0, 0]]`               | column 1 forces a swap to row 3 (entries 0, 0, 1); `determinant` → `1.0` (bit-exact) — the swap-parity sign correction is exercised and both backends must agree on the **number of swaps**, hence the sign                                                                                                                    | C, sign is A                       |
-| P1.06 | NaN: `[[NaN, 1], [1, 1]]`                                                    | **not** classified as singular (NaN is not an "exactly-zero pivot"); results are NaN                                                                                                                                                                                                                                           | A (classification) / NaN-agreement |
-| P1.07 | Infinity: `[[inf, 1], [1, 1]]`                                               | not singular; result NaN/inf per IEEE 754 propagation; never a spurious `nothing`                                                                                                                                                                                                                                              | A (classification)                 |
-| P1.08 | **No-tolerance rule:** `[[1, 1], [1, 1 + 1e-15]]`                            | pivots remain nonzero → `inverse` returns a matrix with huge entries, **not** `nothing`. An implementation that adds an epsilon tolerance fails this test                                                                                                                                                                      | A (classification)                 |
-| P1.09 | Coupling: every P1.01-class fixture                                          | a zero pivot implies singular: `inverse → nothing` and `determinant == 0.0`. A zero determinant does **not** imply singularity — underflow (P1.02) also yields `determinant == 0.0` with no zero pivot. No fixture may show `inverse → nothing` with a nonzero determinant                                                     | A                                  |
-| P1.10 | Unit-static determinant: `3 × 3` matrix in `<K>` with a static extent        | accepted; `#unit of determinant(m)` is `<K³>` — a compile-time check, so it also verifies the unit rule without running anything                                                                                                                                                                                               | A                                  |
-| P1.11 | 4×4 fixture: `[[1, 2, -1, 0], [-1, 0, 2, -1], [1, 2, 1, 1], [0, -1, -2, 2]]` | deterministic classification; values bit-for-bit; white-box pivot-selection routine selects the identical pivots and swaps                                                                                                                                                                                                     | C / WB                             |
-| P1.12 | Cross-backend pivot-log protocol                                             | optional, conditional on the trace hook: for each fixture, the instrumented interpreter flag dumps the full elimination trace — each pivot selection `(column, pivot_row, pivot_value)` and each elimination update `(i, j, new_value)`; where the AOT backend exposes the same log, the harness diffs it bit-for-bit (Tier C) | WB                                 |
-| P1.13 | Multiple-NaN tie: `[[NaN, 1], [NaN, 1]]` — two NaN in column 1               | the **lowest row index containing NaN** (row 1) is selected; not singular; result NaN; white-box pivot-selection routine selects row 1                                                                                                                                                                                         | A / WB                             |
-| P1.14 | Infinity inverse: `[[+∞, 0], [0, 1]]`                                        | not singular (pivot `+∞` is not an exactly-zero pivot); `inverse` = `[[0, 0], [0, 1]]` — **finite**, because `1 ÷ +∞ = 0`; never `nothing`                                                                                                                                                                                     | A (classification) / C (bit-exact) |
-| P1.15 | Non-finite + zero pivot: `diag(+∞, 0)` = `[[+∞, 0], [0, 0]]`                 | **singular**: first pivot `+∞` (not zero), second pivot exactly `0`; `inverse → nothing`; `determinant == 0.0` (the singularity rule takes precedence over `+∞ × 0 = NaN`); establishes that a non-finite entry does not prevent singularity (§3.7)                                                                            | A                                  |
+| ID    | Fixture                                                                      | Expected                                                                                                                                                                                                                                                                                                                                                  | Tier                               |
+| ----- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| P1.01 | `[[1, 2], [2, 4]]`                                                           | singular: exactly-zero pivot after elimination; `inverse` → `nothing`; `determinant` → exactly `0.0`                                                                                                                                                                                                                                                      | A                                  |
+| P1.02 | **Underflow cornerstone:** `diag(1e-308, 1e-308)` in `f64`                   | pivots are `1e-308 ≠ 0` → **invertible**; `inverse` returns the optional matrix `diag(1e308, 1e308)`; `determinant` computes to `0.0` (the product underflows) even though the matrix is _not_ singular. This proves "zero pivot, not zero determinant, is the singularity test"                                                                          | A (classification) / C (bit-exact) |
+| P1.03 | Tie: `[[1, 2], [1, -3]]` — column-1 entries tie at magnitude 1               | lowest row index wins (no swap). Result: inverse/det correct bit-for-bit. White-box companion: the shared routine reports pivot row 1                                                                                                                                                                                                                     | C / WB                             |
+| P1.04 | Opposite-sign tie: `[[1, 0], [-1, 5]]`                                       | same as P1.03; the tie-break must not compare signed values (magnitude tie, `abs(1) == abs(-1)`)                                                                                                                                                                                                                                                          | C / WB                             |
+| P1.05 | 3-cycle permutation matrix `[[0, 1, 0], [0, 0, 1], [1, 0, 0]]`               | column 1 forces a swap to row 3 (entries 0, 0, 1); `determinant` → `1.0` (bit-exact) — the swap-parity sign correction is exercised and both backends must agree on the **number of swaps**, hence the sign                                                                                                                                               | C, sign is A                       |
+| P1.06 | NaN: `[[NaN, 1], [1, 1]]`                                                    | **not** classified as singular (NaN is not an "exactly-zero pivot"); results are NaN                                                                                                                                                                                                                                                                      | A (classification) / NaN-agreement |
+| P1.07 | Infinity: `[[inf, 1], [1, 1]]`                                               | not singular; result NaN/inf per IEEE 754 propagation; never a spurious `nothing`                                                                                                                                                                                                                                                                         | A (classification)                 |
+| P1.08 | **No-tolerance rule:** `[[1, 1], [1, 1 + 1e-15]]`                            | pivots remain nonzero → `inverse` returns a matrix with huge entries, **not** `nothing`. An implementation that adds an epsilon tolerance fails this test                                                                                                                                                                                                 | A (classification)                 |
+| P1.09 | Coupling: every P1.01-class fixture                                          | a zero pivot implies singular: `inverse → nothing` and `determinant == 0.0`. A zero determinant does **not** imply singularity — underflow (P1.02) also yields `determinant == 0.0` with no zero pivot. No fixture may show `inverse → nothing` with a nonzero determinant                                                                                | A                                  |
+| P1.10 | Unit-static determinant: `3 × 3` matrix in `<K>` with a static extent        | accepted; `#unit of determinant(m)` is `<K³>` — a compile-time check, so it also verifies the unit rule without running anything                                                                                                                                                                                                                          | A                                  |
+| P1.11 | 4×4 fixture: `[[1, 2, -1, 0], [-1, 0, 2, -1], [1, 2, 1, 1], [0, -1, -2, 2]]` | deterministic classification; values bit-for-bit; white-box pivot-selection routine selects the identical pivots and swaps                                                                                                                                                                                                                                | C / WB                             |
+| P1.12 | Cross-backend pivot-log protocol                                             | for each fixture, the instrumented interpreter flag dumps the full elimination trace — each pivot selection `(column, pivot_row, pivot_value)` and each elimination update `(i, j, new_value)`; where the AOT backend exposes the same log, the harness diffs it bit-for-bit (Tier C). The interpreter half exists: `lale run --dump-pivots` (2026-11-22) | WB                                 |
+| P1.13 | Multiple-NaN tie: `[[NaN, 1], [NaN, 1]]` — two NaN in column 1               | the **lowest row index containing NaN** (row 1) is selected; not singular; result NaN; white-box pivot-selection routine selects row 1                                                                                                                                                                                                                    | A / WB                             |
+| P1.14 | Infinity inverse: `[[+∞, 0], [0, 1]]`                                        | not singular (pivot `+∞` is not an exactly-zero pivot); `inverse` = `[[0, 0], [0, 1]]` — **finite**, because `1 ÷ +∞ = 0`; never `nothing`                                                                                                                                                                                                                | A (classification) / C (bit-exact) |
+| P1.15 | Non-finite + zero pivot: `diag(+∞, 0)` = `[[+∞, 0], [0, 0]]`                 | **singular**: first pivot `+∞` (not zero), second pivot exactly `0`; `inverse → nothing`; `determinant == 0.0` (the singularity rule takes precedence over `+∞ × 0 = NaN`); establishes that a non-finite entry does not prevent singularity (§3.7)                                                                                                       | A                                  |
 
 **White-box hook (test-only, not part of the contract).** Both backends
 may expose the full elimination trace that P1.12 compares, but the trace
-is a debug/test facility, not a language or implementation obligation. One
-convenient way to expose it is an interpreter debug flag (e.g.
-`--dump-pivots`) that prints the trace for a fixture matrix --- one
-conditional print in the elimination routine, making P1.12 possible
-without exposing anything to the language, and doubling as documentation
-of the chosen elimination. The bit-determinism contract (§3.7) is on the
-numerical results and pivot decisions; the trace is how a test verifies
-it.
+is a debug/test facility, not a language or implementation obligation. The
+interpreter exposes it as `lale run --dump-pivots` (implemented
+2026-11-22, hidden from `--help`): one line per pivot selection
+(`pivot column=<c> row=<r> value=<v>`) and one per elimination update
+(`eliminate row=<i> column=<j> value=<v>`), 1-based, with the shortest
+round-trip float spelling, and a singular matrix's exactly-zero pivot
+reported before the routine gives up. The bit-determinism contract (§3.7)
+is on the numerical results and pivot decisions; the trace is how a test
+verifies it.
 
 ---
 
@@ -3930,11 +4132,11 @@ Fixtures use small C stubs compiled into the test harness.
 
 ### 7.10 Declaration and fill semantics (§2.1.2)
 
-| ID    | Action                                                                                | Expected                                                                                                                    | Tier |
-| ----- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---- |
-| D1.01 | `unsafe decl buffer as array of i32 of 1000 elements`                                 | `.elements == 1000` immediately; the elements are uninitialised and the programmer must fill them before reading (§2.1.2)   | A    |
-| D1.02 | `unsafe decl xs as array of text of 10 elements`                                      | compile error: `unsafe decl` requires a **cleanup-free** element type, and `text` needs destruction (§2.1.2, §8.1.2)        | A    |
-| D1.03 | `var m as array of array of i32 = [fill 3 elements with [1, 2]]`; then `m[1][1] = 99` | `m[2][1] == 1` and `m[3][1] == 1` — the fill produced a **deep copy** per element, so the siblings are independent (§2.1.2) | A    |
+| ID    | Action                                                                                 | Expected                                                                                                                    | Tier |
+| ----- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---- |
+| D1.01 | `unsafe decl buffer as array of i32 of 1000 elements`                                  | `.elements == 1000` immediately; the elements are uninitialised and the programmer must fill them before reading (§2.1.2)   | A    |
+| D1.02 | `unsafe decl xs as array of text of 10 elements`                                       | compile error: `unsafe decl` requires a **cleanup-free** element type, and `text` needs destruction (§2.1.2, §8.1.2)        | A    |
+| D1.03 | `var m as array of array of i32 of 3 elements filled with [1, 2]`; then `m[1][1] = 99` | `m[2][1] == 1` and `m[3][1] == 1` — the fill produced a **deep copy** per element, so the siblings are independent (§2.1.2) | A    |
 
 ---
 
@@ -3962,7 +4164,7 @@ specification:
 | ----- | ----------------------------------------------------------------------------------------------------------------------- |
 | Z1    | §2.1.2 (fill/literals), §2.1.3 (capacity invariants), §2.1.8 (no-ops, failures), §3.4 (rendering)                       |
 | Z2    | §2.1.7 (zero extents, shape preservation), §2.1.12 (rank/extent agreement), §2.1.4 (bounds diagnostics)                 |
-| Z3    | §2.1.8 (evaluation order, zero-slot skips, initializer shapes, singleton omission), Annex B (causes 2, 4, 5)            |
+| Z3    | §2.1.8 (evaluation order, zero-slot skips, value shapes, singleton omission), Annex B (causes 2, 4, 5)                  |
 | Z4    | §2.1.3, §2.1.7 (zero-before-product, overflow checks), §4.2.4                                                           |
 | M1    | §3.7 (empty-sum/empty-product conventions, unit rules, zero-as-valid-extent)                                            |
 | M2    | §3.7 (static contracts), §4.2.12 (diagnostics with named fixes)                                                         |
@@ -3971,7 +4173,7 @@ specification:
 | D1    | §2.1.2 (`unsafe decl` cleanup-free restriction, fill deep-copy independence)                                            |
 
 **Priority note.** If time forces a subset, the highest-value rows are:
-**Z3.01–Z3.03** (the zero-slot initializer skip is the rule most likely
+**Z3.01–Z3.03** (the zero-slot value skip is the rule most likely
 to be implemented inconsistently), **Z4.04** (a later zero is found
 before the earlier nonzero product overflows), **M1.03**
 (zero-is-not-a-wildcard),
@@ -3996,10 +4198,17 @@ complete or the feature is implemented.
 #### 8.1.1 Decisions still to make
 
 **Blocking Lale 1.0.0:** none --- all 1.0.0 design decisions are settled
-and recorded in §8.1.2. The specification is not yet complete (§8.1.3) and
-nothing is implemented (§4.1).
+and recorded in §8.1.2. The 1.0.0 specification is complete and its
+implementation is complete (2026-11-27, with the best-effort stack lowering
+finished on 2026-12-20), including compiler OOM robustness; §4.1 is the
+historical gap list that drove that work.
 
 **For the ranged-view layer and later versions:**
+
+These questions are **out of scope for LDP-0003's 1.0.0 delivery**. The
+ranged-view layer is a 2.0.0 deliverable (`roadmap.md` §3.3 item 10); they are
+recorded here so the view layer's design starts from a written list, not as
+open work of the 1.0.0 contract.
 
 - **Views of `text` / `binary`, and global origins.** Reassignment and
   storage invalidation of `text` / `binary` views lack rules
@@ -4128,11 +4337,11 @@ nothing is implemented (§4.1).
   unambiguously. The only pathological collision is a parameter
   literally named `of` (`ref of as T`), which the grammar rejects at
   that point.
-- **Runtime rank-1 initialiser-count mismatch --- a failure.**
-  `grow xs by n = f()` with a runtime `n` and a runtime-count rank-1
-  initializer fails (Annex B: fatal) whenever the initializer's element
-  count differs from `n` (§2.1.8). Rectangular growth validates the slice
-  shape separately.
+- **Rectangular grow value shape mismatch --- a failure.**
+  `grow dimension d of m by v` fails (Annex B: fatal) when `v`'s shape
+  does not match the new block (§2.1.8). A statically known mismatch is
+  a compile-time error. There is no rank-1 count mismatch any more: in
+  the value form the value _is_ the count.
 - **Binding an rvalue array --- a move (option 3).**
   `var a as array of i32 = f()` moves the call's result into `a`;
   binding an lvalue (`var a = b`, `var a = m[1]`) deep-copies. There
@@ -4234,7 +4443,8 @@ nothing is implemented (§4.1).
   establish that the array's data pointer does not escape the frame;
   otherwise the buffer stays on the heap. It remains best-effort and
   is never a semantic promise, so restricting it cannot change a
-  program's meaning.
+  program's meaning. Its accepted risk, the fail-closed rule, and the
+  return-path exclusion are recorded in §8.2.4.
 - **References and views are distinct --- decided.** `ref of T` is a
   direct pointer to the data and freezes growth, shrinkage, and
   reassignment; `view of T` is a pointer to the origin's descriptor,
@@ -4306,21 +4516,25 @@ nothing is implemented (§4.1).
   reassigned while the reference lives. Element writes through the
   reference remain allowed.
 - **`grow` / `shrink` dimension selection --- `dimension d of m`.** A
-  rectangular array is resized with `grow dimension d of m by k = init`
-  and `shrink dimension d of m by k`; a rank-1 array keeps the plain
-  `grow m by k` / `shrink m by k`. `d` is a compile-time constant in
+  rectangular array is resized with `grow dimension d of m by <value>`
+  (or `by k elements filled with v`) and `shrink dimension d of m by k`;
+  a rank-1 array keeps the plain
+  `grow m by <value>` / `grow m by k elements filled with v` /
+  `shrink m by k`. `d` is a compile-time constant in
   `1 .. rank`, and `dimension` is a contextual keyword.
-- **The rectangular `grow` initialiser shape.** The initialiser supplies
+- **The rectangular `grow` value shape.** The value supplies
   the new block directly: it is a rank-`r` array whose extent along the
-  grown dimension `d` is `k`, and whose extent along every other dimension
-  equals the array's current extent in that dimension. For `k == 1` the
-  singleton extent along `d` may be omitted, so the initialiser is written
-  as a single `(r-1)`-dimensional slice --- `grow dimension 1 of m by 1 =
-[7, 8, 9]` adds a row, and `grow dimension 2 of m by 1 = [7, 8]` adds a
-  column. For `k > 1` it is a rank-`r` array of the new block: growing
+  grown dimension `d` is the added extent, and whose extent along every
+  other dimension equals the array's current extent in that dimension.
+  When the added extent is 1, the
+  singleton extent along `d` may be omitted, so the value is written
+  as a single `(r-1)`-dimensional slice --- `grow dimension 1 of m by
+[7, 8, 9]` adds a row, and `grow dimension 2 of m by [7, 8]` adds a
+  column. For a larger added extent it is a rank-`r` array of the new
+  block: growing
   dimension 2 (columns) of a `3 × 4` matrix by 2 takes a `3 × 2`
-  initialiser, and growing dimension 1 (rows) of a `3 × 4` matrix by 2
-  takes a `2 × 4` initialiser. The evaluation order is in §2.1.8.
+  value, and growing dimension 1 (rows) of a `3 × 4` matrix by 2
+  takes a `2 × 4` value. The evaluation order is in §2.1.8.
 - **`rank == 0` is invalid.** A scalar is mathematically a rank-0 tensor
   (a 0-dimensional array), but Lale models scalars as primitive types,
   not as arrays; the `array of T` type has rank >= 1 by construction.
@@ -4357,14 +4571,15 @@ nothing is implemented (§4.1).
 
 #### 8.1.3 Work items
 
-- **The compiler and documentation work** listed in §4.2.
-- **Copy-cost warning wording.** The §1 warning that a by-value array
-  parameter deep-copies at every call must suggest only the 1.0.0
-  alternatives --- `copy`, `ref`, and `readonly ref` --- and must not
-  mention `view`, which is a 2.0.0 feature (§1, §3.1.4).
-- **`roadmap.md` / `TODO.md` coherence.** Adopting this design also
-  requires the §4.2.8 re-adaptation, because `roadmap.md` §3.2 row 16 and
-  `TODO.md [T-038]` currently describe the rank-1-only model.
+- **The compiler and documentation work** listed in §4.2 — **✅ applied**
+  (2026-11-27).
+- **Copy-cost warning wording** — **✅ done**: the §1 warning that a by-value
+  array parameter deep-copies at every call suggests only the 1.0.0
+  alternatives --- `copy`, `ref`, and `readonly ref` --- and does not
+  mention `view` (§1, §3.1.4).
+- **`roadmap.md` / `TODO.md` coherence** — **✅ done**: the §4.2.8
+  re-adaptation brought `roadmap.md` §3.2 row 16 and `TODO.md [T-038]` into
+  line with the full array model.
 - **Possible freeze-rule relaxation (`drop r`).** An explicit release
   annotation that ends a reference's freeze --- so the origin may grow or
   shrink once the reference is no longer needed --- is a candidate future
@@ -4375,6 +4590,15 @@ nothing is implemented (§4.1).
   use-after-release by definite assignment --- is a candidate future
   enhancement for FFI buffers; 1.0.0 uses the warning-based contract of
   §3.3.2.
+- **The elimination trace hook (`--dump-pivots`, §7.8 P1.12).** ✅ Implemented
+  2026-11-22: a test-only interpreter flag (`lale run --dump-pivots`, hidden
+  from `--help`) that prints the full elimination trace: each pivot selection
+  `(column, pivot_row, pivot_value)` and each elimination update
+  `(i, j, new_value)`. It makes the pivot rule directly assertable (NaN and
+  tie cases are not observable from the result) and, once an AOT backend
+  exists, lets the harness diff the backend's trace against the interpreter's
+  bit-for-bit. It is a test facility, not a language or implementation
+  obligation.
 
 (The owned / reference operation matrix is now written down as §3.1.5, and
 the IR spelling of the dynamic array is settled as `array<i32>` in
@@ -4382,11 +4606,318 @@ the IR spelling of the dynamic array is settled as `array<i32>` in
 
 #### 8.1.4 Nits
 
-- **`grow` plus `fill` states the amount twice.**
-  `grow xs by 3 = [fill 3 elements with 0]` names the amount in two
-  places, and the two must agree (§2.1.8). The redundancy is forced by
-  the rule that a `fill` always states its own count (§2.1.11).
-  Recorded; no change proposed.
+- **`grow` plus `fill` stated the amount twice.** ✅ Resolved 2026-11-20:
+  the count no longer appears twice. A list supplies its own count
+  (`grow xs by [7, 8]`), and a uniform fill states it once in the clause
+  (`grow xs by 3 elements filled with 0`); the explicit-count form is gone
+  (§2.1.8).
+
+### 8.2 Rationale for settled design decisions
+
+This section records the reasoning behind the design decisions taken while the
+1.0.0 array layer was implemented and reviewed on 2026-11-27. It is explanatory,
+not an additional source of requirements: the rule itself lives in the section
+cited in each item. The records that originally held these arguments have been
+retired, so the reasons are kept here for future readers and for anyone who
+revisits an alternative.
+
+#### 8.2.1 Language rules settled in review
+
+**D1 --- A `ref` parameter requires an addressable argument.** The review found
+that `bump(get())` compiled when `bump` took `ref xs as array of i32`: the
+parameter was bound to the temporary returned by `get()`, every write went into
+that temporary, and the caller's array stayed unchanged with no diagnostic. The
+same held for a scalar `ref` parameter. Two options were considered: (a)
+require an addressable storage location, reusing the check `ref to` already
+performs, or (b) allow temporaries and document that writes are discarded.
+Option (a) was chosen because a `ref` parameter promises to alias the caller's
+storage; a call that silently throws the callee's writes away is exactly the sort
+of invisible mistake the language refuses elsewhere. The rule accepts a variable,
+a field, an array element, a forwarded `ref` parameter, a string literal (whose
+bytes live in static storage), and the explicit `copy of x` scratch copy; a call
+result, an array literal, `value of …`, and any other temporary are rejected with
+a located diagnostic (§3.1.4).
+
+**D2 --- Any integer type may index an array.** The review found two problems
+together: a non-integer index such as `f64` reached IR generation and caused an
+internal compiler error instead of a diagnostic, and every integer type was
+accepted even though §2.1.4 said an index is `u64`. The choice was between
+restricting indices to `u64` and migrating `examples/complex.lale` (which uses
+`loop var i as i32`) and ordinary loop counters, or accepting any integer type
+and documenting the widening. Any integer type was chosen: the canonical fixture
+and normal loops index with `i32`, so a `u64`-only rule would force a cast at
+every loop, and the index is widened to the comparison width in any case. A
+non-integer subscript is now a located semantic error, and `byte` is named as a
+raw octet rather than a number, so it is not a subscript type either (§2.1.4,
+`lale.md`).
+
+**D3 --- A statically zero `grow … elements filled with` is a compile error.**
+The review found that a declaration rejected a statically zero fill but the
+matching `grow xs by 0 elements filled with v` was accepted and treated as a
+no-op. The question was whether to make `grow` an error like a declaration, or to
+amend §2.1.8 and document the no-op, including the asymmetry. Making it an error
+was chosen because the same situation should get the same answer in both places:
+a fill with no element to fill can never run, and silently accepting one hides a
+mistake. The runtime-zero case is unchanged: when the count is zero only at run
+time, the `grow` is a no-op and the fill expression is not evaluated, because
+the language cannot reject what it cannot know before the program runs
+(§2.1.8).
+
+**D4 --- A `ref` parameter of an optional array is rejected.** The review found
+that `fn f(ref xs as array of i32?)` was accepted although the proposal neither
+allowed nor specified it. It was effectively read-only --- presence tests worked,
+but no mutation was expressible --- and the alternative was to write down the
+permitted operations. Rejection was chosen to match the existing rejection of
+`ref of array of T?`: an absent optional has no descriptor to point at, and the
+optional's presence can change while the reference exists, which would break the
+freeze guarantee. Allowing a `ref` whose writes all fail or are meaningless would
+invite wrong expectations. The rule is stated in §3.1.4 and §2.1.2.
+
+**D5 --- Fix the two ownership defects; do not record them as 1.0.0
+deviations.** Two external reviewers found that storing a value from ordinary
+storage into a struct field did not copy it and did not release the overwritten
+field, so the two locations shared a buffer and the old buffer leaked; and that
+an enum destructor treated a variant payload as a single `text`, so a struct
+payload with two `text` fields released only the first. Both violate the
+ownership table in ordinary (non-failing) execution --- assignment from an
+lvalue is meant to deep-copy, and every owned buffer is meant to be released
+exactly once. The alternative was to add explicit "known 1.0.0 deviations" to
+the proposal. The defects were fixed instead, because a written exception would
+weaken the central promise of the deep-copy design for the sake of shipping a
+known-wrong assignment. Field assignment now copies a stored owning value and
+releases the overwritten field, and enum destruction loads the active variant
+and walks each owning payload field (`TODO.md` [T-054] and [T-055]).
+
+**D6 --- Enforce semantic rules in dependency modules; do not scope the claim to
+single-module programs.** The review showed that a module imported with `use`
+could export `fn leak() returns ref of array of i32` returning `ref to` a local
+array without any diagnostic: the dependency module's semantic errors were
+dropped, so the escape, freeze, unit, and element-type rules could be bypassed
+by moving code into another file. The alternative was to leave the rules
+unenforced there and change §8.1.2's "closed by construction" claim to apply
+only within one module. Fixing the diagnostic collection was chosen because
+otherwise a safety guarantee would depend on how a program is split into files,
+and a caller in another module cannot see where an invalid reference came from.
+Each module's errors and warnings are now reported against that module's own path
+and stop compilation (`TODO.md` [T-045]). The argument that no cross-call
+analysis is needed now holds across module boundaries too.
+
+**D7 --- Accept the proposal after the blocking review gate closed.** The
+question was when the front matter should move from `draft` to `accepted`:
+immediately, with a note that implementation was still open, or once the
+release-blocking findings were closed. The gate closed on 2026-11-27, so the
+proposal was accepted then, with the decided date set. `implemented` stays `null`
+because the proposal as a whole includes the 2.0.0 view layer; the trailing
+_Status notes_ section records what the 1.0.0 delivery includes. Keeping the two
+acts apart --- approving the design, and declaring the implementation finished
+--- is the reason for the two fields.
+
+**D8 --- The descriptor layout is version-scoped, not promised across compiler
+versions.** The question was whether 1.0.0 should promise that a struct or array
+descriptor laid out by one compiler version keeps the same bytes in a later one.
+It does not: the ABI specification states the layout invariants for the emitting
+compiler --- pointer width, alignment, padding, endianness, the descriptor
+fields, and allocator ownership --- so code built with the same toolchain
+interoperates with C. A cross-version promise was rejected because there is only
+one implementation to test it against; a promise that cannot be checked could
+mislead a foreign library. This is tracked as `TODO.md` [T-057]
+(`ABI_SPECIFICATION.md` §3.2).
+
+**D9 --- Assigning a non-optional value to an optional scalar wraps it.** The
+review found that `o = 5 as i32` on an `i32?` variable cleared the optional,
+while `var o as i32? = 5 as i32` wrapped the value --- so initialisation and
+assignment disagreed, and the assignment silently lost the value. The choices
+were to wrap, to reject the assignment, or to document the clearing. Wrapping was
+chosen because it makes assignment follow the same rule as initialisation and
+keeps existing-looking code correct; rejecting would force an explicit optional
+spelling at every assignment for no gain, and documenting the clear would
+preserve a silent wrong result. The wrap applies at every assignment site: a
+variable, an imported global, an array element, a struct field and a nested
+field path, and a `ref` parameter (§2.1.2; `ARCHITECTURE.md` §5.17; `TODO.md`
+[T-056]).
+
+#### 8.2.2 Proposal inconsistencies resolved during implementation
+
+**C2-1 --- The rectangular out-of-bounds message is always the list form.** §2.1.4
+requires a rectangular access to list every index against every extent, for
+example `index=[2, 5], dimensions=[3, 4]`. The Z2.03 acceptance row, for
+`no_columns[1][1]` on a `3 by 0` matrix, instead quoted the rank-1 form
+`index=1, elements=0`. The two could not both be produced by one access. The row
+was restated in the list form, and every quoted diagnostic uses the same
+separator, so Z2.03 reads `index=[1, 1], dimensions=[3, 0]`. The alternative ---
+changing §2.1.4 so a zero failing extent keeps the rank-1 form --- was rejected
+because the message would then depend on the value of the extent and would
+disagree with Z2.04 and the other matrix rows.
+
+**C2-2 --- The unit follows the element-creation clause.** The proposal and the
+user guide showed the unit before the extent (`array of f64 in <m> of 10 ...`),
+but that order does not parse. The grammar reads the unit as a suffix of the
+declaration after the element-creation clause:
+`var positions as array of f64 of 10 elements filled with 0 in <m>`. The
+documents were moved to the accepted order; the grammar did not change. The
+alternative --- accepting the unit before the extent --- was rejected because the
+unit is a declaration suffix, not part of the type: each variable, field,
+parameter, and return type parses its own trailing `in <unit>`, so a unit inside
+the array type would have to be carried back out of the type through the AST and
+every consumer, and both orders would then parse with no canonical spelling. The
+§7 fixtures already used the trailing order.
+
+**C2-3 --- `#unit of` accepts an expression.** Several notes said
+`#unit of determinant(m)` was not expressible and that `#unit of` failed on
+anything except a global or a member field, but the probe showed both
+`#unit of determinant(m)` and `#unit of (a dot b)` work. The entries quoted
+wording that a fix in the same increment had already replaced. The record was
+corrected, the implementation issue `TODO.md` [T-046] is closed, and
+`p1_10_determinant_unit_is_static_for_a_fill` pins the expression form. A
+re-probe found no residual limitation: a local scalar, an array element, a
+parameter, a call returning a unit-bearing array, a `determinant`, and a dot
+product all resolve. The one nearby rejection is a different rule ---
+`determinant` of a unit-bearing matrix with a runtime extent is rejected because
+its result unit would not be static (§3.7), not because of `#unit of`.
+
+**C2-4 --- Stale statements in the retired implementation notes.** A number of
+sentences in the working notes described earlier behaviour: a non-constant
+global initialiser that had become an error, jagged global arrays that had become
+foldable, a fill whose count appeared twice, a root-freeze rule that omitted
+`grow`, and a rectangular partial index called a view although §2.1.7 makes it
+an lvalue. They were corrected against the implemented rules, and the rules
+themselves live in this proposal and in `ARCHITECTURE.md`; nothing in this
+category changed the language.
+
+**C2-5 --- `elements` and `dimensions` are ordinary field names.** An early note
+claimed those two names were reserved for the array properties. The actual rule
+is type-directed: there are no reserved words, a user field named `elements` or
+`dimensions` is ordinary storage, and only an array operand reads the property
+(§2.1.9, §2.1.13). The test asserting the old rule was replaced by
+`test_elements_and_dimensions_fields_are_allowed`.
+
+#### 8.2.3 Rules the proposal was silent on and now records
+
+**C3-1 --- A module-level `unsafe decl` must have a zero-product shape.** Module
+storage is static data, so a nonzero uninitialised payload would have to be
+allocated when the program loads, which §2.1.6 forbids. The implementation
+rejects `unsafe decl xs as array of i32 of 5 elements` at module scope and tells
+the programmer to declare it inside a function; a zero-product shape such as
+`unsafe decl m as 2D array of i32 of 3 by 0 elements` is accepted because it has
+no element slots. §2.1.2 now states the rule with both examples, and the stale
+`lale.md` example was corrected. The alternative --- a static descriptor with a
+null payload --- was rejected because the descriptor would report an element
+count it cannot address.
+
+**C3-2 --- Optional arrays have a written construction and ownership surface.**
+The proposal used `array of T?` as the result of `inverse` and as the operand of
+a conditional `grow`, but it did not say how optional arrays are built, copied,
+moved, or cleared; those rules existed only in the implementation. §2.1.2 now
+states construction: `nothing`, an owning array wrapped automatically, the `?`
+binding to the outermost array, `has value` / `value of`, the accepted positions
+(locals, globals, by-value parameters, returns, struct fields), and the §2.1.6
+rule for globals. §3.1.2 states the ownership rules: an lvalue is copied, an
+rvalue is moved, reassignment releases the previous payload, `nothing` clears
+the optional, destruction follows the ordinary ownership rule, and
+`ref of array of T?` is rejected. Equality with `nothing` (`==`, `!=`, either
+operand order) lowers to the presence tag for any `T?`; `nothing` compared with
+a non-optional operand is a semantic error. Declaring optional arrays a general
+feature outside this proposal was rejected because §3.7 and Annex B already
+depend on the type.
+
+**C3-3 --- `/` is scalar-only; `⊘` is the element-wise quotient.** The proposal
+listed component-wise `+` and `-` as examples and said `*` between two arrays is
+not element-wise, while the implementation had made `+`, `-`, `*`, `/`, and `%`
+element-wise. The resolution keeps `+`, `-`, `%`, and `⊘` (Hadamard division, each
+element divided by the matching element), keeps scalar `*` and matrix
+multiplication separate, and withdraws `/` between arrays: `a / b` is a semantic
+error that names `a ⊘ b`. The reason is that a slash between two arrays is
+ambiguous --- readers cannot tell whether it means element-wise division or a
+matrix solve such as `A * inverse(B)` --- and documentation alone would leave
+that ambiguity in place. Giving the pointwise quotient its own operator removes
+it structurally; `%` stays element-wise because it has no matrix counterpart and
+is unambiguous. The rule is documented in §3.7, `lale.md`, and
+`ARCHITECTURE.md §5.20`, with parser, semantic, runtime, unit, and zero-divisor
+tests. Removing both `/` and `%` was rejected because `%` is unambiguous.
+
+**C3-4 --- An array in an enum variant follows the ordinary ownership rules.**
+After enum payloads moved to a tagged-union representation, a variant payload
+can hold an array, and a fill can accept a variant value without an `as`
+conversion. The proposal did not discuss enums there. §3.1.2 now states that a
+variant payload follows the ordinary copy, move, and destruction rules; the
+typed-context acceptance is the fill's ordinary rule --- the element position
+supplies the enum type --- not an array-specific surface.
+
+**C3-5 --- The C-ABI type set is published.** An `export C fn` has no marshalling
+layer: the declaration is the C signature, so every parameter and return must
+have a C layout. The implementation permits fixed-width integers and floats,
+`byte`, `bool`, `pointer`, and a non-recursive struct whose every field is
+allowed (an `inline array` field is checked through its element type). It
+rejects dynamic arrays, `text`, `binary`, `T?`, enums, references and views,
+`f16`, `char`, an empty struct, and a struct with an owning field. The reasons
+are layout and ownership: a dynamic array, `text`, and `binary` are descriptors;
+`T?` is a packed presence struct; an enum is a tag plus a payload; a reference
+is a Lale handle; `f16` has no portable C type; Lale `char` is a 4-byte Unicode
+scalar value rather than C's 1-byte `char`; and an owning field's buffer may
+only be freed by Lale's allocator. The import direction differs: `import fn` maps
+C types in, marshals `text`/`binary`, and returns arrays, `text`, and `binary`
+through the `ref`/`copy` descriptor contracts. §3.3 now publishes the full
+allowed and rejected enumeration with the reason for each and points to
+`ABI_SPECIFICATION.md §4` for byte layout; `lale.md` keeps the user-facing
+summary.
+
+#### 8.2.4 Stack lowering, its accepted risk, and the memory model
+
+**Stack lowering is restricted to arrays that cannot escape the frame.** The
+optimisation of §6.1.3 places a local array's elements in a frame slot instead
+of on the heap only when the compiler can show that the data pointer cannot
+outlive the frame. The preceding sections specified the optimisation but not the
+failure it must avoid; the reasoning is recorded here. A lowered descriptor
+points into the current call's stack frame. If a pointer or descriptor derived
+from it survives the return --- stored in a global or suite variable, returned,
+passed to FFI, converted to a raw `pointer`, or exposed through an `inline`
+field --- a later read or write reaches memory that belongs to a finished call.
+That is silent wrong behaviour (or a crash), not a compile error, and unlike an
+unlowered array the result is unsafe.
+
+**The risk is accepted, and the analysis fails closed.** The risk is accepted
+because the lowering is an optional optimisation that never changes a program's
+meaning as long as the escape analysis is conservative. The compiler clears the
+lowerability flag on every known escape, resize, or whole-array write route:
+`grow`, `shrink`, whole-variable reassignment, a runtime-count initialiser,
+`.ptr`, `pointer to`, `ref to`, a `ref` argument, storing the array into an
+`inline` field, a return, a loop-body declaration, a global or suite store, and
+a copy binding. The analyzer must clear the flag on any route where the array's
+whole value moves or its storage can change; code generation then re-checks
+eligibility and folds the count itself, and keeps the heap on any doubt. Every
+route has a dedicated fixture. Element writes to the lowered array itself
+(`a[i] = v`, compound element writes) do not clear the flag: the count is
+unchanged, the slot stays, and owning elements are still destroyed exactly once
+when the frame ends. A frame slot is never freed by the heap deallocator; its
+`Destroy` clears the pointer and the frame cleanup reclaims the slot after the
+element destructors have run. The alternative --- leaving the optimisation
+unimplemented --- was rejected because a fail-closed optimisation with full
+fixtures is safe and useful; the alternative failure --- trusting an incomplete
+escape analysis --- is the risk this decision accepts and mitigates.
+
+**A returned local stays on the heap.** The §6.1.3 argument assumes that
+returning an array materialises a heap copy, but the current return path
+**moves** a local array's payload out of the frame (an ownership transfer with no
+copy). A returned local therefore clears the lowerability flag and keeps the
+heap form. This is deliberate: lowering a returned local under the current
+return path would let the descriptor point into a frame that is being left. If
+the return path is later changed to match the heap-copy assumption, this
+exclusion can be revisited; until then the assumption must not be relied on.
+
+**Nested struct fields are flattened to ABI offsets in the memory model.** The
+proposal requires a write through a `ref` to a nested `inline` field to reach
+the origin (§3.2.3). The interpreter originally stored a struct-typed field as
+one aggregate entry, so a nested `inline` field had no address of its own: a
+view was built over a copy in the frame and writing through it changed only that
+copy. The memory model now lays an ordinary struct-typed field out at its ABI
+offset and flattens its fields recursively when storing, reconstructing the
+value when loading. Enum slots are the deliberate exception: their payload
+fields are kept whole in the word representation that the `switch` binding and
+the destructor read. This makes a nested inline view address the origin --- both
+`ref to o.inner.values` and the implicit reference from an inline read write
+through --- and makes byte-level FFI layout agree with the value model at every
+level. The alternative, rejecting a nested inline write, would contradict §3.2.3
+and break a valid C-layout struct.
 
 ## Annex A --- View parameter passing (resolved)
 
@@ -4458,13 +4989,12 @@ kept so the deferred design is not lost.
    count needs a new buffer. If allocation cannot be served, that is a
    failure. Rank-1 `shrink` does not allocate, and a rectangular resize
    whose result has a zero extent does not allocate a payload buffer.
-4. **A grow-initializer mismatch.** For rank-1 `grow xs by n = f()`,
-   a runtime `n` and a runtime-count initializer cause a failure when
-   the initializer's element count differs from `n` (§2.1.8, §8.1.2); a
-   statically known mismatch is a compile-time error. Rectangular growth
-   instead checks the initializer against the new-block shape of §2.1.8
-   and §8.1.2. The zero-extent rules in §2.1.8 take precedence and skip
-   initializer evaluation and shape checking in the specified cases.
+4. **A rectangular grow value whose shape does not match.** For
+   `grow dimension d of m by v`, a value whose shape does not match the
+   new block causes a failure (§2.1.8, §8.1.2); a statically known
+   mismatch is a compile-time error. The zero-extent rules in §2.1.8 take
+   precedence and skip value evaluation and shape checking in the
+   specified cases.
 5. **A zero-to-non-empty resize without a matching initialiser.** A
    rectangular resize that changes a zero-element array into a non-empty
    array must be supplied an explicit initialiser for the newly added
@@ -4491,7 +5021,7 @@ array-initialising `var` aborts before the variable is bound. There is
 no recovery annotation in 1.0.0.
 
 ```lale
-grow xs by 2 = [7, 8]   // if this cannot be done, the program aborts
+grow xs by [7, 8]       // if this cannot be done, the program aborts
 shrink xs by 3          // if xs has fewer than 3 elements, the program aborts
 ```
 
@@ -4510,7 +5040,7 @@ The **`may fail`** annotation (a contextual two-word form, meaningful on
 
 ```lale
 // Deferred — not valid in 1.0.0.
-grow xs by 2 = [7, 8] may fail   // on failure: xs unchanged, an error recorded, execution continues
+grow xs by [7, 8] may fail   // on failure: xs unchanged, an error recorded, execution continues
 shrink xs by n may fail          // n larger than xs.elements → no-op + error
 ```
 
@@ -4518,7 +5048,7 @@ shrink xs by n may fail          // n larger than xs.elements → no-op + error
 allocation performed by an array-initialising declaration:
 
 ```lale
-var xs as array of i32 = [fill 1000000 elements with 0] may fail
+var xs as array of i32 of 1000000 elements filled with 0 may fail
 ```
 
 On failure, the error would be recorded and `xs` bound to an **empty**
@@ -4538,11 +5068,11 @@ chose to survive.
 
 ### Conditional growth: an optional initialiser
 
-A `grow` whose initialiser evaluates to `nothing` is **skipped** --- no
+A `grow` whose **value** evaluates to `nothing` is **skipped** --- no
 failure is involved:
 
 ```lale
-grow xs by n = try_read(n)   // try_read returns array of i32?; `nothing` ⇒ the grow is skipped
+grow xs by try_read(n)   // try_read returns array of i32?; `nothing` ⇒ the grow is skipped
 ```
 
 This is the single-statement way to grow _conditionally_. With `if` /
@@ -4550,12 +5080,12 @@ This is the single-statement way to grow _conditionally_. With `if` /
 
 ```lale
 when extra > 0
-    grow xs by extra = read_extra(extra)
+    grow xs by read_extra(extra)
 end when
 ```
 
-Because a negative amount cannot arise (the amount is
-`u64 in <elements>`, §2.1.8), such a guard is **not required for safety**
+Because a negative amount cannot arise (an amount is a `u64` element
+count, §2.1.8), such a guard is **not required for safety**
 --- the language never silently grows by a negative amount --- it is a
 matter of intent.
 
@@ -4572,3 +5102,21 @@ cleanup itself must never double-free or leak.
 - **Warn when a `may fail` error is never consulted.** As with the
   aggregate-copy warning, a `may fail` operation whose error is never
   read before the function returns could be flagged.
+
+## Status notes
+
+- 2026-12-20 — The best-effort “count never changes” stack lowering (§6.1.3) is
+  implemented: a function-local array with a provably constant count and a
+  non-escaping payload uses a frame slot; the observable value is unchanged and
+  the lowering is never a semantic promise. The proposal as a whole remains
+  accepted, not fully implemented (the ranged-view layer is 2.0.0), so
+  `implemented` stays `null`.
+- 2026-11-27 — Accepted (decided 2026-11-27). The 1.0.0 dynamic-array and
+  whole-range reference layer is implemented, as is compiler OOM robustness.
+  The ranged-view layer (§3.5) is out of scope for LDP-0003's 1.0.0 delivery and
+  is tracked as `roadmap.md` §3.3 item 10 (2.0.0); the best-effort stack lowering
+  was completed on 2026-12-20. The proposal as a whole is therefore accepted,
+  not implemented (LDP-0001 §3.2), so `implemented` stays `null`.
+- 2026-11-27 — The §4.2 specification changes were applied, and the
+  view-layer questions in §8.1.1 were recorded as out of scope for the 1.0.0
+  delivery.

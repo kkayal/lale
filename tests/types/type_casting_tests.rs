@@ -41,13 +41,13 @@ fn test_conversion_grammar_pointer() {
 
 #[test]
 fn test_conversion_grammar_array() {
-  let result = LaleParser::parse(Rule::conversion, "as u32[10]");
+  let result = LaleParser::parse(Rule::conversion, "as array of u32");
   assert!(result.is_ok());
 }
 
 #[test]
 fn test_conversion_grammar_multidimensional_array() {
-  let result = LaleParser::parse(Rule::conversion, "as f64[3][4]");
+  let result = LaleParser::parse(Rule::conversion, "as 2D array of f64");
   assert!(result.is_ok());
 }
 
@@ -510,8 +510,12 @@ var y as i8 = x as i8
   #[test]
   fn test_semantic_cast_literal_in_bitwise_expression() {
     let code = r#"
-var x as u8 = 3
-var y as u8 = x bitwise and 1 as u8
+fn check() returns nothing
+    var x as u8 = 3
+    var y as u8 = x bitwise and 1 as u8
+end fn
+
+check()
 "#;
     let analyzer = analyze_code(code);
     assert!(
@@ -770,8 +774,12 @@ var result as f64 = (42 as f64) + 3.14
   #[test]
   fn test_semantic_cast_array_element() {
     let code = r#"
-var arr as i32[5] = [1, 2, 3, 4, 5]
-var result as f64 = arr[1] as f64
+fn check() returns nothing
+    var arr as array of i32 = [1, 2, 3, 4, 5]
+    var result as f64 = arr[1] as f64
+end fn
+
+check()
 "#;
     let analyzer = analyze_code(code);
     assert!(analyzer.is_valid(), "Should allow cast of array element");
@@ -784,7 +792,7 @@ var result as f64 = arr[1] as f64
   fn test_semantic_cast_in_array_literal() {
     let code = r#"
 var x as i32 = 42
-var arr as f64[3] = [x as f64, 1.0, 2.0]
+var arr as array of f64 = [x as f64, 1.0, 2.0]
 "#;
     let analyzer = analyze_code(code);
     assert!(analyzer.is_valid(), "Should allow cast in array literal");
@@ -1006,8 +1014,12 @@ var y as i64 = x as i64
 #[test]
 fn test_u32_to_i32_sign_reinterpret() {
   let code = r#"
-var x as u32 = 2147483648
-var y as i32 = unsafe bitcast x as i32
+fn check() returns nothing
+    var x as u32 = 2147483648
+    var y as i32 = unsafe bitcast x as i32
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -1019,8 +1031,12 @@ var y as i32 = unsafe bitcast x as i32
 #[test]
 fn test_u16_to_i16_sign_reinterpret() {
   let code = r#"
-var x as u16 = 32768
-var y as i16 = unsafe bitcast x as i16
+fn check() returns nothing
+    var x as u16 = 32768
+    var y as i16 = unsafe bitcast x as i16
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -1856,8 +1872,12 @@ var p4 as pointer = u64_val as pointer
 fn test_design_literal_conversions_in_expression() {
   // Design: Literals that fit can be used directly in expressions
   let code = r#"
-var x as u8 = 3
-var y as u8 = x bitwise and 1 as u8
+fn check() returns nothing
+    var x as u8 = 3
+    var y as u8 = x bitwise and 1 as u8
+end fn
+
+check()
 "#;
   let analyzer = analyze_code(code);
   assert!(

@@ -462,7 +462,8 @@ fn test_variable_used_in_power_operation() {
   let code = r#"
 var base as i32 = 2
 var exponent as i32 = 3
-var result as i32 = base ^ exponent
+var result as i32 = 0
+result = base ^ exponent
 write result
 "#;
 
@@ -492,5 +493,82 @@ unused_params(1, 2, 3)
       .filter(|w| w.contains("Unused variable"))
       .count(),
     3
+  );
+}
+
+/// A write through a reference is a genuine use of the handle:
+/// the reference is how the element is reached, even though it is never read.
+#[test]
+fn test_reference_used_only_as_a_write_handle_is_not_unused() {
+  let code = r#"
+fn write_through() returns nothing
+    var xs as array of i32 = [1, 2]
+    var r as ref of array of i32 = ref to xs
+    r[1] = 9
+    write xs[1]
+end fn
+
+write_through()
+"#;
+
+  let (is_valid, _errors, warnings) = parse_and_analyze(code);
+
+  assert!(is_valid);
+  assert!(
+    !warnings
+      .iter()
+      .any(|w| w.contains("Unused variable") && w.contains("'r'")),
+    "a write through the reference is a use: {warnings:?}"
+  );
+}
+
+/// A field write is the same: mutating a struct through its field uses the
+/// binding, so it is not "unused".
+#[test]
+fn test_struct_used_only_through_a_field_write_is_not_unused() {
+  let code = r#"
+type Counter
+    value as i32
+end type
+
+fn bump() returns nothing
+    var counter as Counter = Counter(1)
+    counter.value = 2
+end fn
+
+bump()
+"#;
+
+  let (is_valid, _errors, warnings) = parse_and_analyze(code);
+
+  assert!(is_valid);
+  assert!(
+    !warnings
+      .iter()
+      .any(|w| w.contains("Unused variable") && w.contains("'counter'")),
+    "a write through the field is a use: {warnings:?}"
+  );
+}
+
+/// A plain whole-variable assignment is not a read; the existing warning stays.
+#[test]
+fn test_plain_assignment_without_a_read_still_warns() {
+  let code = r#"
+fn assign_only() returns nothing
+    var x as i32 = 0
+    x = 5
+end fn
+
+assign_only()
+"#;
+
+  let (is_valid, _errors, warnings) = parse_and_analyze(code);
+
+  assert!(is_valid);
+  assert!(
+    warnings
+      .iter()
+      .any(|w| w.contains("Unused variable") && w.contains("'x'")),
+    "an assignment without a read is not a use: {warnings:?}"
   );
 }

@@ -243,9 +243,14 @@ fn test_define_symbol_allows_same_name_in_different_modules() {
 // ==================== cross-module ambiguity (end-to-end) ====================
 
 fn run_main_file(dir: &Path) -> (String, String, bool) {
+  run_main_file_with(dir, &[])
+}
+
+fn run_main_file_with(dir: &Path, extra: &[&str]) -> (String, String, bool) {
   let main = dir.join("main.lale");
   let out = Command::new(env!("CARGO_BIN_EXE_lale"))
     .args(["run", main.to_str().unwrap(), "--no-color"])
+    .args(extra)
     .output()
     .expect("Failed to run lale");
   (
@@ -490,5 +495,326 @@ fn test_module_qualified_function_call_unknown_module_rejected() {
   assert!(
     stderr.contains("not exported from module"),
     "expected a 'not exported from module' error, got: {stderr}"
+  );
+}
+
+// ==================== Imported-global cleanup ====================
+
+/// A non-root module's synthetic `main` (which carries its global cleanup) is
+/// not merged into the root. The root epilogue is the single program-end
+/// cleanup, so a resize or reassignment performed through an imported name must
+/// still release the replacement heap payload (LDP-0003 §2.1.6).
+#[test]
+fn test_imported_array_global_resize_releases_the_heap_payload() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modgrow.lale"),
+    "export var g as array of i32 = [1, 2, 3]\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    r#"
+use g from local.modgrow
+
+fn check() returns nothing
+    write g
+    g = [9, 8]
+    write g
+    grow g by [7]
+    write g
+    shrink g by 1
+    write g
+end fn
+
+check()
+"#,
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(
+    stdout.contains("[1, 2, 3]") && stdout.contains("[9, 8, 7]") && stdout.contains("[9, 8]"),
+    "stdout: {stdout}"
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the imported global's heap payload must be freed: {stderr}"
+  );
+
+  // The cleanup is part of the merged root IR, so it must survive serialisation.
+  let (rt_stdout, rt_stderr, rt_ok) = run_main_file_with(dir.path(), &["--roundtrip"]);
+  assert!(rt_ok, "roundtrip run failed: {rt_stderr}");
+  assert!(
+    rt_stdout.contains("[9, 8, 7]"),
+    "roundtrip stdout: {rt_stdout}"
+  );
+  assert!(
+    !rt_stderr.contains("HEAP LEAK"),
+    "the roundtrip must also free the imported global's heap payload: {rt_stderr}"
+  );
+}
+
+/// The same single-cleanup rule applies to a `text` buffer stored in an
+/// imported global: the exporter's cleanup has already run, so the root epilogue
+/// must free the replacement buffer.
+#[test]
+fn test_imported_text_global_assignment_releases_the_heap_buffer() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modtext.lale"),
+    "export var s as text = \"abc\"\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    r#"
+use s from local.modtext
+
+s = "hello, " ~ "world"
+write s
+"#,
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(stdout.contains("hello, world"), "stdout: {stdout}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the imported text buffer must be freed: {stderr}"
+  );
+}
+
+#[test]
+fn test_separate_use_statements_for_a_global_and_a_function() {
+  // Each `use` names the same module. Duplicate dependency edges used to make
+  // the topological sort report an acyclic program as cyclic.
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modmisc.lale"),
+    "export var g as array of i32 = [1, 2, 3]\n\nexport fn double(x as i32) returns i32\n    return x * 2\nend fn\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use g from local.modmisc\nuse double from local.modmisc\n\nwrite double(21)\nwrite g\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(
+    ok,
+    "separate `use` statements from one module must not look like a cycle: {stderr}"
+  );
+  assert!(
+    stdout.contains("42") && stdout.contains("[1, 2, 3]"),
+    "stdout: {stdout}"
+  );
+}
+
+#[test]
+fn test_imported_text_global_reads_its_initial_value() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modtext.lale"),
+    "export var s as text = \"abc\"\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use s from local.modtext\n\nwrite s\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert_eq!(stdout.trim(), "abc", "stdout: {stdout}");
+}
+
+#[test]
+fn test_imported_array_of_text_global_is_usable() {
+  // A non-root module is generated against the merged prelude, so `text` and
+  // `__lale_malloc_u64` are available while compiling its global initialiser.
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modtexts.lale"),
+    "export var xs as array of text = [\"a\", \"b\"]\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    r#"
+use xs from local.modtexts
+
+fn check() returns nothing
+    write xs
+    grow xs by ["c"]
+    write xs
+end fn
+
+check()
+"#,
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(
+    stdout.contains("[a, b]") && stdout.contains("[a, b, c]"),
+    "stdout: {stdout}"
+  );
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
+
+#[test]
+fn test_imported_struct_with_array_global_is_usable() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("modbag.lale"),
+    "type Bag\n    items as array of i32\n    label as u8\nend type\n\nexport var bag as Bag = Bag([1, 2], 7 as u8)\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    r#"
+use bag from local.modbag
+
+fn check() returns nothing
+    write bag.items
+    grow bag.items by [3]
+    write bag.items
+    write bag.label
+end fn
+
+check()
+"#,
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file(dir.path());
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(
+    stdout.contains("[1, 2]") && stdout.contains("[1, 2, 3]") && stdout.contains("7"),
+    "stdout: {stdout}"
+  );
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+
+  let (rt_stdout, rt_stderr, rt_ok) = run_main_file_with(dir.path(), &["--roundtrip"]);
+  assert!(rt_ok, "roundtrip run failed: {rt_stderr}");
+  assert!(
+    rt_stdout.contains("[1, 2, 3]"),
+    "roundtrip stdout: {rt_stdout}"
+  );
+  assert!(!rt_stderr.contains("HEAP LEAK"), "stderr: {rt_stderr}");
+}
+
+#[test]
+fn test_module_ffi_return_contract_reaches_the_merged_module() {
+  // The contract on an imported signature is data that code generation and IR
+  // serialisation need, unlike a contract-free extern declaration. It must
+  // survive the merge of a non-root module into the root module.
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("ffiwrap.lale"),
+    "import fn signature lib_ints(n as u64) returns copy array of i32 of n elements\n\n\
+     export var ready as u8 = 1\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use ready from local.ffiwrap\n\nwrite ready\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file_with(dir.path(), &["--print-ir"]);
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(stdout.contains('1'), "stdout: {stdout}");
+  assert!(
+    stderr.contains("declare @lib_ints(u64) -> ptr [copy array 1 0]"),
+    "the FFI return contract must survive the module merge; IR was:\n{stderr}"
+  );
+}
+
+#[test]
+fn test_module_ffi_return_call_is_materialised() {
+  // The call site inside a non-root module builds the descriptor there, so the
+  // generated code (not just the extern declaration) must survive the merge.
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("ffiwrap.lale"),
+    "import fn signature malloc(n as u64) returns ref of array of i8 of n elements\n\n\
+     export fn fetch(n as u64) returns u64\n    var r as ref of array of i8 = malloc(n)\n    return r.elements\nend fn\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use fetch from local.ffiwrap\n\nwrite fetch(4 as u64)\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file_with(dir.path(), &["--roundtrip"]);
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert!(
+    stdout.contains('4'),
+    "the descriptor must be built at the module's call site; stdout: {stdout}"
+  );
+}
+
+#[test]
+fn test_module_ffi_text_hook_declaration_reaches_the_root() {
+  // `__lale_text_scan_bytes` is emitted by code generation and carries no
+  // contract, so the merge must copy it because a merged function calls it.
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("ffiwrap.lale"),
+    "import fn signature malloc(n as u64) returns copy text of n chars\n\n\
+     export fn empty_text() returns text\n    var t as text = malloc(0 as u64)\n    return t\nend fn\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use empty_text from local.ffiwrap\n\nwrite empty_text()\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, ok) = run_main_file_with(dir.path(), &["--print-ir"]);
+  assert!(ok, "program should run, stderr: {stderr}");
+  assert_eq!(stdout, "\n", "stderr: {stderr}");
+  assert!(
+    stderr.contains("declare @__lale_text_scan_bytes"),
+    "the compiler-emitted text hook must be declared in the merged module; IR:\n{stderr}"
+  );
+}
+
+/// A semantic error in a `use`d module fails the build and is reported against
+/// that module's own path (§8.2.1 D6).
+#[test]
+fn test_dependency_module_semantic_error_is_reported() {
+  let dir = tempfile::tempdir().unwrap();
+  fs::write(
+    dir.path().join("bad.lale"),
+    "export fn leak() returns ref of array of i32\n    var xs as array of i32 = [1, 2]\n    return ref to xs\nend fn\n",
+  )
+  .unwrap();
+  fs::write(
+    dir.path().join("main.lale"),
+    "use leak from local.bad\nwrite 1 as i32\n",
+  )
+  .unwrap();
+
+  let (stdout, stderr, success) = run_main_file_with(dir.path(), &[]);
+  assert!(
+    !success,
+    "a dependency module's escape error must fail the build; stdout: {stdout}, stderr: {stderr}"
+  );
+  assert!(
+    stderr.contains("bad.lale"),
+    "the diagnostic must name the dependency module, got: {stderr}"
+  );
+  assert!(
+    stderr.contains("reference") && stderr.contains("escape"),
+    "the diagnostic must name the escape, got: {stderr}"
   );
 }

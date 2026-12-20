@@ -297,6 +297,18 @@ pub fn build_program(pairs: Pairs<Rule>, source_file: &str) -> Result<Program, S
   })
 }
 
+/// Attach a source location to an AST-build error, matching the
+/// `file:line:col:` prefix the grammar and semantic diagnostics use.
+fn located(location: &SourceLocation, message: impl Into<String>) -> String {
+  format!(
+    "{}:{}:{}: {}",
+    location.source_file,
+    location.line,
+    location.col,
+    message.into()
+  )
+}
+
 /// Convert a parsed statement pair into an AST statement node.
 fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
   let rule = pair.as_rule();
@@ -307,6 +319,8 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
     Rule::var => Ok(vec![Stmt::VarDef(build_var_def(pair)?)]),
     Rule::unsafe_decl => Ok(vec![Stmt::UnsafeDecl(build_unsafe_decl(pair)?)]),
     Rule::assign => Ok(vec![Stmt::Assign(build_assign(pair)?)]),
+    Rule::grow_stmt => Ok(vec![Stmt::Grow(build_grow(pair)?)]),
+    Rule::shrink_stmt => Ok(vec![Stmt::Shrink(build_shrink(pair)?)]),
     Rule::compound_assign => Ok(vec![Stmt::CompoundAssign(build_compound_assign(pair)?)]),
     Rule::value_at_assign => Ok(vec![Stmt::ValueAtAssign(build_value_at_assign(pair)?)]),
     Rule::fn_def => Ok(vec![Stmt::FnDef(build_fn_def(pair)?)]),
@@ -330,7 +344,7 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
           name: Spanned::new(range.variable.node.clone(), range.variable.span.clone()),
           type_annotation: Some(range.var_type.clone()),
           unit: None,
-          value: range.from.clone(),
+          value: Some(range.from.clone()),
           location: range.variable.span.clone(),
           comments: AttachedComments::default(),
         };
@@ -355,20 +369,23 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
         name: Spanned::new(var_name.clone(), stdin.target.span.clone()),
         type_annotation: Some(TypeName {
           base_type: BaseType::Text,
-          inner_type: None,
           array_element: None,
+          rank: 0,
           array_dimensions: vec![],
+          fill_value: None,
           is_optional: false,
+          ownership: TypeOwnership::Owned,
+          reference_nesting: 0,
           location: stdin.location.clone(),
         }),
         unit: None,
-        value: Expr::StringLiteral(StringLiteral {
+        value: Some(Expr::StringLiteral(StringLiteral {
           parts: vec![StringPart::Text(Spanned::new(
             "".to_string(),
             stdin.location.clone(),
           ))],
           location: stdin.location.clone(),
-        }),
+        })),
         location: stdin.location.clone(),
         comments: AttachedComments::default(),
       };
@@ -719,6 +736,26 @@ fn build_enum_variant(pair: Pair<Rule>) -> Result<EnumVariant, String> {
 }
 
 /// Build a single field in a type definition.
+/// A uniform-fill clause is meaningful only on a `var` declaration (and on `grow`).
+/// Everywhere else --- a parameter, a struct field, an `unsafe decl` --- it is rejected
+/// rather than silently dropped (LDP-0003 §2.1.2).
+fn reject_fill_clause(
+  ty: &TypeName,
+  context: &str,
+  location: &SourceLocation,
+) -> Result<(), String> {
+  if ty.fill_value.is_some() {
+    return Err(located(
+      location,
+      format!(
+        "a uniform-fill clause (`filled with …`) is only valid in a `var` declaration, \
+         not in {context} (LDP-0003 §2.1.2)"
+      ),
+    ));
+  }
+  Ok(())
+}
+
 fn build_type_field(pair: Pair<Rule>) -> Result<TypeField, String> {
   let location = location_from_pair(&pair);
   let (comments, remaining, _) = extract_comments(pair);
@@ -727,6 +764,7 @@ fn build_type_field(pair: Pair<Rule>) -> Result<TypeField, String> {
 
   let mut unit = None;
   let mut is_private = false;
+  let mut is_inline = false;
 
   for inner in remaining {
     match inner.as_rule() {
@@ -740,15 +778,20 @@ fn build_type_field(pair: Pair<Rule>) -> Result<TypeField, String> {
         field_type = Some(expr_parser::build_type_name(inner)?);
       }
       Rule::kw_private => is_private = true,
+      Rule::inline_word => is_inline = true,
       Rule::unit => unit = Some(build_unit(inner)),
       _ => unexpected!(inner, "build_type_field", &location),
     }
   }
 
+  let field_type = field_type.ok_or("Type field requires a type")?;
+  reject_fill_clause(&field_type, "a type field", &location)?;
+
   Ok(TypeField {
     is_private,
+    is_inline,
     name: name.ok_or("Type field requires a name")?,
-    field_type: field_type.ok_or("Type field requires a type")?,
+    field_type,
     unit,
     location,
     comments,
@@ -791,14 +834,66 @@ fn build_var_def(pair: Pair<Rule>) -> Result<VarDefStmt, String> {
     }
   }
 
+  // A uniform-fill clause moves out of the type and becomes the initialiser
+  // (`var xs as array of i32 of 10 elements filled with 0`, LDP-0003 §2.1.2).
+  // The extents are cleared from the type: the count now lives in the value.
+  if let Some(annotation) = type_annotation.as_mut()
+    && let Some(fill) = annotation.fill_value.take()
+  {
+    let dims = std::mem::take(&mut annotation.array_dimensions);
+    // A statically zero extent leaves no element to fill: the clause can never run
+    // (LDP-0003 §2.1.2). Only a literal zero is caught here; a constant-folded zero
+    // is caught by semantic analysis.
+    if dims
+      .iter()
+      .any(|d| matches!(d, Expr::IntLiteral(lit) if lit.value == 0))
+    {
+      return Err(located(
+        &location,
+        "nothing to fill: this shape creates zero elements, so `filled with` can never \
+         run; a zero-product declaration needs no initialiser (LDP-0003 §2.1.2)",
+      ));
+    }
+    let (fill_count, fill_dims) = if dims.len() <= 1 {
+      (dims.first().cloned().map(Box::new), Vec::new())
+    } else {
+      (None, dims)
+    };
+    value = Some(Expr::ArrayLiteral(ArrayLiteral {
+      elements: Vec::new(),
+      fill: Some(fill),
+      fill_count,
+      fill_dims,
+      location: location.clone(),
+    }));
+  }
+
+  // The count may be stated only once: an extent clause together with a value list
+  // states it twice (LDP-0003 §2.1.10). A clause followed by `filled with …` had its
+  // extents moved into the value above, so it does not reach this check.
+  if let (Some(annotation), Some(Expr::ArrayLiteral(literal))) =
+    (type_annotation.as_ref(), value.as_ref())
+    && !annotation.array_dimensions.is_empty()
+    && literal.fill.is_none()
+  {
+    return Err(located(
+      &location,
+      "the element count is stated twice: the extent clause and the value list both \
+       give a count; drop the `of N elements` clause (LDP-0003 §2.1.10)",
+    ));
+  }
+
   Ok(VarDefStmt {
     is_export,
     is_import,
     is_loop_var: false,
-    name: name.ok_or("Definition requires a name")?,
+    name: name.ok_or_else(|| located(&location, "Definition requires a name"))?,
     type_annotation,
     unit,
-    value: value.ok_or("Definition requires a value expression")?,
+    // A missing initializer is accepted here and checked by semantic analysis:
+    // only a zero-product array with constant extents may omit it
+    // (LDP-0003 §2.1.11).
+    value,
     location,
     comments,
   })
@@ -836,6 +931,10 @@ fn build_unsafe_decl(pair: Pair<Rule>) -> Result<UnsafeDeclStmt, String> {
       }
       _ => unexpected!(inner, "build_unsafe_decl", &location),
     }
+  }
+
+  if let Some(annotation) = type_annotation.as_ref() {
+    reject_fill_clause(annotation, "an `unsafe decl`", &location)?;
   }
 
   Ok(UnsafeDeclStmt {
@@ -887,6 +986,174 @@ fn build_assign(pair: Pair<Rule>) -> Result<AssignStmt, String> {
     location,
     comments,
   })
+}
+
+/// Build a `grow` statement (LDP-0003 §2.1.8).
+fn build_grow(pair: Pair<Rule>) -> Result<GrowStmt, String> {
+  let fallback_location = location_from_pair(&pair);
+  let (comments, remaining, content_location) = extract_comments(pair);
+  let location = content_location.unwrap_or(fallback_location);
+  let mut target: Option<Spanned<Vec<String>>> = None;
+  let mut indices = Vec::new();
+  let mut dimension = None;
+  let mut amount = None;
+  let mut value = None;
+
+  for inner in remaining {
+    match inner.as_rule() {
+      Rule::resize_dimension => dimension = Some(build_resize_dimension(inner)?),
+      Rule::resize_target => {
+        let (resolved_target, resolved_indices) = build_resize_target(inner)?;
+        target = Some(resolved_target);
+        indices = resolved_indices;
+      }
+      Rule::expression => {
+        let expr = expr_parser::build_expression(inner)?;
+        if amount.is_none() {
+          amount = Some(expr);
+        } else {
+          value = Some(expr);
+        }
+      }
+      Rule::grow_fill_clause => {
+        // `by N elements filled with v` — the clause carries the count and the value
+        // (LDP-0003 §2.1.8). It is lowered to the same initialiser the bracketed fill
+        // produced before the fill-clause change.
+        let clause_location = location_from_pair(&inner);
+        let mut extents: Vec<Expr> = Vec::new();
+        let mut fill: Option<Expr> = None;
+        for part in inner.into_inner() {
+          match part.as_rule() {
+            Rule::expression => extents.push(expr_parser::build_expression(part)?),
+            Rule::fill_tail => {
+              for tail in part.into_inner() {
+                if tail.as_rule() == Rule::expression {
+                  fill = Some(expr_parser::build_expression(tail)?);
+                }
+              }
+            }
+            _ => {}
+          }
+        }
+        let count = extents
+          .into_iter()
+          .next()
+          .ok_or("`grow` uniform fill requires a count after `by`")?;
+        amount = Some(count.clone());
+        value = Some(Expr::ArrayLiteral(ArrayLiteral {
+          elements: Vec::new(),
+          fill: fill.map(Box::new),
+          fill_count: Some(Box::new(count)),
+          fill_dims: Vec::new(),
+          location: clause_location,
+        }));
+      }
+      _ => unexpected!(inner, "build_grow", &location),
+    }
+  }
+
+  let amount = amount.ok_or("`grow` requires an amount or a value after `by`")?;
+  // No `= value` means the **value form** (`grow xs by [7, 8]`): the value's own
+  // element count is the amount, so there is no separate count (LDP-0003 §2.1.8).
+  let (value, amount_from_value) = match value {
+    Some(value) => (value, false),
+    None => (amount.clone(), true),
+  };
+
+  Ok(GrowStmt {
+    target: target.ok_or("`grow` requires a target")?,
+    indices,
+    dimension,
+    amount,
+    amount_from_value,
+    value,
+    location,
+    comments,
+  })
+}
+
+/// Build a `shrink` statement.
+fn build_shrink(pair: Pair<Rule>) -> Result<ShrinkStmt, String> {
+  let fallback_location = location_from_pair(&pair);
+  let (comments, remaining, content_location) = extract_comments(pair);
+  let location = content_location.unwrap_or(fallback_location);
+  let mut target: Option<Spanned<Vec<String>>> = None;
+  let mut indices = Vec::new();
+  let mut dimension = None;
+  let mut amount = None;
+
+  for inner in remaining {
+    match inner.as_rule() {
+      Rule::resize_dimension => dimension = Some(build_resize_dimension(inner)?),
+      Rule::resize_target => {
+        let (resolved_target, resolved_indices) = build_resize_target(inner)?;
+        target = Some(resolved_target);
+        indices = resolved_indices;
+      }
+      Rule::expression => amount = Some(expr_parser::build_expression(inner)?),
+      _ => unexpected!(inner, "build_shrink", &location),
+    }
+  }
+
+  Ok(ShrinkStmt {
+    target: target.ok_or("`shrink` requires a target")?,
+    indices,
+    dimension,
+    amount: amount.ok_or("`shrink` requires an amount after `by`")?,
+    location,
+    comments,
+  })
+}
+
+/// Build the optional `dimension d of` prefix of a resize statement.
+///
+/// The value is kept signed here; semantic analysis checks `1 ..= rank` and
+/// reports a diagnostic at the statement, rather than failing the parse.
+fn build_resize_dimension(pair: Pair<Rule>) -> Result<i64, String> {
+  for inner in pair.into_inner() {
+    if inner.as_rule() == Rule::int {
+      return inner.as_str().trim().parse::<i64>().map_err(|_| {
+        format!(
+          "`dimension` must be a compile-time integer, got '{}'",
+          inner.as_str()
+        )
+      });
+    }
+  }
+  Err("`dimension` requires a compile-time integer".to_string())
+}
+
+/// Build a resize target: a variable or field path plus optional indices.
+fn build_resize_target(pair: Pair<Rule>) -> Result<(Spanned<Vec<String>>, Vec<Expr>), String> {
+  let location = location_from_pair(&pair);
+  let mut target: Option<Spanned<Vec<String>>> = None;
+  let mut indices = Vec::new();
+
+  for inner in pair.into_inner() {
+    match inner.as_rule() {
+      Rule::single_identifier => {
+        let id_location = location_from_pair(&inner);
+        let id_str = inner.as_str().to_string();
+        match &mut target {
+          None => target = Some(Spanned::new(vec![id_str], id_location)),
+          Some(t) => t.node.push(id_str),
+        }
+      }
+      Rule::arr_index => {
+        for arr_inner in inner.into_inner() {
+          if arr_inner.as_rule() == Rule::expression {
+            indices.push(expr_parser::build_expression(arr_inner)?);
+          }
+        }
+      }
+      _ => unexpected!(inner, "build_resize_target", &location),
+    }
+  }
+
+  Ok((
+    target.ok_or("a resize target requires a variable name")?,
+    indices,
+  ))
 }
 
 /// Build a compound assignment statement.
@@ -973,6 +1240,7 @@ fn build_fn_def(pair: Pair<Rule>) -> Result<FnDefStmt, String> {
   let location = location_from_pair(&pair);
   let (comments, remaining, _content_location) = extract_comments(pair);
   let mut is_export = false;
+  let mut is_c_abi = false;
   let mut name: Option<Spanned<String>> = None;
   let mut parameters = Vec::new();
   let mut return_type = ReturnType {
@@ -985,6 +1253,8 @@ fn build_fn_def(pair: Pair<Rule>) -> Result<FnDefStmt, String> {
   for inner in remaining {
     match inner.as_rule() {
       Rule::kw_export => is_export = true,
+      // The contextual `C` after `export` (LDP-0003 §3.3).
+      Rule::kw_c => is_c_abi = true,
       Rule::single_identifier => {
         if name.is_none() {
           name = Some(Spanned::new(
@@ -1006,6 +1276,7 @@ fn build_fn_def(pair: Pair<Rule>) -> Result<FnDefStmt, String> {
 
   Ok(FnDefStmt {
     is_export,
+    is_c_abi,
     name: name.ok_or("Function definition requires a name")?,
     parameters,
     return_type,
@@ -1022,12 +1293,15 @@ fn build_fn_signature(pair: Pair<Rule>) -> Result<FnSignatureStmt, String> {
   let location = location_from_pair(&pair);
   let (comments, remaining, _content_location) = extract_comments(pair);
   let mut is_import = false;
+  let mut is_copy_return = false;
   let mut name: Option<Spanned<String>> = None;
   let mut parameters = Vec::new();
   let mut return_type = ReturnType {
     kind: ReturnTypeKind::Nothing,
     location: location.clone(),
   };
+  let mut return_extents = Vec::new();
+  let mut return_extent_word = None;
   let mut return_unit = None;
 
   for inner in remaining {
@@ -1042,7 +1316,28 @@ fn build_fn_signature(pair: Pair<Rule>) -> Result<FnSignatureStmt, String> {
         }
       }
       Rule::parameters => parameters = build_parameters(inner)?,
-      Rule::return_type => return_type = build_return_type(inner)?,
+      Rule::signature_return => {
+        for part in inner.into_inner() {
+          match part.as_rule() {
+            Rule::kw_copy => is_copy_return = true,
+            Rule::return_type => return_type = build_return_type(part)?,
+            Rule::ffi_extent_clause => {
+              for clause_part in part.into_inner() {
+                match clause_part.as_rule() {
+                  Rule::expression => {
+                    return_extents.push(expr_parser::build_expression(clause_part)?)
+                  }
+                  Rule::ffi_extent_word => {
+                    return_extent_word = Some(clause_part.as_str().to_string())
+                  }
+                  _ => unexpected!(clause_part, "build_fn_signature", &location),
+                }
+              }
+            }
+            _ => unexpected!(part, "build_fn_signature", &location),
+          }
+        }
+      }
       Rule::unit => return_unit = Some(build_unit(inner)),
       _ => unexpected!(inner, "build_fn_signature", &location),
     }
@@ -1053,6 +1348,9 @@ fn build_fn_signature(pair: Pair<Rule>) -> Result<FnSignatureStmt, String> {
     name: name.ok_or("Function signature requires a name")?,
     parameters,
     return_type,
+    is_copy_return,
+    return_extents,
+    return_extent_word,
     return_unit,
     location,
     comments,
@@ -1096,10 +1394,13 @@ fn build_parameter(pair: Pair<Rule>) -> Result<Parameter, String> {
     }
   }
 
+  let type_annotation = type_annotation.ok_or("Parameter requires a type")?;
+  reject_fill_clause(&type_annotation, "a parameter", &location)?;
+
   Ok(Parameter {
     pass_mode,
     name: name.ok_or("Parameter requires a name")?,
-    type_annotation: type_annotation.ok_or("Parameter requires a type")?,
+    type_annotation,
     unit,
     location,
   })

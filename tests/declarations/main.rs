@@ -2,6 +2,7 @@
 
 mod declarations_tests;
 mod enum_tests;
+mod export_c_tests;
 mod fn_def_tests;
 mod function_name_constant_tests;
 mod function_parameters_tests;

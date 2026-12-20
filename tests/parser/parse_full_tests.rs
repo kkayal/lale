@@ -5,19 +5,14 @@
 //! match, so a bare `assert!(parse(...).is_err())` can pass for the wrong
 //! reason. `common::parse_fully` requires the rule to consume the entire input.
 
-#[path = "../common/mod.rs"]
-mod common;
-
-use common::parse_fully;
+use crate::common::parse_fully;
 use lale::Rule;
 
 #[test]
 fn type_name_rejects_a_partial_match() {
-  // `type_name` matches the leading `i32` and stops, so a whole-input parse
-  // must fail rather than silently pass. The input deliberately avoids
-  // `array of ...`: grammars that accept the nested array spelling in the
-  // grammar make that a full match, not a prefix match.
-  let result = parse_fully(Rule::type_name, "i32 trailing");
+  // `type_name` matches the leading scalar `i32` and stops, so a
+  // whole-input parse must fail rather than silently pass.
+  let result = parse_fully(Rule::type_name, "i32 junk");
   assert!(result.is_err(), "expected a prefix match to be rejected");
   let err = result.unwrap_err();
   assert!(
@@ -29,6 +24,65 @@ fn type_name_rejects_a_partial_match() {
 #[test]
 fn type_name_accepts_a_full_match() {
   assert!(parse_fully(Rule::type_name, "i32").is_ok());
-  assert!(parse_fully(Rule::type_name, "i32[5]").is_ok());
-  assert!(parse_fully(Rule::type_name, "vec3 of f64").is_ok());
+  assert!(parse_fully(Rule::type_name, "array of i32").is_ok());
+  assert!(parse_fully(Rule::type_name, "2D array of f64").is_ok());
+}
+
+#[test]
+fn vector_type_spellings_were_removed() {
+  // `vecN of T` was removed with the array migration (LDP-0003); a
+  // rank-N array replaces it, so the old spelling no longer parses as a type.
+  // The whole-input rule matters here: a prefix match would accept `vec3` as a
+  // user type name and silently ignore `of f64`.
+  for src in ["vec2 of f64", "vec3 of f64", "vec4 of u32"] {
+    let result = parse_fully(Rule::type_name, src);
+    assert!(
+      result.is_err(),
+      "`{src}` must no longer parse as a whole type"
+    );
+  }
+}
+
+// ==================== REFERENCES (LDP-0003) ====================
+
+#[test]
+fn reference_type_spellings_parse_fully() {
+  assert!(parse_fully(Rule::type_name, "ref of array of i32").is_ok());
+  assert!(parse_fully(Rule::type_name, "readonly ref of 2D array of f64").is_ok());
+  assert!(parse_fully(Rule::type_name, "ref of array of array of i32").is_ok());
+}
+
+#[test]
+fn ref_to_and_copy_of_expressions_parse_fully() {
+  assert!(parse_fully(Rule::expression, "ref to xs").is_ok());
+  assert!(parse_fully(Rule::expression, "copy of xs").is_ok());
+  assert!(parse_fully(Rule::expression, "ref to m[1]").is_ok());
+  assert!(parse_fully(Rule::expression, "copy of rows[1]").is_ok());
+}
+
+#[test]
+fn reference_parameter_modifier_still_parses() {
+  let code = r#"
+fn mutate(ref xs as array of i32) returns nothing
+  move on
+end fn
+"#;
+  assert!(
+    parse_fully(Rule::program, code).is_ok(),
+    "a `ref` parameter must keep parsing"
+  );
+}
+
+#[test]
+fn reference_declarations_and_uses_parse_fully() {
+  let code = r#"
+fn f() returns nothing
+  var xs as array of i32 = [1, 2, 3]
+  var r as ref of array of i32 = ref to xs
+  var c as array of i32 = copy of r
+  write r[2]
+  write c[2]
+end fn
+"#;
+  assert!(parse_fully(Rule::program, code).is_ok());
 }

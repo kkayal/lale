@@ -23,13 +23,14 @@ Lale takes a deliberate stance: features that make code safer or more readable b
 
 ```lale
 // Optional types — no import needed, no method calls
-fn parse_float(input as text) returns f64?
-var result as f64? = parse_float(userInput)
-if result has value          // reads like English
-    var m as f64 = value of result
-else
-    alert "invalid input"    // red "Alert" prefix, to stderr
-end if
+fn show(input as text) returns nothing
+    var result as f64? = parse_float(input)
+    if result has value          // reads like English
+        var m as f64 = value of result
+    else
+        alert "invalid input"    // red "Alert" prefix, to stderr
+    end if
+end fn
 
 // Error stack — collect diagnostics without ceremony
 add error "config file not found"
@@ -114,7 +115,8 @@ Superscript digits are also supported — not as identifier characters, but as a
 ```lale
 var m as f64 = 2.0
 var v as f64 = 5.0
-var E as f64 = 0.5⋅m⋅v²    // v² = v ^ 2, ⋅ = scalar multiply
+var E as f64 = 0
+E = 0.5⋅m⋅v²    // v² = v ^ 2, ⋅ = scalar multiply
 write "Kinetic energy: {E} J"
 ```
 
@@ -463,18 +465,22 @@ For detailed documentation on all available functions, see **[stdlib.md](stdlib.
 Measure an interval by guarding the subtraction:
 
 ```lale
-var t0 as u64 in <ns> = __lale_read_uptime()
+var t0 as u64 in <ns> = 0
+t0 = __lale_read_uptime()
 do_work()
-var t1 as u64 in <ns> = __lale_read_uptime()
+var t1 as u64 in <ns> = 0
+t1 = __lale_read_uptime()
 when t1 >= t0
-    var dt as u64 in <ns> = t1 - t0  // elapsed time
+    var dt as u64 in <ns> = 0
+    dt = t1 - t0  // elapsed time
 end when
 ```
 
 Or set a deadline with addition:
 
 ```lale
-var started as u64 in <ns> = __lale_read_uptime()
+var started as u64 in <ns> = 0
+started = __lale_read_uptime()
 
 loop
     when __lale_read_uptime() >= started + 1000000000 <ns>  // 1 s elapsed
@@ -532,6 +538,9 @@ var active as bool = true
 
 Lale has **no default numeric type** — unlike C (`int`), Rust (`i32`), or Python (`int`). When `var` has no `as type` annotation, the type is inferred from the right-hand side expression. A bare literal like `42` has no type of its own, so `var x = 42` is a compile error (no type to infer from). The programmer must provide context: `var x as u8 = 42`, `var x = 42 as i32`, or `var x = someExpression` where `someExpression` has a known type. Optional variables are declared with the `?` modifier (`var v as f64? = nothing`) and values are auto-wrapped: `var v as f64? = 42 as f64` produces a present optional.
 
+At module scope, the initializer must also be a compile-time constant; see
+[Global Variable Initializers](#global-variable-initializers).
+
 #### Variables Inside Loops
 
 You can define a `var` inside a loop body — its value can change each iteration. There is no performance penalty: the memory for the variable is reserved once, not re-allocated on every pass. This is the same as in C, C++, Rust, Go, and Zig.
@@ -547,8 +556,18 @@ type is implied by the statement. These work like `var` but with no declaration 
 Use `unsafe decl` to declare a variable without initialization (unsafe):
 
 ```lale
-unsafe decl buffer as u8[1024]
+unsafe decl x as i32
 ```
+
+An array `unsafe decl` states its count in an extent clause
+(`unsafe decl buffer as array of u8 of 1024 elements`). It is function-local:
+at module scope an array `unsafe decl` must have a zero-product shape, because
+module-level storage is static data and a nonzero payload would need allocation
+when the program loads. The element type must be **cleanup-free**: `array`,
+`text`, `binary`, optionals, and structs or enums containing any of them are
+rejected, because the destructor would follow uninitialised bytes. A fill clause
+cannot be combined with `unsafe decl` — `unsafe decl b as array of i32 of 1000
+elements filled with 0` is a compile error.
 
 ### Data Types
 
@@ -593,7 +612,8 @@ Byte literals are written in hexadecimal with exactly two uppercase digits:
 var a as byte = 0x50
 write a            // outputs 0x50
 
-var b as byte = a bitwise and 0x0F as byte
+var b as byte = 0x00
+b = a bitwise and 0x0F as byte
 var n as u8 = a as u8    // explicit conversion to a number
 var c as byte = n as byte // explicit conversion back
 ```
@@ -613,32 +633,36 @@ counter and **no** null terminator.
 ```lale
 use openFile, readBytes, writeBytes, closeFile from std.file_io
 
-// Write four raw bytes to a file.
-var fd as i32? = openFile("data.bin", "w")
-var f as i32 = value of fd
+fn write_and_read_bytes() returns nothing
+    // Write four raw bytes to a file.
+    var fd as i32? = openFile("data.bin", "w")
+    var f as i32 = value of fd
 
-var payload as binary = binary(__lale_malloc(4 as u64), 4 as u64)
-unsafe value at payload.ptr = 0x41 as u8
-var p1 as pointer = payload.ptr + 1 as u64
-unsafe value at p1 = 0x42 as u8
-var p2 as pointer = payload.ptr + 2 as u64
-unsafe value at p2 = 0x43 as u8
-var p3 as pointer = payload.ptr + 3 as u64
-unsafe value at p3 = 0x44 as u8
+    var payload as binary = binary(__lale_malloc(4 as u64), 4 as u64)
+    unsafe value at payload.ptr = 0x41 as u8
+    var p1 as pointer = payload.ptr + 1 as u64
+    unsafe value at p1 = 0x42 as u8
+    var p2 as pointer = payload.ptr + 2 as u64
+    unsafe value at p2 = 0x43 as u8
+    var p3 as pointer = payload.ptr + 3 as u64
+    unsafe value at p3 = 0x44 as u8
 
-var written as i64 = writeBytes(f, payload)   // writes 0x41 0x42 0x43 0x44
-var _ as i32 = closeFile(f)
+    var written as i64 = writeBytes(f, payload)   // writes 0x41 0x42 0x43 0x44
+    var _ as i32 = closeFile(f)
 
-// Read the raw bytes back.
-var fd2 as i32? = openFile("data.bin", "r")
-var g as i32 = value of fd2
-var data as binary = readBytes(g, 4 as i64)
-var _ as i32 = closeFile(g)
+    // Read the raw bytes back.
+    var fd2 as i32? = openFile("data.bin", "r")
+    var g as i32 = value of fd2
+    var data as binary = readBytes(g, 4 as i64)
+    var _ as i32 = closeFile(g)
 
-write data.bytes   // 4
-var q0 as pointer = data.ptr
-var first as u8 = unsafe value at q0 unsafe bitcast
-write first        // 65
+    write data.bytes   // 4
+    var q0 as pointer = data.ptr
+    var first as u8 = unsafe value at q0 unsafe bitcast
+    write first        // 65
+end fn
+
+write_and_read_bytes()
 ```
 
 Like `text`, a `binary` is owned and managed by the compiler: it is freed at scope
@@ -648,19 +672,32 @@ terminator.
 
 #### Arrays
 
-Arrays in Lale use **1-based indexing**, following mathematical convention:
+Arrays in Lale use **1-based indexing**, following mathematical convention. Every
+array is a **dynamic array**: the type states the element type (and the rank for
+the multidimensional form), while the element count is a runtime value.
 
 ```lale
-var numbers as i32[10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+var numbers as array of i32 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
 // First element is at index 1 (not 0)
-write numbers[1]  // outputs 1
-write numbers[5]  // outputs 5
+write numbers[1]       // outputs 1
+write numbers[5]       // outputs 5
+write numbers.elements // outputs 10
 
-// Uniform initialization
-var filled as i32[5] = [fill with 42]
-write filled[3]   // outputs 42
+// Uniform initialization: state the count, then the value
+var filled as array of i32 of 5 elements filled with 42
+write filled[3]        // outputs 42
 ```
+
+The word is **array**, not list. A Lale array is homogeneous and stores
+contiguous raw values, like Julia's `Array{T,1}` — not Python's `list`, which is
+heterogeneous and holds pointers to boxed objects. A rank-1 array is Lale's
+vector — there are no dedicated vector types — and `inline array` is
+byte-for-byte a C array member.
+
+An **extent clause** may also be written (`array of i32 of 5 elements`). Extents
+are values, not part of the type, so `array of i32 of 5 elements` and
+`array of i32` are the same type; the initialiser determines the live count.
 
 ##### Why 1-Based?
 
@@ -668,69 +705,314 @@ Lale aligns with how scientists and mathematicians think. Sequences in math are 
 
 ##### Array Initialization
 
-Arrays must be **completely initialized**. Lale provides two ways to initialize arrays:
-
-##### 1. Complete Initialization with Explicit Elements
+An array literal is a comma-separated list in square brackets; the declaration
+supplies the element type.
 
 ```lale
-var arr as i32[5] = [10, 20, 30, 40, 50]      // All 5 elements specified
-var matrix as f64[2][3] = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+var arr as array of i32 = [10, 20, 30, 40, 50]
+var matrix as 2D array of f64 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
 ```
 
 A trailing comma after the last element is allowed, as in Rust or Python:
 
 ```lale
-var arr as i32[3] = [10, 20, 30,]
+var arr as array of i32 = [10, 20, 30,]
 ```
 
-##### 2. Uniform Fill with the `fill` Keyword
+##### Uniform Fill
 
-For initializing all elements with the same value, use the `[fill with value]` syntax:
+To build an array whose elements all start with the same value, state the count
+in the extent clause and the value after `filled with`. The value is evaluated
+once and copied into every slot. When the element type owns memory (`text`,
+`binary`, an array, or a struct or enum containing one), each slot receives its
+own **deep copy**, so no buffer is shared between elements.
 
 ```lale
-var zeros as i32[1000] = [fill with 0]        // 1000 zeros
-var ones as f64[100] = [fill with 1.0]        // 100 ones
-var buffer as u8[256] = [fill with 255]       // 256 max values
+var zeros as array of i32 of 1000 elements filled with 0   // 1000 zeros
+var ones as array of f64 of 100 elements filled with 1     // 100 ones
+write zeros[777]
 ```
+
+The value must have the element type. An enum variant is written by name:
+
+```lale
+enum Shape
+    Point
+    Circle(f64)
+end enum
+
+var dots as array of Shape of 10 elements filled with Point
+var discs as array of Shape of 3 elements filled with Circle(2)
+```
+
+The fill is a **declaration clause, not an expression**: it has no brackets and
+cannot be used as a value. To pass a uniformly filled array to a function, bind
+it to a variable first.
+
+A **statically** zero extent with `filled with` is a compile error — there is
+nothing to fill. A count that is zero only at run time builds the empty array and
+does not evaluate the value.
 
 ##### Arrays with Physical Units
 
 Add `in <unit>` to the type annotation to give every element a physical dimension:
 
 ```lale
-var temps as f64[3] in <K> = [273.15, 300.0, 310.5]
-var positions as f64[10] in <m> = [fill with 0.0]
+var temps as array of f64 in <K> = [273.15, 300.0, 310.5]
+var positions as array of f64 of 10 elements filled with 0 in <m>
 ```
 
 Individual elements carry the array's unit through reads and writes — `temps[1]` has type `f64` in `<K>`.
 
-##### Partial Initialization Is Not Allowed
+##### Empty Arrays and Zero Extents
+
+An empty literal is a valid array of any element type:
 
 ```lale
-var arr as i32[10] = [1, 2, 3]    // ❌ ERROR: Only 3 elements, 10 expected
+var empty as array of i32 = []
+write empty.elements       // 0
+write size of empty        // 0
+
+// A rectangular array with a zero extent has no elements, but keeps its shape.
+var no_rows as 2D array of i32 = []
+write no_rows.elements     // 0
 ```
 
-This restriction exists for **safety**: uninitialized array elements would contain garbage values. If you need an uninitialized array, use the `unsafe` keyword:
+A zero extent is checked **before** the extents are multiplied, so a shape with
+a zero in it never produces a spurious overflow failure — even beside a huge
+extent such as `2D array of i64 of 0 by 9223372036854775807 elements`, which is
+accepted and stays empty with no allocation. When every extent is nonzero, an
+element count or byte size that overflows is a clean runtime failure before any
+allocation is attempted.
+
+##### Rectangular and Jagged Arrays
+
+`2D array of T` (and `3D`, …) is one **contiguous** block in row-major order: every
+row has the same length, and the value can be passed to C as a plain block.
+
+`array of array of T` is the **jagged** form: a rank-1 array whose elements are
+themselves arrays, each with its own count. Use it when rows genuinely differ in
+length.
 
 ```lale
-unsafe decl buffer as i32[1000]    // Uninitialized - programmer responsible for filling before use
+var grid as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]   // 2 × 3, contiguous
+var rows as array of array of i32 = [[1, 2], [3]]       // two rows, ragged
+write grid[2][3]    // 6
+write rows[2][1]    // 3
 ```
 
-##### Fill Syntax Validation
+The two forms are different types, not two spellings of one: the rectangular form
+has one buffer and one set of extents; the jagged form has a descriptor per row.
 
-The element type must be compatible with the declared array element type:
+##### Array Operations
+
+A rank-1 array is Lale's **vector** and a rank-2 rectangular array is its
+**matrix**; there are no separate vector or matrix types. The arithmetic below
+applies to the array itself, **element by element**.
+
+`+`, `-`, `⊘`, and `%` combine two arrays of the same shape:
 
 ```lale
-var arr as i32[10] = [fill with 5]       // ✅ Element type matches
-var bad as i32[10] = [fill with "x"]     // ❌ ERROR: incompatible type
+var a as array of i32 = [10, 20, 30]
+var b as array of i32 = [1, 2, 3]
+
+write a + b           // [11, 22, 33]
+write a - b           // [9, 18, 27]
+write a ⊘ [2, 2, 2]   // [5, 10, 15]
+write a % [7, 7, 7]   // [3, 6, 2]
 ```
+
+`⊘` is **Hadamard division**: each element of the left array divided by the
+matching element of the right array. The glyph is U+2298 CIRCLED DIVISION
+SLASH; `÷` (U+00F7) remains a scalar division spelling. It is a separate
+operator on purpose. `/` keeps its scalar meaning, and Lale has **no matrix
+division**: `a / b` between two arrays is rejected, because a reader of MATLAB
+or Julia would take it for a matrix solve, and there is no such operation to
+perform. For a square, invertible matrix, compute `inverse` explicitly and
+multiply; `*` remains the matrix product. To divide an array by a scalar,
+multiply by the reciprocal — `a * (1.0 / 2.0)` — because `/` never pairs an
+array with a scalar.
+
+`*` with a **scalar** scales every element; the scalar may be written on either
+side:
+
+```lale
+write a * 2     // [20, 40, 60]
+write 2 * a     // [20, 40, 60]
+```
+
+`*` between **two** arrays is _not_ an element-wise product: it is reserved for
+matrix multiplication. To combine two vectors, use the dot or cross product
+below.
+
+Each element follows the scalar rule for its type. Adding two arrays of `bool`
+is therefore an error, and so is negating an array of an unsigned type:
+
+```lale
+var flags as array of bool = [true, false]
+// write flags + flags     // ❌ no `+` on `bool`
+write not flags            // [false, true]
+
+var counts as array of u32 = [1, 2]
+// var neg as array of u32 = -counts   // ❌ an unsigned type has no negative values
+var numbers as array of i32 = [1, 2]
+write -numbers             // [-1, -2]
+```
+
+The **shapes must match**, dimension by dimension. When both shapes are known
+while compiling, a mismatch is a compile error:
+
+```lale
+var m as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]    // 2 × 3
+var n as 2D array of i32 = [[1, 2], [3, 4], [5, 6]] // 3 × 2
+// var sum as 2D array of i32 = m + n   ❌ identical dimensions required
+```
+
+When a count is known only while the program runs — it came from a `grow`, a
+function parameter, or a read — the check happens at run time, before any
+element is touched. A mismatch stops the program with a clear message instead of
+producing a half-built result.
+
+The **dot product** multiplies matching elements and adds the results, turning
+two equal-length vectors into one number:
+
+```lale
+var a as array of i32 = [1, 2, 3]
+var b as array of i32 = [4, 5, 6]
+
+write a dot b    // 32 — 1·4 + 2·5 + 3·6
+write a ⋅ b      // 32 — the same operator written with the dot glyph
+```
+
+Both operands must have the same element count and the same numeric element
+type. Two empty vectors are valid: a sum of no terms is `0`. The units multiply,
+so a dot product of an `<m>` vector and an `<s>` vector is an `<m*s>` number.
+
+The **cross product** is defined for exactly three elements and produces a new
+three-element vector:
+
+```lale
+var x as array of i32 = [1, 0, 0]
+var y as array of i32 = [0, 1, 0]
+
+write x cross y  // [0, 0, 1]
+write x ⨯ y      // [0, 0, 1] — the same operator written with the cross glyph
+```
+
+A length other than three is an error: rejected while compiling when the length
+is known, and by a runtime check otherwise. The element type must be numeric and
+the same on both sides, and the result's unit is the product of the operands'
+units.
+
+Multiplying two **matrices** uses `*`. A matrix with `m` rows and `n` columns
+times a matrix with `n` rows and `p` columns gives a matrix with `m` rows and
+`p` columns:
+
+```lale
+var a as 2D array of i32 = [[1, 2], [3, 4]]
+var b as 2D array of i32 = [[5, 6], [7, 8]]
+write a * b        // [[19, 22], [43, 50]]
+
+var row as 2D array of i32 = [[1, 2, 3]]      // 1 × 3
+var column as 2D array of i32 = [[1], [2], [3]] // 3 × 1
+write row * column                            // [[14]]
+```
+
+The inner extents must agree — the left matrix's column count equals the right
+matrix's row count — and the check runs before anything is multiplied. A **zero**
+inner extent is valid and gives a matrix of zeros, because a sum of no products
+is zero.
+
+A matrix can also multiply a **vector**. The vector's length must equal the
+matrix's column count, and the result has one element per matrix row:
+
+```lale
+var m as 2D array of i32 = [[1, 2], [3, 4]]
+write m * [5, 6]     // [17, 39]
+```
+
+A vector on the **left** is rejected: Lale has no implicit row-vector meaning,
+so `v * m` and `v * w` are compile errors. Write `transpose(m) * v` if that is
+what you mean.
+
+`transpose(m)` turns rows into columns. The source is unchanged and the result
+is a new matrix:
+
+```lale
+var n as 2D array of i32 = [[1, 2, 3], [4, 5, 6]]   // 2 × 3
+write transpose(n)                // [[1, 4], [2, 5], [3, 6]]
+write transpose(n).dimensions     // [3, 2]
+```
+
+`transpose` takes a 2D array _value_, so bind a bare literal to a variable
+first. The element type and unit are unchanged; an element that owns memory,
+such as `text`, is copied so that source and result never share it.
+
+`determinant(m)` turns a **square** matrix into one number, and `inverse(m)`
+produces the matrix that undoes its multiplication:
+
+```lale
+var m as 2D array of f64 = [[1.0, 2.0], [3.0, 4.0]]
+write determinant(m)                       // -2
+
+var undoing as 2D array of f64? = nothing
+undoing = inverse(m)
+when undoing has value
+    write value of undoing                 // [[-2, 1], [1.5, -0.5]]
+    write m * (value of undoing)           // [[1, 0], [0, 1]] — up to rounding
+end when
+```
+
+Both take a square matrix whose elements are floating-point numbers (`f16`,
+`f32`, or `f64`); an integer matrix must be declared with a floating-point
+element type, because Lale never converts numbers implicitly. A shape that is
+known while compiling to be non-square is a compile error, and a shape that
+becomes known only while running is checked before anything is read.
+
+`inverse` returns an **optional** because not every matrix can be inverted. A
+matrix is _singular_ when its rows are not independent — then it is `nothing`.
+The test is exact: elimination must reach an exactly zero number to divide by.
+So a matrix whose elements are tiny but non-zero is still inverted, even when
+its determinant rounds to `0`; there is no tolerance that would reject a
+nearly singular matrix by mistake. Very large values behave by the ordinary
+floating-point rules: an infinity or a NaN in the input gives infinities or
+NaNs in the output instead of stopping the program.
+
+The empty `0 × 0` matrix is square too: its determinant is `1` (the product of
+no numbers) and its inverse is an empty matrix rather than `nothing`.
+
+The determinant of a matrix whose elements carry a unit is that unit raised to
+the number of rows: a `3 × 3` matrix of `<K>` gives a `<K³>` number, and the
+inverse carries the reciprocal unit. Because a unit raised to a count that is
+only known while running is not a fixed unit, a unit-bearing matrix with a
+runtime shape is rejected — make the elements dimensionless, or state the
+extent while compiling.
+
+Arrays compare **deeply**. `==` first compares the shape, then the elements
+with their own `==`; `!=` is the opposite:
+
+```lale
+var same as array of i32 = [10, 20, 30]
+write a == same      // true
+write a == b         // false
+write a != b         // true
+
+var words as array of text = ["ab", "cd"]
+write words == ["ab", "cd"]   // true — `text` compares by content
+```
+
+The physical unit follows the scalar rule too: `+` and `-` need the same unit
+and keep it, `/` divides the units, and a scalar factor multiplies them.
+
+A whole-array compound assignment (`a += b`) is not defined; write the
+operation out (`a = a + b`) or update the elements one at a time.
 
 ##### Array Bounds Checking
 
 All array accesses are **automatically checked at runtime** to prevent out-of-bounds access. If you attempt to access an invalid index, the program terminates with a clear error message:
 
 ```lale
-var arr as i32[5] = [10, 20, 30, 40, 50]
+var arr as array of i32 = [10, 20, 30, 40, 50]
 
 write arr[3]       // ✅ OK (valid index in range [1, 5])
 write arr[6]       // ❌ Runtime error: index out of bounds
@@ -739,28 +1021,334 @@ write arr[6]       // ❌ Runtime error: index out of bounds
 ##### Error Message Format
 
 ```text
-ERROR at program.lale:3:10: array index out of bounds (index=6, length=5)
+ERROR at program.lale:3:10: array index out of bounds (index=6, elements=5)
 ```
 
 The error shows:
 
 - **File and location** where the invalid access occurred
 - **Index value** that was attempted
-- **Array length** that was exceeded
+- **Live element count** that was exceeded
 
 ##### Multiple Dimensions
 
-Arrays with multiple dimensions are checked per-dimension:
+Each dimension is checked against its own live count. A failed check reports
+the whole index list and every extent of the array:
 
 ```lale
-var matrix as i32[3][4] = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]
+var matrix as 2D array of i32 = [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]
 
 write matrix[2][3]     // ✅ OK (2 ∈ [1,3], 3 ∈ [1,4])
-write matrix[4][1]     // ❌ ERROR: first dimension out of bounds (4 > 3)
-write matrix[1][5]     // ❌ ERROR: second dimension out of bounds (5 > 4)
+write matrix[4][1]     // ❌ runtime error: array index out of bounds (index=[4, 1], dimensions=[3, 4])
+write matrix[1][5]     // ❌ runtime error: array index out of bounds (index=[1, 5], dimensions=[3, 4])
 ```
 
-**Note**: Compile-time bounds checking for literal indices is also performed by the compiler. The runtime bounds check is a safety net for dynamic indices.
+A rectangular array with a zero extent reports the shape as well, for example
+`index=[1, 1], dimensions=[3, 0]`. The rank-1 form names the single index and
+the live count: `index=6, elements=5`.
+
+**Note**: a literal index below 1 is rejected at compile time because it violates
+the 1-based rule. An index against a live extent is checked at runtime, since the
+extent is a value known only while the program runs.
+
+An index may have **any integer type** — `u32`, `i64`, and so on — not only
+`u64`. The access widens it to compare with the live count. `byte` is a raw
+octet, not a number, so it is not a subscript type. A non-integer subscript is
+a compile error:
+
+```text
+ERROR at program.lale:2:9: array index must have an integer type, not 'f64'
+```
+
+##### Value Semantics: Copy and Move
+
+An array is a _value_: assigning, passing, or binding it follows ordinary value
+rules, but Lale distinguishes **copy** from **move** so ownership is explicit and
+the number of allocations stays predictable.
+
+- **Copy — a full independent duplicate.** Binding or assigning from a _named
+  place_ (a variable, an element, or a field) makes a **deep copy**: a new buffer
+  with the same elements. The source keeps its own buffer, so later changes to
+  one never affect the other.
+
+  ```lale
+  var a as array of i32 = [1, 2, 3]
+  var b as array of i32 = a    // deep copy
+  b[1] = 99
+  write a[1]                  // 1 — a is untouched
+  ```
+
+- **Move — ownership transfers, with no copy.** Binding a _temporary_ (a call
+  result, or another expression with no name) **moves** it: the value is handed
+  over directly, one allocation, no duplicate.
+
+  ```lale
+  fn make() returns array of i32
+    var xs as array of i32 = [1, 2, 3]
+    return xs
+  end fn
+
+  fn take_result() returns nothing
+    var c as array of i32 = make()   // move, no copy
+    write c[3]                       // 3
+  end fn
+
+  take_result()
+  ```
+
+  Returning a local also moves it: the caller receives the buffer and the callee
+  no longer frees it. Returning a global (or anything stored in static memory)
+  instead hands back a heap copy, because that storage must never be freed.
+
+- **Moved-from.** After a value is moved (`return xs`), the source is
+  _moved-from_: reading it is a **compile error**. Assigning a fresh value to the
+  variable makes it usable again.
+
+  ```lale
+  fn pick(flag as bool) returns array of i32
+    var xs as array of i32 = [1, 2, 3]
+    if flag
+      return xs          // moves xs on this path
+    end if
+    return xs            // moves xs on the other path
+  end fn
+  ```
+
+  Only when _every_ path that can reach a point has moved a variable is it
+  moved-from there; a `return` in one branch never poisons a sibling branch or
+  the code after a one-sided `if`.
+
+A literal is constructed directly in the variable it initialises, with no
+intermediate temporary.
+
+The compiler may keep a local array's elements in a fixed slot in the current
+function call instead of the heap when it can prove the count never changes and
+the buffer cannot outlive the call. This storage optimisation is invisible to
+the program — reads, writes, copies, and passing work the same way — and is
+never a guarantee.
+
+##### Resizing with `grow` and `shrink`
+
+A dynamic array can change its element count after it is created. `grow` appends,
+`shrink` removes from the end, and both need an **owning binding** — a variable or
+a field that owns its buffer:
+
+```lale
+var xs as array of i32 = [1, 2, 3]
+
+grow xs by [4, 5]          // append the value's elements; count is now 5
+shrink xs by 3             // drop the last three; count is back to 2
+```
+
+Lale requires complete initialisation, so a `grow` must supply a value for every
+new slot. The value's own element count **is** the amount: there is no separate
+count to write and none to disagree with it. For a uniform fill, the count goes
+in the clause instead, and its value is copied into every new slot:
+
+```lale
+grow xs by 3 elements filled with 0
+```
+
+An amount on its own is an error — `grow xs by 3` does not say what the new slots
+hold.
+
+The only standalone amount is the `shrink` one, a count of elements,
+`u64 in <elements>`:
+
+```lale
+var n as u64 = 2
+shrink xs by n             // ✅ a count of elements
+// shrink xs by 2<m>       // ❌ the amount must be a count, not a length
+```
+
+`grow xs by []` and `shrink xs by 0` do nothing. A **statically** zero
+uniform fill is a compile error — there is no element to fill — matching the
+rule for a declaration:
+
+```lale
+grow xs by 0 elements filled with 0   // ❌ compile error: nothing to fill
+```
+
+A **runtime** zero is a no-op, and the fill expression is **not evaluated**:
+
+```lale
+var n as u64 = 0
+grow xs by n elements filled with tick()   // tick() is not called
+```
+
+A `grow` whose value evaluates to `nothing` is **skipped** rather than failing,
+which is how an optional read decides whether to append:
+
+```lale
+var more as array of i32? = nothing
+more = try_read(3 as u64)
+grow xs by more        // appends only if `more` has a value
+```
+
+A failed resize leaves the array untouched: the new block is built and checked
+first, and the descriptor is committed last. `shrink` destroys the dropped
+elements, so a `text` element's buffer is released exactly once.
+
+**Rectangular arrays** grow or shrink one dimension at a time, naming it:
+
+```lale
+var m as 2D array of i32 = [[1, 2], [3, 4]]
+
+grow dimension 1 of m by [[5, 6]]       // add a row
+shrink dimension 2 of m by 1            // drop the last column from every row
+grow dimension 2 of m by 2 elements filled with 0   // add two zero columns
+```
+
+For a single slice, the outer brackets may be omitted: the value is read as one
+rank-1 slice along the other dimension. On the same `2 × 2` matrix,
+`grow dimension 1 of m by [7, 8]` adds one row (`[[1, 2], [3, 4], [7, 8]]`),
+and `grow dimension 2 of m by [7, 8]` appends one column
+(`[[1, 2, 7], [3, 4, 8]]`) — growing columns adds an element to each row, it
+does not replace a row.
+
+The dimension is 1-based. A rectangular array is always compact, so a resize
+rebuilds its buffer. The plain `grow xs by <value>` form is for rank-1 arrays; a
+rectangular array needs `dimension d`, and a rank-1 array rejects it.
+
+A **reference cannot resize**. `grow` and `shrink` need an owning binding, so a
+`ref` parameter cannot resize the caller's array — resize at the call site
+instead. Likewise, while a reference to an array is live, the array is frozen:
+reassigning it whole, growing it, and shrinking it are all compile errors (see
+[References to Arrays](#references-to-arrays)). Element writes stay allowed.
+
+##### References to Arrays
+
+Copying a large array just to read it is wasteful. A **reference** is a
+non-owning handle to an array that already exists: reading through it costs
+nothing, and nothing is duplicated.
+
+```lale
+fn summarise(r as ref of array of i32) returns u64
+    return r.elements
+end fn
+
+var xs as array of i32 = [1, 2, 3]
+var total as u64 = 0
+total = summarise(ref to xs)   // `xs` is not copied
+```
+
+The type is written `ref of T`, where `T` is an array, `text`, or `binary`.
+`readonly ref of T` adds a promise not to write through it:
+
+```lale
+fn use_references() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var r as ref of array of i32 = ref to xs             // writable
+    write r.elements
+    var ro as readonly ref of array of i32 = ref to xs   // read-only
+    write ro.elements
+end fn
+```
+
+`ref to x` requires a **stored** value — a variable, an element, or a field. A
+literal or a call result has no stable address, so it cannot be referenced:
+
+```lale
+fn bind_a_reference() returns nothing
+    var ys as array of i32 = [1, 2, 3]
+    // var bad as ref of array of i32 = ref to [1, 2, 3]   // ❌ a temporary
+    var good as ref of array of i32 = ref to ys            // ✅
+    write good.elements
+end fn
+```
+
+A reference reads exactly like the array it points at: indexing, `.elements`,
+`.dimensions`, `.rank`, `.ptr`, `.capacity` (rank 1), `size of`, and `write` all
+work. `write r` prints the origin's elements.
+
+Writing through a writable reference changes the origin:
+
+```lale
+fn write_through_reference() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var r as ref of array of i32 = ref to xs
+    r[1] = 99
+    write xs[1]        // 99
+end fn
+```
+
+`readonly ref` rejects writes through it — `r[1] = 99` is a compile error — but
+the reference variable itself can still be rebound to another origin. A writable
+reference may be passed where a readonly one is expected; the reverse is
+rejected.
+
+An **optional array cannot be referenced**: `ref of array of T?` is rejected, and
+so is a parameter declared `ref xs as array of T?`. An absent optional has no
+descriptor to point at, and its presence can change under the reference. Unwrap
+first, or pass the optional by value.
+
+The modifier is **`readonly`, not `const`**. It limits what the holder can do
+through _this reference_; it does not make the origin immutable, because the
+owner can still write to it. `const` would suggest the data itself never changes,
+which the language does not promise here.
+
+`copy of` turns a reference back into an owned value with its own buffer, and it
+also accepts an owned array as an explicit deep copy:
+
+```lale
+fn copy_back_to_owned() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    var r as ref of array of i32 = ref to xs
+    var owned as array of i32 = copy of r
+    var independent as array of i32 = copy of xs
+    write owned.elements
+    write independent.elements
+end fn
+```
+
+That is the only way between the two: an owning array never converts from a
+reference implicitly.
+
+**Two consequences worth knowing.**
+
+1. _A reference holds a copy of the descriptor, not a shared one._ That is why
+   the origin is **frozen** while the reference is live: reassigning the whole
+   array, growing it, or shrinking it would strand the reference. Element writes
+   stay allowed, because they change the buffer both descriptors point at.
+
+   ```lale
+   fn frozen_while_borrowed() returns nothing
+       var xs as array of i32 = [1, 2, 3]
+       var rr as ref of array of i32 = ref to xs
+       // xs = [7, 8]       // ❌ cannot reassign 'xs' while a reference to it is live
+       // shrink xs by 1    // ❌ cannot resize 'xs' while a reference to it is live
+       xs[1] = 5            // ✅ element writes are fine
+       write rr.elements
+   end fn
+   ```
+
+   The same rule applies to a sub-object: `ref to rows[1]` freezes that row, so
+   `rows[1] = other` is rejected while writes inside it (`rows[1][2] = 0`) are
+   allowed. A sibling is unaffected (`rows[2] = other` stays allowed), and
+   resizing the whole `rows` is rejected, because it moves the row the reference
+   points at.
+
+2. _References never escape their function._ A reference may not be a global, a
+   suite variable, a return type, or an array element type (directly or through a
+   struct field), because it would outlive the storage it points at. A reference to
+   a global is allowed only when that global is never replaced or resized anywhere
+   in the module, and never when it is exported or imported — no module can prove
+   such storage stable. The same “replaced” test applies to a sub-object: while
+   `ref to g[2]` is live, `g = …` and `g[2] = …` are rejected, but `g[1] = …` is
+   allowed, because an element write changes the buffer the reference already
+   points at.
+
+`text` and `binary` support the same model:
+
+```lale
+fn copy_text_through_reference() returns nothing
+    var s as text = "hello"
+    var rs as ref of text = ref to s
+    write rs.bytes        // 5, without copying the string
+    var copied as text = copy of rs
+    write copied          // hello
+end fn
+```
 
 #### Pointers
 
@@ -769,8 +1357,10 @@ Lale has a single `pointer` type for data—all data pointers are raw (untyped):
 ```lale
 var bar as f32 = 42.0
 var p as pointer = pointer to bar      // create pointer
-var val as f32 = unsafe value at p     // dereference (type from context)
-var bits as u32 = unsafe value at p    // same pointer, different interpretation
+var val as f32 = 0
+val = unsafe value at p     // dereference (type from context)
+var bits as u32 = 0
+bits = unsafe value at p    // same pointer, different interpretation
 ```
 
 ##### Why Is `unsafe value at` Unsafe?
@@ -821,7 +1411,8 @@ var ptr_next as pointer = ptr + offset      // Move pointer forward by 8 bytes
 var ptr_prev as pointer = ptr - offset      // Move pointer backward by 8 bytes
 
 // Pointer difference (returns signed i64)
-var diff as i64 = ptr_next - ptr_prev       // Distance between pointers (can be negative)
+var diff as i64 = 0
+diff = ptr_next - ptr_prev       // Distance between pointers (can be negative)
 ```
 
 ##### Operations Allowed
@@ -881,8 +1472,12 @@ buf = allocate(2048)
 > memory management of the `text` type. String embedding, type-to-string
 > conversions, and concatenation all allocate heap memory behind the scenes.
 > The compiler automatically frees `text` data at scope exit — you never write
-> `release` for a string. This is an intentional, documented compromise:
-> simplicity of use wins over strict explicitness.
+> `release` for a string. One case is not auto-freed: a temporary string built
+> by embedding, concatenation, or conversion and passed **straight** to a
+> function argument (`writeFile(fd, "{x}")`) is neither named nor an output
+> statement, so it leaks one allocation per call. Bind it to a variable first
+> (`var line as text = "{x}"`), then pass `line`. This is an intentional,
+> documented compromise: simplicity of use wins over strict explicitness.
 >
 > For raw pointer allocations, use `allocate` and `release`:
 >
@@ -1068,7 +1663,8 @@ or a variable) is a compile error.
 
 ```lale
 // Compile-time error: cannot add meters and seconds
-var bad = distance + time  // ERROR
+var bad as f64 = 0
+bad = distance + time  // ERROR
 ```
 
 #### Unit Normalization
@@ -1121,8 +1717,10 @@ var calc as f64 = raw * 2  // unitless (arithmetic on unitless value)
 Values from I/O (e.g., `parse_float`) are unitless. To attach a unit, multiply by a dimensional literal of value `1.0`:
 
 ```lale
-var input as f64 = value of parse_float(userInput)  // unitless
-var m as f64 in <kg> = input * (1.0 <kg>)          // now has unit <kg>
+var input as f64 = 0
+input = value of parse_float(userInput)  // unitless
+var m as f64 in <kg> = 0 <kg>
+m = input * (1.0 <kg>)                   // now has unit <kg>
 ```
 
 This leverages the arithmetic rules (unitless ⋅ `<kg>` → `<kg>`) without requiring dedicated syntax. It is explicit about intent: the programmer is choosing to interpret a raw number as having physical dimensions.
@@ -1134,7 +1732,8 @@ When the exponent in a power operation is a variable (not a compile-time constan
 ```lale
 var base as f64 = 5 <m>
 var n as i32 = 2
-var result as f64 in <m^2> = base ^ n  // Unit of 'base ^ n' unknown at compile time
+var result as f64 in <m^2> = 0 <m^2>
+result = base ^ n  // Unit of 'base ^ n' unknown at compile time
 ```
 
 In such cases, **Lale generates runtime assertions** to verify unit compatibility. These assertions:
@@ -1144,67 +1743,97 @@ In such cases, **Lale generates runtime assertions** to verify unit compatibilit
 
 ---
 
-### Vectors and Dot/Cross Product
+### Vectors and Matrices
 
-Lale supports primitive vector types (`vec2 of T`, `vec3 of T`, `vec4 of T`) with built‑in dot and cross product operators. The `of` keyword separates storage composition from physical dimensions (`in <unit>`), avoiding bracket ambiguity with the unit system. This combines first‑class physical units with vector algebra in a way no other language offers.
-
-#### Vector Types
+Lale has no separate vector or matrix types. A **rank-1 array** is a vector and
+a **rank-2 rectangular array** is a matrix; the operations below are defined on
+ordinary arrays (see [Array Operations](#array-operations) for the element-wise
+rules).
 
 ```lale
-var position as vec3 of f64 = vec3(1.0, 2.0, 3.0)
-var velocity as vec3 of f64 in <m/s> = vec3(5.0, 0.0, 0.0)
+var position as array of f64 = [1.0, 2.0, 3.0]
+var velocity as array of f64 in <m/s> = [5.0, 0.0, 0.0]
+var grid as 2D array of f64 = [[1.0, 2.0], [3.0, 4.0]]
 ```
+
+An element count is a **value**, not part of the type: a function that takes
+`array of f64` accepts any length, and the operations that need a particular
+length check it while compiling when they can, and at run time otherwise.
 
 #### Unicode Vector Notation
 
-Lale supports the combining right arrow above (U+20D7) as a valid identifier character, enabling the standard mathematical notation for vectors:
+Lale supports the combining right arrow above (U+20D7) as a valid identifier
+character, enabling the standard mathematical notation for vectors:
 
 ```lale
-var F⃗ as vec3 of f64 in <N>  = vec3(10.0, 0.0, 0.0)
-var d⃗ as vec3 of f64 in <m>  = vec3(2.0, 3.0, 0.0)
-var τ⃗ as vec3 of f64 in <N*m> = d⃗ cross F⃗
-var W  as f64 in <J>          = F⃗ dot d⃗
+var F⃗ as array of f64 in <N>  = [10.0, 0.0, 0.0]
+var d⃗ as array of f64 in <m>  = [2.0, 3.0, 0.0]
+var τ⃗ as array of f64 in <N*m> = []
+τ⃗ = d⃗ cross F⃗
+var W  as f64 in <J>           = 0 <J>
+W = F⃗ dot d⃗
 ```
-
-Scalar-to-vector assignment is rejected — `var v as vec3 of f64 = 500` is a compile error. Use `vec3(500, 500, 500)` or `[500, 500, 500]` for explicit initialization.
 
 #### Dot Product
 
-(`u ⋅ v` or `u dot v`): Produces a scalar. Valid for vectors of the same dimension and inner type. The 1D dot product is ordinary scalar multiplication. Units multiply:
+(`u ⋅ v` or `u dot v`): Produces a scalar. Both operands must be rank-1 arrays
+with the same numeric element type; their element counts must be equal. The
+units multiply:
 
 ```lale
-var force as vec3 of f64 in <N> = vec3(10.0, 0.0, 0.0)
-var displacement as vec3 of f64 in <m> = vec3(2.0, 3.0, 0.0)
-var work as f64 in <J> = force ⋅ displacement     // <N⋅m> = <J>
+var force as array of f64 in <N> = [10.0, 0.0, 0.0]
+var displacement as array of f64 in <m> = [2.0, 3.0, 0.0]
+var work as f64 in <J> = 0 <J>
+work = force ⋅ displacement     // <N⋅m> = <J>
 ```
+
+Two empty arrays are valid: a sum of no terms is `0`.
 
 #### Cross Product
 
-(`u ⨯ v` or `u cross v`): Produces a vector perpendicular to both inputs. Defined only for `vec3 of T`. The compiler rejects cross product on `vec2 of T` and `vec4 of T`.
+(`u ⨯ v` or `u cross v`): Produces a rank-1 array of three elements,
+perpendicular to both inputs. Both operands must have exactly three elements and
+the same numeric element type; a length other than three is a compile error when
+it is known and a run-time failure otherwise.
 
-**Important**: The dedicated cross‑product symbol `⨯` (U+2A2F VECTOR OR CROSS PRODUCT) is valid only in expressions, not in unit syntax (cross product of scalar units is meaningless). The generic multiplication sign `×` (U+00D7) and middle dot `·` (U+00B7) are **completely excluded from Lale**. Use `⋅` (U+22C5 DOT OPERATOR) for dot product and unit multiplication (`<kg⋅m/s²>`). `*` between two vectors is also rejected (no "plain multiplication" between vectors).
+**Important**: The dedicated cross‑product symbol `⨯` (U+2A2F VECTOR OR CROSS
+PRODUCT) is valid only in expressions, not in unit syntax (a cross product of
+scalar units is meaningless). The generic multiplication sign `×` (U+00D7) and
+the middle dot `·` (U+00B7) are **completely excluded from Lale**. Use `⋅`
+(U+22C5 DOT OPERATOR) for the dot product and unit multiplication
+(`<kg⋅m/s²>`). `*` between two rank-1 arrays is rejected (there is no "plain
+multiplication" between vectors; use `dot`, `cross`, or `transpose(m) * v`).
 
 ```lale
-var torque as vec3 of f64 in <N⋅m> = displacement ⨯ force
+var torque as array of f64 in <N⋅m> = []
+torque = displacement ⨯ force
 ```
-
-#### Compile-Time Safety
-
-The compiler validates operand types, dimensions, and units:
-
-| Operation | Signature                           | Compile check                                       |
-| --------- | ----------------------------------- | --------------------------------------------------- |
-| `u ⋅ v`   | `vecN of T ⋅ vecN of T → T`         | Same N and inner type T. Valid for all N.           |
-| `s ⋅ t`   | `T ⋅ T → T` (scalar dot)            | Both scalars of same type T. Equivalent to `s * t`. |
-| `u ⨯ v`   | `vec3 of T ⨯ vec3 of T → vec3 of T` | Both must be `vec3 of T`. `vec2`/`vec4` rejected.   |
 
 #### Scalar–Vector Multiplication
 
-Use `*` (`s * v` or `v * s`), not `⋅`. The dot operator is reserved for the dot product.
+Use `*` (`s * a` or `a * s`), not `⋅`. The dot operator is reserved for the dot
+product. The scalar must have the array's element type — Lale never converts
+numbers implicitly.
 
-**2D cross product — rejected**: The cross product is a 3D vector‑valued operation. `⨯` on `vec2 of T` is a compile error. Users needing a 2D signed area should compute `a.x * b.y − a.y * b.x` explicitly. Rationale: correctness over convenience.
+```lale
+var doubled as array of f64 = []
+doubled = 2.0 * velocity
+```
 
----
+Scalar-to-vector _assignment_ is rejected: `var v as array of f64 = 500` is a
+compile error, because there is no implicit splatting. Write the elements out.
+
+#### Matrix Multiplication
+
+Plain `*` between two rank-2 arrays is matrix multiplication; `m * v` multiplies
+a matrix by a vector. A vector on the left is rejected (see
+[Array Operations](#array-operations)).
+
+#### Matrices: Determinant and Inverse
+
+`determinant(m)` and `inverse(m)` are covered under
+[Array Operations](#array-operations), where their square-matrix rule, optional
+result, exact singularity test, and unit rule are described.
 
 ### Operators
 
@@ -1215,17 +1844,21 @@ Use `*` (`s * v` or `v * s`), not `⋅`. The dot operator is reserved for the do
 | `+`                  | Addition                                          |
 | `-`                  | Subtraction                                       |
 | `*`                  | Multiplication                                    |
-| `/`, `÷`             | Division                                          |
+| `/`, `÷`             | Division (scalars)                                |
+| `⊘`                  | Hadamard division (two arrays, element-wise)      |
 | `%`                  | Modulo                                            |
 | `^`                  | Power (right-associative)                         |
 | `²`, `³`, `⁻¹`, etc. | Power via superscript digits (`v²` means `v ^ 2`) |
-| `dot`, `⋅`           | Dot product (scalar/vector)                       |
-| `cross`, `⨯`         | Cross product (vec3 only)                         |
+| `dot`, `⋅`           | Dot product (scalars; rank-1 arrays)              |
+| `cross`, `⨯`         | Cross product (two three-element arrays)          |
 
 For integer operands, `/` truncates toward zero (`-7 / 2` is `-3`), while `%`
 uses the **Euclidean remainder**, which is always non-negative. For example,
 `-5 % 3` is `1` and `5 % -3` is `2`. This follows the mathematical convention
 that a remainder is never negative (useful for number theory and cyclic logic).
+
+Operands are scalars, or arrays for the operations listed in
+[Array Operations](#array-operations).
 
 #### Comparison
 
@@ -1267,7 +1900,7 @@ that a remainder is never negative (useful for number theory and cyclic logic).
 
 | Operator | Description                                                                        |
 | -------- | ---------------------------------------------------------------------------------- |
-| `~`      | String/array append                                                                |
+| `~`      | String append — arrays use `grow` instead, and have no operator                    |
 | `?`      | Propagate optional (postfix) — returns `nothing` from enclosing function if absent |
 
 #### Member Access
@@ -1289,11 +1922,11 @@ The `.` operator is the single separator for every kind of member access:
 7. `==`, `!=`, `≠`
 8. `<`, `>`, `<=`, `≥`, `≤`, `>=`
 9. `+`, `-`
-10. `*`, `/`, `%`, `÷`, `dot`, `⋅`, `cross`, `⨯`
+10. `*`, `/`, `%`, `÷`, `⊘`, `dot`, `⋅`, `cross`, `⨯`
 11. `unsigned left shift`, `unsigned right shift`, `signed left shift`, `signed right shift`
 12. `^` (right-associative), `²`, `³`, `⁻¹` (superscript powers)
 13. `~` (append)
-14. Unary operators (`-`, `not`, `invert`, `#type of`, `#size of`, `#count of`, `#unit of`, `pointer to`, `unsafe value at`, `value of`)
+14. Unary operators (`-`, `not`, `invert`, `#type of`, `size of`, `#unit of`, `pointer to`, `unsafe value at`, `value of`)
 15. Postfix operators (`as T`, `has value`, `has no value`, `?`)
 
 ---
@@ -1354,8 +1987,12 @@ double(n)            // n is now 42
 Use `copy` to make an explicit by-value copy. It behaves exactly like the
 default, but it acknowledges the copy and silences the compiler warning that
 fires when a `text`, array, struct, or enum parameter is copied by value at every
-call. For large aggregate values, prefer `ref` when the function only reads the
-parameter.
+call. For a large value that the function only reads, prefer the read-only
+reference `readonly ref of T` (see
+[References as Parameters](#references-as-parameters)) — no copy, and writes
+through the parameter are rejected. A struct or enum has no read-only handle
+(`readonly ref` is defined only for arrays, `text`, and `binary`), so there the
+choice is between copying and the writable `ref`.
 
 What "copy" means, by type:
 
@@ -1366,7 +2003,6 @@ What "copy" means, by type:
 | `text`                                        | deep copy — allocate a fresh buffer, copy the UTF-8 bytes, new `{ptr, bytes, chars}`; auto-freed |
 | array                                         | deep copy — allocate and copy every element (recursively for nested arrays)                      |
 | struct                                        | deep copy — recursively copy every field                                                         |
-| `vec2`/`vec3`/`vec4`                          | copy every element — bitwise for primitive elements (O(1)); deep for `text`/struct elements      |
 | enum                                          | copy the discriminant and payload (deep-copy aggregate payload)                                  |
 | `T?` (optional)                               | copy the inner `T` (deep if aggregate); `nothing` copies to `nothing`                            |
 
@@ -1374,10 +2010,60 @@ The one exception to "deep": a `pointer` copies only the address, never the data
 it points to, because the compiler cannot know what a raw `pointer` points at. A
 `pointer` field inside a struct is copied the same way — just the address.
 
-A read-only reference ("cheap **and** immutable") is not yet available: `ref` is
-the only way to avoid a copy, and it is always mutable. A compiler-inferred
-read-only reference is deferred to 2.0.0 (see `ARCHITECTURE.md` §5.14d and
-`roadmap.md` §4.3 item 8).
+##### References as Parameters
+
+An array — or `text` / `binary` — can also be passed without copying in two
+further ways, and they mean different things:
+
+| Declaration                          | The callee receives                | Write elements?         | Rebind? |
+| ------------------------------------ | ---------------------------------- | ----------------------- | ------- |
+| `ref xs as array of i32`             | an alias of the caller's array     | yes                     | no      |
+| `xs as ref of array of i32`          | its own copy of a reference handle | yes, through the handle | yes     |
+| `xs as readonly ref of array of i32` | a copy of the handle, read-only    | no                      | yes     |
+
+`ref xs as array of T` aliases the caller's array: the callee sees the caller's
+elements and can change them, but it cannot reassign or resize `xs`, because the
+caller owns the binding. The modifier is written once, at the parameter
+declaration — never at the call site:
+
+```lale
+fn bump(ref xs as array of i32) returns nothing
+    xs[1] = xs[1] + 1 as i32
+end fn
+
+bump(xs)            // xs[1] is now one larger
+```
+
+`ref of array of T` as a _type_ is the reference described under
+[References to Arrays](#references-to-arrays): passing it copies nothing but the
+handle.
+
+Because the callee writes through a `ref` parameter, its argument must be
+storage the caller still owns after the call — a variable, a field, an element,
+a forwarded `ref` parameter, or a string literal (its bytes live in static
+storage). A temporary is rejected, because every write the callee made through
+the parameter would be silently discarded:
+
+```lale
+fn zero_first(ref xs as array of i32) returns i32
+    var first as i32 = xs[1]
+    xs[1] = 0 as i32
+    return first
+end fn
+
+var xs as array of i32 = [4, 5, 6]
+zero_first(xs)                       // ✅ xs[1] becomes 0
+zero_first(copy of xs)               // ✅ explicit scratch copy; the write is discarded on purpose
+// zero_first(make_array())          // ❌ the result is a temporary
+```
+
+`copy of` is the explicit exception: it asks for an independent value, and the
+call owns that copy, so writes the callee performs are meant to be discarded.
+
+For a read-only view, prefer `readonly ref of T`: it documents the intent and
+rejects accidental writes. A compiler-inferred read-only reference — one the
+compiler deduces without being told — is deferred to 2.0.0 (see
+`ARCHITECTURE.md` §5.14d).
 
 #### Return Units
 
@@ -1423,7 +2109,8 @@ fn parse_float(input as text) returns f64?
     return strtod(input.ptr, 0 as pointer)  // present optional
 end fn
 
-var val as f64? = parse_float("42.5")
+var val as f64? = nothing
+val = parse_float("42.5")
 if val has value
     write value of val   // unwrap: prints 42.5
 else
@@ -1438,9 +2125,10 @@ end if
 - `T?` is a type modifier: `f64?`, `i64?`, `u64?`, `text?`
 - `return nothing` in a `T?` function produces an absent optional
 - `return expr` in a `T?` function produces a present optional
-- `has value` / `has no value` test presence (return `bool`)
+- `has value` / `has no value` test presence (return `bool`); `expr == nothing` and `expr != nothing` are the expression forms (either operand order)
 - `value of expr` unwraps — runtime abort if absent. Like Rust's `unwrap()` on `None`, skipping the `has value` check is a programmer error that aborts the program.
 - The compiler warns when `value of` is used on a variable that has no visible `has value` / `has no value` check in the same scope, catching unguarded unwraps at compile time.
+- **Assignment wraps, like initialisation.** A non-optional right-hand side assigned to a `T?` target makes it present: `o = 5` on an `i32?` sets both the presence flag and the payload, exactly as `var o as i32? = 5` does. Assigning an optional value (`o = p`, `o = nothing`) stores it as it stands. This holds for a local or imported variable, a `ref` parameter, a struct field (including a nested path such as `box.inner.value`), and an array element.
 - **The `?` operator**: Propagates `nothing` upward. If the expression is absent, the enclosing function returns `nothing` immediately. At the top level, it prints an error and exits with code 1. Only valid in functions returning `T?` or at the top level.
 
   ```lale
@@ -1450,21 +2138,49 @@ end if
   end fn
 
   // Top-level scripts also work:
-  var val as f64 = parse_float(input)?
+  var val as f64 = 0
+  val = parse_float(input)?
   write "{val}"
   ```
 
   The `?` operator is sugar for:
 
   ```lale
-  var tmp as f64? = parse_float(input)
+  var tmp as f64? = nothing
+  tmp = parse_float(input)
   if tmp has no value
       return nothing  // (or exit 1 at top level)
   end if
-  var val as f64 = value of tmp
+  var val as f64 = 0
+  val = value of tmp
   ```
 
   In debug mode (default), propagation prints full diagnostics via `__lale_error`. In release mode (`--release`), a brief message like `error: function 'parse_float' returned nothing` is written to stderr. This can be customised using `#if #debug`.
+
+**Optional arrays.** A dynamic array can itself be optional: `array of T?` holds
+either `nothing` or one owned array. Assigning an array literal wraps it,
+`value of` unwraps, and `has value` tests presence; `xs == nothing` and
+`xs != nothing` are the expression forms of the same test:
+
+```lale
+var xs as array of i32? = [1, 2, 3]
+when xs has value
+    var owned as array of i32 = []
+    owned = value of xs
+    write owned.elements
+end when
+
+xs = nothing
+when xs has no value
+    write "no array"
+end when
+write (xs == nothing)   // true
+```
+
+This is how an operation reports "no array" without a separate flag. The main
+use is `grow`'s optional initialiser: a `grow` whose initialiser is `nothing` is
+skipped rather than failing (see
+[Resizing](#resizing-with-grow-and-shrink)).
 
 ### Error Stack
 
@@ -1472,14 +2188,16 @@ Lale provides a built-in error stack for collecting diagnostic messages without 
 
 ```lale
 read input as text
-var val as f64? = parse_float(input)
+var val as f64? = nothing
+val = parse_float(input)
 if val has no value
     add error "Invalid input"              // push a message
 end if
 
 // Pop and inspect the most recent message (also removes it)
 if errors has messages
-    var msg as text = last error            // pops the most recent
+    var msg as text = ""
+    msg = last error                        // pops the most recent
     warn "Problem: {msg}"
 end if
 
@@ -1659,17 +2377,131 @@ fn internal_helper() returns nothing
 end fn
 ```
 
+##### Exporting to C: `export C fn`
+
+A function can also be exported to **C** by writing `C` after `export`. The `C`
+is a contextual modifier: it is meaningful only there, and `C` remains an
+ordinary identifier everywhere else. Lale has two export forms because the two
+audiences use different ABIs (the calling and layout rules each side expects):
+
+| Form          | Caller    | ABI                         | `array of T` parameter? | Symbol name  |
+| ------------- | --------- | --------------------------- | ----------------------- | ------------ |
+| `export fn`   | Lale code | Lale ABI (array descriptor) | yes                     | mangled      |
+| `export C fn` | C code    | C ABI (pointer + count)     | no                      | plain C name |
+
+```lale
+// Lale-to-Lale: an array parameter is fine, because a Lale caller knows the
+// descriptor.
+export fn total(xs as array of i32) returns i32
+    var sum as i32 = 0
+    loop var i as u64 from 1 to xs.elements
+        sum = sum + xs[i]
+    end loop
+    return sum
+end fn
+
+// C-to-Lale: an array has no C layout, so the caller passes the data pointer and
+// the count as two parameters. The C symbol is `total_c` — no parameter suffix.
+export C fn total_c(data as pointer, count as u64) returns i32
+    var sum as i32 = 0
+    var cursor as pointer = data
+    loop var i as u64 from 1 to count
+        var value as i32 = unsafe value at cursor unsafe bitcast
+        sum = sum + value
+        cursor = cursor + 4
+    end loop
+    return sum
+end fn
+```
+
+**Which types may cross.** The declaration _is_ the C signature — there is no
+marshalling layer — so every parameter and the return must have a C layout on its
+own:
+
+| Allowed                                                                                                       | Rejected                                                                                                           |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `i8`…`i64`, `u8`…`u64`, `f32`, `f64`, `byte`, `bool`, `pointer`                                               | `array of T` (pass `ptr` + count), `text` / `binary` (pass `ptr` + length), `T?`, enums, references, `f16`, `char` |
+| a `type` whose fields are all allowed and which is not recursive, including `inline array of T of n elements` | a `type` with an owning field (`array of T`, `text`, `binary`, …)                                                  |
+
+A `type` with `inline` fields has a byte-for-byte C-compatible layout, but only
+when its field types and the C declaration agree — the compiler checks the Lale
+side, not the foreign header.
+
+**A C export is not a Lale export.** `export C fn` belongs to the C name space
+only: another Lale module cannot `use` it, and C has one flat name space, so its
+plain name must be unique across the whole program. Add a small `export fn`
+wrapper when Lale callers need the same function. A function may still be called
+by name from inside its own module, which is how the export is tested before a
+native backend exists.
+
+```lale
+// ❌ compile error: an `array of T` has no C layout
+export C fn bad(xs as array of i32) returns i32
+    ...
+end fn
+```
+
 #### Module Execution Model
 
 ##### Global Variable Initializers
 
-Module-level `var` initializers must fold to compile-time constants (a literal, or an
-expression over other constants). A non-constant initializer such as `var x = read()` is a
-compile error. The reason is the C/C++ "static initialization order fiasco": a global is
-shared across modules by reference, its initializer runs once at module-load time in
-dependency order (not source order), so a runtime initializer that reads another global
-would depend on an invisible initialization order. Restricting initializers to constants
-eliminates that ordering by construction.
+Module-level `var` initializers for scalars, `text`, `binary`, and arrays must fold to
+compile-time constants (a literal, or an expression over other constants). A
+non-constant initializer such as `var x = read()` is a compile error. The reason is
+the C/C++ "static initialization order fiasco": a global is shared across modules by
+reference, its initializer runs once at module-load time in dependency order (not
+source order), so a runtime initializer that reads another global would depend on an
+invisible initialization order. Restricting initializers to constants eliminates that
+ordering by construction.
+
+The compiler emits static data for the forms it can fold: scalars, `text`,
+`binary`, arrays (including seed copies and enum-variant arrays), a present or
+absent optional, and a read out of one of those. A struct, enum, or pointer
+initializer is accepted, but it is not yet guaranteed to be static.
+
+A folded initializer performs **no allocation at module load**: the whole value
+— the descriptor and every element payload — is part of the program's static
+data. Module load only makes it visible; it does not build it at run time. That
+is why the initializer must be a constant rather than a runtime expression.
+
+Bitwise operators, shifts, `invert`, floating-point power, and text
+concatenation with `~` fold like arithmetic. A declaration also supplies the
+operand type, so nested bare-literal arithmetic such as `(5 + 5) * 2` folds.
+
+A **read** out of a constant is a constant too: an element (`xs[2]`, `m[2][1]`),
+a row (`m[2]`), a struct field of an element (`pts[2].x`), `size of` (a text
+literal's bytes, a constant text's bytes, an array's `count × element size`, or
+any other typed value's storage size — a struct, enum, or optional included),
+and `value of` over a _present_ optional whose payload is foldable — a scalar,
+`text`, `binary`, an array, or a struct/enum. The read folds only while the
+array is never reassigned, resized (`grow` / `shrink`), element-written, aliased
+(`ref to`, `pointer to`, passing it to a `ref` parameter, or reading `.ptr`), or
+exported anywhere in the module — a write in a function declared later still
+counts, so the check is made at the end of the module. `value of` over an
+_absent_ optional is never folded: the program would abort at that point.
+
+A constant array may also seed another: `var copy as array of i32 = seed` copies
+`seed`'s static payload under the same no-mutation rule. An array of enum
+variants is a constant too, and a uniform fill of a variant works: `of 10
+elements filled with Point` or `[Point as Shape, Circle(2.0) as Shape]`.
+
+Two forms that are constant in principle are still rejected, because the
+runtime does not compute them the way a fold would:
+
+- an **integer** `^` — the interpreter converts the operands to floating point
+  but keeps the integer result type, so a folded integer would disagree with the
+  program;
+- a member read rooted at a **struct or enum global** that is not an element of
+  a constant array (a struct global's initializer is not required to be a
+  constant, so its fields are runtime facts).
+
+Use top-level code for those.
+
+A declaration nested in top-level control flow (`if`, `when`, `match`, `switch`,
+`loop`) is not one of these globals: it runs in source order inside the entry
+point, so it may compute a per-iteration value (`loop … var vel = v * i …`). It
+is still stored in a module global, but no other module's constant initializer
+can read it, because a non-constant global is not a constant seed.
 
 If you need runtime values, write the initialization explicitly as top-level code (which
 runs in source order) or in the entry point:
@@ -1778,19 +2610,113 @@ When calling C functions, Lale types map directly to C types:
 
 | Lale Type | C Type     | Notes                   |
 | --------- | ---------- | ----------------------- |
+| `i8`      | `int8_t`   | Signed 8-bit integer    |
+| `i16`     | `int16_t`  | Signed 16-bit integer   |
 | `i32`     | `int32_t`  | Signed 32-bit integer   |
 | `i64`     | `int64_t`  | Signed 64-bit integer   |
+| `u8`      | `uint8_t`  | Unsigned 8-bit integer  |
+| `u16`     | `uint16_t` | Unsigned 16-bit integer |
 | `u32`     | `uint32_t` | Unsigned 32-bit integer |
 | `u64`     | `uint64_t` | Unsigned 64-bit integer |
+| `f32`     | `float`    | 32-bit floating point   |
 | `f64`     | `double`   | 64-bit floating point   |
 | `byte`    | `uint8_t`  | Raw octet               |
+| `bool`    | `_Bool`    | 1 byte, `0` or `1`      |
 | `pointer` | `void*`    | Raw untyped pointer     |
+
+Two scalar types have **no** C mapping and are rejected at the boundary rather
+than guessed: `f16` (no portable C type — use `f32` or `f64`) and `char` (a Lale
+`char` is a Unicode scalar value stored as `u32`, not C `char`). The same table
+applies in the reverse direction for `export C fn` parameters and returns.
 
 `binary` is marshaled at the FFI boundary like `text`: pass `buf.ptr` (a `void*`)
 and `buf.bytes` (a `size_t`), or `buf.ptr` alone when a raw byte buffer is expected.
 A `binary` has no C representation of its own.
 
-**Important**: Lale `text` values are null‑terminated: the byte at `ptr[bytes]` is always `\0`. This means `s.ptr` can be passed directly to C functions expecting `const char*`. The `bytes` field carries the byte count — Lale code never scans for the terminator. A bare `char*` from C is not a Lale `text`; use `__lale_construct_text_in_place(ptr, bytes)` to wrap it with a known length.
+**Important**: Lale `text` values are null‑terminated: the byte at `ptr[bytes]` is always `\0`. This means `s.ptr` can be passed directly to C functions expecting `const char*`. The `bytes` field carries the byte count — Lale code never scans for the terminator. A bare `char*` from C is not a Lale `text`. If you know its **byte** length, `__lale_construct_text_in_place(ptr, bytes)` wraps it (it checks the terminator and counts the code points). If you know the **code-point** count, use the `text(ptr, bytes, chars)` constructor, or declare an FFI return contract (below) and let the compiler build the value.
+
+##### Returning Arrays, Text, and Binary from C
+
+A C function that returns a buffer hands back a bare pointer. Lale also needs the
+count, so the declaration binds the result's count to one of its parameters. An
+**extent** is the name of a `u64` parameter whose runtime value becomes the
+count.
+
+```lale
+// C: const int32_t *lib_ints(size_t n);   // library-owned; the library retains it
+import fn signature lib_ints(n as u64) returns copy array of i32 of n elements
+
+var xs as array of i32 = []
+xs = lib_ints(5 as u64)   // Lale owns an independent copy
+write xs.elements          // 5
+```
+
+There are two ownership modes:
+
+| Mode                   | Lale value                                   | Who frees the buffer                        |
+| ---------------------- | -------------------------------------------- | ------------------------------------------- |
+| `ref` / `readonly ref` | a non-owning reference (`ref of array of T`) | the program, with the library's deallocator |
+| `copy`                 | an owning `array of T` / `text` / `binary`   | Lale, at scope exit                         |
+
+Use `copy` for a **getter that keeps the original** — the library still owns that
+buffer, so Lale must not free it, and neither must the program. Use `ref` for a
+**library-allocated** buffer: the value describes the buffer without owning it,
+and the program releases the original through the library's own function.
+`readonly ref` only promises that _your_ Lale code will not write through the
+reference; it cannot stop the C side (or another alias, or another thread) from
+changing the buffer.
+
+```lale
+// C: int32_t *lib_alloc_ints(size_t n);   // library-allocated
+import fn signature lib_alloc_ints(n as u64) returns ref of array of i32 of n elements
+import fn signature lib_free(p as pointer) returns nothing
+
+fn use_library_buffer() returns nothing
+    var ys as ref of array of i32 = lib_alloc_ints(5 as u64)
+    lib_free(ys.ptr)   // ✅ the library's deallocator — never free(ys.ptr)
+end fn
+
+use_library_buffer()
+```
+
+Rectangular results name one extent per dimension, outermost first:
+
+```lale
+// C: const double *lib_matrix(size_t rows, size_t cols);
+import fn signature lib_matrix(rows as u64, cols as u64) \
+    returns readonly ref of 2D array of f64 of rows by cols elements
+```
+
+`text` and `binary` results use `of n chars` and `of n bytes`. A `text` result is
+scanned to the declared code-point count and must have a NUL terminator there;
+the scan does **no** UTF‑8 validation, so a short or hostile buffer is read past
+its end before the failure fires. **Only bind trusted strings as `text`.** For
+untrusted or unverified data, use `binary of n bytes`: it copies exactly the
+declared bytes and has no terminator rule.
+
+**Zero results.** A non-empty result with a null pointer is a runtime contract
+violation — the program stops with a clear error instead of reading through null.
+`(NULL, 0)` is a valid empty result. A zero-count rank‑1 `ref` keeps the returned
+pointer verbatim, so you can still pass `x.ptr` to the library's deallocator; a
+rectangular empty result (any extent zero) reports a null pointer even if the
+library returned a stray one, and Lale never frees that stray allocation. An
+empty `text` (`0 chars`) is built without reading the buffer.
+
+**Units.** `xs.elements` carries unit `<elements>`, and `.bytes` carries
+`<bytes>`. Passing such a value to a **unitless** foreign parameter is a warning,
+because the C side cannot check a unit. To make it a checked contract, declare
+the unit in the import signature:
+
+```lale
+import fn signature c_sum(data as pointer, count as u64 in <elements>) returns i32
+
+var xs as array of i32 = [10, 20, 30]
+write c_sum(xs.ptr, xs.elements)   // now checked
+```
+
+There is **no marshalling layer**: the programmer passes each foreign parameter
+explicitly (`xs.ptr` and `xs.elements`, or `t.ptr` and `t.bytes`). Passing the
+array itself where two parameters are declared is an ordinary arity error.
 
 ##### Standard Library Pattern: Wrapping C Functions
 
@@ -1839,7 +2765,7 @@ Unlike many languages, all C dependencies in Lale are **explicit**:
 - Every `import fn signature` is visible in your code
 - You see exactly which C libraries you depend on
 - In no-std environments, you can provide custom implementations of any hook
-- The runtime hooks (`write`, `read`, `open`, `close`, `lseek`, `malloc`, `free`, `pow`, `puts`, `strtod`, `strtol`, `strtoul`, `clock_gettime`, `__lale_exit`, `__lale_malloc_u64`, `__lale_free_pointer`, `__lale_read_line`, `__lale_timestamp`, `__lale_log_level`) are user-replaceable; the authoritative set is `doc/ABI_SPECIFICATION.md`
+- The runtime hooks (`write`, `read`, `open`, `close`, `lseek`, `malloc`, `free`, `pow`, `puts`, `strtod`, `strtol`, `strtoul`, `clock_gettime`, `__lale_exit`, `__lale_malloc_u64`, `__lale_free_pointer`, `__lale_read_line`, `__lale_timestamp`, `__lale_log_level`, `__lale_text_scan_bytes`) are user-replaceable; the authoritative set is `doc/ABI_SPECIFICATION.md`
 
 ---
 
@@ -2265,7 +3191,8 @@ The `assert` statement checks a condition at runtime. If the condition is false,
 
 ```lale
 read divisor_input as text
-var divisor as i32 = value of parse_int(divisor_input)
+var divisor as i32 = 0
+divisor = value of parse_int(divisor_input)
 assert divisor != 0      // aborts if zero, ignored in release builds
 ```
 
@@ -2314,19 +3241,25 @@ multiplication` (no quotes). Underscores are allowed.
   suite is a parser error.
 - **Duplicate names** — duplicate suite names, and duplicate case names within a
   suite, are compile errors.
-- **Scope** — a test case behaves like a function: variables declared in a case
-  are case-local (invisible to other cases, other suites, and non-test code).
-  A test suite may declare `var` and `fn` **before its first `test case`**:
-  suite variables are shared by every case (and reachable from suite functions)
-  but invisible to non-test code and other suites; suite functions are callable
-  from cases and each other. `fn`, `type`, `enum`, and `use` definitions are not
-  allowed inside a case body.
-- **Invisible module globals** — module-level (global) variables are **not**
-  visible from a suite or its cases: reading or writing one is an
+- **Scope** — Lale has two scopes, **global** and **function-local**. A test
+  suite reuses that model instead of adding a third one: while `lale test` runs
+  a suite, its suite-level `var` and `fn` declarations are that suite's _global_
+  scope, and each `test case` is a _function_. Variables declared in a case are
+  case-local: they are invisible to other cases and to the rest of the file.
+  A suite may declare `var` and `fn` **before its first `test case`**; those
+  declarations are visible to every case of that suite and to the suite's own
+  functions. `fn`, `type`, `enum`, and `use` definitions are not allowed inside
+  a case body.
+- **Suite isolation** — each test suite is a separate namespace. Its suite-level
+  variables and functions are invisible to other suites and to non-test code, so
+  two suites may declare the same variable or function names without colliding,
+  and a suite cannot call another suite's function. Module-level **variables**
+  are invisible inside a suite too: reading or writing one is an
   `Undefined variable` / `Assignment to undefined variable` error. Module-level
   **functions** remain callable. Shared mutable state belongs in suite-level
-  variables, which a case may read and write (so execution order is an explicit
-  suite-author choice, exactly as global state is for regular functions).
+  variables, which a case may read and write — execution order is then an
+  explicit suite-author choice, exactly as global state is for regular
+  functions.
 - **No auto-run fixtures** — `setup`/`teardown` are just a naming convention, not
   keywords: there are no automatically invoked hooks. Each case calls its
   fixtures explicitly, matching Lale's "everything is explicit" spirit.
@@ -2407,12 +3340,14 @@ Triple-quoted strings (`"""…"""`) span multiple lines and may contain
 unescaped quotes. They support the same embedded expressions as regular strings:
 
 ```lale
-var report as text = """
+fn print_report(date as text, count as i32, error_count as i32) returns nothing
+    var report as text = """
 Report for {date}
    Items processed: {count}
-   Errors encountered: {errors}
+   Errors encountered: {error_count}
 """
-write report
+    write report
+end fn
 ```
 
 A triple-quoted string is an ordinary string expression — it can be passed to
@@ -2459,12 +3394,13 @@ Lale supports Unicode in identifiers:
 // Greek letters
 var α as f64 = 3.14159
 var β as f64 = 2.71828
-var Δx as f64 = x₁ - x₀
 
 // Subscript digits (within identifiers, not at start)
 var x₀ as f64 = 0
 var x₁ as f64 = 1
 var v₂ as f64 = 9.8
+
+var Δx as f64 = x₁ - x₀
 
 // Hiragana
 var こんにちは as text = "hello"
@@ -2498,6 +3434,17 @@ debug 0.5 * m * v^2      // value, type, unit, source location → stderr
 ```
 
 `write` is the only output statement with an inline form. `write inline expr` writes without a trailing line feed — useful for building a line piece by piece. The diagnostic statements (`log`, `warn`, `alert`) and `debug` always emit a complete line (level token, UTC timestamp, absolute uptime, delta, message), so they have no inline form.
+
+An output statement needs an operand whose type is already known. A literal takes
+its type from its surroundings, and a bare array literal has no element type of
+its own, so the output statements (`write`, `log`, `warn`) and `debug` reject it
+with “needs a typed array operand”. Bind the literal to a declared variable
+first:
+
+```lale
+var xs as array of i32 = [0]
+write xs          // [0]
+```
 
 Each `log`, `warn`, and `alert` entry is a tab-separated line on stderr:
 
@@ -2557,12 +3504,14 @@ Multi-line text is expressed with **triple-quoted strings**, which support
 embedded expressions:
 
 ```lale
-var report as text = """
+fn print_report(date as text, count as i32, error_count as i32) returns nothing
+    var report as text = """
 Report for {date}
    Items processed: {count}
-   Errors encountered: {errors}
+   Errors encountered: {error_count}
 """
-write report
+    write report
+end fn
 ```
 
 A triple-quoted string is an ordinary string expression — it can be passed to
@@ -2576,7 +3525,8 @@ The `read` statement auto-defines its target as `text` — no `var` is needed:
 ```lale
 read userInput as text
 // Type conversion with error handling via optional types:
-var val as f64? = parse_float(userInput)
+var val as f64? = nothing
+val = parse_float(userInput)
 if val has value
     write value of val
 else
@@ -2765,21 +3715,53 @@ The `#posix` and `#windows` constants enable platform-specific code paths withou
 
 ### Introspection Operators
 
-| Operator         | Description                      |
-| ---------------- | -------------------------------- |
-| `#type of expr`  | Returns type as string           |
-| `#size of expr`  | Returns size in bytes            |
-| `#count of expr` | Returns number of array elements |
-| `#unit of expr`  | Returns unit as string           |
+| Operator        | Description                           |
+| --------------- | ------------------------------------- |
+| `#type of expr` | Returns type as string                |
+| `size of expr`  | Returns shallow content size in bytes |
+| `#unit of expr` | Returns unit as string                |
+
+Arrays also expose five read-only members: `.elements` is the total element
+count (a product over the dimensions for a rectangular array), `.dimensions` is
+a rank-1 `array of u64` holding the per-dimension counts, `.rank` is a unitless
+`u64` — the number of dimensions, not a count of elements — `.ptr` is the raw
+`pointer` to the element storage (`null` when nothing is allocated), and
+`.capacity` is the allocated slot count of a rank-1 array. `.elements`,
+`.dimensions`, and `.capacity` carry the `<elements>` unit; `size of` carries
+`<bytes>`. A rectangular array has no `.capacity`. For rank 1, `capacity >=
+elements` always, `grow` never decreases `capacity`, and `shrink` never
+increases it (the growth policy is unspecified). Assigning to any of these
+members is a compile error.
+
+`size of` measures **content**: an array's elements (`count × element size`),
+the bytes of a `text` or `binary`, and otherwise the value's storage size — a
+struct is the sum of its field layout, an enum is its discriminant-and-payload
+block, and an optional is its presence flag plus the payload. An array, `text`,
+or `binary` size is a property of the value, so it is read when the query runs;
+every other type's size is a compile-time fact.
+
+The operand must have a type. A bare array literal (`size of [1, 2, 3]`) or a
+bare numeric literal (`size of 1`) has no type of its own, so it is a compile
+error — bind it to a declared variable (or write `1 as i32`) first.
 
 ```lale
 var x as i32 = 42
 write #type of x      // "i32"
-write #size of x      // 4
+write size of x       // 4
 write #unit of speed  // "m/s"
 
-var xs as i32[3] = [10, 20, 30]
-write #count of xs    // 3
+var xs as array of i32 = [10, 20, 30]
+write xs.elements     // 3
+write xs.dimensions   // [3]
+write size of xs      // 12
+
+type Point
+    x as f64
+    y as f64
+end type
+
+var p as Point = Point(1.0, 2.0)
+write size of p       // 16
 ```
 
 ---
@@ -2796,8 +3778,10 @@ in an `f32` or `f16` calculation it takes that width automatically. When there i
 no context to infer from — for example `write π` — it defaults to `f64`.
 
 ```lale
+var r as f64 in <m> = 2.0
 var circumference as f64 in <m> = 2.0 ⋅ π ⋅ r
-var area as f64 in <m^2> = π ⋅ r²
+var area as f64 in <m^2> = 0 <m^2>
+area = π ⋅ r²
 var quarter as f32 = π / 2.0   // π infers f32 — no cast required
 ```
 
@@ -2891,7 +3875,8 @@ var emoji as char = 0x1F600 as char   // 😀
 
 // Practical use: integer-to-string conversion
 var num as u64 = 123
-var str_num as text = __lale_u64_to_str(num)  // "123"
+var str_num as text = ""
+str_num = __lale_u64_to_str(num)  // "123"
 ```
 
 ##### Why This Is Allowed
@@ -2907,6 +3892,7 @@ Unicode codepoints must be in the valid range (0x00000000 to 0x10FFFF).
 This distinction enables integer-to-string conversion in the standard library. For example, `__lale_u64_to_str()` converts digit values (0-9) to ASCII characters ('0'-'9') using semantic conversion:
 
 ```lale
+var n as u64 = 123
 var digit as u64 = n % 10               // 0-9, type u64
 var char_code as u64 = 48 as u64 + digit  // ASCII code for '0'-'9'
 var char_val as char = char_code as char  // ✓ Semantic conversion
@@ -2958,9 +3944,10 @@ When performing subtraction with unsigned integer types (`u8`, `u16`, `u32`, `u6
 ```lale
 var a as u32 = 5
 var b as u32 = 10
-var c as u32 = a - b    // ❌ ERROR: underflow risk (5 - 10 cannot fit in u32)
-                        // Solution: use a wider signed type
-                        // var c as i64 = (a as i64) - (b as i64)
+var c as u32 = 0
+c = a - b    // ❌ ERROR: underflow risk (5 - 10 cannot fit in u32)
+             // Solution: use a wider signed type
+             // var c as i64 = (a as i64) - (b as i64)
 
 // Literal subtraction: compiler can compare values at compile time
 var safe as u32 = 100 - 50    // ✅ OK: 100 > 50, no underflow
@@ -2985,7 +3972,8 @@ underflow the declared type, the compiler rejects the program:
 
 ```lale
 var a as i8 = 127
-var b as i8 = a + 1    // ❌ ERROR: `a` is a known constant 127, so `a + 1` overflows i8
+var b as i8 = 0
+b = a + 1    // ❌ ERROR: `a` is a known constant 127, so `a + 1` overflows i8
 ```
 
 Non-constant operands (e.g. function parameters) trap at runtime instead.
@@ -3001,8 +3989,10 @@ rather than letting them silently corrupt a result, the float counterpart of
 integer-overflow trapping.
 
 ```lale
-var a as f64 = 1e308 * 1e308    // ❌ infinity — aborts with an error
-var b as f64 = (-1.0) ^ 0.5     // ❌ NaN — aborts with an error
+var a as f64 = 0
+a = 1e308 * 1e308    // ❌ infinity — aborts with an error
+var b as f64 = 0
+b = (-1.0) ^ 0.5     // ❌ NaN — aborts with an error
 ```
 
 #### Division by Zero Detection
@@ -3038,9 +4028,12 @@ var result as f64 = x as i64 as f64         // i32 → i64 → f64
 For readability, intermediate variables can document the conversion strategy:
 
 ```lale
-var x as i32 = 42
-var as_u32 as u32 = unsafe bitcast x as u32     // Step 1: bit reinterpretation
-var result as f64 = as_u32 as f64            // Step 2: unsigned → float
+fn widening_chain() returns nothing
+    var x as i32 = 42
+    var as_u32 as u32 = unsafe bitcast x as u32     // Step 1: bit reinterpretation
+    var result as f64 = as_u32 as f64            // Step 2: unsigned → float
+    write result
+end fn
 ```
 
 Helper functions encapsulate frequent patterns:
@@ -3104,7 +4097,8 @@ bits at a pointer as the target type:
 ```lale
 var bar as f32 = 42.0
 var p as pointer = pointer to bar
-var bits as u32 = unsafe value at p unsafe bitcast    // reinterprets f32 bits as u32
+var bits as u32 = 0
+bits = unsafe value at p unsafe bitcast    // reinterprets f32 bits as u32
 ```
 
 **Numeric bitcast** (prefix): `unsafe bitcast expr as T` reinterprets the bits of a
@@ -3112,7 +4106,8 @@ numeric value as `T` (source and target must have the same bit width):
 
 ```lale
 var i as i64 = -5
-var j as u64 = unsafe bitcast i as u64    // reinterprets the i64 bits as u64
+var j as u64 = 0
+j = unsafe bitcast i as u64    // reinterprets the i64 bits as u64
 ```
 
 The `unsafe bitcast` operator makes the dangerous bit-reinterpretation operation
@@ -3127,12 +4122,14 @@ The source variable must be unitless. Bit reinterpretation is meaningless for di
 // ❌ ERROR: source has physical unit
 var distance as f32 in <m> = 5.0
 var p as pointer = pointer to distance
-var bits as u32 = unsafe value at p unsafe bitcast    // Error: cannot unsafe bitcast value with unit <m>
+var bits as u32 = 0
+bits = unsafe value at p unsafe bitcast    // Error: cannot unsafe bitcast value with unit <m>
 
 // ✅ OK: use a unitless value
 var raw as f32 = 42.0                       // no unit declared or inferred
-var p as pointer = pointer to raw
-var bits as u32 = unsafe value at p unsafe bitcast    // OK: source is unitless
+var p2 as pointer = pointer to raw
+var bits2 as u32 = 0
+bits2 = unsafe value at p2 unsafe bitcast    // OK: source is unitless
 ```
 
 Note: Lale infers units from the right-hand side. If you assign a value with a unit to a variable without a declared unit, the unit is inferred (not stripped). There is currently no syntax to strip units from a value.
@@ -3170,7 +4167,9 @@ Warnings are **not** emitted for:
 - **Variables named `_`** — the underscore name explicitly signals an intentionally discarded value, commonly used when calling functions that return a value you don't need:
 
   ```lale
-  var _ as i32 = closeFile(fd)  // no warning: intentionally discarded
+  fn close_quietly(fd as i32) returns nothing
+    var _ as i32 = closeFile(fd)  // no warning: intentionally discarded
+  end fn
   ```
 
 ---
@@ -3215,12 +4214,14 @@ end fn
 var m as f64 = 10
 var v as f64 = 5
 
-var energy as f64 = kineticEnergy(m, v)
+var energy as f64 = 0
+energy = kineticEnergy(m, v)
 write "Kinetic energy: {energy} Joules"
 
 loop var i as u32 from 1 to 5
-    var scaled as f64 = kineticEnergy(m, v * i)
-    write "At velocity {v * i}: {scaled} J"
+    var scaled as f64 = 0
+    scaled = kineticEnergy(m, v * (i as f64))
+    write "At velocity {v * (i as f64)}: {scaled} J"
 end loop
 ```
 
@@ -3237,7 +4238,8 @@ end fn
 
 var m as f64 = 10 <g>
 var v as f64 = 5 <m/s>
-var energy as f64 in <kg*m^2/s^2> = kineticEnergy(m, v)  // ERROR: unit mismatch
+var energy as f64 in <kg*m^2/s^2> = 0 <kg*m^2/s^2>
+energy = kineticEnergy(m, v)  // ERROR: unit mismatch
 // Function returns <g*m^2/s^2>, not <kg*m^2/s^2>
 ```
 
@@ -3259,6 +4261,44 @@ write "{p.name} is {p.age} years old"
 
 A `type` must declare at least one field — an empty `type` is a parser error.
 
+### Fields Holding Arrays
+
+A field may hold a dynamic array. The type owns it, so construction, copying,
+whole-field assignment, and destruction all follow the array's value rules:
+
+```lale
+type Bag
+    items as array of i32
+    label as text
+end type
+
+var b as Bag = Bag([1, 2, 3], "first")
+write b.items.elements        // 3
+b.items[1] = 10               // write one element
+b.items = [4, 5]              // whole-field assignment; the old buffer is released
+
+var c as Bag = b              // deep copy: `c.items` has its own buffer
+c.items[1] = 99
+write b.items[1]              // 10 — `b` is untouched
+```
+
+`ref to b.items` gives a reference to the field's array. A field is resized the
+same way as a variable: `grow b.items by [6, 7]`.
+
+A field may also be written `inline array of T of n elements`. It stores exactly
+`n` elements inside the type with no descriptor at all, so `n` must be a
+constant; reading the field yields a `ref of array of T` view over those bytes.
+Use it for fixed-size storage only — an ordinary array field is dynamic.
+
+```lale
+type Grid
+    values as inline array of i32 of 3 elements
+end type
+
+var g as Grid = Grid([7, 8, 9])
+write g.values[1]             // 7 — the field reads as a reference
+```
+
 ### Fields with Physical Units
 
 Fields can carry physical unit annotations, consistent with Lale’s first-class unit support. The compiler enforces unit matching on constructor arguments:
@@ -3276,8 +4316,14 @@ var m as Measurement = Measurement(5.0 <m>, 0.1 <mm>)   // ✅ units match
 Field reads infer the field’s declared unit — `m.value` has type `f64` in `<m>`. A variable without a declared unit picks it up automatically:
 
 ```lale
-var v as f64 = m.value       // v infers unit <m> from m.value
-var w as f64 in <s> = m.value // ❌ ERROR: inferred <m> doesn’t match declared <s>
+fn read_measurement() returns nothing
+    var v as f64 = m.value       // v infers unit <m> from m.value
+    write v
+end fn
+
+fn bad_unit() returns nothing
+    var w as f64 in <s> = m.value // ❌ ERROR: inferred <m> doesn’t match declared <s>
+end fn
 ```
 
 ### Field Visibility
@@ -3291,7 +4337,8 @@ type Config
 end type
 
 var cfg as Config = Config("sk-12345", 30)
-var timeout as i32 = cfg.timeout       // ✅ public field: always accessible
+var timeout as i32 = 0
+timeout = cfg.timeout       // ✅ public field: always accessible
 // var key as text = cfg.api_key         // ❌ ERROR: private field (outside defining module)
 ```
 
@@ -3386,6 +4433,19 @@ Enum values format automatically in strings using the same `VariantName(val1, ..
 ```lale
 write "Current shape: {s1}"  // outputs: Current shape: Circle(3.14)
 write "Color picked: {c}"    // outputs: Color picked: red
+```
+
+A variant field may be an `array of T`; it is formatted like any other array
+value:
+
+```lale
+enum Payload
+    Empty
+    Numbers(array of i32)
+end enum
+
+var p as Payload = Numbers([1, 2, 3])
+write "{p}"  // outputs: Numbers([1, 2, 3])
 ```
 
 #### Type Safety

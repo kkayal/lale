@@ -183,7 +183,16 @@ impl ModuleGraph {
   /// Add a module to the graph.
   pub fn add_module(&mut self, module: ResolvedModule) {
     let id = module.id.clone();
-    let deps = module.dependencies.clone();
+    // A module depends on another module once, however many `use` statements
+    // name it. Duplicate edges would inflate the topological sort's in-degree
+    // without a matching decrement, making an acyclic graph look cyclic.
+    let mut seen = std::collections::HashSet::new();
+    let deps: Vec<_> = module
+      .dependencies
+      .iter()
+      .filter(|dep| seen.insert((*dep).clone()))
+      .cloned()
+      .collect();
     self.modules.insert(id.clone(), module);
     self.edges.insert(id, deps);
   }
@@ -553,7 +562,12 @@ impl ModuleResolver {
 
       let canonical_target = target_path.canonicalize().unwrap_or(target_path.clone());
       let target_id = ModuleId::new(canonical_target);
-      deps.push(target_id.clone());
+      // One dependency edge per module, however many `use` statements name it.
+      // The topological sort counts edges and decrements once per dependent, so
+      // a duplicate edge would leave the in-degree stuck above zero.
+      if !deps.contains(&target_id) {
+        deps.push(target_id.clone());
+      }
 
       self
         .edge_locations
@@ -791,6 +805,59 @@ mod tests {
       .position(|m| m.0.as_path() == std::path::Path::new("a.lale"))
       .expect("a.lale should be in the order");
 
+    assert!(
+      b_pos < a_pos,
+      "b.lale should come before a.lale (dependency first)"
+    );
+  }
+
+  #[test]
+  fn test_topological_sort_with_duplicate_dependencies() {
+    // Two `use` statements naming the same module produce two dependency edges.
+    // The graph must deduplicate them; otherwise the dependent's in-degree never
+    // reaches zero and an acyclic program looks cyclic.
+    let mut graph = ModuleGraph::new();
+
+    let mod_a = ResolvedModule {
+      id: ModuleId::new(PathBuf::from("a.lale")),
+      program: Program {
+        statements: vec![],
+        location: SourceLocation::dummy(),
+        global_symbol_table: std::cell::RefCell::new(None),
+      },
+      dependencies: vec![
+        ModuleId::new(PathBuf::from("b.lale")),
+        ModuleId::new(PathBuf::from("b.lale")),
+      ],
+      use_statements: vec![],
+    };
+
+    let mod_b = ResolvedModule {
+      id: ModuleId::new(PathBuf::from("b.lale")),
+      program: Program {
+        statements: vec![],
+        location: SourceLocation::dummy(),
+        global_symbol_table: std::cell::RefCell::new(None),
+      },
+      dependencies: vec![],
+      use_statements: vec![],
+    };
+
+    graph.add_module(mod_a);
+    graph.add_module(mod_b);
+
+    let order = graph
+      .topological_sort()
+      .expect("duplicate dependency edges must not look like a cycle");
+    assert_eq!(order.len(), 2, "both modules must be ordered");
+    let b_pos = order
+      .iter()
+      .position(|m| m.0.as_path() == std::path::Path::new("b.lale"))
+      .expect("b.lale should be in the order");
+    let a_pos = order
+      .iter()
+      .position(|m| m.0.as_path() == std::path::Path::new("a.lale"))
+      .expect("a.lale should be in the order");
     assert!(
       b_pos < a_pos,
       "b.lale should come before a.lale (dependency first)"

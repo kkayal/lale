@@ -1,8 +1,8 @@
 # Lale IR Format Specification
 
 **Status:** Authoritative reference for the line-oriented IR serialization format
-**IR format version:** 1.0
-**Snapshot:** Lale v0.1.0
+**IR format version:** 2.0
+**Snapshot:** Lale v0.2.0
 
 This document is the single source of truth for the Lale Intermediate
 Representation (IR) text format. It is produced by `src/ir/printer.rs` and
@@ -22,12 +22,13 @@ A serialized module is a plain-text, line-oriented file. Each construct occupies
 one line, except function bodies, which span multiple lines delimited by braces.
 
 ```text
-; ir-version: 1.0
+; ir-version: 2.0
 ; Module: example
 
 %text = type { ptr: ptr, bytes: u64, chars: u64 }
 
 declare @write(i32, ptr<i8>, i64) -> i64
+declare @lib_ints(u64) -> ptr [copy array 1 0]
 
 @answer: i64 = 42
 
@@ -67,7 +68,10 @@ Every serialized module begins with a version line:
   accept any minor version within a supported major version.
 
 The current major/minor are defined in `src/ir/mod.rs` as `IR_FORMAT_MAJOR` and
-`IR_FORMAT_MINOR`.
+`IR_FORMAT_MINOR`. Major 2.0 removes the `vec<T>` type spelling and the
+`buildvec*` / `extractvecelem` instructions (LDP-0003 Phase 6e), so a 1.x reader
+cannot consume a 2.x module and vice versa. Minor 1.1 added the optional
+`ffi_contract` suffix on an extern declaration (§4).
 
 ---
 
@@ -107,7 +111,12 @@ field          := name ": " type
 
 extern_section := ("; External functions" line)? extern_def*
 extern_def     := "declare @" name "(" params ")" "->" type
+                  (" [" ffi_contract "]")?
 params         := (type (", " type)* (", ...")?)?
+
+ffi_contract   := mode ("array " rank (" " index)* | "text " index | "binary " index)
+mode           := "ref" | "readonly ref" | "copy"
+index          := digit+          ; 0-based parameter index binding an extent
 
 global_section := ("; Global variables" line)? global_def*
 global_def     := linkage? "@" name ":" type (" = " constant)?
@@ -123,6 +132,11 @@ block          := name ":" instruction*
 ```
 
 `linkage` is one of `export`, `import`, or absent (internal).
+
+The optional `ffi_contract` on an extern declaration records how a foreign
+function's returned pointer becomes a Lale descriptor (LDP-0003 §3.3.2). It is
+absent for every scalar-returning extern. The `index` values are 0-based
+positions in `params` whose runtime values provide the result's extents.
 
 ---
 
@@ -140,13 +154,19 @@ block          := name ":" instruction*
 | `char`                        | Unicode scalar               |
 | `ptr`                         | opaque pointer (`Ptr(Void)`) |
 | `ptr<T>`                      | typed pointer                |
-| `[N x T]`                     | array                        |
+| `array<T>`                    | dynamic array, rank 1        |
+| `2D array<T>` … `ND array<T>` | dynamic array, rank N        |
+| `[N x T]`                     | inline fixed array (field)   |
 | `%Name`                       | struct reference             |
-| `vec2<T>` `vec3<T>` `vec4<T>` | vectors                      |
 | `T?`                          | optional                     |
 
-Nested pointer and vector types use nested angle brackets, e.g.
-`ptr<ptr<i32>>`, `vec3<f64>`.
+`array<T>` carries the element type and the rank only. Extents are values, not
+part of the type: `array of i32 of 5 elements` and `array of i32` are the same
+IR type (LDP-0003 §2.1.1, §2.1.10). `[N x T]` survives for an `inline` field,
+which has compile-time extents and no descriptor.
+
+Nested pointer and array types use nested angle brackets, e.g.
+`ptr<ptr<i32>>`, `2D array<f64>`.
 
 ---
 
@@ -154,17 +174,18 @@ Nested pointer and vector types use nested angle brackets, e.g.
 
 `constant` (used only in global initializers):
 
-| Form               | Meaning                             |
-| ------------------ | ----------------------------------- |
-| `N`                | signed integer (`Constant::Int`)    |
-| `Nu`               | unsigned integer (`Constant::Uint`) |
-| `N.N` / `Ne±N`     | float (`Constant::Float`)           |
-| `true` / `false`   | boolean (`Constant::Bool`)          |
-| `"..."`            | string (`Constant::String`)         |
-| `null`             | null pointer (`Constant::Null`)     |
-| `zeroinit`         | zero-initialized (`Constant::Zero`) |
-| `[ c, c, ... ]`    | array (`Constant::Array`)           |
-| `{ name: c, ... }` | struct literal (`Constant::Struct`) |
+| Form                         | Meaning                                                                               |
+| ---------------------------- | ------------------------------------------------------------------------------------- |
+| `N`                          | signed integer (`Constant::Int`)                                                      |
+| `Nu`                         | unsigned integer (`Constant::Uint`)                                                   |
+| `N.N` / `Ne±N`               | float (`Constant::Float`)                                                             |
+| `true` / `false`             | boolean (`Constant::Bool`)                                                            |
+| `"..."`                      | string (`Constant::String`)                                                           |
+| `null`                       | null pointer (`Constant::Null`)                                                       |
+| `zeroinit`                   | zero-initialized (`Constant::Zero`)                                                   |
+| `[ c, c, ... ]`              | array (`Constant::Array`)                                                             |
+| `{ name: c, ... }`           | struct literal (`Constant::Struct`)                                                   |
+| `variant T { name: c, ... }` | enum value (`Constant::Variant`); `T` is the variant struct type, e.g. `Thing__Named` |
 
 ---
 
@@ -173,7 +194,7 @@ Nested pointer and vector types use nested angle brackets, e.g.
 Every value-producing instruction has the form `%dst = op operands`. Effect
 instructions have no destination. Terminators end a block.
 
-### Arithmetic, vectors, bitwise
+### Arithmetic, bitwise
 
 | Opcode                                    | Form                                       |
 | ----------------------------------------- | ------------------------------------------ |
@@ -181,16 +202,20 @@ instructions have no destination. Terminators end a block.
 | `neg`                                     | `%d = neg %s`                              |
 | `ptrdiff`                                 | `%d = ptrdiff %l, %r`                      |
 | `pow`                                     | `%d = pow %base, %exp`                     |
-| `cross` `dot`                             | `%d = op %l, %r`                           |
+| `dot`                                     | `%d = dot %l, %r` (scalar product)         |
+| `determinant`                             | `%d = determinant %descriptor, T`          |
+| `inverse`                                 | `%d = inverse %descriptor, T`              |
 | `checked_add` `checked_sub` `checked_mul` | `%d = op T %l, %r at "file" line col`      |
 | `checked_neg`                             | `%d = checked_neg T %s at "file" line col` |
 | `bitand` `bitor` `bitxor`                 | `%d = op %l, %r`                           |
 | `bitnot`                                  | `%d = bitnot %s`                           |
 | `shl` `shr` `ushr`                        | `%d = op %l, %r`                           |
-| `buildvec2`                               | `%d = buildvec2 %x, %y`                    |
-| `buildvec3`                               | `%d = buildvec3 %x, %y, %z`                |
-| `buildvec4`                               | `%d = buildvec4 %x, %y, %z, %w`            |
-| `extractvecelem`                          | `%d = extractvecelem %s, N, T`             |
+
+`determinant` and `inverse` take the **address** of a rank-2 descriptor and its
+element type. `determinant` yields a scalar; `inverse` yields the optional form
+of the rank-2 array (absent when a pivot is exactly zero). The elimination is the
+canonical partial-pivoting LU of LDP-0003 §3.7, so the instruction _is_ the
+contract every backend must reproduce (ARCHITECTURE.md §4.7.10).
 
 ### Comparison & logical
 

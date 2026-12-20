@@ -3,6 +3,7 @@
 mod abi_conformance_tests;
 mod byte_and_binary_tests;
 mod composite_json_tests;
+mod ffi_return_contract_tests;
 mod file_io_facade_tests;
 mod file_io_integration_tests;
 mod integration_write_test;

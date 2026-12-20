@@ -68,6 +68,7 @@
 //! | `instructions` | All IR instruction types |
 //! | `blocks` | Basic block representation |
 //! | `function` | Function and parameter types |
+//! | `ffi` | FFI return contracts of imported functions |
 //! | `module` | Top-level module, globals, structs |
 //! | `builder` | Convenient IR construction API |
 //! | `printer` | Human-readable IR output |
@@ -83,12 +84,15 @@
 //! See `doc/IR_SPECIFICATION.md` for the full specification.
 
 /// IR text-format major version. Increment on breaking changes.
-pub const IR_FORMAT_MAJOR: u32 = 1;
+/// 2.0 removes the `vec<T>` type spelling and the `buildvec*` /
+/// `extractvecelement` instructions (LDP-0003 §3.7).
+pub const IR_FORMAT_MAJOR: u32 = 2;
 /// IR text-format minor version. Increment on additive, backward-compatible changes.
 pub const IR_FORMAT_MINOR: u32 = 0;
 
 pub mod blocks;
 pub mod builder;
+pub mod ffi;
 pub mod function;
 pub mod instructions;
 pub mod module;
@@ -101,10 +105,14 @@ pub mod verifier;
 // Re-export commonly used types
 pub use blocks::BasicBlock;
 pub use builder::IrBuilder;
+pub use ffi::{FfiReturnMode, FfiReturnShape, FfiReturnSpec};
 pub use function::{ExternFunc, Function, Linkage, Parameter};
 pub use instructions::{FuncRef, Instruction, RenderPart};
 pub use module::{Constant, Global, Module, StructDef};
 pub use parser::parse_module;
 pub use printer::print_module;
-pub use types::IrType;
+pub use types::{
+  DescriptorField, IrType, dynamic_array_descriptor_fields, dynamic_array_descriptor_size,
+  optional_struct_name,
+};
 pub use values::{BlockId, FuncId, GlobalId, Operand, ValueId, ValueInfo};

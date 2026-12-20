@@ -15,6 +15,11 @@ use crate::types::NormalizedUnit;
 /// Produces a single `Text` part: `ERROR at <file>:<line>:<col>: <message>`
 /// (no trailing newline — the output layer owns presentation).
 fn trap_parts(file: &str, line: i64, column: i64, message: &str) -> Vec<RenderPart> {
+  // A synthetic location (empty file) has nothing to point at, so the prefix is
+  // omitted rather than printing `at :0:0`.
+  if file.is_empty() {
+    return vec![RenderPart::Text(format!("ERROR: {message}"))];
+  }
   vec![RenderPart::Text(format!(
     "ERROR at {}:{}:{}: {}",
     file, line, column, message
@@ -443,16 +448,18 @@ impl IrBuilder {
   /// (used by write statements).
   pub fn const_string(&mut self, val: impl Into<String>) -> ValueId {
     let s: String = val.into();
-    let byte_len = s.len() as i64; // UTF-8 byte count
-    let char_len = s.chars().count() as i64; // Unicode code point count
+    let byte_len = s.len() as u64; // UTF-8 byte count
+    let char_len = s.chars().count() as u64; // Unicode code point count
 
     // Create the string constant (produces ptr to string data - i8 bytes)
     let ptr = self.alloc_value(IrType::ptr(IrType::I8));
     self.emit(Instruction::ConstString { dst: ptr, val: s });
 
-    // Create the byte length and code point count constants
-    let byte_len_val = self.const_int(IrType::I64, byte_len);
-    let char_len_val = self.const_int(IrType::I64, char_len);
+    // Create the byte length and code point count constants. Both descriptor
+    // words are `u64`, so they are emitted as `Uint` to match their declared
+    // type (LDP-0003 §4.2.16) rather than relying on a load-time coercion.
+    let byte_len_val = self.const_uint(IrType::U64, byte_len);
+    let char_len_val = self.const_uint(IrType::U64, char_len);
 
     // Build and return the text struct value (not a pointer)
     self.build_text_value(ptr, byte_len_val, char_len_val)
@@ -660,18 +667,26 @@ impl IrBuilder {
     dst
   }
 
-  /// Emit a cross product instruction (vector cross product).
-  pub fn cross(&mut self, lhs: ValueId, rhs: ValueId, ty: IrType) -> ValueId {
-    let dst = self.alloc_value(ty);
-    self.emit(Instruction::Cross { dst, lhs, rhs });
-    dst
-  }
-
-  /// Emit a vector dot product instruction.
-  /// Result type is the scalar element type of the vectors.
+  /// Emit a scalar dot product instruction (multiplication on numbers).
   pub fn dot(&mut self, lhs: ValueId, rhs: ValueId, ty: IrType) -> ValueId {
     let dst = self.alloc_value(ty);
     self.emit(Instruction::Dot { dst, lhs, rhs });
+    dst
+  }
+
+  /// Emit the determinant of a square rank-2 array (LDP-0003 §3.7). `src` is the
+  /// descriptor value; the result is a scalar of the element type.
+  pub fn determinant(&mut self, src: ValueId, element: IrType) -> ValueId {
+    let dst = self.alloc_value(element.clone());
+    self.emit(Instruction::Determinant { dst, src, element });
+    dst
+  }
+
+  /// Emit the inverse of a square rank-2 array (LDP-0003 §3.7). `src` is the
+  /// descriptor value; the result is the optional form of the array.
+  pub fn inverse(&mut self, src: ValueId, element: IrType, result: IrType) -> ValueId {
+    let dst = self.alloc_value(result);
+    self.emit(Instruction::Inverse { dst, src, element });
     dst
   }
 
@@ -830,21 +845,25 @@ impl IrBuilder {
   }
 
   /// Emit a store to memory. Looks up the value type from the current function.
-  /// Falls back to `IrType::I64` with a diagnostic if the type cannot be determined.
+  ///
+  /// A missing function or value type is an IR-builder invariant violation, not
+  /// a reason to guess `I64`: a wrong-typed store silently corrupts the value.
   pub fn store(&mut self, val: ValueId, ptr: ValueId) {
-    let ty = match self
-      .current_func
-      .and_then(|fid| self.module.try_function(fid).ok())
-      .and_then(|f| f.value_type(val).cloned())
-    {
-      Some(ty) => ty,
-      None => {
-        eprintln!(
-          "WARNING: store value type lookup failed; defaulting to I64. \
-           This may emit wrong-typed IR."
-        );
-        IrType::I64
-      }
+    let func_id = match self.current_func {
+      Some(id) => id,
+      None => ice!("Builder::store called without a current function"),
+    };
+    let func = match self.module.try_function(func_id) {
+      Ok(func) => func,
+      Err(e) => ice!("Builder::store: function {} not found: {}", func_id.0, e),
+    };
+    let ty = match func.value_type(val) {
+      Some(ty) => ty.clone(),
+      None => ice!(
+        "Builder::store: value {} has no type in function {}",
+        val.0,
+        func_id.0
+      ),
     };
     self.emit(Instruction::Store { val, ptr, ty });
   }
@@ -873,10 +892,28 @@ impl IrBuilder {
       parts: vec![
         RenderPart::Text(prefix),
         RenderPart::Value(index),
-        RenderPart::Text(", length=".to_string()),
+        RenderPart::Text(", elements=".to_string()),
         RenderPart::Value(length),
         RenderPart::Text(")".to_string()),
       ],
+    });
+  }
+
+  /// Emit a bounds check whose diagnostic is assembled from explicit parts.
+  ///
+  /// The rectangular partial-index path names the whole shape (consumed indices
+  /// and every dimension), which a fixed `(index=…, elements=…)` spelling cannot
+  /// express (LDP-0003 Z2.04).
+  pub fn bounds_check_with_parts(
+    &mut self,
+    index: ValueId,
+    length: ValueId,
+    parts: Vec<RenderPart>,
+  ) {
+    self.emit(Instruction::BoundsCheck {
+      index,
+      length,
+      parts,
     });
   }
 
@@ -892,6 +929,28 @@ impl IrBuilder {
   ) {
     let parts = trap_parts(&file.into(), line, column, &message.into());
     self.emit(Instruction::ZeroCheck { operand, parts });
+  }
+
+  /// Emit a precondition check: abort with `parts` unless `condition` holds.
+  ///
+  /// Resize preconditions (count and shape checks, allocation failure) use a
+  /// rendered message with embedded values, so the caller supplies the parts
+  /// directly (LDP-0003 §2.1.8).
+  pub fn fail_unless_parts(&mut self, condition: ValueId, parts: Vec<RenderPart>) {
+    self.emit(Instruction::FailUnless { condition, parts });
+  }
+
+  /// Emit a precondition check with a plain location-prefixed message.
+  pub fn fail_unless(
+    &mut self,
+    condition: ValueId,
+    message: impl Into<String>,
+    file: impl Into<String>,
+    line: i64,
+    column: i64,
+  ) {
+    let parts = trap_parts(&file.into(), line, column, &message.into());
+    self.emit(Instruction::FailUnless { condition, parts });
   }
 
   /// Emit the start of a test case (sets suite/case reporting context).
@@ -1004,8 +1063,8 @@ impl IrBuilder {
     let name = struct_name.into();
     let byte_offset = self
       .module
-      .struct_def(&name)
-      .and_then(|layout| layout.field_offset_by_index(field_index as usize))
+      .struct_layout(&name)
+      .and_then(|layout| layout.offsets.get(field_index as usize).copied())
       .unwrap_or_else(|| {
         ice!(
           "struct '{}' field {} offset unknown — struct must be registered before field access",
@@ -1014,6 +1073,42 @@ impl IrBuilder {
         )
       });
     let dst = self.alloc_value(IrType::raw_ptr());
+    self.emit(Instruction::GetFieldPtr {
+      dst,
+      base,
+      struct_name: name,
+      byte_offset,
+    });
+    dst
+  }
+
+  /// Emit a get-field-pointer whose result carries the field's type as its
+  /// pointee.
+  ///
+  /// A pointer-like field (`[N x T]`, an `inline` array) needs the typed form:
+  /// the array indexing path reads the extent from the value's type, and a raw
+  /// pointer would lose it (LDP-0003 §3.2.1).
+  pub fn get_field_ptr_typed(
+    &mut self,
+    base: ValueId,
+    struct_name: impl Into<String>,
+    field_index: u32,
+    field_ty: IrType,
+  ) -> ValueId {
+    let name = struct_name.into();
+    let byte_offset = match self
+      .module
+      .struct_layout(&name)
+      .and_then(|layout| layout.offsets.get(field_index as usize).copied())
+    {
+      Some(offset) => offset,
+      None => ice!(
+        "struct '{}' field {} offset unknown — struct must be registered before field access",
+        name,
+        field_index
+      ),
+    };
+    let dst = self.alloc_value(IrType::ptr(field_ty));
     self.emit(Instruction::GetFieldPtr {
       dst,
       base,
@@ -1234,6 +1329,13 @@ impl IrBuilder {
     dst
   }
 
+  /// Emit a pointer-to-integer conversion (the address as an `i64`).
+  pub fn ptr_to_int(&mut self, src: ValueId) -> ValueId {
+    let dst = self.alloc_value(IrType::I64);
+    self.emit(Instruction::PtrToInt { dst, src });
+    dst
+  }
+
   // ========== String Operations ==========
 
   /// Emit a string concatenation.
@@ -1261,6 +1363,21 @@ impl IrBuilder {
     let dst = self.alloc_value(ty);
     self.emit(Instruction::DeepCopy { dst, src });
     dst
+  }
+
+  /// Move a value: the destination takes ownership and the source is left
+  /// moved-from, so a later destroy of the source releases nothing.
+  pub fn move_value(&mut self, src: ValueId, ty: IrType) -> ValueId {
+    let dst = self.alloc_value(ty);
+    self.emit(Instruction::Move { dst, src });
+    dst
+  }
+
+  /// Destroy a value, recursively releasing the heap-owned buffers it reaches.
+  /// `ty` is the value's IR type; a dynamic array's descriptor tells the
+  /// destructor which buffer the value owns. Static payloads are never released.
+  pub fn destroy(&mut self, value: ValueId, ty: IrType) {
+    self.emit(Instruction::Destroy { value, ty });
   }
 
   // ========== text Struct Operations ==========
@@ -1338,51 +1455,39 @@ impl IrBuilder {
     dst
   }
 
-  /// Build a 2-component vector value from element values.
-  pub fn build_vec2(&mut self, x: ValueId, y: ValueId, inner: IrType) -> ValueId {
-    let dst = self.alloc_value(IrType::vec2(inner));
-    self.emit(Instruction::BuildVec2 {
+  /// Build a dynamic-array descriptor value from its words.
+  ///
+  /// The value's IR type is the dynamic-array type (`array<T>`), while the
+  /// interpreter represents it as a descriptor struct; `BuildStruct`+
+  /// `DeepCopy`/`Store` dispatch on `Value::is_descriptor_struct`, so the
+  /// struct name is the type's rendering (for example `array<%text>`).
+  pub fn build_dynamic_array_value(&mut self, ty: IrType, fields: Vec<ValueId>) -> ValueId {
+    let struct_name = ty.to_string();
+    let dst = self.alloc_value(ty);
+    self.emit(Instruction::BuildStruct {
       dst,
-      elements: [x, y],
+      struct_name,
+      fields,
     });
     dst
   }
 
-  /// Build a 3-component vector value from element values.
-  pub fn build_vec3(&mut self, x: ValueId, y: ValueId, z: ValueId, inner: IrType) -> ValueId {
-    let dst = self.alloc_value(IrType::vec3(inner));
-    self.emit(Instruction::BuildVec3 {
-      dst,
-      elements: [x, y, z],
-    });
-    dst
-  }
-
-  /// Build a 4-component vector value from element values.
-  pub fn build_vec4(
+  /// Extract an element from an in-register fixed-array value by a runtime
+  /// 0-based row-major index. A stored array is addressable and uses pointer
+  /// arithmetic instead; this is for an `inline` field read out of an rvalue
+  /// struct (LDP-0003 §3.2.1).
+  pub fn extract_array_element(
     &mut self,
-    x: ValueId,
-    y: ValueId,
-    z: ValueId,
-    w: ValueId,
-    inner: IrType,
+    src: ValueId,
+    index: ValueId,
+    element_ty: IrType,
   ) -> ValueId {
-    let dst = self.alloc_value(IrType::vec4(inner));
-    self.emit(Instruction::BuildVec4 {
-      dst,
-      elements: [x, y, z, w],
-    });
-    dst
-  }
-
-  /// Extract an element from an in-register vector value.
-  pub fn extract_vec_element(&mut self, src: ValueId, index: u32, inner_ty: IrType) -> ValueId {
-    let dst = self.alloc_value(inner_ty.clone());
-    self.emit(Instruction::ExtractVecElement {
+    let dst = self.alloc_value(element_ty.clone());
+    self.emit(Instruction::ExtractArrayElement {
       dst,
       src,
       index,
-      inner_ty,
+      element_ty,
     });
     dst
   }

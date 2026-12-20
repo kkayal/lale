@@ -264,8 +264,70 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
         printer.print_leaf("unit", &unit.raw, &unit.location);
       }
 
+      if let Some(value) = &var_def.value {
+        printer.print_label("value");
+        printer.with_indent(|p| p.visit_expr(value));
+      } else {
+        // A shape-only declaration has no value expression to show; its shape
+        // lives in the type annotation printed above (LDP-0003 §2.1.11).
+        printer.print_leaf("value", "(none: stated shape)", &var_def.location);
+      }
+    });
+  }
+
+  fn visit_grow(&mut self, grow: &GrowStmt) {
+    self.print_node("Grow", &grow.location);
+
+    self.with_indent(|printer| {
+      printer.print_attached_comments(&grow.comments);
+      if let Some(dimension) = grow.dimension {
+        printer.print_leaf("dimension", &dimension.to_string(), &grow.location);
+      }
+      printer.print_label("target");
+      printer.with_indent(|p| {
+        for part in &grow.target.node {
+          p.print_leaf("identifier", part, &grow.target.span);
+        }
+      });
+      if !grow.indices.is_empty() {
+        printer.print_label("indices");
+        printer.with_indent(|p| {
+          for idx in &grow.indices {
+            p.visit_expr(idx);
+          }
+        });
+      }
+      printer.print_label("amount");
+      printer.with_indent(|p| p.visit_expr(&grow.amount));
       printer.print_label("value");
-      printer.with_indent(|p| p.visit_expr(&var_def.value));
+      printer.with_indent(|p| p.visit_expr(&grow.value));
+    });
+  }
+
+  fn visit_shrink(&mut self, shrink: &ShrinkStmt) {
+    self.print_node("Shrink", &shrink.location);
+
+    self.with_indent(|printer| {
+      printer.print_attached_comments(&shrink.comments);
+      if let Some(dimension) = shrink.dimension {
+        printer.print_leaf("dimension", &dimension.to_string(), &shrink.location);
+      }
+      printer.print_label("target");
+      printer.with_indent(|p| {
+        for part in &shrink.target.node {
+          p.print_leaf("identifier", part, &shrink.target.span);
+        }
+      });
+      if !shrink.indices.is_empty() {
+        printer.print_label("indices");
+        printer.with_indent(|p| {
+          for idx in &shrink.indices {
+            p.visit_expr(idx);
+          }
+        });
+      }
+      printer.print_label("amount");
+      printer.with_indent(|p| p.visit_expr(&shrink.amount));
     });
   }
 
@@ -925,6 +987,10 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
     self.print_node("ArrayLiteral", &lit.location);
 
     self.with_indent(|p| {
+      if let Some(count) = &lit.fill_count {
+        p.print_node("fill_count", &lit.location);
+        p.with_indent(|pp| pp.visit_expr(count));
+      }
       if let Some(value) = &lit.fill {
         p.print_node("fill", &lit.location);
         p.with_indent(|pp| pp.visit_expr(value));

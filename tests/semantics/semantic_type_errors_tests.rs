@@ -652,7 +652,8 @@ fn test_semantic_shift_left_same_types() {
   let code = r#"
 var x as u32 = 5
 var y as u32 = 2
-var result as u32 = x unsigned left shift y
+var result as u32 = 0
+result = x unsigned left shift y
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -684,7 +685,8 @@ fn test_semantic_shift_right_same_types() {
   let code = r#"
 var x as i32 = 20
 var y as i32 = 2
-var result as i32 = x signed right shift y
+var result as i32 = 0
+result = x signed right shift y
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -716,7 +718,8 @@ fn test_semantic_shift_unsigned_right_same_types() {
   let code = r#"
 var x as u32 = 20
 var y as u32 = 2
-var result as u32 = x unsigned right shift y
+var result as u32 = 0
+result = x unsigned right shift y
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -782,7 +785,8 @@ fn test_semantic_power_with_float_base_and_int_exponent() {
   let code = r#"
 var x as f64 = 5.0
 var y as i32 = 3
-var result as f64 = x ^ y
+var result as f64 = 0.0
+result = x ^ y
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -796,7 +800,8 @@ fn test_semantic_power_with_float_base_and_u64_exponent() {
   let code = r#"
 var base as f64 = 2.0
 var exp as u64 = 10
-var result as f64 = base ^ exp
+var result as f64 = 0.0
+result = base ^ exp
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Should allow float ^ any integer type");
@@ -807,7 +812,8 @@ fn test_semantic_power_with_int_base_and_int_exponent() {
   let code = r#"
 var x as i32 = 5
 var y as i32 = 3
-var result as i32 = x ^ y
+var result as i32 = 0
+result = x ^ y
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Should allow int ^ int (same types)");
@@ -995,7 +1001,8 @@ fn myFunc(x as i32) returns i32
     return x * (2 as i32)
 end fn
 
-var result as i32 = myFunc(5)
+var result as i32 = 0
+result = myFunc(5)
 "#;
   let analyzer = analyze_code(code);
   assert!(
@@ -1004,158 +1011,78 @@ var result as i32 = myFunc(5)
   );
 }
 
-// ==================== VECTOR TYPE TESTS ====================
+// ==================== ARRAY OPERATOR TYPE TESTS ====================
 
 #[test]
-fn test_vector_dot_product_valid_vec2() {
+fn test_array_dot_product_valid_rank_one() {
   let code = r#"
-unsafe decl a as vec2 of f64
-unsafe decl b as vec2 of f64
-var result as f64 = a dot b
+fn probe() returns nothing
+    unsafe decl a as array of f64 of 3 elements
+    unsafe decl b as array of f64 of 3 elements
+    var result as f64 = a dot b
+    write result
+end fn
 "#;
   let analyzer = analyze_code(code);
   assert!(
     analyzer.is_valid(),
-    "vec2 · vec2 dot product should be valid"
+    "array dot product should be valid (LDP-0003 §3.7)"
   );
 }
 
 #[test]
-fn test_vector_dot_product_valid_vec3() {
+fn test_array_dot_product_different_element_types() {
   let code = r#"
-unsafe decl a as vec3 of f64
-unsafe decl b as vec3 of f64
-var result as f64 = a dot b
+fn probe() returns nothing
+    unsafe decl a as array of f64 of 3 elements
+    unsafe decl b as array of i32 of 3 elements
+    var result as f64 = a dot b
+    write result
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    !analyzer.is_valid(),
+    "array of f64 dot array of i32 should be rejected"
+  );
+}
+
+#[test]
+fn test_array_cross_product_valid_rank_one() {
+  let code = r#"
+fn probe() returns nothing
+    unsafe decl a as array of f64 of 3 elements
+    unsafe decl b as array of f64 of 3 elements
+    var result as array of f64 = a cross b
+    write result
+end fn
 "#;
   let analyzer = analyze_code(code);
   assert!(
     analyzer.is_valid(),
-    "vec3 · vec3 dot product should be valid"
+    "rank-1 cross product should be valid (LDP-0003 §3.7)"
   );
 }
 
 #[test]
-fn test_vector_dot_product_different_dimensions() {
+fn test_array_cross_product_matrix_rejected() {
   let code = r#"
-unsafe decl a as vec2 of f64
-unsafe decl b as vec3 of f64
-var result as f64 = a dot b
-"#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid(), "vec2 · vec3 should be rejected");
-  assert!(has_error_containing(&analyzer, "same dimension"));
-}
-
-#[test]
-fn test_vector_dot_product_different_inner_types() {
-  let code = r#"
-unsafe decl a as vec3 of f64
-unsafe decl b as vec3 of i32
-var result as f64 = a dot b
+fn probe() returns nothing
+    unsafe decl a as 2D array of f64 of 2 by 2 elements
+    unsafe decl b as 2D array of f64 of 2 by 2 elements
+    var result as 2D array of f64 = a cross b
+    write result
+end fn
 "#;
   let analyzer = analyze_code(code);
   assert!(
     !analyzer.is_valid(),
-    "vec3<f64> · vec3<i32> should be rejected"
+    "a cross product of rank-2 arrays should be rejected"
   );
 }
 
 #[test]
-fn test_vector_cross_product_valid_vec3() {
-  let code = r#"
-unsafe decl a as vec3 of f64
-unsafe decl b as vec3 of f64
-var result as vec3 of f64 = a cross b
-"#;
-  let analyzer = analyze_code(code);
-  assert!(
-    analyzer.is_valid(),
-    "vec3 × vec3 cross product should be valid"
-  );
-}
-
-#[test]
-fn test_vector_cross_product_vec2_rejected() {
-  let code = r#"
-unsafe decl a as vec2 of f64
-unsafe decl b as vec2 of f64
-var result as vec2 of f64 = a cross b
-"#;
-  let analyzer = analyze_code(code);
-  assert!(
-    !analyzer.is_valid(),
-    "vec2 × vec2 cross product should be rejected"
-  );
-  assert!(has_error_containing(
-    &analyzer,
-    "Cross product is not defined for 2D vectors"
-  ));
-}
-
-#[test]
-fn test_vector_cross_product_vec4_rejected() {
-  let code = r#"
-unsafe decl a as vec4 of f64
-unsafe decl b as vec4 of f64
-var result as vec4 of f64 = a cross b
-"#;
-  let analyzer = analyze_code(code);
-  assert!(
-    !analyzer.is_valid(),
-    "vec4 × vec4 cross product should be rejected"
-  );
-  assert!(has_error_containing(
-    &analyzer,
-    "Cross product is only defined for 3D vectors"
-  ));
-}
-
-#[test]
-fn test_vector_cross_product_different_inner_types() {
-  let code = r#"
-unsafe decl a as vec3 of f64
-unsafe decl b as vec3 of i32
-var result as vec3 of f64 = a cross b
-"#;
-  let analyzer = analyze_code(code);
-  assert!(
-    !analyzer.is_valid(),
-    "vec3<f64> × vec3<i32> should be rejected"
-  );
-  assert!(has_error_containing(&analyzer, "same inner type"));
-}
-
-#[test]
-fn test_vector_mul_vec_rejected_with_helpful_message() {
-  let code = r#"
-unsafe decl a as vec3 of f64
-unsafe decl b as vec3 of f64
-var result as vec3 of f64 = a * b
-"#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid(), "vec * vec should be rejected");
-  assert!(has_error_containing(
-    &analyzer,
-    "Cannot multiply two vectors with '*'"
-  ));
-}
-
-#[test]
-fn test_vector_dot_product_valid_vec4() {
-  let code = r#"
-unsafe decl a as vec4 of f64
-unsafe decl b as vec4 of f64
-var result as f64 = a dot b
-"#;
-  let analyzer = analyze_code(code);
-  assert!(
-    analyzer.is_valid(),
-    "vec4 · vec4 dot product should be valid"
-  );
-}
-
-#[test]
-fn test_vector_dot_scalar_valid_i32() {
+fn test_scalar_dot_product_valid_same_type() {
   let code = r#"
 var a as i32 = 10
 var b as i32 = 20
@@ -1169,7 +1096,7 @@ var result as i32 = a dot b
 }
 
 #[test]
-fn test_vector_dot_scalar_mixed_rejected() {
+fn test_scalar_dot_product_mixed_types_rejected() {
   let code = r#"
 var a as i32 = 10
 var b as f64 = 20.0
@@ -1181,30 +1108,15 @@ var result as f64 = a dot b
 }
 
 #[test]
-fn test_vector_cross_vec3_i32_valid() {
+fn test_scalar_cross_product_rejected() {
   let code = r#"
-unsafe decl a as vec3 of i32
-unsafe decl b as vec3 of i32
-var result as vec3 of i32 = a cross b
+var a as i32 = 10
+var b as i32 = 20
+var result as i32 = a cross b
 "#;
   let analyzer = analyze_code(code);
   assert!(
-    analyzer.is_valid(),
-    "vec3<i32> × vec3<i32> cross product should be valid"
+    !analyzer.is_valid(),
+    "a cross product has no scalar meaning"
   );
-}
-
-#[test]
-fn test_vector_mul_vec2_rejected_with_message() {
-  let code = r#"
-unsafe decl a as vec2 of f64
-unsafe decl b as vec2 of f64
-var result as vec2 of f64 = a * b
-"#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid(), "vec2 * vec2 should be rejected");
-  assert!(has_error_containing(
-    &analyzer,
-    "Cannot multiply two vectors with '*'"
-  ));
 }

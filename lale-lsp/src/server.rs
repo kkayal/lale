@@ -328,9 +328,9 @@ impl Backend {
       "text",
       SourceLocation::dummy(),
       vec![
-        ("ptr".to_string(), "pointer".to_string(), None, false),
-        ("bytes".to_string(), "u64".to_string(), None, false),
-        ("chars".to_string(), "u64".to_string(), None, false),
+        ("ptr".to_string(), "pointer".to_string(), None, false, false),
+        ("bytes".to_string(), "u64".to_string(), None, false, false),
+        ("chars".to_string(), "u64".to_string(), None, false, false),
       ],
     );
 
@@ -448,7 +448,9 @@ fn collect_stmt(stmt: &Stmt, doc: &DocState, out: &mut Vec<SpanEntry>) {
           out,
         );
       }
-      collect_expr(&s.value, doc, out);
+      if let Some(value) = &s.value {
+        collect_expr(value, doc, out);
+      }
     }
     Stmt::FnDef(s) => {
       add_label(
@@ -1354,7 +1356,7 @@ fn compute_completions() -> Vec<CompletionItem> {
   let introspections: &[(&str, &str)] = &[
     ("#type of", "Get type of expression"),
     ("#unit of", "Get unit of expression"),
-    ("#size of", "Get size of value in bytes"),
+    ("size of", "Get content size in bytes"),
   ];
   for (op, doc) in introspections {
     items.push(CompletionItem {
@@ -1468,7 +1470,9 @@ fn extract_defs_from_stmt(
     Stmt::VarDef(v) => {
       let loc = &v.name.span;
       defs.insert(v.name.node.clone(), (loc.start_pos, loc.end_pos));
-      extract_defs_from_expr(&v.value, defs);
+      if let Some(value) = &v.value {
+        extract_defs_from_expr(value, defs);
+      }
     }
     Stmt::FnDef(f) => {
       let loc = &f.name.span;

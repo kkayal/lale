@@ -202,8 +202,8 @@ fn comment_inside_function_call_arguments_parses() {
 
   assert_eq!(program.statements.len(), 1);
   match &program.statements[0] {
-    Stmt::VarDef(var) => match &var.value {
-      lale::Expr::FnCallExpr(call) => {
+    Stmt::VarDef(var) => match var.value.as_ref() {
+      Some(lale::Expr::FnCallExpr(call)) => {
         assert_eq!(
           call.arguments.len(),
           2,

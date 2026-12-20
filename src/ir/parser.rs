@@ -7,6 +7,7 @@
 //! Serialisation Format").
 
 use super::blocks::BasicBlock;
+use super::ffi::FfiReturnSpec;
 use super::function::{ExternFunc, Linkage, Parameter};
 use super::instructions::{FuncRef, Instruction, RenderPart};
 use super::module::{Constant, Module, StructDef};
@@ -340,6 +341,53 @@ impl<'a> Cursor<'a> {
     }
   }
 
+  /// Read a struct name, which may be a composite type spelling.
+  ///
+  /// Most structs are a single `%name` token, but a dynamic array's descriptor
+  /// value is carried as a struct whose name is the type's rendering
+  /// (`array<%text>`, `2D array<i32>`). The tokenizer splits that spelling at
+  /// every `<` and `>`, so the tokens up to the matching `>` are re-joined here.
+  fn expect_struct_name(&mut self) -> Result<String, String> {
+    let first = self.expect_ident()?;
+    // A rank-prefixed array descriptor (`2D array<i32>`) is written as two
+    // whitespace-separated words, so the rank token and `array` merge here.
+    let rank_prefixed = matches!(self.peek(), Some(Tok::Ident(word)) if word == "array");
+    let mut name = if rank_prefixed {
+      self.next();
+      format!("{} array", first.trim_start_matches('%'))
+    } else {
+      first
+    };
+    if !matches!(self.peek(), Some(Tok::Punct('<'))) {
+      if rank_prefixed {
+        return Err(format!("expected '<' after '{name}'"));
+      }
+      return Ok(name.trim_start_matches('%').to_string());
+    }
+    let mut depth = 0usize;
+    while let Some(tok) = self.next() {
+      match tok {
+        Tok::Punct('<') => {
+          depth += 1;
+          name.push('<');
+        }
+        Tok::Punct('>') => {
+          if depth == 0 {
+            return Err(format!("unbalanced '>' in struct name '{name}'"));
+          }
+          depth -= 1;
+          name.push('>');
+          if depth == 0 {
+            return Ok(name.trim_start_matches('%').to_string());
+          }
+        }
+        Tok::Ident(part) => name.push_str(part),
+        other => return Err(format!("unexpected {:?} in struct name '{name}'", other)),
+      }
+    }
+    Err(format!("unterminated struct name '{name}'"))
+  }
+
   fn at_end(&self) -> bool {
     self.pos >= self.tokens.len()
   }
@@ -350,6 +398,29 @@ impl<'a> Cursor<'a> {
 // ---------------------------------------------------------------------------
 
 fn parse_type(cursor: &mut Cursor) -> Result<IrType, String> {
+  let base = parse_base_type(cursor)?;
+  // The optional marker may arrive as its own token after a composite spelling
+  // (`array<i32>?`, `ptr<u8>?`, `%Pair?` fused) because `>`/an
+  // identifier ends the previous token. A scalar marker is fused into the
+  // identifier (`i32?`) and `parse_base_type` already applied it.
+  match cursor.peek() {
+    Some(Tok::Ident(marker)) if marker == "?" => {
+      cursor.next();
+      if matches!(base, IrType::Optional(_)) {
+        return Err("`?` applied twice to the same type".to_string());
+      }
+      Ok(IrType::optional(base))
+    }
+    Some(Tok::Ident(marker)) if marker.starts_with('?') => Err(format!(
+      "unexpected optional marker '{}' after a type: `?` may appear only once",
+      marker
+    )),
+    _ => Ok(base),
+  }
+}
+
+/// Parse a type without consuming a trailing, separately-tokenized `?`.
+fn parse_base_type(cursor: &mut Cursor) -> Result<IrType, String> {
   let tok = cursor
     .next()
     .ok_or_else(|| "expected type, found end of line".to_string())?;
@@ -394,19 +465,44 @@ fn parse_type(cursor: &mut Cursor) -> Result<IrType, String> {
         Ok(IrType::raw_ptr())
       }
     }
-    "vec2" | "vec3" | "vec4" => {
+    "array" => {
+      // Dynamic-array descriptor (LDP-0003 §4.2.6): `array<T>` is rank 1.
       cursor.expect_punct('<')?;
       let inner = parse_type(cursor)?;
       cursor.expect_punct('>')?;
-      match ident.as_str() {
-        "vec2" => Ok(IrType::vec2(inner)),
-        "vec3" => Ok(IrType::vec3(inner)),
-        "vec4" => Ok(IrType::vec4(inner)),
-        _ => unreachable!(),
+      Ok(IrType::dynamic_array(inner, 1))
+    }
+    "ref" => {
+      // Non-owning reference value (LDP-0003 §3.1.4): `ref<T>` is an 8-byte
+      // pointer to a descriptor copy.
+      cursor.expect_punct('<')?;
+      let target = parse_type(cursor)?;
+      cursor.expect_punct('>')?;
+      Ok(IrType::reference(target))
+    }
+    _ if parse_rank_prefix(&ident).is_some() => {
+      // Rank-prefixed dynamic array (LDP-0003 §4.2.6): `2D array<T>`.
+      let rank = parse_rank_prefix(&ident).ok_or("invalid rank prefix")?;
+      let keyword = cursor.expect_ident()?;
+      if keyword != "array" {
+        return Err(format!(
+          "expected 'array' after rank prefix '{}', found '{}'",
+          ident, keyword
+        ));
       }
+      cursor.expect_punct('<')?;
+      let inner = parse_type(cursor)?;
+      cursor.expect_punct('>')?;
+      Ok(IrType::dynamic_array(inner, rank))
     }
     other => {
       if let Some(base) = other.strip_suffix('?') {
+        if base.is_empty() {
+          return Err("expected a type before `?`".to_string());
+        }
+        if base.ends_with('?') {
+          return Err("`?` applied twice to the same type".to_string());
+        }
         return parse_type_from_ident(base).map(IrType::optional);
       }
       if let Some(name) = other.strip_prefix('%') {
@@ -427,6 +523,20 @@ fn parse_u64_ident(ident: &str) -> Result<u64, String> {
   ident
     .parse()
     .map_err(|_| format!("expected unsigned integer, found '{}'", ident))
+}
+
+/// Parse a rank prefix such as `2D` / `3D` / `256D` into its rank.
+fn parse_rank_prefix(ident: &str) -> Option<u64> {
+  let digits = ident.strip_suffix('D')?;
+  if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+    return None;
+  }
+  let mut rank: u64 = 0;
+  for byte in digits.bytes() {
+    let digit = u64::from(byte - b'0');
+    rank = rank.checked_mul(10)?.checked_add(digit)?;
+  }
+  Some(rank)
 }
 
 // ---------------------------------------------------------------------------
@@ -467,14 +577,22 @@ fn parse_struct(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
   if kind != "type" {
     return Err(format!("expected 'type', found '{}'", kind));
   }
-  cursor.expect_punct('{')?;
 
   let mut def = StructDef::new(name);
+  // An enum variant struct marks itself word-aligned so its payload fields land
+  // on eight-byte boundaries (T-044).
+  if matches!(cursor.peek(), Some(Tok::Ident(s)) if s == "word-aligned") {
+    cursor.next();
+    def.word_aligned = true;
+  }
+  cursor.expect_punct('{')?;
+
   while !matches!(cursor.peek(), Some(Tok::Punct('}'))) {
     let field_name = cursor.expect_ident()?;
     cursor.expect_punct(':')?;
     let ty = parse_type(&mut cursor)?;
-    def.add_field(field_name, ty);
+    let unit = parse_optional_unit(&mut cursor)?.map(|u| u.to_string());
+    def.add_field_with_unit(field_name, ty, unit);
     if matches!(cursor.peek(), Some(Tok::Punct(','))) {
       cursor.next();
     }
@@ -516,11 +634,46 @@ fn parse_extern(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
   }
   let ret = parse_type(&mut cursor)?;
 
+  // An optional trailing `[mode shape ...]` records the FFI return contract
+  // (LDP-0003 §3.3.2). The tokenizer splits `[`/`]` as punctuation and keeps
+  // each contract word as an identifier, so rejoin them for the parser.
+  let ffi_return = if matches!(cursor.peek(), Some(Tok::Punct('['))) {
+    cursor.next();
+    let mut words: Vec<String> = Vec::new();
+    loop {
+      match cursor.peek() {
+        Some(Tok::Punct(']')) => {
+          cursor.next();
+          break;
+        }
+        Some(Tok::Ident(word)) => {
+          words.push(word.clone());
+          cursor.next();
+        }
+        other => {
+          return Err(format!(
+            "expected an FFI return contract word or ']' in extern '{name}', found {other:?}"
+          ));
+        }
+      }
+    }
+    if words.is_empty() {
+      return Err(format!("empty FFI return contract for extern '{name}'"));
+    }
+    Some(
+      FfiReturnSpec::parse(&words.join(" "))
+        .map_err(|e| format!("invalid FFI return contract for extern '{name}': {e}"))?,
+    )
+  } else {
+    None
+  };
+
   module.add_extern_func(ExternFunc {
     name,
     params,
     return_type: ret,
     variadic,
+    ffi_return,
   });
   Ok(())
 }
@@ -550,6 +703,7 @@ fn parse_global(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
     .to_string();
   cursor.expect_punct(':')?;
   let ty = parse_type(&mut cursor)?;
+  let unit = parse_optional_unit(&mut cursor)?;
 
   let mut init = None;
   if matches!(cursor.peek(), Some(Tok::Punct('='))) {
@@ -558,10 +712,11 @@ fn parse_global(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
   }
 
   let id = module.add_global(name, ty, linkage);
-  if let Some(init) = init
-    && let Some(global) = module.global_mut(id)
-  {
-    global.initializer = Some(init);
+  if let Some(global) = module.global_mut(id) {
+    global.unit = unit;
+    if let Some(init) = init {
+      global.initializer = Some(init);
+    }
   }
   Ok(())
 }
@@ -795,9 +950,9 @@ fn parse_value_instruction(
   _builder: &FnBuilder,
 ) -> Result<Instruction, String> {
   match op {
-    "add" | "sub" | "mul" | "div" | "rem" | "ptrdiff" | "pow" | "cross" | "dot" | "bitand"
-    | "bitor" | "bitxor" | "shl" | "shr" | "ushr" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
-    | "and" | "or" | "xor" => {
+    "add" | "sub" | "mul" | "div" | "rem" | "ptrdiff" | "pow" | "dot" | "bitand" | "bitor"
+    | "bitxor" | "shl" | "shr" | "ushr" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "and"
+    | "or" | "xor" => {
       let lhs = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let rhs = parse_value_id(&cursor.expect_ident()?)?;
@@ -855,6 +1010,18 @@ fn parse_value_instruction(
       let ty = parse_type(cursor)?;
       Ok(Instruction::Alloca { dst, ty })
     }
+    "determinant" => {
+      let src = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let element = parse_type(cursor)?;
+      Ok(Instruction::Determinant { dst, src, element })
+    }
+    "inverse" => {
+      let src = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let element = parse_type(cursor)?;
+      Ok(Instruction::Inverse { dst, src, element })
+    }
     "load" => {
       let ty = parse_type(cursor)?;
       let ptr = parse_value_id(&cursor.expect_ident()?)?;
@@ -873,7 +1040,7 @@ fn parse_value_instruction(
       Ok(Instruction::GetElementPtr { dst, base, indices })
     }
     "getfieldptr" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       let base = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let byte_offset = parse_u64_ident(&cursor.expect_ident()?)?;
@@ -913,8 +1080,12 @@ fn parse_value_instruction(
       let src = parse_value_id(&cursor.expect_ident()?)?;
       Ok(Instruction::DeepCopy { dst, src })
     }
+    "move" => {
+      let src = parse_value_id(&cursor.expect_ident()?)?;
+      Ok(Instruction::Move { dst, src })
+    }
     "buildstruct" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       cursor.expect_punct('{')?;
       let mut fields = Vec::new();
       while !matches!(cursor.peek(), Some(Tok::Punct('}'))) {
@@ -930,45 +1101,21 @@ fn parse_value_instruction(
         fields,
       })
     }
-    "buildvec2" | "buildvec3" | "buildvec4" => {
-      let mut elems = Vec::new();
-      while !cursor.at_end() {
-        elems.push(parse_value_id(&cursor.expect_ident()?)?);
-        if matches!(cursor.peek(), Some(Tok::Punct(','))) {
-          cursor.next();
-        }
-      }
-      match op {
-        "buildvec2" => Ok(Instruction::BuildVec2 {
-          dst,
-          elements: [elems[0], elems[1]],
-        }),
-        "buildvec3" => Ok(Instruction::BuildVec3 {
-          dst,
-          elements: [elems[0], elems[1], elems[2]],
-        }),
-        "buildvec4" => Ok(Instruction::BuildVec4 {
-          dst,
-          elements: [elems[0], elems[1], elems[2], elems[3]],
-        }),
-        _ => unreachable!(),
-      }
-    }
-    "extractvecelem" => {
+    "extractarrayelem" => {
       let src = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
-      let index = parse_u32_ident(&cursor.expect_ident()?)?;
+      let index = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
-      let inner_ty = parse_type(cursor)?;
-      Ok(Instruction::ExtractVecElement {
+      let element_ty = parse_type(cursor)?;
+      Ok(Instruction::ExtractArrayElement {
         dst,
         src,
         index,
-        inner_ty,
+        element_ty,
       })
     }
     "extractfield" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       let src = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let field_index = parse_u32_ident(&cursor.expect_ident()?)?;
@@ -980,7 +1127,7 @@ fn parse_value_instruction(
       })
     }
     "insertfield" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       let src = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let field_index = parse_u32_ident(&cursor.expect_ident()?)?;
@@ -995,7 +1142,7 @@ fn parse_value_instruction(
       })
     }
     "fieldptr" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       let struct_ptr = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let field_name = cursor.expect_ident()?;
@@ -1012,7 +1159,7 @@ fn parse_value_instruction(
     }
     "none" => Ok(Instruction::None { dst }),
     "unwrapoptional" => {
-      let struct_name = cursor.expect_ident()?.trim_start_matches('%').to_string();
+      let struct_name = cursor.expect_struct_name()?;
       let src = parse_value_id(&cursor.expect_ident()?)?;
       cursor.expect_punct(',')?;
       let parts = parse_parts(cursor)?;
@@ -1089,6 +1236,12 @@ fn parse_effect_instruction(
       let parts = parse_parts(cursor)?;
       Ok(Instruction::ZeroCheck { operand, parts })
     }
+    "failunless" => {
+      let condition = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let parts = parse_parts(cursor)?;
+      Ok(Instruction::FailUnless { condition, parts })
+    }
     "testbegin" => {
       let suite = cursor.expect_str()?;
       let case = cursor.expect_str()?;
@@ -1153,6 +1306,12 @@ fn parse_effect_instruction(
       let message = parse_value_id(&cursor.expect_ident()?)?;
       Ok(Instruction::PushError { message })
     }
+    "destroy" => {
+      let value = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let ty = parse_type(cursor)?;
+      Ok(Instruction::Destroy { value, ty })
+    }
     "drainerrors" => {
       let target = cursor.expect_ident()?;
       let to_stderr = target == "stderr";
@@ -1204,7 +1363,6 @@ fn binary_instruction(op: &str, dst: ValueId, lhs: ValueId, rhs: ValueId) -> Ins
       base: lhs,
       exp: rhs,
     },
-    "cross" => Instruction::Cross { dst, lhs, rhs },
     "dot" => Instruction::Dot { dst, lhs, rhs },
     "bitand" => Instruction::BitAnd { dst, lhs, rhs },
     "bitor" => Instruction::BitOr { dst, lhs, rhs },
@@ -1251,41 +1409,30 @@ fn conversion_instruction(op: &str, dst: ValueId, src: ValueId, to_ty: IrType) -
 }
 
 fn parse_const(dst: ValueId, cursor: &mut Cursor) -> Result<Instruction, String> {
-  let ty = cursor.expect_ident()?;
-  match ty.as_str() {
-    "bool" => {
-      let val = cursor.expect_ident()?;
-      Ok(Instruction::ConstBool {
-        dst,
-        val: val == "true",
-      })
-    }
-    "text" => {
-      let val = cursor.expect_str()?;
-      Ok(Instruction::ConstString { dst, val })
-    }
-    "ptr" => {
-      if matches!(cursor.peek(), Some(Tok::Ident(s)) if s == "null") {
-        cursor.next();
-        Ok(Instruction::ConstNull { dst })
-      } else {
-        let mut ty = IrType::raw_ptr();
-        if matches!(cursor.peek(), Some(Tok::Punct('<'))) {
-          cursor.next();
-          let inner = parse_type(cursor)?;
-          cursor.expect_punct('>')?;
-          ty = IrType::ptr(inner);
-        }
-        let val = cursor.expect_ident()?;
-        make_const(dst, ty, &val)
-      }
-    }
-    other => {
-      let val = cursor.expect_ident()?;
-      let ty = parse_type_from_ident(other)?;
-      make_const(dst, ty, &val)
-    }
+  // `text` constants carry a quoted payload and are printed with the C-like
+  // spelling `const text "..."` rather than the `%text` struct name.
+  if matches!(cursor.peek(), Some(Tok::Ident(s)) if s == "text") {
+    cursor.next();
+    let val = cursor.expect_str()?;
+    return Ok(Instruction::ConstString { dst, val });
   }
+  // Every other constant names its type in full. That type may be composite
+  // (`2D array<f64>`, `ptr<u8>`, `i32?`, `%Pair`), so it goes through the type
+  // parser rather than being read as a single identifier.
+  let ty = parse_type(cursor)?;
+  if matches!(ty, IrType::Bool) {
+    let val = cursor.expect_ident()?;
+    return Ok(Instruction::ConstBool {
+      dst,
+      val: val == "true",
+    });
+  }
+  if matches!(cursor.peek(), Some(Tok::Ident(s)) if s == "null") {
+    cursor.next();
+    return Ok(Instruction::ConstNull { dst });
+  }
+  let val = cursor.expect_ident()?;
+  make_const(dst, ty, &val)
 }
 
 fn make_const(dst: ValueId, ty: IrType, val: &str) -> Result<Instruction, String> {
@@ -1417,7 +1564,35 @@ fn parse_u32_ident(s: &str) -> Result<u32, String> {
 fn parse_constant(cursor: &mut Cursor) -> Result<Constant, String> {
   match cursor.next() {
     Some(Tok::Ident(s)) => {
-      if s == "null" {
+      if s == "variant" {
+        let variant_type = cursor.expect_ident()?;
+        cursor.expect_punct('{')?;
+        let mut fields = Vec::new();
+        while !matches!(cursor.peek(), Some(Tok::Punct('}'))) {
+          let name = cursor.expect_ident()?;
+          cursor.expect_punct(':')?;
+          let value = parse_constant(cursor)?;
+          fields.push((name, value));
+          if matches!(cursor.peek(), Some(Tok::Punct(','))) {
+            cursor.next();
+          }
+        }
+        cursor.expect_punct('}')?;
+        Ok(Constant::Variant {
+          variant_type,
+          fields,
+        })
+      } else if s == "optional" {
+        // `optional none` is an absent `T?`; `optional some <const>` is a
+        // present one (LDP-0003 §2.1.6).
+        match cursor.next() {
+          Some(Tok::Ident(tag)) if tag == "none" => Ok(Constant::Optional(None)),
+          Some(Tok::Ident(tag)) if tag == "some" => {
+            Ok(Constant::Optional(Some(Box::new(parse_constant(cursor)?))))
+          }
+          other => Err(format!("expected 'none' or 'some', found {:?}", other)),
+        }
+      } else if s == "null" {
         Ok(Constant::Null)
       } else if s == "zeroinit" {
         Ok(Constant::Zero)
@@ -1469,6 +1644,24 @@ mod tests {
   use super::*;
   use crate::ir::builder::IrBuilder;
   use crate::ir::printer::print_module;
+
+  #[test]
+  fn round_trip_dynamic_array_type() {
+    // LDP-0003 §4.2.6: `array<T>` (rank 1) and `ND array<T>` (rank N).
+    for ty in [
+      IrType::dynamic_array(IrType::I32, 1),
+      IrType::dynamic_array(IrType::I32, 2),
+      IrType::dynamic_array(IrType::F64, 3),
+      IrType::dynamic_array(IrType::struct_ref("Point"), 1),
+    ] {
+      let text = format!("{}", ty);
+      let tokens = tokenize(&text).expect("tokenize");
+      let mut cursor = Cursor::new(&tokens);
+      let parsed = parse_type(&mut cursor).expect("parse type");
+      assert!(cursor.at_end(), "unconsumed tokens for `{text}`");
+      assert_eq!(parsed, ty, "round-trip mismatch for `{text}`");
+    }
+  }
 
   #[test]
   fn round_trip_simple_module() {

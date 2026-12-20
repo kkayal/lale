@@ -910,7 +910,8 @@ fn get_value() returns i64
     return 42
 end fn
 
-var result as i64 = get_value()
+var result as i64 = 0
+result = get_value()
 write result
 "#;
     let result = run_interpreter(code);

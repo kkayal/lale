@@ -11,5 +11,6 @@ mod dead_branch_elimination_tests;
 mod ir_fuzzer_tests;
 mod ir_generation_tests;
 mod ir_roundtrip_tests;
+mod ownership_move_tests;
 mod phase3_ir_generation_tests;
 mod phase4_qualified_names_validation;

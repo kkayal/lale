@@ -82,6 +82,10 @@ kw_returns    = _{ "returns" }
 kw_copy       = { "copy" }
 kw_ref        = { "ref" }
 kw_export     = { "export" }
+// `C` is a *contextual* modifier (LDP-0003 §3.3, §3.6): it is meaningful only
+// immediately after `export` in a function definition, and stays an ordinary
+// identifier everywhere else. It selects the C ABI and the plain C symbol name.
+kw_c          = { "C" }
 kw_import     = { "import" }
 kw_not        = { "not" }
 kw_private    = { "private" }
@@ -112,6 +116,10 @@ kw_move_on     = _{ "move on" }
 kw_missing_code = _{ "missing code" }
 kw_allocate    = _{ "allocate" }
 kw_release     = _{ "release" }
+kw_grow        = _{ "grow" }
+kw_shrink      = _{ "shrink" }
+kw_by          = _{ "by" }
+kw_dimension   = _{ "dimension" }
 kw_on_exit     = _{ "on exit" }
 kw_test_suite  = _{ "test suite" }
 kw_test_case   = _{ "test case" }
@@ -175,7 +183,6 @@ n_literal = { (float | u_int | int) ~ (os ~ &"<" ~ unit)? }
 h_literal = @{ "0x" ~ hex+ }
 a_literal = {
     "[" ~ os_ln ~ "]" |
-    "[" ~ os_ln ~ "fill" ~ ms_ln ~ "with" ~ ms_ln ~ expression ~ os_ln ~ "]" |
     "[" ~ os_ln ~ expression ~ (os_ln ~ "," ~ os_ln ~ expression)* ~ (os_ln ~ ",")? ~ os_ln ~ "]"
 }
 
@@ -201,17 +208,15 @@ char = { "char" }
 pointer = { "pointer" ~ !(ms_ln ~ "to") }
 
 // Composite types
-// Supports: i32, text, pointer, i32[5], i32[n], etc.
-// The bracket-prefix form `[i32]` is parsed here but rejected in
-// `build_type_name` (Lale arrays require an explicit size).
-// Vector types: vec2 of T, vec3 of T, vec4 of T
-// Array type (new notation): array of T, 2D array of T, array of i32 of 5 elements
-//   See doc/dynamic_arrays_and_views.md §2.9–§2.13. The bracketed forms above are retained
-//   on this branch; they are removed with the array implementation (§13.15).
+// Scalars and user type names: i32, text, pointer, MyType, ...
+// Array types: array of T, 2D array of T, array of i32 of 5 elements
+//   See doc/proposals/LDP-0003-dynamic-arrays-and-views.md §2.1.9–§2.1.13.
+//   The legacy bracketed array spellings were removed with the array
+//   implementation (LDP-0003 §4.2.15), so `type_name` has no bracket form.
+//   The specialised vector types (vec2/vec3/vec4) were removed with the array implementation;
+//   rank-1 and rank-2 arrays replace them.
 //   `of` = what it's made of (storage), `in` = what it represents (physics)
 optional_marker = _{ "?" }
-vector_kind = { "vec2" | "vec3" | "vec4" }
-vector_type = { vector_kind ~ ms_ln ~ "of" ~ ms_ln ~ type_name }
 
 // Rank prefix for multi-dimensional arrays: 2D, 3D, 4D, ...
 // Digit-led, which no identifier can be, so it cannot be confused with a type name.
@@ -226,28 +231,73 @@ rank = { ASCII_DIGIT+ ~ "D" ~ !identifier_continue }
 //   array of i32 of 5 elements
 //   2D array of i32 of 5 by 3 elements
 //
-// The element type is a full type name, so the nested spelling `array of array of T` parses here
-// too. That spelling is forbidden by the language (doc/array_type.md §6), but it is rejected in
-// *semantic analysis* rather than in the grammar, so that the diagnostic can name the fix
-// (`2D array of T`) instead of reporting an unexpected token.
-array_type = {
-  (rank ~ ms_ln)? ~ array_word ~ ms_ln ~ "of" ~ ms_ln ~ type_name ~ extent_clause? ~ optional_marker?
+// The element type may itself be an array, so the nested spelling `array of array of T` parses
+// here too. That spelling is the explicit *jagged* form (LDP-0003 §4.2.12); it is recognised in
+// *semantic analysis* rather than fixed by the grammar, so the two forms stay distinct:
+// `ND array of T` is rectangular (equal row lengths) and `array of array of T` is ragged.
+//
+// `of` has two grammatically distinct uses: here it separates a type constructor from its
+// element *type* (`array of T`), while `extent_clause` below uses it to introduce a *value*
+// count (`of N elements`). Keeping them separate stops a count from being read as a type.
+array_type = { array_type_core ~ optional_marker? }
+
+// The array without its own optional marker. An element type may not consume a
+// trailing `?`, so the marker always binds to the **outermost** array:
+// `array of i32?` is an optional array, not an array of optional elements,
+// and `array of array of i32?` is an optional outer array. This is the reading
+// LDP-0003 §2.1.8 / Annex B uses for optional initialisers.
+array_type_core = {
+  (rank ~ ms_ln)? ~ array_word ~ ms_ln ~ "of" ~ ms_ln ~ array_element_type ~ extent_clause?
 }
+
+// The element type of an array may itself be an array, which is the explicit
+// *jagged* spelling. A nested array never carries an extent clause of its own:
+// its length is a property of each row value, not of the type, and the clause
+// belongs to the **outermost** array (LDP-0003 §2.1.7, §4.2.12).
+array_element_type = {
+  ownership_type |
+  nested_array_type |
+  ((u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
+    f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier))
+}
+
+// An array used as an element type: the same shape as `array_type_core` minus
+// the extent clause, so `array of array of i32 of 3 elements` gives the extent
+// to the outer array rather than to the inner one.
+nested_array_type = { (rank ~ ms_ln)? ~ array_word ~ ms_ln ~ "of" ~ ms_ln ~ array_element_type }
 
 array_word = _{ "array" ~ !identifier_continue }
 
-// Size clause: `of 5 elements`, `of n elements`, `of 5 by 3 elements` (doc/array_type.md §5.2).
-// `elements` is a suffix word, so it needs a word-boundary guard (§7 of that document).
-extent_clause = { ms_ln ~ "of" ~ ms_ln ~ expression ~ (ms_ln ~ "by" ~ ms_ln ~ expression)* ~ ms_ln ~ element_word }
+// Ownership wrappers (LDP-0003 §4.2.11): `ref of T`, `view of T`, and a `readonly` prefix on
+// either. Only the owning forms are implemented; these parse so semantic analysis can report
+// "not implemented yet" rather than a syntax error. The `!identifier_continue` guards keep a
+// user type named `ref`/`view`/`readonlyfoo` usable as a plain identifier.
+readonly_word = { "readonly" ~ !identifier_continue }
+ref_word = { "ref" ~ !identifier_continue }
+view_word = { "view" ~ !identifier_continue }
+ownership_type = { (readonly_word ~ ms_ln)? ~ (ref_word | view_word) ~ ms_ln ~ "of" ~ ms_ln ~ type_name }
+
+// Size clause: `of 5 elements`, `of n elements`, `of 5 by 3 elements` (LDP-0003 §2.1.11).
+// `elements` is a suffix word, so it needs a word-boundary guard (§2.1.11 of that document).
+// A **uniform fill** adds its value to the same clause (`of 10 elements filled with 0`,
+// §2.1.2). The fill is a declaration clause, never an expression: the grammar accepts
+// it here only so the builder can lower it into the declaration's initialiser; semantic
+// analysis rejects it in every type position (parameter, field, return type).
+extent_clause = { ms_ln ~ "of" ~ ms_ln ~ expression ~ (ms_ln ~ "by" ~ ms_ln ~ expression)* ~ ms_ln ~ element_word ~ fill_tail? }
+fill_tail = { ms_ln ~ filled_word ~ ms_ln ~ "with" ~ ms_ln ~ expression }
+filled_word = _{ "filled" ~ !identifier_continue }
 element_word = _{ "elements" ~ !identifier_continue }
 
+// A type name. Array types are written `array of T` / `ND array of T` only
+// (LDP-0003 §4.2.11, §4.2.15); the legacy bracketed array spellings were removed
+// with the implementation. `arr_index` remains an expression rule (indexing and
+// array literals), so `[]` is still the empty literal and `[0]` a one-element zero
+// array.
 type_name = {
+  ownership_type |
   array_type |
-  vector_type |
-  ("[" ~ os ~ (u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
-    f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier) ~ os ~ "]" ~ optional_marker?) |
   ((u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
-    f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier) ~ arr_index? ~ optional_marker?)
+    f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier) ~ optional_marker?)
 }
 arr_index = { ("[" ~ os ~ expression ~ os ~ "]")+ }
 
@@ -266,16 +316,20 @@ superscript_power = { ("⁺" | "⁻")? ~ superscript+ }
 // ==================== OPERATORS ====================
 
 // Unary operators
-unary = { type_op | size_op | count_op | not_op | invert_op | ptr_op | val_at_op | unsafe_bitcast_op | unit_op | value_of_op | neg_op }
+unary = { type_op | size_op | not_op | invert_op | ptr_op | ref_to_op | copy_of_op | val_at_op | unsafe_bitcast_op | unit_op | value_of_op | neg_op }
 type_op = { "#type of" ~ ms_ln }
 unit_op = { "#unit of" ~ ms_ln }
-size_op = { "#size of" ~ ms_ln }
-count_op = { "#count of" ~ ms_ln }
+size_op = { "size of" ~ ms_ln }
 invert_op = { "invert" ~ ms_ln }
 not_op = { kw_not ~ ms_ln }
 val_at_op = { kw_unsafe ~ ms_ln ~ kw_value_at ~ ms_ln }
 unsafe_bitcast_op = { kw_unsafe ~ ms_ln ~ kw_bitcast ~ ms_ln }
 ptr_op = { "pointer to" ~ ms_ln }
+// Reference creation and explicit copy (LDP-0003 §3.1.4). `ref to x` is the
+// non-owning form; `copy of x` is its owning mirror. Both are prefix operators,
+// distinct from the `ref`/`copy` parameter modifiers and the `ref of T` type.
+ref_to_op = { "ref" ~ ms_ln ~ "to" ~ ms_ln }
+copy_of_op = { "copy" ~ ms_ln ~ "of" ~ ms_ln }
 value_of_op = { "value of" ~ ms_ln }
 // Unary minus: a `-` followed by a digit is a negative numeric literal
 // (absorbed by `int`/`float` via their `sign?` prefix), not a prefix operator.
@@ -299,7 +353,7 @@ signed_right_shift = { "signed" ~ ms_ln ~ "right" ~ ms_ln ~ "shift" }
 equality = { "==" | "!=" | "≠" }
 comparison = { ">=" | "<=" | "≥" | "≤" | ">" | "<" }
 addition = { "+" | "-" }
-multiplication = { "*" | "/" | "%" | "÷" | "⨯" | "cross" | "⋅" | "dot" }
+multiplication = { "*" | "/" | "⊘" | "%" | "÷" | "⨯" | "cross" | "⋅" | "dot" }
 power = { "^" }
 append = { "~" }
 
@@ -508,7 +562,7 @@ return_type = { kw_nothing | type_name }
 
 fn_def = {
   statement_comments ~
-  (kw_export ~ ms_ln)? ~ kw_fn ~ ms_ln ~ single_identifier ~ os_ln ~
+  (kw_export ~ ms_ln ~ (kw_c ~ ms_ln)?)? ~ kw_fn ~ ms_ln ~ single_identifier ~ os_ln ~
   ("(" ~ os_ln ~ kw_nothing? ~ os_ln ~ ")" | "(" ~ os_ln ~ parameters ~ os_ln ~ ")") ~
   ms_ln ~ kw_returns ~ ms_ln ~ return_type ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? ~
   ms_ln ~ statement ~ (sd ~ statement)* ~
@@ -517,16 +571,32 @@ fn_def = {
 }
 
 // Function signature: declares function interface without implementation
-// Syntax: [import] fn signature identifier(...) returns type [in unit]
+// Syntax: [import] fn signature identifier(...) returns [`copy`] type [of N elements|bytes|chars] [in unit]
 // Example: import fn signature sqrt(x as f64) returns f64
 // Note: Function signatures cannot be exported. Export implementations with 'fn var' instead.
 fn_signature = {
   statement_comments ~
   (kw_import ~ ms_ln)? ~ "fn signature" ~ ms_ln ~ single_identifier ~ os_ln ~
   ("(" ~ os_ln ~ kw_nothing? ~ os_ln ~ ")" | "(" ~ os_ln ~ parameters ~ os_ln ~ ")") ~
-  ms_ln ~ kw_returns ~ ms_ln ~ return_type ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? ~
+  ms_ln ~ kw_returns ~ ms_ln ~ signature_return ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? ~
   (info)?
 }
+
+// The return of an imported signature (LDP-0003 §4.2.11): an optional `copy`
+// return-mode modifier before the type, then the extent clause that binds the
+// result's count to a parameter. An array written `array of T of n elements`
+// already carries its extent inside the type (`extent_clause` above); the
+// `text` / `binary` forms have no array type to attach it to, so they state it
+// after the whole return type (`of n bytes` / `of n chars`).
+signature_return = { (kw_copy ~ ms_ln)? ~ return_type ~ ffi_extent_clause? }
+
+ffi_extent_clause = {
+  ms_ln ~ "of" ~ ms_ln ~ expression ~ (ms_ln ~ "by" ~ ms_ln ~ expression)* ~
+  ms_ln ~ ffi_extent_word
+}
+// `bytes` counts a `binary`'s octets and `chars` a `text`'s code points
+// (§3.3.2); both need the same word-boundary guard as `elements`.
+ffi_extent_word = { ("elements" | "bytes" | "chars") ~ !identifier_continue }
 
 return_stmt = { statement_comments ~ kw_return ~ (ms ~ expression)? ~ (info)?}
 
@@ -540,12 +610,19 @@ decl_symbol = { kw_decl ~ ms_ln ~ single_identifier ~
 (ms_ln ~ kw_as ~ ms_ln ~ type_name)? ~
 (ms_ln ~ kw_in ~ ms_ln ~ unit)? }
 
-// Variable definition: declares and initializes a variable with a value
-// Syntax: [export|import] var identifier [as type] [in unit] = expression
+// Variable definition: declares a variable, with or without an initializer.
+// Syntax: [export|import] var identifier [as type] [in unit] [= expression]
 // Example: var x as u8 = 5
+//
+// The initializer is optional in the grammar so that a declaration whose whole
+// value is its stated shape (`var m as 2D array of i32 of 0 by 5 elements`) can
+// be written at all (LDP-0003 §2.1.11). Semantic analysis accepts a missing
+// initializer only for a zero-product array with constant extents; every other
+// declaration still needs one (complete initialisation, ARCHITECTURE §5.10).
 var = {
   statement_comments ~
-  ((kw_export | kw_import) ~ ms_ln)? ~ var_symbol ~ os ~ "=" ~ os ~ expression ~
+  ((kw_export | kw_import) ~ ms_ln)? ~ var_symbol ~
+  (os ~ "=" ~ os ~ expression)? ~
   (info)?
 
 }
@@ -564,8 +641,11 @@ unsafe_decl = {
 // Composite types that group multiple fields together.
 // Like C struct, simpler than C++ class.
 
-// Type field definition
-type_field = { (kw_private ~ ms_ln)? ~ single_identifier ~ ms_ln ~ kw_as ~ ms_ln ~ type_name ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? ~ (info)?}
+// Type field definition. `inline` is a field-only type modifier (LDP-0003 §4.2.11):
+// `values as inline array of i32 of 3 elements`. It is not accepted in a `var`, a parameter,
+// or a return type, because the production lives only here.
+type_field = { (kw_private ~ ms_ln)? ~ single_identifier ~ ms_ln ~ kw_as ~ ms_ln ~ (inline_word ~ ms_ln)? ~ type_name ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? ~ (info)?}
+inline_word = { "inline" ~ !identifier_continue }
 
 // Type definition: groups multiple typed fields
 // Syntax: [export] type identifier
@@ -724,6 +804,33 @@ value_at_assign = {
   (info)?
 }
 
+// ==================== RESIZING ====================
+// `grow` / `shrink` change the live count of an owning array (LDP-0003 §2.1.8).
+// A rank-1 array keeps the plain form; a rectangular array names the dimension,
+// which is a compile-time constant in 1..rank.
+//
+// `grow` takes a **value** (whose element count is the amount) or a uniform-fill
+// **clause** (`by 3 elements filled with 0`). The explicit-count form
+// `grow xs by 3 = [7, 8]` is no longer accepted (§2.1.8).
+
+resize_target = { single_identifier ~ ("." ~ single_identifier)* ~ arr_index? }
+resize_dimension = { kw_dimension ~ ms_ln ~ int ~ ms_ln ~ "of" ~ ms_ln }
+
+grow_fill_clause = { expression ~ (ms_ln ~ "by" ~ ms_ln ~ expression)* ~ ms_ln ~ element_word ~ fill_tail }
+
+grow_stmt = {
+  statement_comments ~
+  kw_grow ~ ms_ln ~ resize_dimension? ~ resize_target ~ ms_ln ~ kw_by ~ ms_ln ~
+  (grow_fill_clause | expression) ~
+  (info)?
+}
+
+shrink_stmt = {
+  statement_comments ~
+  kw_shrink ~ ms_ln ~ resize_dimension? ~ resize_target ~ ms_ln ~ kw_by ~ ms_ln ~ expression ~
+  (info)?
+}
+
 
 // Error stack statements (write/warn placed before generic stdout/stderr via ordered choice)
 error_push_stmt   = { "add error" ~ ms ~ expression }
@@ -770,7 +877,7 @@ test_suite = {
 
 // Statement categories
 var_and_declaration_statement = _{ use_stmt | type_def | enum_def | var | unsafe_decl | fn_signature | fn_def }
-imperative_statement = _{ compound_assign | value_at_assign | assign | release_stmt | fn_call | exit_program }
+imperative_statement = _{ grow_stmt | shrink_stmt | compound_assign | value_at_assign | assign | release_stmt | fn_call | exit_program }
 conditional_statement = _{ if_stmt | when_stmt | switch_stmt | match_stmt }
 noop_statement = _{ move_on_stmt | missing_code_stmt | on_exit_stmt }
 looping_statement = _{ loop_stmt | return_stmt | exit_loop | rewind | assert_stmt }

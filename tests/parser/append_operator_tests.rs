@@ -1,7 +1,4 @@
-#[path = "../common/mod.rs"]
-mod common;
-
-use common::parse_fully;
+use crate::common::parse_fully;
 use lale::Rule;
 
 /// Tests for the append operator (~) in the Lale grammar.
@@ -83,7 +80,7 @@ fn test_append_with_invert() {
 
 #[test]
 fn test_append_with_size_of() {
-  assert!(parse_fully(Rule::expression, "#size of a ~ #size of b").is_ok());
+  assert!(parse_fully(Rule::expression, "size of a ~ size of b").is_ok());
 }
 
 #[test]

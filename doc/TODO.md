@@ -18,33 +18,56 @@ convenience only and may change.
 6. Multiple trailing comments — Small (~0.5–1 d) — _after #2_
 7. Compile-time `allocate`/`release` pairing lint — Small (~1 d)
 8. LSP code actions — Small (~1–2 d)
-9. `pointer to` behind `unsafe` — Small–Medium (~1–2 d)
-10. Integer power (integer fast path) — Small–Medium (~1–2 d)
-11. User-specified numeric formatting — Medium (~2–4 d)
-12. Compile-time `#when` / `#match` / `#switch` — Medium (~2–4 d)
-13. Named arguments for type constructors — Medium (~2–4 d)
-14. LSP go-to-definition (cross-file) — Medium (~2–4 d)
-15. LSP go-to-references — Medium (~2–4 d)
-16. LSP rename symbol — Medium (~2–3 d) — _after #15_
-17. LSP formatting — Medium (~2–4 d)
-18. Additional stdlib functions — Medium (~3–5 d)
-19. Arena/region-based allocation — Medium–Large (~3–7 d)
-20. ✅ ~~Runtime-error formatting in the IR (AOT/self-hosting consistency)~~ — Medium–Large (~3–7 d)
-21. Remaining constant-propagation extensions — Medium–Large (~3–7 d) — _after #10, #12_
-22. Narrow integer widths — Large (~1–2 w)
-23. `v3_store`/`v3_load` bridge — Large (~1–2 w)
-24. Review error reporting pipeline — Large (~1–2 w)
-25. Resource types with destructors — Large (~1–2 w)
-26. Little-endian ABI enforcement — Small (~0.5–1 d) — _blocked on #23_
-27. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #24 (soft)_
+9. ✅ ~~Nested field-assignment target diagnostics~~ — Small (~0.5–1 d) — [T-048]
+10. A failing `assert` aborts with an interpreter error instead of its message — Small (~0.5 d) — [T-053]
+11. ✅ ~~An enum payload that is a struct with more than one `text` leaks all but the first~~ — Small (~0.5–1 d) — [T-054]
+12. ✅ ~~Struct-field assignment aliases a stored value and leaks the old field~~ — Small (~0.5–1 d) — [T-055]
+13. `pointer to` behind `unsafe` — Small–Medium (~1–2 d)
+14. Integer `^` stores a float under an integer result type — Small–Medium (~1–2 d) — [T-005]
+15. ✅ ~~Dependency-module semantic diagnostics are dropped~~ — Small–Medium (~0.5–1 d) — [T-045]
+16. ✅ ~~`#unit of` over any expression~~ — Medium (~1–2 d) — [T-046]
+17. Reciprocal unit spellings — Medium (~1–2 d) — [T-047] — _after #16_
+18. ✅ ~~Enum payload tagged-union layout~~ — Medium (~2–4 d) — [T-044] — _unblocked enum-variant array fields_
+19. User-specified numeric formatting — Medium (~2–4 d)
+20. Compile-time `#when` / `#match` / `#switch` — Medium (~2–4 d)
+21. Named arguments for type constructors — Medium (~2–4 d)
+22. LSP go-to-definition (cross-file) — Medium (~2–4 d)
+23. LSP go-to-references — Medium (~2–4 d)
+24. LSP rename symbol — Medium (~2–3 d) — _after #23_
+25. LSP formatting — Medium (~2–4 d)
+26. Enforce the module API at call sites — Medium (~2–4 d) — [T-049] — _after [T-007] and [T-031] item 5_
+27. Additional stdlib functions — Medium (~3–5 d)
+28. Arena/region-based allocation — Medium–Large (~3–7 d)
+29. ✅ ~~Runtime-error formatting in the IR (AOT/self-hosting consistency)~~ — Medium–Large (~3–7 d)
+30. Remaining constant-propagation extensions — Medium–Large (~3–7 d) — _after #14, #20_
+31. Narrow integer widths — Large (~1–2 w)
+32. AOT materialises values in canonical little-endian — Small (~0.5–1 d) — _once AOT exists_
+33. Review error reporting pipeline — Large (~1–2 w)
+34. Resource types with destructors — Large (~1–2 w)
+35. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #33 (soft)_
+36. ✅ ~~Module-level constants: both array forms fold~~ — [T-050]
+37. ✅ ~~Stale bounds-check and implementation-status documentation~~ — Small (~0.5 d) — [T-051]
+38. ✅ ~~Assigning a non-optional value to an optional scalar silently clears it~~ — Small (~0.5–1 d) — [T-056] — **1.0.0 gate**
+39. ✅ ~~ABI descriptor stability across compiler versions is not stated~~ — Small (~0.5 d) — [T-057]
+40. ✅ ~~A write through a reference or field is reported “unused”~~ — Small (~0.5 d) — [T-058]
 
 Notes on the non-obvious placements:
 
 - **#6 after #2** — the trailing-comments change should follow the comment-representation decision to avoid rework.
-- **#16 after #15** — rename is built on go-to-references (hard dependency).
-- **#21 after #10 and #12** — `pow` folding must match integer-power semantics, and `eval_const_value` consolidation assumes `#switch` exists.
-- **#26 after #23** — Little-endian enforcement is trivial _but_ it can't be done until the `v3_store`/`v3_load` bridge lands (hard dependency). It jumps the Large items only because its prerequisite is also Large.
-- **#27 after #24** — the audit is a _soft_ "ideally after" the error-pipeline refactor; if you'd rather run it at the next release boundary regardless, it can move up to the Medium tier.
+- **#9 is the diagnostic only** — extending assignment targets to the full postfix chain is [T-032] row 4, which this fix does not wait for.
+- **#11 and #12 come from the LDP-0003 verification pass** — both are pre-existing ownership defects found while closing the aggregate-copy cleanup; they are small and independent of the array work.
+- **#15 does not wait for #33** — a dependency module's dropped diagnostics are a local pipeline defect; the wider error-reporting refactor is not a prerequisite.
+- **#17 after #16** — satisfied: [T-046] is closed, so a reciprocal unit's
+  observable `#unit of` check exists; the grammar addition can land on its own.
+- **#18 unblocks the enum-variant half of the LDP-0003 array work** — array-typed variant fields stay gated until the payload slot can hold a descriptor; the same layout fixes the existing `text` variant payload failure.
+- **#24 after #23** — rename is built on go-to-references (hard dependency).
+- **#26 after [T-007] and [T-031] item 5** — enforcing the module API where a call is resolved needs the signature-keyed lookup and the `use` vs `import fn` decision.
+- **#30 after #14 and #20** — `pow` folding must match integer-power semantics, and `eval_const_value` consolidation assumes `#switch` exists.
+- **#35 after #33** — the audit is a _soft_ "ideally after" the error-pipeline refactor; if you'd rather run it at the next release boundary regardless, it can move up to the Medium tier.
+- **#38–#40 come from the LDP-0003 review follow-up** — #38 is a 1.0.0
+  gate and should be scheduled with #11/#12 despite its position; the three
+  entries are appended rather than inserted so the existing cross-references in
+  these notes stay valid.
 
 ## Next Priority Features (ranked by impact)
 
@@ -188,8 +211,7 @@ The following items must be resolved before Lale 1.0.0.
 The interpreter's SSA registers hold integers as `Value::Int(i64)` /
 `Value::Uint(u64)` regardless of declared width. The main `Store`/`Load`
 instructions use the field-based `MemoryManager`, which does not truncate
-to `i8`/`i16`/`i32`. Width-aware truncation only exists in the FFI
-`v3_store`/`v3_load` path.
+to `i8`/`i16`/`i32`.
 
 Result: under `--unchecked-overflow`, `127 as i8 + 1` prints `128` instead
 of wrapping to `-128`. The addition wraps at 64 bits in the register and is
@@ -197,8 +219,7 @@ never truncated at the declared width.
 
 #### Fix
 
-Make the main data path width-aware. Either route `Store`/`Load` through
-`v3_store`/`v3_load` (raw bytes) or teach `MemoryManager::store`/`load` to
+Make the main data path width-aware: teach `MemoryManager::store`/`load` to
 truncate/sign-extend using the value's declared `IrType`. This touches the
 core memory representation and should be a dedicated pass.
 
@@ -214,7 +235,7 @@ Large (~1–2 weeks) — touches the core `Store`/`Load` memory representation a
 
 #### Depends on
 
-None required — standalone via teaching `MemoryManager` to truncate. The alternative raw-bytes route reuses the `v3_store`/`v3_load` bridge [T-010]: direct on that bridge, indirect on its metadata system.
+None required — standalone via teaching `MemoryManager` to truncate.
 
 4. **[T-004] Euclidean remainder for negative operands** ✅ Resolved
 
@@ -228,37 +249,54 @@ None required — standalone via teaching `MemoryManager` to truncate. The alter
    - Documented in `doc/lale.md` (Operators) and `doc/ARCHITECTURE.md` (§4.5.7a).
    - Tests: const-eval unit test `signed_rem_is_euclidean` and integration test `test_remainder_is_euclidean` cover `-5 % 3 == 1`, `5 % -3 == 2`, `5 % 3 == 2`, `-5 % -3 == 1`.
 
-5. **[T-005] Integer power returns integer and traps on negative exponent**
+5. **[T-005] Integer `^` stores a float value under an integer result type**
 
 #### Status
 
-🔴 Not started
+🔴 Not started — correctness
 
 #### Problem
 
-`^` is already exponentiation (not XOR), but `Pow` always produces an
-`f64`, so `2 ^ 3` yields `8.0`. A mathematically oriented language should
-return an integer for an integer base and non-negative integer exponent, and
-trap on a negative exponent for integer bases (which would otherwise be a
-fraction).
+`^` is exponentiation (not XOR). IR generation emits `Pow` with the **integer
+result type**, while the interpreter converts both operands to `f64` and
+produces a `Float`. An integer-typed power therefore stores the
+floating-point bit pattern: `var p as i32 = 2 ^ 3` reads back as `1090519040`,
+not `8`. The declared type and the runtime value disagree, so the result is not
+merely imprecise — it is unrelated to the operands. A floating-point base is
+unaffected (`2.0 ^ 3.0` is `8`).
+
+This also blocks integer `^` in a module-level constant initialiser
+(LDP-0003 §2.1.6): folding it would bake the wrong value, so the gate keeps
+rejecting it. Once the result type is fixed, the folder can admit it.
 
 #### Fix
 
-Add integer fast-path semantics to `Pow` (or a distinct integer-power path in
-IR gen), and reject/trap negative exponents on integer operands.
+Two coherent options; they differ in language surface, not in effort:
+
+1. **Integer result for an integer base** (recommended). Add an integer power
+   path (checked exponentiation by squaring, `O(log n)`), trap on a negative
+   exponent for an integer base, and keep `Pow` for floating-point operands.
+   Then `2 ^ 3` is `8`, and integer `^` becomes foldable.
+2. **Floating-point only.** Reject an integer base for `^` at semantic
+   analysis. Cheaper, but removes integer exponentiation from the language.
 
 #### Tests
 
-- `2 ^ 3` has integer type and value `8`.
-- `2 ^ -1` traps for integer base.
+- `2 ^ 3` in an `i32` context has value `8` (not `8.0`, not `1090519040`).
+- `2 ^ -1` traps for an integer base.
+- `2 ^ 3` in an `f64` context still yields `8`.
+- A module-level `var p as i32 = 2 ^ 3` folds to `8` once the result type is
+  fixed (the gate's admission then follows the folder).
 
 #### Effort
 
-Small–Medium (~1–2 days) — integer fast path for `Pow` plus a negative-exponent trap across IR, interpreter, and const-eval.
+Small–Medium (~1–2 days) — integer fast path for `Pow` plus a negative-exponent
+trap across IR, interpreter, and const-eval.
 
 #### Depends on
 
-None required. Should stay consistent with `pow` folding in [T-019].
+None required. The const-eval `pow` fold ([T-019]) should mirror whichever
+option is chosen; option 1 also unblocks the integer-`^` initialiser.
 
 6. **[T-006] `abs` of a signed minimum must trap or widen**
 
@@ -349,56 +387,37 @@ None. Overlaps Additional stdlib functions [T-001].
 
    `roadmap.md` §3.2 item 1 (language semantics cleanup).
 
-9. **[T-009] Matrix types (built-in `matN` / `matNxM`)**
+9. **[T-009] Matrix operations — retired (matrices are rank-2 arrays)**
 
    #### Status
 
-   🔴 Not started — tracked in `roadmap.md` §3.2 item 11
+   ⚫ Retired — superseded by LDP-0003 §3.7 (dynamic arrays and views)
 
-   #### Design direction
+   #### Decision
 
-   Lale already has built-in vector types (`vec2`/`vec3`/`vec4`); the natural extension is
-   built-in matrix types, limited for 1.0.0 to at most 4 elements per dimension and exactly 2
-   dimensions (larger sizes are a non-breaking addition later). Both square and rectangular
-   shapes are allowed: `mat2`/`mat3`/`mat4` (square) and `mat2x3`/`mat2x4`/`mat3x2`/`mat3x4`/
-   `mat4x2`/`mat4x3` (rectangular).
+   No `matN` / `matNxM` type family is planned. A **rank-2 rectangular array** is the
+   matrix representation, and the vector/matrix operations are defined on array operands:
 
-   A matrix is a contiguous fixed-size value (a `mat3` is 9 contiguous elements), exactly like a
-   vector — not a pointer-chasing structure. The IR models every shape with one parameterised
-   type (`Mat { rows, cols, element }`), mirroring `vec2`/`vec3`/`vec4`. This supersedes the
-   earlier "nested `vecN of vecM of T`" idea. I.e., when the matrix type is introduced,
-   "nested `vecN of vecM of T`" shall be rejected. Preferably by semantic analysis instead of
-   the grammar for better error messages.
+   | Operation            | Array form                                              |
+   | -------------------- | ------------------------------------------------------- |
+   | matrix × matrix      | `m * n`, inner extents checked                          |
+   | matrix × vector      | `m * v`                                                 |
+   | transpose            | `transpose(m)`                                          |
+   | determinant          | `determinant(m)` — square, floating-point elements      |
+   | inverse              | `inverse(m)` — optional result, `nothing` when singular |
+   | element-wise `+`/`-` | `a + b`, identical shapes                               |
+   | scalar `*`           | `s * a` / `a * s`                                       |
 
-   Operations are language-level (as `dot`/`cross` are for vectors), with compile-time dimension
-   checking (`matNxK × matKxM → matNxM`, `matNxK × vecK → vecN`): matrix × matrix, matrix ×
-   vector, `transpose`, element-wise `+`/`-`, scalar `*`, and `determinant`.
-
-   **Open sub-point — `inverse`.** A singular matrix has no inverse, and Lale has no exceptions
-   (§5.11), so `inverse` must either return an optional (`mat3?`, §5.17) or trap. Needs a
-   decision. See also the `may fail` annotation, deferred for growing or shrinking arrays
-   (`doc/dynamic_arrays_and_views.md`).
-
-   **Deferred — per-element units.** Lale's units attach to a whole value, so `mat3 of f64 in
-  <m>` gives every element the same unit; real matrices often carry different units per column.
-   For 1.0.0 matrices are unitless (or all-one-unit).
-
-   #### Fix
-   - Add `Mat { rows, cols, element }` to the IR type enum.
-   - Add the `matN` / `matNxM` type names to the grammar (element type via `of T`, like
-     vectors).
-   - Add matrix × matrix / matrix × vector with compile-time dimension checking.
-   - Add `transpose`, `determinant`, and element-wise/scalar operators.
-   - Decide `inverse`'s singular-matrix behaviour (optional vs trap).
-
-   #### Effort
-
-   To estimate.
+   #### What the old design would have added that is not there now
+   - A compile-time element count in the type (`mat3` is a 9-element value). Arrays make
+     the count a **value** (LDP-0003 §2.1.10), checked statically where it is known and at
+     run time otherwise.
+   - Per-element units are still not expressible (units attach to the whole value), exactly
+     as the old entry already noted.
 
    #### Depends on
 
-   None — independent of the dynamic-array redesign (a `matN` is a separate built-in type, not
-   part of the `array of T` type; see `doc/dynamic_arrays_and_views.md`).
+   Nothing — implemented with the LDP-0003 vector/matrix migration.
 
 ### 🟡 Medium Priority: Blocking Future Work
 
@@ -406,7 +425,7 @@ None. Overlaps Additional stdlib functions [T-001].
 
    #### Status
 
-   🟡 In progress — 7 of 9 handlers resolved (see Resolution below). V3 memory migration: complete. All allocations on real heap via `AllocLog`. `MemoryManager` serves as typed‑value cache with regions at every address. No dual‑mode reads, no `unsafe` fallbacks. FFI reads raw bytes directly. `v3_store`/`v3_load` raw‑bytes bridge deferred (requires metadata system).
+   🟡 In progress — 7 of 9 handlers resolved (see Resolution below). V3 memory migration: complete. All allocations on real heap via `AllocLog`. `MemoryManager` serves as typed‑value cache with regions at every address. No dual‑mode reads, no `unsafe` fallbacks. FFI reads raw bytes directly.
 
    #### Source
 
@@ -430,13 +449,12 @@ None. Overlaps Additional stdlib functions [T-001].
 
    ##### Remaining
 
-   (3 items):
+   (2 items):
 
-   | Item                                  | Description                                                                                                                                                                                                                                                                       |
-   | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-   | `v3_store`/`v3_load` raw‑bytes bridge | Store/Load serialise `Value` ↔ bytes. Helpers written but integration blocked — needs a metadata system that distinguishes raw‑byte addresses from `Value`‑enum addresses.                                                                                                        |
-   | `__lale_read_line`                    | ✅ Deferred (same as strto\*). `TODO(AOT)` comment added. Stdin fd=0 support in `read` extern is done. Full stdlib implementation would require byte‑by‑byte reads + dynamic buffer growth — not practical in pure Lale today. When AOT exists, call libc getline/fgets directly. |
-   | `strtod` / `strtol` / `strtoul`       | ✅ Deferred. `TODO(AOT)` comment added. Thin FFI wrappers — AOT would call libc directly.                                                                                                                                                                                         |
+   | Item                            | Description                                                                                                                                                                                                                                                                       |
+   | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | `__lale_read_line`              | ✅ Deferred (same as strto\*). `TODO(AOT)` comment added. Stdin fd=0 support in `read` extern is done. Full stdlib implementation would require byte‑by‑byte reads + dynamic buffer growth — not practical in pure Lale today. When AOT exists, call libc getline/fgets directly. |
+   | `strtod` / `strtol` / `strtoul` | ✅ Deferred. `TODO(AOT)` comment added. Thin FFI wrappers — AOT would call libc directly.                                                                                                                                                                                         |
 
    #### Already Resolved
 
@@ -465,10 +483,11 @@ None. Overlaps Additional stdlib functions [T-001].
 
    ##### Impact
 
-   The 3 remaining items are deferred until AOT: `v3_store`/`v3_load` (needs metadata system),
-   `__lale_read_line` (complex to implement in pure Lale — byte‑by‑byte reads, dynamic buffer
-   growth), and `strtod`/`strtol`/`strtoul` (thin FFI wrappers). All have `TODO(AOT)` comments.
-   The `read` extern already supports fd=0 (stdin) — enough groundwork for AOT.
+   The 2 remaining items are deferred until AOT: `__lale_read_line` (complex to
+   implement in pure Lale — byte‑by‑byte reads, dynamic buffer growth), and
+   `strtod`/`strtol`/`strtoul` (thin FFI wrappers). Both have `TODO(AOT)`
+   comments. The `read` extern already supports fd=0 (stdin) — enough groundwork
+   for AOT.
 
    ##### Resolution Order
 
@@ -476,11 +495,11 @@ None. Overlaps Additional stdlib functions [T-001].
 
    #### Effort
 
-   Large (~1–2 weeks) for the `v3_store`/`v3_load` bridge (needs a metadata system); `__lale_read_line` and `strtod`/`strtol`/`strtoul` are deferred to AOT.
+   None remaining in the interpreter; `__lale_read_line` and `strtod`/`strtol`/`strtoul` are deferred to AOT.
 
    #### Depends on
 
-   None — foundational. Little-endian ABI [T-014] depends on it directly; Narrow integer widths [T-003] only if the raw-bytes route is chosen.
+   None — foundational.
 
 2. **[T-011] Symbol table oddities** 🟡 Partial (reopened Aug 2026)
 
@@ -516,6 +535,49 @@ None. Overlaps Additional stdlib functions [T-001].
    - The IR spec is color-free. The interpreter renders it and wraps it in ANSI color plus a trailing newline at the output boundary (`render_parts_and_abort` / `reject_non_finite` in `src/interpreter.rs`).
    - Added `--color=auto|always|never` (default `auto`, TTY-detected); the legacy `--no-color` flag is preserved and forces `never` (`src/main.rs`, `src/config/mod.rs`).
    - Golden tests assert byte-identical output for bounds, checked-overflow, `NaN`, and infinity traps (`tests/runtime_error_format_tests.rs`).
+
+4. **[T-014] Canonical little-endian must be enforced when values are materialised in memory**
+
+   #### Status
+
+   🟢 Not started — latent until an AOT backend writes values to memory
+
+   #### Source
+
+   `doc/ABI_SPECIFICATION.md` §2 ("Endianness: little-endian") and the future AOT
+   backend.
+
+   #### Severity
+
+   Low today — no multi-byte value is materialised as bytes yet. Binding on AOT
+   from the start.
+
+   #### Problem
+
+   The ABI fixes little-endian, but nothing currently writes a multi-byte number
+   into memory as bytes: the interpreter keeps values as typed `Value`s in
+   `MemoryManager` regions, and its only real-heap writes are byte copies of
+   text/binary payloads. An AOT backend will emit stores, and those stores must
+   produce the canonical byte order rather than the host's, or a little-endian
+   Lale program would behave differently on a big-endian target.
+
+   The former interpreter helpers `v3_store`/`v3_load`, which an earlier version
+   of this item referenced, had no callers and have been deleted.
+
+   #### Fix
+
+   Emit explicit little-endian stores in the AOT backend (or byte-swap on a
+   big-endian target), and add an ABI conformance test asserting the byte order
+   of a multi-byte value written to memory.
+
+   #### Effort
+
+   Small (~0.5–1 day) once AOT code generation exists.
+
+   #### Depends on
+
+   The AOT backend. No longer depends on [T-010]: the interpreter has no
+   raw-byte path.
 
 ### 🟡 Control Flow Simplification (from proposal.md) — ✅ Implemented August 2026
 
@@ -662,42 +724,6 @@ Not registered
 
 Not registered — basic indentation and spacing rules
 
-1. **[T-014] Little-endian canonical ABI documented but not enforced in interpreter**
-
-   #### Status
-
-   🟢 Not started
-
-   #### Source
-
-   `doc/ABI_SPECIFICATION.md` §2 / §5 and `src/interpreter.rs` `v3_store` / `v3_load`
-
-   #### Severity
-
-   Low — documentation/implementation discrepancy; latent on big-endian hosts only.
-
-   #### Problem
-
-   The ABI documentation says Lale is little-endian canonical, but
-   `v3_store`/`v3_load` use host-native `write_unaligned`/`read_unaligned`
-   instead of `to_le_bytes`/`from_le_bytes`. On little-endian hosts (x86/ARM)
-   this is correct by accident; on a big-endian host it would silently produce
-   the host's byte order.
-
-   #### Fix
-
-   Route raw-byte serialization through `to_le_bytes`/`from_le_bytes` (or add
-   an explicit canonical-endianness path) once the `v3_store`/`v3_load` bridge
-   is integrated. Add an ABI conformance test asserting little-endian byte order.
-
-   #### Effort
-
-   Small (~0.5–1 day), but blocked on the `v3_store`/`v3_load` bridge.
-
-   #### Depends on
-
-   Direct: the `v3_store`/`v3_load` bridge [T-010]. Indirect: the metadata system that bridge needs.
-
 ### 📐 Code Quality
 
 1. **[T-015] Review error reporting pipeline — AST build errors block semantic analysis**
@@ -780,33 +806,35 @@ Not registered — basic indentation and spacing rules
    - Fixed the grammar so a leading comment before the _first_ top-level statement attaches as `leading` (the `program` rule's leading `os_ln` no longer swallows it) — `src/grammar/lale.pest`.
    - Added `tests/comment_attachment_tests.rs` covering leading, trailing, and standalone placement (including multiple leading comments and `///` docs).
 
-4. **[T-018] Repeat the deep silent-errors audit (stale)**
+4. **[T-018] Repeat the deep silent-errors audit (current for 0.2.0)**
 
    #### Status
 
-   🟡 Deferred — repeat at the next release boundary
+   🟡 Current for 0.2.0 — repeat at the next release boundary
 
    #### Source
 
-   `doc/silent_errors_audit.md` (audit date 2026-08-05) vs. `Cargo.toml`
-   (`version = "0.1.0"`)
+   `doc/silent_errors_audit.md` (version 0.2.0, audit date 2026-11-21) matches
+   `Cargo.toml` (`version = "0.2.0"`)
 
    #### Problem
 
-   The text-scanner in `lale-validate` (currently **0 HIGH / 11 MEDIUM / 157 LOW**)
+   The text-scanner in `lale-validate` (currently **0 HIGH / 1 MEDIUM / 139 LOW**)
    catches syntactic patterns, but the _manual_ deep audit in
    `doc/silent_errors_audit.md` catches what the scanner misses: empty `catch`
    blocks, `unwrap_or_default`, bare `return` without `add_error()`, and semantic
-   match-arm fall-through. That audit is now stale — it was written against an
-   earlier version and the header carries no version string to compare against
-   the current `0.1.0`.
+   match-arm fall-through. The audit was refreshed for version 0.2.0 (audit date
+   2026-11-21); its header now records the audited version, and its deep-audit
+   rows report 0 HIGH / 0 MEDIUM / 3 LOW. Its header and summary still quote
+   **138 LOW** for the scanner while the scanner now reports **139 LOW**; that
+   one-count discrepancy should be reconciled on the next pass.
 
    #### When to do it
 
    Per `AGENTS.md` §"Deep Audit Reminder on Version Change", a version bump is the
    right cadence — not every commit. At the next release boundary, re-run the
-   full manual audit, update `doc/silent_errors_audit.md`, and (ideally) record
-   the audited version in its header so future drift is detectable automatically.
+   full manual audit, update `doc/silent_errors_audit.md`, and check that its
+   header version matches `Cargo.toml` so drift is detectable automatically.
 
    #### Cross-reference
    - `AGENTS.md` — "Silent Error Tracking" § Rule 2
@@ -839,11 +867,12 @@ Not registered — basic indentation and spacing rules
      JSON-style encoding.
    - **`f16` precision** — the fold core and interpreter treat `f16` as `f64`
      (no half-precision rounding). Proper half-precision semantics are deferred.
-   - **`pow` folding** — `numeric_fold_op` covers `+ - * / % dot` and comparisons,
-     but not `^`; a constant `base ^ exp` is not folded at compile time.
    - **`eval_const_value` consolidation** — the `#switch` compile-time evaluator
      (duplicated in `SemanticAnalyzer` and `OwnedAnalyzer`) overlaps with
      `expr_const_value` and has not been merged.
+
+   Integer `^` is **not** an item here: it is blocked by the runtime
+   representation defect in [T-005], not by the folder.
 
    #### Cross-reference
    - `doc/ARCHITECTURE.md` §4.5.7a (typed folding, "Type coverage", "Still to be wired up")
@@ -853,7 +882,7 @@ Not registered — basic indentation and spacing rules
 
    #### Effort
 
-   Medium–Large (~3–7 days) — aggregate constants (recursive `ConstValue` + encoding) is the bulk; the other four are small.
+   Medium–Large (~3–7 days) — aggregate constants (recursive `ConstValue` + encoding) is the bulk; the other three are small.
 
    #### Depends on
 
@@ -904,15 +933,28 @@ Not registered — basic indentation and spacing rules
 
    Small — append `(info)?` to both rules to match the other statements.
 
-8. **[T-022] `write` / embedded-value serialization of enum values crashes the interpreter**
+8. **[T-022] `write` / embedded-value serialization of enum values crashes the interpreter** ✅ Resolved
 
    #### Status
 
-   🔴 Not started — runtime ICE, pre-existing (unrelated to the `.` member-access unification)
+   ✅ Resolved — the crash is gone and an embedded enum now formats as
+   `Variant(args)`, the same representation `debug` uses.
 
-   #### Problem
+   #### Resolution
 
-   Writing an enum value to output crashes the interpreter with an internal
+   String interpolation used the `__lale_enum_name_<Enum>` helper, which prints
+   the variant name only, while `debug` used `__lale_enum_fmt_<Enum>` and read the
+   payload. Interpolation now calls the same `__lale_enum_fmt_<Enum>` helper
+   (`src/ir_gen.rs`, the embedded-value arm of `generate_string_literal`), so
+   `write "{shape}"` and `debug shape` agree, as `doc/lale.md` documents.
+
+   Tests: `enum_tests::test_array_payload_roundtrip` and the switch-payload tests
+   in `tests/control_flow/switch_tests.rs` cover `write` of a
+   `Named(text)` variant; `debug` coverage already existed.
+
+   #### Original problem
+
+   Writing an enum value to output crashed the interpreter with an internal
    compiler error instead of serializing it. Minimal repro:
 
    ```lale
@@ -921,86 +963,1156 @@ Not registered — basic indentation and spacing rules
    write c
    ```
 
-   produces:
+   produced:
 
    ```text
    internal compiler error: GetFieldPtr: field index 1 out of bounds for struct with 1 fields
      (Rust: src/interpreter.rs:2905)
    ```
 
-   `debug c` works (the debug formatter reads the discriminant via
+   `debug c` worked (the debug formatter reads the discriminant via
    `enum_variants`), but `write`/`stderr`/`log` and string embedded values
-   (`"{c}"`) take the composite-serialization path and crash.
+   (`"{c}"`) took the composite-serialization path.
 
-   #### Root Cause
+   #### Root cause
 
-   `src/interpreter.rs:2905` — the `GetFieldPtr` handler. When the base value is
-   an in-register `Value::Struct`, the handler walks the IR `struct_def` fields
-   accumulating byte offsets and then indexes into the runtime `Value::Struct` by
-   field index. For an enum, the IR struct layout and the runtime struct value
-   disagree on field count for a zero-field variant: the layout exposes a field at
-   index 1 (the payload slot), but the value stores only the discriminant at index
-   0, so `fields.get(1)` returns `None` and hits the `ice!`.
+   `GetFieldPtr` walked the IR `struct_def` fields of an in-register
+   `Value::Struct`, and for an enum the IR layout and the runtime value disagreed
+   on field count. Routing enum output through the existing formatter helper avoids
+   that path entirely for enums.
 
-   #### Evidence it is pre-existing
-
-   The same crash reproduces with the bare variant name (`var c as Color = Red`),
-   which produces a plain `Expr::Identifier` and never touches the `.`-unification
-   `MemberAccess` path. It therefore predates the member-access change.
-
-   #### Proposed fix
-
-   Teach the composite-serialization path to handle enum values the way `debug`
-   already does: read the discriminant, map it to the variant name (and payload
-   fields, if any), and format `VariantName` / `VariantName(jsonFields)`. Do not
-   treat the enum's struct as a plain field list. Fix the `GetFieldPtr`/layout
-   mismatch for enums (either by aligning the runtime value's field count with the
-   layout, or by special-casing enums) so the ICE cannot be reached.
-
-   #### Effort
-
-   Small–Medium (~0.5–1 d) — localize the enum serialization path and mirror the
-   existing `debug` formatting logic; add a regression test for `write` on both a
-   zero-field and a field-carrying variant.
-
-   #### Depends on
-
-   None.
-
-9. **[T-036] Interpreter struct/optional layout does not match the AAPCS64 ABI**
+9. **[T-036] Interpreter optional layout does not match the AAPCS64 ABI** ✅ Resolved
 
    #### Status
 
-   🔴 Not started — ABI conformance gap
+   ✅ Resolved — `T?` now uses the AAPCS64 packing `{ is_present: bool, value: T }`,
+   not the fixed 16-byte `{ is_some @0, value @8 }`.
 
-   #### Source
-
-   `doc/ABI_SPECIFICATION.md` §2 / §5 and `src/interpreter.rs` (struct/optional allocation)
-
-   #### Problem
-
-   The ABI specification documents precise AAPCS64 layout for structs (natural
-   alignment and padding in declaration order) and optionals (`{ is_present: bool,
-value: T }`). The interpreter still allocates structs conservatively (a fixed
-   64 bytes) and optionals as a fixed 16 bytes, regardless of the declared fields.
-   This is consistent for Lale-to-Lale code, but it does not match the documented
-   ABI, so a struct or optional crossing the FFI boundary would not have the
-   layout the spec promises.
-
-   #### Fix
-   - Implement precise AAPCS64 struct/optional layout in the interpreter's memory
-     model (natural alignment, declaration-order padding).
-   - Add ABI conformance tests asserting that the on-heap layout of representative
-     structs and optionals matches the §2 tables (sizes, offsets, padding).
+   #### Done
+   - `Module::type_size_inner` / `type_align_inner` compute the packed layout for
+     `IrType::Optional(inner)` (payload at `align_up(1, align(T))`, size rounded to
+     `align(T)`); `Module::type_align` and `Module::optional_payload_offset` are
+     public (`src/ir/module.rs`).
+   - The interpreter's `MemoryManager::compute_type_size` and `ir_gen::ir_type_size`
+     delegate optional sizing to `Module::type_size` instead of hardcoding 16.
+   - `optional_payload_offset` in `src/interpreter.rs` derives the offset from
+     `Module::optional_payload_offset`, so the intrinsic `Some`/`none` pair and the
+     named `optional_<T>` struct agree by construction.
+   - ABI conformance tests assert sizes/offsets for `i8`/`u16`/`i32`/`i64`/`bool`
+     payloads and for an optional field inside a struct (`src/ir/module.rs`).
+   - `doc/ABI_SPECIFICATION.md` §2 gained the concrete optional layout table and §5
+     dropped the fixed-16-byte gap.
 
    #### Effort
 
-   To estimate.
+   Complete.
 
    #### Depends on
 
-   None directly. Related to the `v3_store`/`v3_load` bridge [T-010] and
-   little-endian enforcement [T-014], the other two ABI-conformance gaps.
+   None directly. Related to little-endian enforcement [T-014], the other
+   ABI-conformance gap.
+
+10. **[T-039] Interpreter `Store` discards the destination type — add type-directed stores**
+
+    #### Status
+
+    🟢 Not started — surfaced by the LDP-0003 2b-ii rename (operator/diagnostic)
+
+    #### Source
+
+    `src/ir/builder.rs` (`IrBuilder::store`), `src/interpreter.rs`
+    (`Instruction::Store` handler, `coerce_load_value`), `src/ir/instructions.rs`
+
+    #### Problem
+
+    The IR `Store` instruction carries a `ty`, but that `ty` is the **value's** type —
+    `IrBuilder::store` derives it from the stored SSA value, not from the destination
+    field — and the interpreter ignores `ty` on `Store` entirely. So a store whose
+    value's Rust variant disagrees with the destination field's declared width is never
+    checked. The load-side `int ↔ uint` normalisation that used to paper over this was
+    removed (LDP-0003 2b-ii); the descriptor producers were corrected to store the
+    right variant (`text`/`binary` `.bytes`/`.chars`, dynamic-array descriptor words),
+    but nothing now **enforces** the invariant, so a future producer can regress
+    silently.
+
+    #### Fix
+    - Give `Store` a destination type (or add `store_typed(val, ptr, dest_ty)`),
+      deriving `dest_ty` from `Module::struct_layout` for struct fields and from
+      `dynamic_array_descriptor_fields` for descriptor words.
+    - Have codegen emit an explicit conversion to `dest_ty` (or have the interpreter
+      normalise to it on store), and make the IR verifier reject a store whose value
+      type is not the destination type.
+    - Keep reinterpretation only where it is intentional: the
+      `unsafe value at p unsafe bitcast` path, not the generic load/store.
+
+    #### Effort
+
+    To estimate.
+
+    #### Depends on
+
+    None directly. Relates to narrow-width enforcement [T-003] and the ABI layout
+    conformance items [T-014] / [T-036]; it completes the LDP-0003 §4.2.16
+    descriptor-field typing story.
+
+11. **[T-040] Reassigning a `text` variable leaks its previous buffer** ✅ Resolved
+
+    #### Status
+
+    ✅ Resolved (2026-11-22). The replaced buffer is released before the new
+    value is stored, for a literal, another variable, and an element read
+    (`s = xs[1]`).
+
+    #### Resolution
+
+    `try_generate_assign` releases the old `text` payload before the store for a
+    whole variable. A `text` held by a struct **field** was the follow-up
+    [T-055] — ✅ fixed (2026-11-27): the field fallback copies a stored owning RHS
+    and releases the overwritten field. A dynamic-array element's `text` is still
+    copied before the release when the value borrows the array. Regression test:
+    `text_reassignment_releases_the_previous_buffer`
+    (`tests/runtime/dynamic_array_tests.rs`). The leak detector reports no
+    `HEAP LEAK`.
+
+    #### Source
+
+    `src/ir_gen.rs` (text assignment) and the `text` aliasing model
+
+    #### Problem
+
+    Assigning a new value to a `text` variable that already holds one —
+    `s = xs[1]`, or the plain scalar case `s = "a"; s = "b"` — overwrites the old
+    value without releasing its buffer. This is the `text` type's own aliasing
+    behaviour, not an array defect: the array is only a new way to produce a
+    `text` value. It leaks one buffer per reassignment.
+
+    #### Fix
+    - Release the replaced `text` buffer before storing the new value, mirroring
+      the array reassignment order (evaluate the new value, release the old, store).
+    - Cover the scalar and the `s = xs[1]` cases.
+
+    #### Effort
+
+    Small.
+
+    #### Depends on
+
+    None directly.
+
+12. **[T-041] `write` of a struct value reaches a `generate_output` ICE**
+
+    #### Status
+
+    🟢 Not started — pre-existing; unrelated to the dynamic-array work
+
+    #### Source
+
+    `src/ir_gen.rs` `generate_output`
+
+    #### Problem
+
+    `write f()` where `f` returns a struct (and therefore `write people[1]` for an
+    `array of Person`) reaches an ICE in `generate_output`; `debug` is the
+    supported path and is leak-free. This predates LDP-0003 and is a general
+    output limitation, not an array defect.
+
+    #### Fix
+    - Give `write` a struct rendering path (or a clear diagnostic) instead of the
+      ICE.
+
+    #### Effort
+
+    Small–Medium.
+
+    #### Depends on
+
+    None directly.
+
+13. **[T-042] Reading a `text` struct field frees it (use-after-free on the next read)**
+
+    #### Status
+
+    🟢 Not started — pre-existing; surfaced while testing structs with inline fields
+
+    #### Source
+
+    `src/ir_gen.rs` (member-access `text` field read and frame cleanup) and the
+    `text` aliasing model
+
+    #### Problem
+
+    Reading a `text` field can release the field's buffer instead of borrowing
+    it. `var p as P = P("hello"); write p.name; write p.name` prints `hello` and
+    then NUL bytes; the first read freed the field. The same aliasing shows up
+    when a `text` parameter is passed to a struct constructor: the callee's frame
+    cleanup frees the parameter, so the returned struct's field is empty. Both
+    reproduce with plain structs and do not involve arrays.
+
+    #### Fix
+    - Make a field read borrow the field's buffer (no release), matching the
+      array element-read rule.
+    - Ensure a constructor copies or moves its parameter instead of aliasing a
+      frame temporary.
+    - Add regression tests for repeated field reads and for a `text` parameter
+      stored into a struct.
+
+    #### Effort
+
+    Medium.
+
+    #### Depends on
+
+    Relates to [T-040] (the `text` ownership model).
+
+14. **[T-043] `value at` on a pointer in test code reaches a symbol-lookup ICE**
+
+    #### Status
+
+    🟢 Not started — pre-existing; surfaced while verifying the suite-scope escape
+    rule
+
+    #### Source
+
+    `src/ir_gen.rs` `IrGenerator::resolve_value_at_type`, and the IR-generation
+    scope for `test case` / `test suite` code
+
+    #### Problem
+
+    `unsafe value at p` reaches an internal compiler error (ICE) when `p` is
+    declared in test code. A case-local pointer reports
+    `value at: variable 'p' not found in symbol manager`; a suite-level pointer
+    reports the same for its own name (`'slot'`). The identical function-local
+    program runs and prints the expected value.
+
+    ```lale
+    test suite S
+        var origin as i32 = 7
+        test case read
+            var p as pointer = pointer to origin
+            assert unsafe value at p == 7
+        end test case
+    end test suite
+    ```
+
+    `resolve_value_at_type` calls `symbols.lookup_var_symbol`, and during IR
+    generation the manager resolves names in module scope: a case local is not a
+    module global, and a suite variable is keyed by its suite name with
+    `is_global = 0`. Neither is found, so the compiler aborts instead of
+    producing code or a diagnostic.
+
+    #### Fix
+    - Resolve the pointer's target type from the IR generator's own scope map,
+      which already tracks case locals and the pushed suite scope, before falling
+      back to the symbol database.
+    - Alternatively, pass the target type from semantic analysis into
+      `generate_value_at` so the lookup is unnecessary.
+    - Keep the ICE only for a genuinely impossible state; a resolvable pointer in
+      test code is a compiler gap, not an internal inconsistency.
+    - Add tests for `value at` on a case-local pointer and on a suite-level
+      pointer.
+
+    #### Effort
+
+    Small–Medium.
+
+    #### Depends on
+
+    None directly. Test-mode code generation only; unrelated to LDP-0003.
+
+15. **[T-044] Enum payloads use a fixed eight-byte-word slot (tagged-union layout)** ✅ Resolved
+
+    #### Status
+
+    ✅ Resolved — an enum value's payload survives construction, storage, copying,
+    returning, matching, and destruction, and a variant may carry an `array of T`.
+
+    #### Resolution
+
+    The enum's struct is a **byte-sized slot**: the discriminant at offset 0 and
+    `ceil(max variant payload bytes / 8)` i64 words after it, so a `text` payload
+    (24 bytes) or a descriptor fits. A variant value converts to its enum type by
+    being written at the start of an enum-sized slot and read back. Variant payload
+    fields are **word-aligned** (`StructDef::word_aligned`, an internal ABI detail),
+    so a sub-word field keeps its value. Everything that reads a payload goes
+    through the **active variant's** layout:
+
+    - `switch` spills the scrutinee into an enum-sized frame slot and loads it
+      back as the variant type, so a field is read at its own ABI offset. Indexing
+      the enum's flat i64 words would shift every field after a multi-word payload
+      (`Named(text)` then `i64` read the `i64` as 0).
+    - `collect_text_allocas` spills the enum value into its slot, loads the slot
+      as the active variant struct, and walks the variant-relative field path to
+      each text leaf, so a **direct** or struct-typed `text` payload is released
+      exactly once (T-054).
+    - `type_owns_dynamic_array` / `type_owns_heap_data` see through an enum to its
+      variants, so an enum that owns a payload is copied and destroyed like any
+      other owning aggregate.
+    - `emit_register_value_destroy` and `clear_enum_value` dispatch on the
+      discriminant to destroy or hand over the active variant's owned fields.
+    - A `switch` payload binding **borrows** the payload (the enum keeps it);
+      `borrowed_bindings` keeps the frame cleanup off it, and a return copies.
+    - A variant constructor **copies** a `text`/owning argument that names a place
+      (a variable, field, or element) instead of moving it, so the source stays
+      valid and the constructed value owns its own buffer.
+    - A fill clause **accepts a variant value** directly: a variant constructor
+      returns a value of the enum type, so `filled with Nothing` needs no `as`.
+    - The enum-variant gate for `array of T` fields is lifted.
+
+    Tests: `tests/declarations/enum_tests.rs` (text and array payload ownership,
+    array-payload round trip, returning an enum local) and the switch payload
+    tests in `tests/control_flow/switch_tests.rs`.
+
+    #### Follow-up and notes
+
+    Follow-up [T-054] — ✅ fixed (2026-11-27): the text pass now walks the active
+    variant's field path and releases every `text` leaf, not only the field's
+    first word. A sub-word payload field (`i8`, `bool`, `u8`) keeps its value
+    because a variant struct is word-aligned (ABI_SPECIFICATION.md §2), and a fill
+    clause accepts a variant value directly: a variant constructor returns a value
+    of the enum type, so `filled with Nothing` needs no `as` conversion.
+
+    #### Original problem
+
+    Every enum type was registered as a struct of `1 + max(field count)` `i64`
+    fields, while each variant was registered with its real field types. A value
+    of an enum type was stored through the variant's layout but loaded through the
+    enum's all-`i64` layout, so any payload wider than eight bytes lost its
+    representation. `Named("x")` (a `text` payload, 24 bytes) already failed, and
+    a dynamic-array variant field stayed gated in semantic analysis.
+
+    #### Source
+
+    `src/ir_gen.rs` (`generate_enum_constructors`, `generate_enum_switch`,
+    `collect_text_allocas`, `clear_enum_value`, `type_owns_*`),
+    `src/semantic_analysis/analyzer.rs` (`visit_enum_def`), and
+    `src/interpreter.rs` (`load_complex_mem`, `store_value`, `store`/`load` per-entry
+    semantics).
+
+    #### Depends on
+
+    None. Unblocks the enum-variant half of the LDP-0003 array work.
+
+16. **[T-045] A dependency module's semantic diagnostics are dropped**
+
+    #### Status
+
+    ✅ Done (2026-11-27) — `main.rs` now accumulates `(module path, error)` and
+    `(module path, warning)` across the compilation-order loop, prints each
+    against the module's own file, and fails compilation on any error. The root
+    analyzer still supplies the results fed to `OwnedAnalyzer`.
+    `test_dependency_module_semantic_error_is_reported` pins the behaviour.
+
+    #### Source
+
+    `src/main.rs` (the per-module analysis loop: only the root module's
+    `get_errors` / `get_warnings` are kept) and the `OwnedAnalyzer` it builds
+
+    #### Problem
+
+    Each module is analysed by its own `SemanticAnalyzer` against the shared
+    `SqliteSymbolManager`, but the loop assigns `root_errors` and
+    `root_warnings` only when `module_id.path() == canonical_source`. Every
+    diagnostic produced while analysing a `use`d module is discarded, so a
+    dependency that breaks a language rule compiles silently. Reproduced with
+    a module carrying `export C fn bad_array(xs as array of i32)`, a `text`
+    parameter, and an enum parameter: importing another symbol from it printed
+    the program's output with no error. The rules re-checked during IR
+    generation still fail (`export C fn` added that backstop for the C-ABI rules),
+    but every other rule — escape checks, freeze, units, element types — is
+    unprotected in dependency modules. The loop already has each module's
+    display name, so the information to report at the right file exists.
+
+    #### Fix
+    - Accumulate `(module display name, SemanticError)` across the
+      `compilation_order` loop (and the same for warnings), then print and
+      fail on a non-empty collection, using the module's own path instead of
+      the root's `display_name`.
+    - Keep the root analyzer's results as the ones fed to `OwnedAnalyzer` for
+      code generation; it already sees the whole shared database.
+    - Add an integration test: a `use`d module with a semantic error must fail
+      compilation and name that module.
+
+    #### Effort
+
+    Small–Medium (~0.5–1 d) for the reporting change. The open risk is that an
+    existing dependency (stdlib, builtins) relies on its diagnostics being
+    ignored; the new test and a full run will show that.
+
+    #### Depends on
+
+    Related to [T-015] (error-reporting pipeline).
+
+17. **[T-046] `#unit of` ICEs on anything but a global or a member field** ✅ Resolved
+
+    #### Status
+
+    ✅ Resolved (2026-11-22) — an expression operand works, so LDP-0003 P1.10
+    and M1.01 are unblocked. The original restriction was structural: the
+    `UnitComputer` runs in semantic analysis, while the `#unit of` lowering
+    lived in IR generation, which resolved only identifiers and member fields;
+    a local had no unit at that layer and any other expression had no lowering
+    at all.
+
+    #### Source
+
+    `src/ir_gen.rs` (`unit of` / `UnitOf` expression generation) and the
+    semantic analysis that should fold the operand's unit
+
+    #### Problem
+
+    `#unit of` resolves only an identifier bound to a **global** and a member
+    field. A function-local variable reaches `internal compiler error: unit of
+operator applied to undefined variable 'x'`; a function call
+    (`#unit of determinant(m)`) reaches `internal compiler error: unit of
+operator on non-identifier expression`. The proposal's acceptance matrix
+    uses exactly those spellings: **P1.10** (`#unit of determinant(m)` is
+    `<K³>`) and **M1.01** ("verify with `#unit of` at compile time"). The unit
+    _semantics_ are correct and tested through declared types
+    (`var d as f64 in <K*K*K> = determinant(k3)`), so the matrix cannot be run
+    as written, but no unit is computed wrongly.
+
+    #### Fix
+    - Fold `#unit of` in semantic analysis (where `UnitComputer` already runs)
+      for every expression and emit a compile-time text constant; keep an IR
+      path only for what the analyzer cannot decide.
+    - Cover a local variable, a function call, a member field, an index chain,
+      and a binary operation; keep the existing global behaviour.
+    - Add P1.10 and M1.01 in their proposal spelling.
+
+    #### Effort
+
+    Medium (~1–2 d).
+
+    #### Depends on
+
+    LDP-0003 §3.7 / §7.6 / §7.8. Related to the extraction-operator notes in
+    [T-037], which assume `#unit of` is a read-only query.
+
+18. **[T-047] Reciprocal unit spellings cannot be written**
+
+    #### Status
+
+    🟢 Not started — pre-existing; surfaced while implementing LDP-0003's determinant/inverse work
+
+    #### Source
+
+    `src/grammar/lale.pest` (the `unit` / `unit_symbol` rules) and
+    `src/semantic_analysis/unit_computer.rs`
+
+    #### Problem
+
+    The unit computer produces reciprocal units — `inverse(m)`'s elements
+    carry the reciprocal of the element unit (LDP-0003 §3.7) — but the source
+    grammar has no spelling for one: `var k as f64 in <1/K> = 0.5` is a parse
+    error. A reciprocal unit can therefore only be observed indirectly (an
+    assignment to a product that cancels it, as
+    `determinant_and_inverse_follow_the_unit_rule` does), never declared, and
+    once [T-046] lands the proposal's own check `#unit of inverse(m)` would
+    have no readable spelling to compare against `<1/K>`.
+
+    #### Fix
+    - Accept the intended spelling `<1/K>` in the unit grammar (a leading
+      `1/`, or an equivalent `^-1` suffix), normalize it in `UnitComputer`,
+      and make the two forms compare equal.
+    - Keep precedence consistent with `/` and `^` (`1/kg/m/s^2`,
+      `1/(kg*m)`).
+    - Tests: declare a reciprocal unit; pass it to a parameter; assert
+      `#unit of` after [T-046].
+
+    #### Effort
+
+    Medium (~1–2 d).
+
+    #### Depends on
+
+    The grammar is independent; the observable `#unit of` check follows
+    [T-046].
+
+19. **[T-048] Nested field assignment targets are rejected with a misleading diagnostic** ✅ Resolved
+
+    #### Status
+
+    ✅ Resolved (2026-11-22). A nested field path is rebuilt from the root value:
+    an owning element, a whole field, a nested `inline` field, a nested `text`
+    field, and `grow`/`shrink` all reach the origin.
+
+    #### Source
+
+    the assignment-target grammar and `SemanticAnalyzer::visit_assign`'s target
+    typing
+
+    #### Problem
+
+    A chain of fields cannot be assigned: `o.inner.name = 9` — two struct
+    fields, no array involved — reports `Type mismatch in assignment to 'o':
+variable has type 'Outer' but value has type 'unknown'. Use explicit
+conversion: 9 as Outer`. The value is a plain `i32` literal, and the
+    target path was not resolved, so the error blames the outermost variable
+    and suggests an impossible conversion (`9 as Outer`). The same read
+    (`o.inner.name`) works, and `x[i].field = 9` is a parse error. [T-032]
+    row 4 tracks the read/assign postfix mismatch; this item records the
+    **diagnostic** defect and the field·field·index shape
+    (`o.inner.items[2] = 9`).
+
+    #### Fix
+    - Report an unresolved target path by naming the segment that failed,
+      instead of a type mismatch against the first segment.
+    - Extend assignment targets to the same postfix chain as expressions
+      (tracked as [T-032] row 4).
+    - Tests: `o.inner.name = v` (assign and read), `o.inner.items[2] = v`,
+      `x[i].field = v`, and the diagnostic for an unresolvable chain.
+
+    #### Effort
+
+    Small for the diagnostic; the target extension is [T-032] row 4.
+
+    #### Depends on
+
+    [T-032] row 4 for the full feature. The diagnostic can be corrected on its
+    own.
+
+20. **[T-049] The module API is not enforced at call sites**
+
+    #### Status
+
+    🟢 Not started — pre-existing; surfaced by the LDP-0003 `export C fn` work
+
+    #### Source
+
+    `SemanticAnalyzer` call resolution and
+    `SqliteSymbolManager::lookup_function` (`WHERE simple_name = ?1 LIMIT 1`)
+
+    #### Problem
+
+    A call resolves any function in the shared symbol database by simple name,
+    not by what the current module defined or imported. A module that `use`s
+    one symbol from another can therefore call any other function of that
+    module — and, because the database is process-wide, a function of any
+    loaded module — without importing it. The `use` export list is enforced
+    for `use` statements, not for calls. For the LDP-0003 `export C fn` work this means the
+    C/Lale split is enforced through `use` only: a C-ABI export is absent from
+    a module's export list, but a direct call still resolves.
+
+    #### Fix
+    - Resolve a call against the current module's own definitions, its
+      imported symbols, and the builtins; otherwise report that the symbol
+      was not imported.
+    - Keep module-qualified access (`math.double`) as the explicit path.
+    - Relates to [T-007] (signature-keyed lookups) and [T-031] item 5 (`use`
+      vs `import fn`).
+
+    #### Effort
+
+    Medium (~2–4 d).
+
+    #### Depends on
+
+    [T-007] (the lookup key) and [T-031] item 5 (the `use` / `import fn`
+    decision).
+
+21. **[T-050] Module-level constants: both array forms fold**
+
+    #### Status
+
+    ✅ Done (2026-11-22) — **§2.1.6 is complete**: the rule is enforced, every
+    admitted initialiser is emitted as static data (module load allocates
+    nothing), and every constant-in-principle form the clause covers — arrays
+    included — folds. The folder extension of the same date added shifts,
+    bitwise operators, `invert`, floating-point `^`, text `~`, `size of`,
+    constant aggregate reads, and `value of` over a present constant optional
+    (scalar or aggregate payload).
+
+    Two exclusions remain, both general (non-array) limitations: an integer `^`
+    (a runtime representation bug, tracked under Code Quality) and a member read
+    rooted at a struct/enum global.
+
+    #### Source
+
+    `src/semantic_analysis/analyzer.rs` (`needs_constant_global_initializer` /
+    `is_constant_initializer`, seed mutation tracking) and the IR constant
+    folder (`element_constant` / `dynamic_array_constant` in `src/ir_gen.rs`).
+
+    #### Problem
+
+    §2.1.6 requires a module-level `var` initialiser to be a compile-time
+    constant. Historically `var nums as array of i32 = [make(), 2]` and
+    `var x as i32 = make()` were both accepted and constructed at module load.
+
+    #### Done (2026-11-22)
+    - Gate: the scalar family, `text`, `binary`, optional variants, and arrays.
+    - Fixture migration: about 240 fixtures migrated in one increment.
+    - **Array seed copies**: `var copy as array of T = seed` folds by copying the
+      seed's static initialiser. The analyzer admits it only when `seed` is a
+      constant array global that is never reassigned, grown, shrunk, aliased
+      (`ref to` / `pointer to` / a `ref` argument / reading `.ptr`),
+      element-written, or exported anywhere in the module. The check is deferred
+      to the end of the module, so a write in a later function still counts.
+    - **Enum arrays**: `[Nothing as Thing, Named("x") as Thing]` folds through a
+      new `Constant::Variant` (IR model, printer/parser, interpreter
+      materialiser). The variant's discriminant and payload words match the
+      runtime constructor's layout, so a folded value reads back identically. A
+      uniform fill of a variant (`of 10 elements filled with Point`) folds
+      through the same path; a typed element position supplies the enum type,
+      so the `as Enum` conversion is optional there.
+    - **Aggregate reads**: `xs[2]`, a row (`m[2]`), a struct field of an element
+      (`pts[2].x`), `size of` (text literal / constant text / constant array /
+      any typed value's ABI storage size — a struct, enum, or optional
+      included), and `value of` over a present constant optional all fold. Read
+      mutation is checked at the end of the module, like a seed copy.
+    - **Optional constants**: `Constant::Optional` (IR model, printer/parser,
+      interpreter materialiser) makes an optional global's initialiser static:
+      `optional some 5` / `optional none`, including an optional array literal.
+      That fixed a latent crash: `var o as i32? = 5 as i32?` used to emit
+      `const i32? 5`, which no store can place.
+    - **Bit-oriented and textual folds**: shifts, bitwise `and`/`or`/`xor`,
+      `invert`, floating-point `^`, and text `~` fold through the shared
+      `const_eval` core in both folders, so the gate and the IR agree. The
+      declared type is threaded into the IR folder, so nested bare-literal
+      arithmetic (`(5 + 5) * 2`) folds too.
+    - **Latent bugs fixed**: an element or field write stored the written value
+      as the root variable's constant (`seed[1] = 9` made `seed` look like
+      `Int(9)`); only a whole-variable assignment updates the constant now. And
+      a `var` declared inside a loop body no longer keeps its initialiser's
+      constant (nor is it gate-checked), because it is re-initialised on every
+      iteration.
+    - **`size of` used a scalar default**: the old helper fell back to 8 bytes for
+      any type outside its scalar table, so `size of` a 12-byte struct reported 8. It now reads the module's ABI layout, which also makes aggregate sizes
+      foldable; an operand with no type of its own (a bare array or numeric
+      literal) is a compile-time error instead of a meaningless default.
+    - Tests in `tests/runtime/static_folding_tests.rs`: static seed copies, copy
+      independence, mutation/alias/grow rejections, enum arrays (text and scalar
+      payloads), bit/shift/power/concat folding, `size of`, aggregate reads,
+      constant optionals, and the IR round-trip.
+
+    #### Not folded (conservative)
+
+    An integer `^` is not folded: the interpreter converts both operands to
+    `f64` while the instruction keeps the integer result type, so a folded value
+    would disagree with the program. A member read rooted at a struct or enum
+    global (whose initialiser need not be constant) is not folded either
+    ([T-052]). Both are general limitations, not array ones; each needs a
+    semantic fix or folder support before the gate can admit it.
+
+    #### Effort
+
+    Done.
+
+    #### Depends on
+
+    Nothing.
+
+22. **[T-051] Bounds-check and implementation-status documentation is stale**
+
+    #### Status
+
+    ✅ Done (2026-11-22) — documentation only
+
+    #### Source
+
+    `doc/ARCHITECTURE.md §5.12`; `doc/proposals/LDP-0003-dynamic-arrays-and-views.md`
+    §4.1 / §8.1.1.
+
+    #### Problem
+
+    `ARCHITECTURE.md §5.12` said bounds checks are debug-only, but the
+    interpreter also traps under `--release` (matching LDP-0003 §2.1.4). The
+    proposal's §4.1 and §8.1.1 still said nothing was implemented.
+
+    #### Done
+    - `ARCHITECTURE.md §5.12` states that bounds checking is always on, in debug
+      and release builds alike.
+    - LDP-0003 §4.1 is labelled as the historical gap list, and §8.1.1 records
+      the 1.0.0 completion state.
+
+23. **[T-052] A member read of a constant struct/enum global does not fold**
+
+    #### Status
+
+    🟢 Not started — coverage only; the read is rejected, never wrong
+
+    #### Source
+
+    `src/semantic_analysis/analyzer.rs` (`needs_constant_global_initializer`,
+    `is_constant_aggregate_read`) and `IrGenerator::constant_aggregate` /
+    `element_constant` in `src/ir_gen.rs`.
+
+    #### Problem
+
+    A module-level initialiser may read out of a constant array global, including
+    a field of one of its elements, but the same field read rooted at a plain
+    struct or enum global is rejected:
+
+    ```lale
+    type Point
+        x as i32
+        y as i32
+    end type
+
+    var pts as array of Point = [Point(1, 2), Point(3, 4)]
+    var a as i32 = pts[2].x        // folds
+
+    var p as Point = Point(1, 2)
+    var b as i32 = p.x             // rejected: "computed when the program runs"
+    ```
+
+    The cause is the rule, not the folder: `needs_constant_global_initializer`
+    covers scalars, `text`, `binary`, and arrays, but not a named aggregate. A
+    struct or enum global may therefore be built at module load from runtime
+    values, so its fields are runtime facts at every use and the gate must reject
+    the read. The folder can already materialise a `Constant::Struct` /
+    `Constant::Variant`, so the IR side is ready.
+
+    This is a coverage limit, not a soundness bug. It is not array-related (the
+    array-rooted form works), and it does not block LDP-0003 §2.1.6, whose clause
+    is enforced.
+
+    #### Fix
+
+    Two options, differing in language surface:
+
+    1. **Track constant aggregate bindings (additive).** Record the name of a
+       module-level struct/enum global whose own initialiser is a constant
+       constructor — the same pattern `constant_optional_aggregates` already uses
+       for optionals — and admit a field read rooted at such a binding under the
+       existing end-of-module never-mutated check. A global built at load time
+       stays rejected, so no accepted program changes.
+    2. **Require constant initialisers for struct/enum globals.** Extend
+       `needs_constant_global_initializer` to named types, mirroring arrays. This
+       is the principled rule and would make every aggregate global static, but
+       it is a language restriction (`var p as Point = make_point()` at module
+       scope becomes a compile error), so it needs a fixture migration and a
+       migration note.
+
+    Option 1 closes the folding gap without changing what is accepted; option 2
+    also removes the “an aggregate initializer is not yet guaranteed to be
+    static” caveat in `lale.md`.
+
+    #### Tests
+    - `var p as Point = Point(1, 2); var b as i32 = p.x` folds, the global
+      carries a literal, and `@main` allocates nothing.
+    - The same read on an enum global folds.
+    - A struct global initialised from a function call still rejects the read.
+    - A struct global written anywhere in the module rejects the read (deferred
+      check).
+    - An array-rooted read (`pts[2].x`) still folds.
+
+    #### Effort
+
+    Small (~0.5 d) for option 1; Medium (~2–4 d) for option 2 with the fixture
+    migration.
+
+    #### Depends on
+
+    Nothing. Reuses the deferred constant-read machinery from [T-050].
+
+24. **[T-053] A failing `assert` aborts with an interpreter operand error instead of its message**
+
+    #### Status
+
+    🟢 Not started — pre-existing; found while adding optional equality with
+    `nothing`, and independent of it
+
+    #### Source
+
+    `src/ir_gen.rs` `generate_assert` (the non-test failure branch) and
+    `src/interpreter.rs` `get_ptr_arg` / the `write` extern handler.
+
+    #### Problem
+
+    In a normal program (outside a `test case`), a false assertion takes the
+    branch that is meant to write
+
+    `Assertion failed: assert <condition> at <file>:<line>`
+
+    to stderr and exit with status 1. That branch builds the message with
+    `IrBuilder::const_string`, which returns a **`text` value** (a three-word
+    struct), and passes it straight to `write` as the `buf` argument, whose
+    parameter type is `pointer`. The interpreter's `write` handler reads that
+    argument with `get_ptr_arg`, which accepts a pointer, a string literal, an
+    integer, or a `uint` — not a text struct — so the failure path aborts with
+
+    `compiler error: Execution failed: expected pointer or string, got Some(Struct("text", …))`
+
+    instead of printing the assertion message. The exit status then comes from
+    the interpreter's error path, not the intended `1`.
+
+    `assert` inside a `test case` is unaffected: it lowers to `TestFail`, whose
+    handler formats the message itself. Successful assertions are unaffected.
+
+    Reproduction (any failing assertion works; the optional array is only an
+    example):
+
+    ```lale
+    fn check() returns nothing
+        var p as array of i32? = [1, 2]
+        assert p has no value
+    end fn
+
+    check()
+    ```
+
+    `assert x == 2 as i32` after `var x as i32 = 1` fails the same way.
+
+    #### Fix
+
+    Pass the message's **data pointer** and byte length to `write`, not the text
+    value: `IrBuilder::const_string_ptr(msg)` emits the pointer word, and
+    `msg.len()` is the byte count. Alternatively extract the text's `ptr` word
+    and byte counter from the struct, as the ordinary `write` path does. Add a
+    runtime test that runs a failing assertion in a normal program and expects
+    the exact `Assertion failed:` line on stderr and exit status 1, with no
+    `expected pointer or string`.
+
+    #### Tests
+    - A failing `assert cond` prints `Assertion failed: assert <cond> at
+<file>:<line>` and exits 1.
+    - A failing `assert a == b` prints the same form (the expected/found detail
+      is a test-mode feature).
+    - A successful `assert` still exits normally.
+
+    #### Effort
+
+    Small (~0.5 d), including the regression test.
+
+    #### Depends on
+
+    Nothing.
+
+25. **[T-054] An enum payload that is a struct with more than one `text` leaks all but the first**
+
+    #### Status
+
+    ✅ Done (2026-11-27) — the text pass collects **one path per `text`/`binary`
+    leaf** (`collect_text_field_paths`), walking nested structs and optionals. In
+    each case it spills the enum value into a slot of the enum type, loads the
+    slot **as the active variant struct**, and extracts the leaf by its
+    variant-relative field path. The destructor uses the same variant-load
+    pattern and extracts each owning payload field by its variant field index
+    (`clear_enum_value`'s pattern). Verified by
+    `enum_variant_with_two_text_fields_releases_both`,
+    `enum_variant_with_text_after_a_scalar_releases_both_texts`, and
+    `enum_payload_struct_with_two_text_fields_releases_both`.
+
+    #### Source
+
+    `src/ir_gen.rs` `collect_text_allocas` (the enum arm) and the enum arms of
+    `emit_register_value_destroy`.
+
+    #### Problem
+
+    The enum text pass treats every owning payload field as a direct `text`: it
+    extracts field 0 of the field's value as a `raw_ptr` and stores it in one
+    slot. When the field type is a **struct** with its own owning fields, that
+    word is the struct's first text pointer, and every later pointer is never
+    collected.
+
+    ```lale
+    type Payload
+        a as text
+        b as text
+    end type
+
+    enum E
+        One(Payload)
+        Zero
+    end enum
+
+    fn show(copy e as E) returns nothing
+        switch e
+            case One(p):
+                write p.a
+            case Zero:
+                write "zero"
+        end switch
+    end fn
+
+    var e as E = E.One(Payload("aa", "bb"))
+    show(e)
+    ```
+
+    The run prints `aa` and reports one leaked 3-byte buffer (`"bb"`). The copy
+    side is correct: `emit_owned_value_copy_guarded` dispatches on the active
+    variant and copies every owning payload field. The leak is in destruction.
+
+    #### Fix
+
+    Load the active variant struct from a slot — the pattern `clear_enum_value`
+    and the compiled enum copy use — then recurse into each owning payload field
+    with `collect_text_allocas`, pushing every pointer into `out` instead of
+    overwriting one slot. Keep the null initialization for a variant with no
+    text.
+
+    #### Tests
+    - The program above reports no `HEAP LEAK`.
+    - A variant with a direct `text` payload still frees exactly once.
+    - A fieldless variant stays a no-op.
+    - `--roundtrip` variant.
+
+    #### Effort
+
+    Small (~0.5–1 d), including the regression tests.
+
+    #### Depends on
+
+    Nothing. Extends [T-044]'s payload-slot work; the copy half is done.
+
+26. **[T-055] Struct-field assignment aliases a stored owning value and leaks the old field**
+
+    #### Status
+
+    ✅ Done (2026-11-27) — the two-segment field path and `rebuild_field_value`
+    now copy a stored owning RHS (`emit_owned_value_copy`) and release the
+    overwritten field (`emit_owned_text_destroy` + `emit_owned_value_destroy`)
+    before the store. Verified by
+    `struct_field_assignment_from_a_stored_text_is_a_copy` and
+    `nested_struct_field_assignment_copies_and_releases`.
+
+    #### Source
+
+    `src/ir_gen.rs` `try_generate_assign` (the non-array struct-field fallback
+    around `field_ptr`) and `rebuild_field_value`'s field arm.
+
+    #### Problem
+
+    The field-assignment path copies a value only when it **borrows an array
+    element**. A value read from ordinary storage is stored as-is, although the
+    field then shares a buffer the source still owns (LDP-0003 §3.1.1), and the
+    field being overwritten is never released.
+
+    ```lale
+    type Person
+        name as text
+    end type
+
+    fn check() returns nothing
+        var p as Person = Person("Bob")
+        var s as text = "Alice"
+        p.name = s
+        write s
+    end fn
+
+    check()
+    ```
+
+    `write s` prints `Alice` — the field and the variable share one buffer — and
+    the run reports one leaked 4-byte buffer: the overwritten `"Bob"`. At scope
+    exit both owners free the shared `"Alice"` buffer (the allocator tolerates
+    the second free). Reading `p.name` before `s` makes the aliasing visible as a
+    dangling `s`, because a `text` field read currently releases the field's
+    buffer ([T-042]).
+
+    A field assignment from a literal has the same old-field leak:
+    `p.name = "Alice"` reports the 4-byte `"Bob"` leak even though the new value
+    is an rvalue.
+
+    #### Fix
+
+    In the non-array field/element assignment path:
+    - Copy an owning RHS that reads stored storage
+      (`expr_reads_stored_owning_value`) with the compiled
+      `emit_owned_value_copy`, not only an array-element borrow.
+    - Release the overwritten field before the store, with the same two-step
+      split as scope exit: `emit_owned_text_destroy` unless the field type owns
+      a dynamic array, then `emit_owned_value_destroy` / the register
+      destructor.
+    - Apply the same rule in `rebuild_field_value`'s field arm for nested field
+      paths.
+
+    #### Tests
+    - `p.name = s`; `write s` prints `Alice`, and the run reports no leak.
+    - `p.name = "Alice"` releases the old `"Bob"` (no leak).
+    - A field whose struct also owns a dynamic array follows the same rules.
+    - `--roundtrip` variants.
+
+    #### Effort
+
+    Small (~0.5–1 d).
+
+    #### Depends on
+
+    Nothing. Relates to [T-040] (whole-variable reassignment), [T-042] (field
+    reads), and [T-048] (nested field targets).
+
+27. **[T-056] Assigning a non-optional value to an optional scalar silently clears it**
+
+    #### Status
+
+    ✅ Done (2026-11-27), decision (a) **wrap** — `coerce_optional_assignment`
+    wraps a non-optional RHS into a present optional at every assignment site:
+    a local or imported variable, an array element, the two-segment field
+    path, a nested field path, and a `ref` parameter. `nothing` still clears
+    and an optional RHS still copies. Verified by
+    `test_optional_scalar_assignment_wraps`,
+    `test_optional_scalar_ref_parameter_assignment_wraps`,
+    `test_optional_scalar_struct_field_assignment_wraps`, and
+    `test_optional_scalar_nested_field_assignment_wraps`.
+
+    #### Source
+
+    `src/semantic_analysis/analyzer.rs` (assignment typing) and the optional
+    assignment lowering in `src/ir_gen.rs`; `lale.md` § Optional Types.
+
+    #### Problem
+
+    An optional scalar accepts a non-optional right-hand side and then reports
+    itself absent:
+
+    ```lale
+    var o as i32? = 1 as i32
+    o = 5 as i32
+    write o has value
+    ```
+
+    prints `false`. The same happens when the RHS is an `i32` variable or a
+    function returning `i32`. `o = nothing` clears correctly, `o = q` with
+    another `i32?` copies correctly, and optional **array** assignment is
+    correct; the defect is specific to a non-optional scalar RHS.
+
+    `lale.md` states that a value is auto-wrapped when it initialises an
+    optional. Assignment is not specified, so silently clearing is neither of
+    the two defensible behaviours (wrap or reject).
+
+    #### Decision
+
+    **Decided: (a) wrap** (2026-11-27). Options considered:
+
+    (a) **wrap** — assign a present optional, consistent with initialisation
+    (chosen);
+    (b) **reject** — a located type error requiring an optional RHS;
+    (c) **document** the clear as intended — not recommended; it contradicts
+    the initialisation rule.
+
+    #### Fix (for (a))
+
+    Wrap the RHS before the store for a direct optional scalar target, a struct
+    field, an array element, and a `ref` parameter. `nothing` still clears, an
+    optional RHS still copies, and a wrong-typed RHS is still rejected.
+
+    #### Tests
+    - `o = 5 as i32`, `o = x` (variable), `o = f()` (return) → present with the
+      new value.
+    - `fn set(ref x as i32?)` called on an optional scalar → present after the
+      call.
+    - `o = nothing` → absent; `o = q` (`i32?`) → copy.
+    - Optional-array assignment and the C3-2 equality tests unchanged.
+
+    #### Effort
+
+    Small (~0.5–1 d).
+
+    #### Depends on
+
+    Nothing. Adjacent to LDP-0003 C3-2; not caused by the array work.
+
+28. **[T-057] ABI descriptor stability across compiler versions is not stated**
+
+    #### Status
+
+    ✅ Done (2026-11-27), decision (a) **version-scoped layout** —
+    `ABI_SPECIFICATION.md` §3.2 states the layout invariants (pointer width,
+    alignment, padding, endianness, allocator ownership) scoped to the compiler
+    that emits them, with no cross-version promise until a second backend or an
+    older compiler exists.
+
+    #### Source
+
+    `doc/ABI_SPECIFICATION.md` §3.2 (the dynamic-array descriptor) and
+    `doc/roadmap.md` §3.2 deliverable 7.
+
+    #### Problem
+
+    The descriptor layout is specified, but the specification does not say
+    whether that layout is a compatibility promise across compiler versions.
+    The first external review asks for one complete contract: target pointer
+    width and alignment, integer representation and endianness, struct padding,
+    descriptor compatibility, and the guarantees for foreign allocators and
+    deallocators.
+
+    #### Decision
+
+    **Decided: (a) version-scoped layout** (2026-11-27). Options considered:
+
+    (a) **version-scoped layout** — document the invariants for the compiler
+    that emits them, with no cross-version promise (chosen: a promise cannot
+    be tested until a second backend or an older compiler exists);
+    (b) **promise compatibility** from 1.0.0 onward and add a fixture that pins
+    the offsets.
+
+    #### Fix
+
+    Add the layout invariants (pointer width, alignment, padding, endianness,
+    allocator ownership) to `ABI_SPECIFICATION.md` §3.2 and record the chosen
+    promise next to them; align the wording of roadmap §3.2 deliverable 7.
+
+    #### Tests
+
+    Documentation review. For (b), an offset / `size of` fixture per supported
+    host.
+
+    #### Effort
+
+    Small (~0.5 d).
+
+    #### Depends on
+
+    The 1.0.0 ABI freeze.
+
+29. **[T-058] A write through a reference or field is reported as “unused”**
+
+    #### Status
+
+    ✅ Done (2026-11-27) — a write to an indexed or field target now marks the
+    root binding used; a plain whole-variable assignment keeps the existing
+    warning.
+
+    #### Source
+
+    The unused-variable analysis in `src/semantic_analysis/analyzer.rs` (the
+    `used` set populated by identifier reads).
+
+    #### Problem
+
+    ```lale
+    fn f() returns nothing
+        var xs as array of i32 = [1, 2]
+        var r as ref of array of i32 = ref to xs
+        r[1] = 9
+        write xs[1]
+    end fn
+    ```
+
+    reports `Unused variable 'r'`, although the indexed write is a genuine use
+    of the handle. A struct variable mutated only through a field write is
+    reported the same way.
+
+    #### Fix
+
+    Count a write to an indexed or field target rooted at the variable as a
+    use. Keep the warning for a binding that is never read and never written
+    through; the plain scalar case (`var x …; x = 5` with no read) keeps its
+    current warning.
+
+    #### Tests
+    - Reference used only as a write handle → no warning.
+    - Struct field write only → no warning.
+    - A truly unused binding → warning unchanged.
+    - The plain scalar assignment case → warning unchanged.
+
+    #### Done
+    - `visit_assign` marks the root binding used when the target has indices or
+      a field path (`src/semantic_analysis/analyzer.rs`).
+    - Tests: `test_reference_used_only_as_a_write_handle_is_not_unused`,
+      `test_struct_used_only_through_a_field_write_is_not_unused`, and
+      `test_plain_assignment_without_a_read_still_warns`
+      (`tests/semantics/unused_warnings_tests.rs`).
+
+    #### Effort
+
+    Small (~0.5 d).
+
+    #### Depends on
+
+    Nothing.
 
 ---
 
@@ -1975,7 +3087,7 @@ help, hinder, or must be amended for the roadmap to be feasible.
 
 - **1.0.0** (function pointers + dynamic arrays) — the typed `fn (...)` code pointer and the typed
   `ref of T` data reference are two exceptions to §5.14's "single pointer primitive", both decided
-  and documented (§5.14, [T-023] §2.12, `dynamic_arrays_and_views.md`).
+  and documented (§5.14, [T-023] §2.12, `doc/proposals/LDP-0003-dynamic-arrays-and-views.md`).
 - **2.0.0** (`usize`) and **6.0.0** (embedded) — still open: revise §5.14's "8 bytes on all
   platforms".
 
@@ -2057,30 +3169,30 @@ implemented and work, but whose _contract_ is not yet clear enough to freeze for
 is a named 1.0.0 clarification — not a missing feature, but a decision or a documentation
 obligation that must be resolved so a user's mental model matches the compiler's behavior:
 
-| #   | Open point                                                                                                                                                                                                                                                                       | Kind        | What's needed before 1.0.0                                                                                                                            |
-| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | `not a and b` means `not (a and b)` in a condition but `(not a) and b` in an expression                                                                                                                                                                                          | semantic    | Unify the two `not` mechanisms or document the difference                                                                                             |
-| 2   | `->` (paths/enum variants) vs `.` (fields) — the boundary is undocumented                                                                                                                                                                                                        | syntax/docs | ✅ Resolved: `.` is now the single separator (see ARCHITECTURE.md §5.28)                                                                              |
-| 3   | `[i32]` parses but is undocumented; `i32[]` is rejected                                                                                                                                                                                                                          | syntax/docs | Document `[i32]`, or align the bracket syntax with `T[n]`                                                                                             |
-| 4   | `x[i].field` can be read but not assigned                                                                                                                                                                                                                                        | syntax      | Extend assignment targets to match expression postfix                                                                                                 |
-| 5   | Eight branching constructs; `when` has three meanings                                                                                                                                                                                                                            | docs        | Decision flowchart / naming review                                                                                                                    |
-| 6   | No reserved keywords ⇒ soft-reserved statement-initial words                                                                                                                                                                                                                     | docs        | Document the soft-reserved contract                                                                                                                   |
-| 7   | `invert` vs `bitwise and`/`or`/`xor`                                                                                                                                                                                                                                             | naming      | Rename to `bitwise not` or document the asymmetry                                                                                                     |
-| 8   | `pointer` type vs `pointer to` operator                                                                                                                                                                                                                                          | syntax      | Review the negative-lookahead disambiguation                                                                                                          |
-| 9   | `return x` and `read x` must be single-line                                                                                                                                                                                                                                      | syntax      | Decide whether multi-line is allowed                                                                                                                  |
-| 10  | `use` import lists lack a trailing comma                                                                                                                                                                                                                                         | syntax      | Add trailing-comma support (matches arrays/args/params)                                                                                               |
-| 11  | `rewind` name is opaque                                                                                                                                                                                                                                                          | docs        | Document as "continue to next iteration"                                                                                                              |
-| 12  | `#` is overloaded (compile-time vs introspection vs constants); constant naming mixed (`#main` vs `#source_file`)                                                                                                                                                                | naming/docs | Document; pick one constant convention                                                                                                                |
-| 13  | Comment-attachment rules (blank line detaches, indentation tolerated) are invisible                                                                                                                                                                                              | docs        | Prominent documentation section                                                                                                                       |
-| 14  | Cosmetic: `kw_bitcast` alignment, keyword-as-literal vs `kw_*`, `to` vs `from`/`over`/`step`, `\u+XXXXXX` escapes, signed `exit program` code, `ms` vs `ms_ln`                                                                                                                   | cleanup     | Batch cleanup                                                                                                                                         |
-| 15  | Alphabetic infix operators (`or`, `and`, `xor`, `dot`, `cross`) match without a word boundary and sit between optional spaces, so an identifier beginning with one is split — `a oranges` parses as `a or anges`                                                                 | syntax      | Add a word-boundary lookahead (reject a following identifier character) after each alphabetic infix operator, mirroring `pointer`'s `!(ms_ln ~ "to")` |
-| 16  | Array element types are a flat list (primitives + `pointer` + `single_identifier`) and `type_name` does not recurse, so `[vec3 of f32]` and `[[i32]]` are rejected                                                                                                               | syntax      | Make the array element type recursive over `type_name` (include `vector_type`), or document the restriction                                           |
-| 17  | `a.b.c()` parses as one `fn_call`; `a[0].b()` / `get_a().b()` parse as `member_access` wrapping a `fn_call`, and the `member_access` builder keeps only the member name and drops call arguments                                                                                 | AST/syntax  | Unify qualified-call and postfix member-call into one AST shape that preserves arguments                                                              |
-| 18  | Runtime `when` parses a mock `else` for a clear error; `#when` (`ct_when`) has no mock `#else`, so a mistaken `#else` yields a cryptic parse error                                                                                                                               | syntax/UX   | Mirror `when_stmt`'s mock-`else` branch in `ct_when`                                                                                                  |
-| 19  | Grammar splits integer literals into `int` (`sign?`) and `u_int` (`"+"?`), but `build_number_literal` ignores which rule matched and re-derives `IntLiteral` vs `UintLiteral` from value and magnitude — grammar and builder disagree on what makes a literal signed vs unsigned | semantic    | Decide grammar-driven vs value-driven literal signedness, then align the grammar and builder                                                          |
-| 20  | Loop-header variables cannot carry a unit — the `range` rule (`loop var i as i32 …`) omits the `in <unit>` clause that `var` supports, so `loop var i as i32 in <s> from 1 to 40` is a parse error                                                                               | syntax/docs | Add `(kw_in ~ unit)?` to the `range` rule and thread the unit through the loop variable, or document that loop counters are always dimensionless      |
-| 21  | `read <target> as text` auto-defines its target without `var`; the target is now a single `single_identifier`, but the implicit definition (vs `loop var`) is still open                                                                                                         | syntax/docs | Keep the implicit definition, or require an explicit declaration (`read var x as text` / `var x as text = read line`)                                 |
-| 22  | `import`/`export`/`use` module boundary and name mangling diverge from the documented design (mangled Lale↔Lale, plain-C FFI), and no construct selects the pure-C name space                                                                                                    | syntax/docs | Decide an `import C`/`export C` marker (vs the `__lale_` prefix); align `import`/`export` (linker) with `use` (source); complete the mangling scheme  |
+| #   | Open point                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Kind        | What's needed before 1.0.0                                                                                                                            |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | `not a and b` means `not (a and b)` in a condition but `(not a) and b` in an expression                                                                                                                                                                                                                                                                                                                                                                             | semantic    | Unify the two `not` mechanisms or document the difference                                                                                             |
+| 2   | `->` (paths/enum variants) vs `.` (fields) — the boundary is undocumented                                                                                                                                                                                                                                                                                                                                                                                           | syntax/docs | ✅ Resolved: `.` is now the single separator (see ARCHITECTURE.md §5.28)                                                                              |
+| 3   | ~~`[i32]` parses but is undocumented; `i32[]` is rejected~~                                                                                                                                                                                                                                                                                                                                                                                                         | syntax/docs | ✅ Resolved: both bracketed spellings were removed with the array implementation (LDP-0003 §4.2.15); `array of T` is the only form                    |
+| 4   | `x[i].field` can be read but not assigned                                                                                                                                                                                                                                                                                                                                                                                                                           | syntax      | Extend assignment targets to match expression postfix                                                                                                 |
+| 5   | Eight branching constructs; `when` has three meanings                                                                                                                                                                                                                                                                                                                                                                                                               | docs        | Decision flowchart / naming review                                                                                                                    |
+| 6   | No reserved keywords ⇒ soft-reserved statement-initial words                                                                                                                                                                                                                                                                                                                                                                                                        | docs        | Document the soft-reserved contract                                                                                                                   |
+| 7   | `invert` vs `bitwise and`/`or`/`xor`                                                                                                                                                                                                                                                                                                                                                                                                                                | naming      | Rename to `bitwise not` or document the asymmetry                                                                                                     |
+| 8   | `pointer` type vs `pointer to` operator                                                                                                                                                                                                                                                                                                                                                                                                                             | syntax      | Review the negative-lookahead disambiguation                                                                                                          |
+| 9   | `return x` and `read x` must be single-line                                                                                                                                                                                                                                                                                                                                                                                                                         | syntax      | Decide whether multi-line is allowed                                                                                                                  |
+| 10  | `use` import lists lack a trailing comma                                                                                                                                                                                                                                                                                                                                                                                                                            | syntax      | Add trailing-comma support (matches arrays/args/params)                                                                                               |
+| 11  | `rewind` name is opaque                                                                                                                                                                                                                                                                                                                                                                                                                                             | docs        | Document as "continue to next iteration"                                                                                                              |
+| 12  | `#` is overloaded (compile-time vs introspection vs constants); constant naming mixed (`#main` vs `#source_file`)                                                                                                                                                                                                                                                                                                                                                   | naming/docs | Document; pick one constant convention                                                                                                                |
+| 13  | Comment-attachment rules (blank line detaches, indentation tolerated) are invisible                                                                                                                                                                                                                                                                                                                                                                                 | docs        | Prominent documentation section                                                                                                                       |
+| 14  | Cosmetic: `kw_bitcast` alignment, keyword-as-literal vs `kw_*`, `to` vs `from`/`over`/`step`, `\u+XXXXXX` escapes, signed `exit program` code, `ms` vs `ms_ln`                                                                                                                                                                                                                                                                                                      | cleanup     | Batch cleanup                                                                                                                                         |
+| 15  | Alphabetic infix operators (`or`, `and`, `xor`, `dot`, `cross`) match without a word boundary and sit between optional spaces, so an identifier beginning with one is split — `a oranges` parses as `a or anges`                                                                                                                                                                                                                                                    | syntax      | Add a word-boundary lookahead (reject a following identifier character) after each alphabetic infix operator, mirroring `pointer`'s `!(ms_ln ~ "to")` |
+| 16  | ~~Array element types are a flat list (primitives + `pointer` + `single_identifier`) and `type_name` does not recurse, so `[vec3 of f32]` and `[[i32]]` are rejected~~                                                                                                                                                                                                                                                                                              | syntax      | ✅ Resolved: the array element type is a full `type_name`, so `array of array of f32` (jagged) and `2D array of f32` (rectangular) parse              |
+| 17  | `a.b.c()` parses as one `fn_call`; `a[0].b()` / `get_a().b()` parse as `member_access` wrapping a `fn_call`, and the `member_access` builder keeps only the member name and drops call arguments                                                                                                                                                                                                                                                                    | AST/syntax  | Unify qualified-call and postfix member-call into one AST shape that preserves arguments                                                              |
+| 18  | Runtime `when` parses a mock `else` for a clear error; `#when` (`ct_when`) has no mock `#else`, so a mistaken `#else` yields a cryptic parse error                                                                                                                                                                                                                                                                                                                  | syntax/UX   | Mirror `when_stmt`'s mock-`else` branch in `ct_when`                                                                                                  |
+| 19  | Grammar splits integer literals into `int` (`sign?`) and `u_int` (`"+"?`), but `build_number_literal` ignores which rule matched and re-derives `IntLiteral` vs `UintLiteral` from value and magnitude — grammar and builder disagree on what makes a literal signed vs unsigned                                                                                                                                                                                    | semantic    | Decide grammar-driven vs value-driven literal signedness, then align the grammar and builder                                                          |
+| 20  | Loop-header variables cannot carry a unit — the `range` rule (`loop var i as i32 …`) omits the `in <unit>` clause that `var` supports, so `loop var i as i32 in <s> from 1 to 40` is a parse error                                                                                                                                                                                                                                                                  | syntax/docs | Add `(kw_in ~ unit)?` to the `range` rule and thread the unit through the loop variable, or document that loop counters are always dimensionless      |
+| 21  | `read <target> as text` auto-defines its target without `var`; the target is now a single `single_identifier`, but the implicit definition (vs `loop var`) is still open                                                                                                                                                                                                                                                                                            | syntax/docs | Keep the implicit definition, or require an explicit declaration (`read var x as text` / `var x as text = read line`)                                 |
+| 22  | `import`/`export`/`use` module boundary and name mangling diverge from the documented design (mangled Lale↔Lale, plain-C FFI). `export C fn` now selects the pure-C name space (LDP-0003 `export C fn`), and LDP-0003 §3.3 settles the import side: `import fn signature` is already the C→Lale form, so it deliberately carries no `C` marker. What remains is aligning `import`/`export` (linker) with `use` (source) and completing the internal mangling scheme | syntax/docs | Align `import`/`export` (linker) with `use` (source); complete the mangling scheme (no `import C` marker: decided against in LDP-0003 §3.3)           |
 
 **Open point 19 — numeric-literal signedness, in detail.** The grammar expresses a
 two-way split: `int = @{ sign? ~ digit+ ~ !"." }` and `u_int = @{ "+"? ~ digit+ ~ !"." }`,
@@ -2389,28 +3501,29 @@ to write into). `length of`, `angle of`, and `conjugate of` are read-only rvalue
 `length of z = 5` is an error.
 
 This is the first assignable `of`-operator. Every existing `of`-operator (`value of`,
-`#type of`, `#unit of`, `#size of`, `#count of`) is a read-only query, and the existing
+`#type of`, `#unit of`, `size of`) is a read-only query, and the existing
 assignable operators (`value at`, the array index `samples[i]`) use `at` or brackets. The
 `of` spelling therefore does not by itself promise read-only; `real of` and `imaginary of`
 are the deliberate exceptions because they name a mutable component.
 
-`length of` is the one extraction operator that also applies to vectors. For a vector it is
-the straight-line distance from the origin to the point (the Euclidean norm),
-`√(x² + y² + z²)`, the same meaning it has for a complex number. It returns the element
-width (`length of (vec3 of f64)` → `f64`) and carries the element unit, and it composes
-with the dot product: `length of v = √(v ⋅ v)`. The operand must be a floating-point vector
-or a complex number; an integer vector is rejected until it is cast (`v as vec3 of f32`).
-Applying `length of` to an array is a semantic error whose message states that `length of`
-is reserved for vector and complex types, and that arrays use `#count of` (how many
-elements) and `#size of` (bytes). Vector `length of` lands at the same milestone as complex
-types.
+`length of` is the one extraction operator that also applies to a rank-1 array. For a
+rank-1 array it is the straight-line distance from the origin to the point (the Euclidean
+norm), `√(x² + y² + z²)`, the same meaning it has for a complex number. It returns the
+element width (`length of (array of f64)` → `f64`) and carries the element unit, and it
+composes with the dot product: `length of v = √(v ⋅ v)`. The operand must be a rank-1 array
+of floating-point elements or a complex number; an integer element type is rejected until it
+is converted.
+Applying `length of` to an array of rank 2 or higher is a semantic error whose message
+states that the operator applies to a rank-1 array (the vector form) and to complex numbers,
+and that higher-rank arrays use `.elements` (how many elements) and `size of` (bytes).
+`length of` lands at the same milestone as complex types.
 
 #### Construction
 
 Literals cover literal values — `var z as c32 in <m> = 3.23 + 46.789i` works, and the `i`
 is a tight suffix (no space), which is what keeps `i` a usable identifier elsewhere. To
-combine two _computed_ reals there is a constructor mirroring the vector constructor
-`vec3(x, y, z)`: `c64(re, im)` builds a complex from two real components of the same width
+combine two _computed_ reals there is a constructor mirroring the array literal
+(`[1.0, 2.0, 3.0]`): `c64(re, im)` builds a complex from two real components of the same width
 and unit, yielding `cN in <unit>`. This is distinct from the cast `re as c64`, which widens
 a single real to a complex with a zero imaginary part.
 
@@ -2482,42 +3595,157 @@ AOT figure depends on the maturity of the still-future 1.0.0 AOT backend.
 
 ### [T-038] Dynamic arrays and whole-range references — implementation tracking
 
-This entry tracks the implementation of the approved dynamic-array design in
-`doc/dynamic_arrays_and_views.md`. The fine-grained task list, dependency order, and
-_test-churn_ analysis (the expected breakage in existing unit tests) live in
-`doc/dynamic_arrays_implementation_plan.md`; this entry is the stable pointer into `TODO.md`
-so the work is visible here rather than only in the plan.
+This entry tracks the implementation of the approved dynamic-array design. The design
+record is `doc/proposals/LDP-0003-dynamic-arrays-and-views.md`; its §7 is the
+acceptance matrix and its §8 records the settled decisions and their rationale. This
+entry is the stable pointer into `TODO.md` so the work is visible here.
 
 #### Status
 
-🔴 Not started — implementation tracked in `doc/dynamic_arrays_implementation_plan.md`
+🟢 Implemented: the functional 1.0.0 array design, the 2026-11-27 review
+follow-up (direct items and decisions D1–D9), compiler OOM robustness, and the
+best-effort §6.1.3 stack lowering are in place. The heap remains the default
+representation; the stack lowering is an optimisation only and is never a
+semantic promise.
+
+#### Open verification
+
+The cross-backend half of the acceptance matrix is not yet exercised. Its Tier C
+rows compare the interpreter against a second backend, so they stay unverified
+until the 1.0.0 AOT backend and its interpreter/AOT conformance suite exist
+(roadmap §3.2 deliverables 5 and 9; LDP-0003 §7.1 Tier C).
+The C-ABI export's **C-side** linkage is likewise structural only — no C caller
+exists until the AOT backend can emit the symbol (roadmap §3.2 deliverable 4;
+LDP-0003 §3.3).
 
 #### Scope
 
 1.0.0 ships owned dynamic arrays (`array of T`) and whole-range references (`ref of T`,
 `ref to x`, `readonly`, `copy of x`), plus `inline` fields and the FFI ownership modes
-(`ref`/`copy`/`readonly ref`). Ranged views (`view of T`, `xs[a to b]`) and `may fail` are
-deferred to a later version.
-
-#### Design
-
-Approved and internally consistent after three external review rounds; decisions are
-recorded in `doc/dynamic_arrays_and_views.md` §11.
+(`ref`/`copy`/`readonly ref`). Ranged views (`view of T`, `xs[a to b]`) are
+deferred to 2.0.0; `may fail` and reference-liveness (`drop r`) to 1.1. The
+best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
+(implemented).
 
 #### Progress
 
-- ✅ `roadmap.md` adapted (implementation plan Part 1).
-- ✅ `TODO.md` adapted (implementation plan Part 2 — this entry).
-- Specification documents (`lale.md`, `ARCHITECTURE.md`, `ABI_SPECIFICATION.md`) — deferred
-  (implementation plan Part 3).
-- Compiler implementation — not started (implementation plan Part 4).
+- ✅ Grammar and core type: grammar (`array of T`, `ND array of T`, extent clause), AST,
+  semantic analysis, descriptor IR type, interpreter memory model.
+- ✅ References and resizing: `ref of T` / `ref to x` / `readonly` / `copy of`, the escape
+  rule, `inline` fields, `grow` / `shrink`, optional initialisers.
+- ✅ FFI import side: `ref` / `copy` / `readonly ref` parameters and returns,
+  two-layer boundary, module globals and arrays across modules.
+- ✅ Array operators: element-wise arithmetic, scalar × array, deep equality,
+  `dot`, `cross`, matrix × matrix, matrix × vector, `transpose`, `determinant`, `inverse`
+  (LDP-0003 §3.7).
+- ✅ Specialised vector types removed (`vec2`/`vec3`/`vec4`, their constructors, IR type,
+  and instructions); `examples/complex.lale` and the test suite use arrays. ABI 3.0,
+  IR format 2.0.
+- ✅ `export C fn`: the contextual `C` modifier, the C-ABI type rules (C-compatible
+  scalars, `pointer`, and structs of those, `inline` arrays included), the plain C
+  symbol name, and the C/Lale export split (`use` does not import a C export).
+- ✅ Fill clause: `of N elements filled with v` replaces the bracketed fill value, the
+  explicit-count growth form is removed, and a statically zero fill is rejected (a
+  runtime zero is a no-op that does not evaluate the value).
+- ✅ Best-effort “count never changes” stack lowering (§6.1.3) —
+  a function-local array with a provably constant count and a non-escaping
+  payload uses an `alloca [N x T]` frame slot instead of a heap payload. The
+  analyzer records `variables.stack_lowerable` and clears it on every escape,
+  resize, or whole-variable write; element writes to the lowered array itself
+  keep the slot (the count is unchanged). IR generation re-checks eligibility
+  and keeps the heap on any doubt. The interpreter skips `Storage::Stack` in
+  `release_buffer` while still destroying owning elements. Tests:
+  `tests/runtime/stack_lowering_tests.rs`; contract: `ARCHITECTURE.md §4.12`.
+  A copy binding and all de-optimisation routes keep the heap.
+- ✅ Compiler OOM robustness — `src/compiler_oom.rs` and the
+  `lale` global allocator print a fixed out-of-memory message (naming the fold
+  phase when applicable) and exit 1; no language size cap. Tests:
+  `tests/tooling/compiler_oom_tests.rs`; contract: `ARCHITECTURE.md §4.11`.
+- ✅ Review follow-up — all direct items and decisions D1–D9 from the 2026-11-27
+  review are implemented (2026-11-27); the settled rules and their rationale are
+  recorded in LDP-0003 §8.2. General items [T-045], [T-054], [T-055], [T-056],
+  [T-057], and [T-058] are done.
+- ⬜ Deferred to 1.1: `may fail` and reference-liveness (`drop r`) — roadmap §3.2.1.
+- ⬜ Deferred to 2.0.0: ranged views, `readonly view`, view rendering, the view freeze rule,
+  zero-copy + own at the FFI boundary.
+
+#### Open verification findings (2026-11-22)
+
+A check against LDP-0003 itself found four correctness/safety gaps and three
+diagnostic/test gaps on 2026-11-22. All seven are fixed:
+
+- ✅ **V-1** byte-size overflow panics (Z4.03) — checked byte products; oversized
+  `Layout` aborts cleanly.
+- ✅ **V-2** zero-before-product not implemented (Z4.04) — the static fold and the
+  emitted IR scan every extent for zero first.
+- ✅ **V-3** `unsafe decl` accepts owning element types (D1.02) — rejected with the
+  cleanup-free message.
+- ✅ **V-4** jagged extent clauses bind to the inner array (D1.03) — a nested array
+  type no longer takes an extent clause.
+- ✅ **V-5** zero-row rectangular partial-index diagnostic (Z2.04) — reports
+  `index=[…], dimensions=[…]`.
+- ✅ **V-6** `grow xs by 3` reports an internal IR error — a semantic error names
+  the fill form instead.
+- ✅ **V-7** `debug` of array literals (Z1.02) — a literal has no element type, so
+  `debug` asks for a typed operand and the row uses bound fixtures.
+
+Every acceptance row now has a dedicated test: the Z-group rows in
+`tests/runtime/ldp0003_zero_extent_tests.rs` (35 tests), Z1.06 in
+`tests/runtime/grow_shrink_tests.rs`, and the M1/P1 rows in
+`tests/runtime/array_operator_tests.rs` (Z1.01/05/06/08, Z2.01/02/05/11, M1.07,
+M1.13/14, P1.03/04 were the missing ones).
+
+#### Acceptance-row traceability
+
+Every row ID in the proposal's §7 matrix appears in the test that covers it,
+usually in the test name and otherwise in its doc comment. `M2.07` is the one
+exception: ranged views are 2.0.0, so the row is deferred with `view of T`.
+
+| Test file                                          | Row IDs                                                                                                           |
+| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `tests/runtime/ldp0003_zero_extent_tests.rs`       | D1.02, D1.03, M1.12, Z1.01–Z1.05, Z1.08, Z1.10, Z2.01–Z2.06, Z2.11, Z3.01–Z3.05, Z3.08, Z3.10, Z3.12, Z4.01–Z4.04 |
+| `tests/runtime/grow_shrink_tests.rs`               | Z1.06, Z1.07, Z3.06, Z3.07, Z3.09, Z3.11, Z3.13, Z3.14, Z3.16, Z3.18                                              |
+| `tests/runtime/dynamic_array_tests.rs`             | D1.01, Z2.09, Z2.10, Z3.17                                                                                        |
+| `tests/runtime/array_operator_tests.rs`            | M1.01, M1.02, M1.04–M1.11, M1.13, M1.14, P1.01–P1.15, Z1.09                                                       |
+| `tests/runtime/unit_query_tests.rs`                | P1.10                                                                                                             |
+| `tests/semantics/semantic_error_coverage_tests.rs` | M1.03, M1.13, M1.14, M2.01–M2.06, Z2.07, Z2.08                                                                    |
+| `tests/stdlib_io/ffi_return_contract_tests.rs`     | F1.01–F1.07                                                                                                       |
+
+To verify mechanically, extract every row ID from §7 and grep for it under
+`tests/`; every ID resolves except `M2.07`.
+
+The fixes also surfaced and closed two defects while the matrix tests were
+written (V-10: growing a zero-extent dimension by a nonzero block; V-11: a
+function-local jagged fill destroying a descriptor value). The output statements
+(`write`, `warn`, `log`) share `debug`'s array-literal rule, so `write [0]` is a
+clear semantic error instead of an internal compiler error.
+
+V-8 is fully fixed, including the two constant array forms (seed copies and
+enum-variant arrays), so [T-050] is closed. V-9 and V-12 are fixed, so [T-051]
+is closed too. A second pass found and fixed **M-1** (array source properties are
+now validated in every member-access position); every L-/D- item from that pass
+has also been resolved (rows restated, plan text corrected).
+
+The 2026-11-27 review follow-up (a self-review plus two external reviews) is
+complete; all direct items and decisions D1–D9 are implemented, and the settled
+rules and their rationale are recorded in LDP-0003 §8.2.
+
+#### Design
+
+Approved; decisions and open points are recorded in
+`doc/proposals/LDP-0003-dynamic-arrays-and-views.md` (§8.1), with the rationale
+for settled decisions in §8.2.
 
 #### Depends on
 
-Roadmap §3.2 deliverable 1 (language semantics cleanup) — the 1.0.0 freeze of dynamic-array
-semantics lands on the stable semantic foundation deliverable 1 establishes. The implementation
-work itself has no hard prerequisite (the design is complete).
+Nothing outstanding for the implemented semantics — the 1.0.0 freeze of
+dynamic-array semantics sits on the stable semantic foundation that roadmap §3.2
+deliverable 1 provides. The cross-backend half activates with roadmap §3.2
+deliverable 5 (AOT backend) and deliverable 9 (interpreter/AOT conformance
+suite); the C-side linkage half activates with deliverable 4 (C callback ABI
+under AOT). Neither is outstanding work for the array implementation.
 
 #### Effort
 
-See the phase breakdown in `doc/dynamic_arrays_implementation_plan.md` Part 4.
+Implemented; the only remaining work is verification that activates with the AOT
+backend (see Open verification above).

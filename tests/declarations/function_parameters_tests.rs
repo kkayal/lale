@@ -142,6 +142,50 @@ show(p)
       stderr.contains("parameter 'p' of type 'Point' is copied by value at every call"),
       "expected aggregate copy warning, got: {stderr}"
     );
+    assert!(
+      stderr.contains("A struct or enum has no read-only handle"),
+      "a struct has no read-only handle and the warning must say so, got: {stderr}"
+    );
+    assert!(
+      stderr.contains("fn show(ref p as Point)"),
+      "the struct advice must offer the writable `ref`, got: {stderr}"
+    );
+    assert!(
+      !stderr.contains("readonly ref of Point"),
+      "`readonly ref` is not defined for a struct, got: {stderr}"
+    );
+  }
+
+  /// The advice printed for a struct parameter is directly usable: the `ref`
+  /// form it suggests compiles and lets the callee mutate the caller's value,
+  /// without the by-value copy warning.
+  #[test]
+  fn test_struct_ref_parameter_advice_is_usable() {
+    let code = r#"
+type Point
+    x as i32
+    y as i32
+end type
+
+fn bump(ref p as Point) returns nothing
+    p.x = p.x + 1 as i32
+end fn
+
+fn check() returns nothing
+    var p as Point = Point(1, 2)
+    bump(p)
+    write p.x
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "the `ref` advice must compile: {stderr}");
+    assert_eq!(stdout.trim(), "2", "stderr: {stderr}");
+    assert!(
+      !stderr.contains("copied by value"),
+      "`ref` must not trigger the copy warning, got: {stderr}"
+    );
   }
 
   #[test]
@@ -159,6 +203,14 @@ echo(greeting)
     assert!(
       stderr.contains("parameter 's' of type 'text' is copied by value at every call"),
       "expected str copy warning, got: {stderr}"
+    );
+    assert!(
+      stderr.contains("fn echo(s as readonly ref of text)") && stderr.contains("echo(ref to s)"),
+      "a `text` parameter must be offered a read-only reference and its call form, got: {stderr}"
+    );
+    assert!(
+      !stderr.contains("fn echo(ref s as text)"),
+      "`ref` on a text buys nothing (it cannot be rebound), got: {stderr}"
     );
   }
 
@@ -181,20 +233,20 @@ use_ptr(q)
   }
 
   #[test]
-  fn test_primitive_vector_param_does_not_warn() {
+  fn test_array_param_warns_because_it_is_copied() {
     let code = r#"
-fn use_vec(v as vec3 of f64) returns nothing
-    write "vec"
+fn use_vec(copy v as array of f64) returns nothing
+    write "array"
 end fn
 
-var v as vec3 of f64 = vec3(1.0, 2.0, 3.0)
+var v as array of f64 = [1.0, 2.0, 3.0]
 use_vec(v)
 "#;
     let (_stdout, stderr, success) = run_lale(code);
     assert!(success);
     assert!(
       !stderr.contains("copied by value"),
-      "primitive vector should not warn, got: {stderr}"
+      "an explicit `copy` silences the warning, got: {stderr}"
     );
   }
 
@@ -222,11 +274,11 @@ write p.x
   #[test]
   fn test_array_by_value_mutation_not_visible() {
     let code = r#"
-fn mutate(arr as i32[3]) returns nothing
+fn mutate(arr as array of i32) returns nothing
     arr[1] = 99
 end fn
 
-var a as i32[3] = [1, 2, 3]
+var a as array of i32 = [1, 2, 3]
 mutate(a)
 write a[1]
 "#;
@@ -235,30 +287,39 @@ write a[1]
     assert_eq!(stdout.trim(), "1");
   }
 
+  /// A `ref` dynamic-array parameter aliases the caller's array: element writes
+  /// inside the callee are visible to the caller (LDP-0003 §3.1.4).
   #[test]
-  fn test_array_ref_mutation_visible() {
+  fn test_array_ref_parameter_aliases_the_caller() {
     let code = r#"
-fn mutate(ref arr as i32[3]) returns nothing
+fn mutate(ref arr as array of i32) returns nothing
     arr[1] = 99
 end fn
 
-var a as i32[3] = [1, 2, 3]
+var a as array of i32 = [1, 2, 3]
 mutate(a)
 write a[1]
 "#;
-    let (stdout, _stderr, success) = run_lale(code);
-    assert!(success);
-    assert_eq!(stdout.trim(), "99");
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(
+      success,
+      "a `ref` array parameter must be accepted: {stderr}"
+    );
+    assert_eq!(
+      stdout.trim(),
+      "99",
+      "a `ref` parameter must write the caller's element; stderr: {stderr}"
+    );
   }
 
   #[test]
   fn test_2d_array_by_value_read() {
     let code = r#"
-fn read_corner(m as i32[2][2]) returns i32
+fn read_corner(m as 2D array of i32) returns i32
     return m[2][2]
 end fn
 
-var a as i32[2][2] = [[1, 2], [3, 4]]
+var a as 2D array of i32 = [[1, 2], [3, 4]]
 write read_corner(a)
 "#;
     let (stdout, _stderr, success) = run_lale(code);
@@ -271,11 +332,11 @@ write read_corner(a)
     // Regression: a non-void function whose return-slot `ValueId` collided with
     // the caller's array-literal temporary used to leak the temporary.
     let code = r#"
-fn read2(arr as i32[3]) returns i32
+fn read2(arr as array of i32) returns i32
     return arr[2]
 end fn
 
-var a as i32[3] = [1, 2, 3]
+var a as array of i32 = [1, 2, 3]
 write read2(a)
 "#;
     let (stdout, stderr, success) = run_lale(code);
@@ -284,6 +345,53 @@ write read2(a)
     assert!(
       !stderr.contains("HEAP LEAK"),
       "unexpected heap leak: {stderr}"
+    );
+  }
+
+  /// An owning array argument converts to an optional-array parameter. The
+  /// caller deep-copies an lvalue (the source keeps its payload) and moves an
+  /// rvalue; the callee adopts what it receives and its frame cleanup releases
+  /// it exactly once (LDP-0003 §3.1.2).
+  #[test]
+  fn test_optional_array_parameter_accepts_an_owning_array() {
+    let code = r#"
+fn count(o as array of i32?) returns u64
+    when o has value
+        var xs as array of i32 = value of o
+        return xs.elements
+    end when
+    return 0 as u64
+end fn
+
+fn make() returns array of i32
+    return [1, 2, 3]
+end fn
+
+fn check() returns nothing
+    var xs as array of i32 = [1, 2, 3]
+    write count(xs)
+    write count(make())
+    write count([1, 2, 3])
+    write xs.elements
+    var empty as array of i32? = nothing
+    write count(empty)
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(
+      success,
+      "an owning array must convert to an optional parameter: {stderr}"
+    );
+    assert_eq!(
+      stdout.trim(),
+      "3\n3\n3\n3\n0",
+      "the argument and the source must stay usable; stderr: {stderr}"
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "the transferred argument must be released exactly once: {stderr}"
     );
   }
 
@@ -315,7 +423,7 @@ write bob.name
   #[test]
   fn test_array_of_str_init_and_read_no_leak() {
     let code = r#"
-var a as text[2] = ["Hi", "Bye"]
+var a as array of text = ["Hi", "Bye"]
 write a[1]
 write a[2]
 "#;
@@ -331,11 +439,11 @@ write a[2]
   #[test]
   fn test_array_of_str_by_value_deep_copy_isolated() {
     let code = r#"
-fn mutate(arr as text[2]) returns nothing
+fn mutate(arr as array of text) returns nothing
     unsafe value at arr[1].ptr = 88 as u8
 end fn
 
-var a as text[2] = ["Hi", "Bye"]
+var a as array of text = ["Hi", "Bye"]
 mutate(a)
 write a[1]
 write a[2]
@@ -374,13 +482,13 @@ end when
   }
 
   #[test]
-  fn test_vec2_of_str_by_value_deep_copy_no_leak() {
+  fn test_array_of_text_by_value_deep_copy_no_leak() {
     let code = r#"
-fn take_vec(v as vec2 of text) returns nothing
+fn take_vec(copy v as array of text) returns nothing
     write "ok"
 end fn
 
-var v as vec2 of text = vec2("a", "b")
+var v as array of text = ["a", "b"]
 take_vec(v)
 "#;
     let (stdout, stderr, success) = run_lale(code);

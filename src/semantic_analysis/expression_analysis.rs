@@ -33,6 +33,7 @@ impl ExpressionAnalyzer {
           BinaryOp::Sub => "-",
           BinaryOp::Mul => "*",
           BinaryOp::Div => "/",
+          BinaryOp::HadamardDiv => "⊘",
           BinaryOp::Mod => "%",
           BinaryOp::Pow => "^",
           BinaryOp::Eq => "==",

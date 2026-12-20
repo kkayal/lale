@@ -134,7 +134,7 @@ fn test_ast_assign_member_access() {
 
 #[test]
 fn test_ast_assign_array_index() {
-  let source = "var arr as i32[3] = [1, 2, 3]\narr[0] = 42";
+  let source = "var arr as array of i32 = [1, 2, 3]\narr[0] = 42";
   let program = parse_and_build(source).expect("Should parse");
 
   match &program.statements[1] {
@@ -319,7 +319,7 @@ pub mod array_assignment_execution_tests {
   #[test]
   fn test_array_assign_single_element() {
     let code = r#"
-var arr as i64[3] = [1, 2, 3]
+var arr as array of i64 = [1, 2, 3]
 arr[1] = 100
 write arr[1]
 "#;
@@ -335,7 +335,7 @@ write arr[1]
   #[test]
   fn test_array_assign_first_element() {
     let code = r#"
-var arr as i64[3] = [1, 2, 3]
+var arr as array of i64 = [1, 2, 3]
 arr[1] = 999
 write arr[1]
 "#;
@@ -351,7 +351,7 @@ write arr[1]
   #[test]
   fn test_array_assign_last_element() {
     let code = r#"
-var arr as i64[3] = [1, 2, 3]
+var arr as array of i64 = [1, 2, 3]
 arr[3] = 777
 write arr[3]
 "#;
@@ -367,7 +367,7 @@ write arr[3]
   #[test]
   fn test_array_assign_with_expression() {
     let code = r#"
-var arr as i64[3] = [10, 20, 30]
+var arr as array of i64 = [10, 20, 30]
 var idx as i64 = 2
 arr[idx] = arr[1] + arr[3]
 write arr[2]
@@ -385,11 +385,12 @@ write arr[2]
   #[test]
   fn test_array_assign_multiple_elements() {
     let code = r#"
-var arr as i64[5] = [1, 2, 3, 4, 5]
+var arr as array of i64 = [1, 2, 3, 4, 5]
 arr[1] = 10
 arr[3] = 30
 arr[5] = 50
-var sum as i64 = arr[1] + arr[3] + arr[5]
+var sum as i64 = 0
+sum = arr[1] + arr[3] + arr[5]
 write sum
 "#;
     let result = run_interpreter(code);
@@ -407,7 +408,7 @@ write sum
   #[test]
   fn test_float_array_assign() {
     let code = r#"
-var arr as f64[3] = [1.0, 2.0, 3.0]
+var arr as array of f64 = [1.0, 2.0, 3.0]
 arr[2] = 99.5
 write arr[2]
 "#;
@@ -427,7 +428,7 @@ write arr[2]
   #[test]
   fn test_bool_array_assign() {
     let code = r#"
-var flags as bool[3] = [true, false, true]
+var flags as array of bool = [true, false, true]
 flags[2] = true
 if flags[2]
     write "PASS"
@@ -450,12 +451,13 @@ end if
   fn test_array_assign_in_function() {
     let code = r#"
 fn modify_array() returns i64
-    var arr as i64[3] = [1, 2, 3]
+    var arr as array of i64 = [1, 2, 3]
     arr[2] = 42
     return arr[2]
 end fn
 
-var result as i64 = modify_array()
+var result as i64 = 0
+result = modify_array()
 write result
 "#;
     let result = run_interpreter(code);
@@ -473,7 +475,7 @@ write result
   fn test_array_assign_with_variable_index() {
     // Test array assignment using a variable as the index
     let code = r#"
-var arr as i64[5] = [1 as i64, 2 as i64, 3 as i64, 4 as i64, 5 as i64]
+var arr as array of i64 = [1 as i64, 2 as i64, 3 as i64, 4 as i64, 5 as i64]
 var i as i64 = 3
 arr[i] = (99 as i64)
 write arr[3]
@@ -492,7 +494,7 @@ write arr[3]
   #[test]
   fn test_array_assign_in_loop() {
     let code = r#"
-var arr as i64[5] = [0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64]
+var arr as array of i64 = [0 as i64, 0 as i64, 0 as i64, 0 as i64, 0 as i64]
 var i as i64 = 1
 var limit as i64 = 1
 	loop when i <= limit
@@ -513,12 +515,13 @@ var limit as i64 = 1
   #[test]
   fn test_array_sum_after_assignments() {
     let code = r#"
-var arr as i64[4] = [0, 0, 0, 0]
+var arr as array of i64 = [0, 0, 0, 0]
 arr[1] = 1
 arr[2] = 2
 arr[3] = 3
 arr[4] = 4
-var sum as i64 = arr[1] + arr[2] + arr[3] + arr[4]
+var sum as i64 = 0
+sum = arr[1] + arr[2] + arr[3] + arr[4]
 write sum
 "#;
     let result = run_interpreter(code);
@@ -536,7 +539,7 @@ write sum
   #[test]
   fn test_array_compound_assign_add() {
     let code = r#"
-var arr as i64[3] = [10, 20, 30]
+var arr as array of i64 = [10, 20, 30]
 arr[2] += 5
 write arr[2]
 "#;
@@ -553,7 +556,7 @@ write arr[2]
   #[test]
   fn test_array_compound_assign_sub() {
     let code = r#"
-var arr as i64[3] = [10, 20, 30]
+var arr as array of i64 = [10, 20, 30]
 arr[3] -= 7
 write arr[3]
 "#;
@@ -570,7 +573,7 @@ write arr[3]
   #[test]
   fn test_array_compound_assign_mul() {
     let code = r#"
-var arr as i64[3] = [2, 3, 4]
+var arr as array of i64 = [2, 3, 4]
 arr[2] *= 10
 write arr[2]
 "#;
@@ -587,7 +590,7 @@ write arr[2]
   #[test]
   fn test_array_compound_assign_div() {
     let code = r#"
-var arr as i64[3] = [10, 20, 30]
+var arr as array of i64 = [10, 20, 30]
 arr[1] /= 2
 write arr[1]
 "#;
@@ -607,7 +610,7 @@ write arr[1]
   fn test_2d_array_assign() {
     // Note: Lale uses 1-based indexing; literals need explicit casting
     let code = r#"
-var matrix as i64[2][3] = [[(1 as i64), (2 as i64), (3 as i64)], [(4 as i64), (5 as i64), (6 as i64)]]
+var matrix as 2D array of i64 = [[(1 as i64), (2 as i64), (3 as i64)], [(4 as i64), (5 as i64), (6 as i64)]]
 matrix[1][2] = (99 as i64)
 write matrix[1][2]
 "#;
@@ -623,10 +626,11 @@ write matrix[1][2]
   #[test]
   fn test_2d_array_assign_different_positions() {
     let code = r#"
-var matrix as i64[2][2] = [[(1 as i64), (2 as i64)], [(3 as i64), (4 as i64)]]
+var matrix as 2D array of i64 = [[(1 as i64), (2 as i64)], [(3 as i64), (4 as i64)]]
 matrix[1][1] = (10 as i64)
 matrix[2][2] = (40 as i64)
-var sum as i64 = matrix[1][1] + matrix[2][2]
+var sum as i64 = 0
+sum = matrix[1][1] + matrix[2][2]
 write sum
 "#;
     let result = run_interpreter(code);
@@ -645,7 +649,7 @@ write sum
   fn test_array_assign_self_reference() {
     // arr[i] = arr[i] + 1
     let code = r#"
-var arr as i64[3] = [10, 20, 30]
+var arr as array of i64 = [10, 20, 30]
 arr[2] = arr[2] + 1
 write arr[2]
 "#;
@@ -662,8 +666,9 @@ write arr[2]
   #[test]
   fn test_array_swap_elements() {
     let code = r#"
-var arr as i64[3] = [1, 2, 3]
-var temp as i64 = arr[1]
+var arr as array of i64 = [1, 2, 3]
+var temp as i64 = 0
+temp = arr[1]
 arr[1] = arr[3]
 arr[3] = temp
 write arr[1]
@@ -779,8 +784,8 @@ mod multidim_array_tests {
   #[test]
   fn test_2d_array_assignment() {
     let code = r#"
-var row1 as i64[3] = [0, 0, 0]
-var row2 as i64[3] = [0, 0, 0]
+var row1 as array of i64 = [0, 0, 0]
+var row2 as array of i64 = [0, 0, 0]
 row1[1] = 11
 row1[2] = 12
 row2[1] = 21
@@ -806,7 +811,7 @@ write row2[2]
   #[test]
   fn test_array_assign_all_elements_in_loop() {
     let code = r#"
-var arr as i64[5] = [0, 0, 0, 0, 0]
+var arr as array of i64 = [0, 0, 0, 0, 0]
 var i as i64 = 1
 	loop when i <= (5 as i64)
 	    arr[i] = i * (10 as i64)
@@ -839,8 +844,9 @@ write arr[5]
   #[test]
   fn test_array_swap_elements() {
     let code = r#"
-var arr as i64[3] = [100, 200, 300]
-var temp as i64 = arr[1]
+var arr as array of i64 = [100, 200, 300]
+var temp as i64 = 0
+temp = arr[1]
 arr[1] = arr[3]
 arr[3] = temp
 write arr[1]
@@ -864,7 +870,7 @@ write arr[3]
   #[test]
   fn test_array_nested_loop_assignment() {
     let code = r#"
-var arr as i64[4] = [0, 0, 0, 0]
+var arr as array of i64 = [0, 0, 0, 0]
 var i as i64 = 1
 	loop when i <= (2 as i64)
 	    var j as i64 = 1
@@ -896,7 +902,7 @@ write arr[4]
   #[test]
   fn test_array_conditional_assignment() {
     let code = r#"
-var arr as i64[3] = [1, 2, 3]
+var arr as array of i64 = [1, 2, 3]
 var i as i64 = 1
 	loop when i <= (3 as i64)
 	    if arr[i] > (1 as i64)
@@ -933,7 +939,7 @@ write arr[3]
   #[test]
   fn test_array_compound_add_in_loop() {
     let code = r#"
-var arr as i64[3] = [10, 20, 30]
+var arr as array of i64 = [10, 20, 30]
 var i as i64 = 1
 	loop when i <= (3 as i64)
 	    arr[i] += i
@@ -966,7 +972,7 @@ write arr[3]
   #[test]
   fn test_array_compound_sub() {
     let code = r#"
-var arr as i64[2] = [100, 50]
+var arr as array of i64 = [100, 50]
 arr[1] -= (25 as i64)
 arr[2] -= (10 as i64)
 write arr[1]
@@ -990,7 +996,7 @@ write arr[2]
   #[test]
   fn test_array_compound_mul() {
     let code = r#"
-var arr as i64[2] = [5, 7]
+var arr as array of i64 = [5, 7]
 arr[1] *= (3 as i64)
 arr[2] *= (4 as i64)
 write arr[1]
@@ -1014,7 +1020,7 @@ write arr[2]
   #[test]
   fn test_array_compound_div() {
     let code = r#"
-var arr as i64[2] = [100, 81]
+var arr as array of i64 = [100, 81]
 arr[1] /= (5 as i64)
 arr[2] /= (9 as i64)
 write arr[1]
@@ -1034,7 +1040,7 @@ write arr[2]
   #[test]
   fn test_array_self_referential_assignment() {
     let code = r#"
-var arr as i64[3] = [1, 2, 3]
+var arr as array of i64 = [1, 2, 3]
 arr[2] = arr[1] + arr[3]
 write arr[2]
 "#;
@@ -1051,7 +1057,7 @@ write arr[2]
   #[test]
   fn test_array_expression_index() {
     let code = r#"
-var arr as i64[5] = [10, 20, 30, 40, 50]
+var arr as array of i64 = [10, 20, 30, 40, 50]
 var base as i64 = 2
 arr[base + (1 as i64)] = 999
 write arr[3]
@@ -1070,7 +1076,7 @@ write arr[3]
   #[test]
   fn test_2d_array_element_assign() {
     let code = r#"
-var matrix as i64[2][3] = [[0 as i64, 0 as i64, 0 as i64], [0 as i64, 0 as i64, 0 as i64]]
+var matrix as 2D array of i64 = [[0 as i64, 0 as i64, 0 as i64], [0 as i64, 0 as i64, 0 as i64]]
 matrix[1][2] = 99 as i64
 write matrix[1][2]
 "#;
@@ -1085,7 +1091,7 @@ write matrix[1][2]
   #[test]
   fn test_2d_array_multiple_assigns() {
     let code = r#"
-var matrix as i64[2][2] = [[0 as i64, 0 as i64], [0 as i64, 0 as i64]]
+var matrix as 2D array of i64 = [[0 as i64, 0 as i64], [0 as i64, 0 as i64]]
 matrix[1][1] = 10 as i64
 matrix[1][2] = 20 as i64
 matrix[2][1] = 30 as i64
@@ -1103,7 +1109,7 @@ write matrix[2][2]
   #[test]
   fn test_3d_array_element_assign() {
     let code = r#"
-var cube as i64[2][2][2] = [[[0 as i64, 0 as i64], [0 as i64, 0 as i64]], [[0 as i64, 0 as i64], [0 as i64, 0 as i64]]]
+var cube as 3D array of i64 = [[[0 as i64, 0 as i64], [0 as i64, 0 as i64]], [[0 as i64, 0 as i64], [0 as i64, 0 as i64]]]
 cube[1][1][1] = 100 as i64
 write cube[1][1][1]
 "#;
@@ -1118,7 +1124,7 @@ write cube[1][1][1]
   #[test]
   fn test_array_assign_in_loop_simple() {
     let code = r#"
-var arr as i64[3] = [0 as i64, 0 as i64, 0 as i64]
+var arr as array of i64 = [0 as i64, 0 as i64, 0 as i64]
 var i as i64 = 1 as i64
 	loop when i <= (3 as i64)
 	    arr[i] = i * (10 as i64)
@@ -1151,7 +1157,7 @@ var i as i64 = 1 as i64
   #[test]
   fn test_array_assign_loop_accumulator() {
     let code = r#"
-var arr as i64[5] = [1 as i64, 2 as i64, 3 as i64, 4 as i64, 5 as i64]
+var arr as array of i64 = [1 as i64, 2 as i64, 3 as i64, 4 as i64, 5 as i64]
 var sum as i64 = 0 as i64
 var i as i64 = 1 as i64
 	loop when i <= (5 as i64)
@@ -1168,7 +1174,7 @@ var i as i64 = 1 as i64
   #[test]
   fn test_array_compound_add_in_loop_all_elements() {
     let code = r#"
-var arr as i64[3] = [10 as i64, 20 as i64, 30 as i64]
+var arr as array of i64 = [10 as i64, 20 as i64, 30 as i64]
 var i as i64 = 1 as i64
 	loop when i <= (3 as i64)
 	    arr[i] += (5 as i64)
@@ -1190,8 +1196,9 @@ write arr[3]
   fn test_array_sum_elements() {
     // Test summing 1D array elements (2D array access has separate issues)
     let code = r#"
-var arr as i64[3] = [1 as i64, 2 as i64, 3 as i64]
-var sum as i64 = arr[1] + arr[2] + arr[3]
+var arr as array of i64 = [1 as i64, 2 as i64, 3 as i64]
+var sum as i64 = 0
+sum = arr[1] + arr[2] + arr[3]
 write sum
 "#;
     let result = run_interpreter(code);
@@ -1202,8 +1209,9 @@ write sum
   #[test]
   fn test_array_swap_first_last() {
     let code = r#"
-var arr as i64[3] = [1 as i64, 2 as i64, 3 as i64]
-var temp as i64 = arr[1]
+var arr as array of i64 = [1 as i64, 2 as i64, 3 as i64]
+var temp as i64 = 0
+temp = arr[1]
 arr[1] = arr[3]
 arr[3] = temp
 write arr[1]
@@ -1219,7 +1227,7 @@ write arr[3]
   #[test]
   fn test_array_assign_from_expression() {
     let code = r#"
-var arr as i64[3] = [1 as i64, 2 as i64, 3 as i64]
+var arr as array of i64 = [1 as i64, 2 as i64, 3 as i64]
 var x as i64 = 10 as i64
 arr[2] = x * (2 as i64) + arr[1]
 write arr[2]
@@ -1235,7 +1243,7 @@ write arr[2]
   #[test]
   fn test_array_compound_mod() {
     let code = r#"
-var arr as i64[2] = [17 as i64, 25 as i64]
+var arr as array of i64 = [17 as i64, 25 as i64]
 arr[1] %= (5 as i64)
 arr[2] %= (7 as i64)
 write arr[1]
@@ -1251,7 +1259,7 @@ write arr[2]
   #[test]
   fn test_nested_loop_2d_array() {
     let code = r#"
-var matrix as i64[2][2] = [[0 as i64, 0 as i64], [0 as i64, 0 as i64]]
+var matrix as 2D array of i64 = [[0 as i64, 0 as i64], [0 as i64, 0 as i64]]
 var i as i64 = 1 as i64
 	loop when i <= (2 as i64)
 	    var j as i64 = 1 as i64

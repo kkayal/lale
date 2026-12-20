@@ -25,7 +25,7 @@ fn test_type_op_with_extra_whitespace() {
 
 #[test]
 fn test_size_op() {
-  let result = LaleParser::parse(Rule::size_op, "#size of u32");
+  let result = LaleParser::parse(Rule::size_op, "size of u32");
   assert!(result.is_ok());
 }
 
@@ -294,7 +294,7 @@ fn test_infix_all_operators_parseable() {
 fn test_prefix_unary_operators() {
   let ops = vec![
     "#type of u32",
-    "#size of u32",
+    "size of u32",
     "#unit of x",
     "not x",
     "invert x",
@@ -318,7 +318,7 @@ fn test_unary_operator_without_operand() {
 
 #[test]
 fn test_conversion_with_array_type() {
-  let result = LaleParser::parse(Rule::conversion, "as u32[10]");
+  let result = LaleParser::parse(Rule::conversion, "as array of u32");
   assert!(result.is_ok());
 }
 
@@ -737,7 +737,8 @@ end if
     let code = r#"
 	var a as bool = true
 	var b as bool = true
-	var result as bool = a and b
+	var result as bool = false
+	result = a and b
 	if result
 	    write "PASS"
 	else
@@ -758,7 +759,8 @@ end if
     let code = r#"
 var a as bool = true
 var b as bool = false
-var result as bool = a and b
+var result as bool = false
+result = a and b
 if result
     write "FAIL"
 else
@@ -779,7 +781,8 @@ end if
     let code = r#"
 var a as bool = false
 var b as bool = false
-var result as bool = a or b
+var result as bool = false
+result = a or b
 if result
     write "FAIL"
 else
@@ -800,7 +803,8 @@ end if
     let code = r#"
 	var a as bool = true
 	var b as bool = false
-	var result as bool = a or b
+	var result as bool = false
+	result = a or b
 	if result
 	    write "PASS"
 	else
@@ -820,7 +824,8 @@ end if
   fn test_bool_not_true() {
     let code = r#"
 var a as bool = true
-var result as bool = not a
+var result as bool = false
+result = not a
 if result
     write "FAIL"
 else
@@ -840,7 +845,8 @@ end if
   fn test_bool_not_false() {
     let code = r#"
 	var a as bool = false
-	var result as bool = not a
+	var result as bool = false
+	result = not a
 	if result
 	    write "PASS"
 	else
@@ -864,7 +870,8 @@ end if
     let code = r#"
 	var a as bool = true
 	var b as bool = false
-	var result as bool = (a and b) or (not b)
+	var result as bool = false
+	result = (a and b) or (not b)
 	if result
 	    write "PASS"
 	else
@@ -887,8 +894,10 @@ end if
 	var a as bool = true
 	var b as bool = true
 	var c as bool = false
-	var same as bool = (a == b)
-	var different as bool = (b != c)
+	var same as bool = false
+	same = (a == b)
+	var different as bool = false
+	different = (b != c)
 	if same and different
 	    write "PASS"
 	else
@@ -916,7 +925,8 @@ end if
 	    return false
 	end fn
 
-	var result as bool = isPositive(5 as i64)
+	var result as bool = false
+	result = isPositive(5 as i64)
 	if result
 	    write "PASS"
 	else
@@ -942,7 +952,8 @@ end if
 	    return false
 	end fn
 
-var result as bool = isNegative(5 as i64)
+var result as bool = false
+result = isNegative(5 as i64)
 if result
     write "FAIL"
 else
@@ -1293,7 +1304,8 @@ end if
     let code = r#"
 var a as bool = true
 var b as bool = false
-var result as bool = (a and b) or (not b)
+var result as bool = false
+result = (a and b) or (not b)
 if result
     write "PASS"
 else
@@ -1547,7 +1559,8 @@ end if
     let code = r#"
 var a as bool = true
 var b as bool = false
-var result as bool = a and (not b)
+var result as bool = false
+result = a and (not b)
 if result
     write "PASS"
 else
@@ -1569,7 +1582,8 @@ end if
 var x as i64 = 5
 var y as i64 = 10
 var z as i64 = 15
-var result as bool = (x < y) and (y < z)
+var result as bool = false
+result = (x < y) and (y < z)
 if result
     write "PASS"
 else
@@ -1632,7 +1646,8 @@ write c
 fn seven() returns i32
     return 7
 end fn
-var r as i32 = -seven()
+var r as i32 = 0
+r = -seven()
 write r
 "#;
     let result = run_interpreter(code);
@@ -1656,7 +1671,8 @@ write n
     // Negating i8::MIN (-128) overflows i8 (max 127) and must trap.
     let code = r#"
 var a as i8 = -128
-var b as i8 = -a
+var b as i8 = 0
+b = -a
 write b
 "#;
     let result = run_interpreter(code);
@@ -1673,7 +1689,8 @@ write b
     // Negating i64::MIN (-9223372036854775808) overflows i64 and must trap.
     let code = r#"
 var a as i64 = -9223372036854775808
-var b as i64 = -a
+var b as i64 = 0
+b = -a
 write b
 "#;
     let result = run_interpreter(code);

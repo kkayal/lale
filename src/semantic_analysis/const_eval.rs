@@ -105,7 +105,11 @@ pub enum NumericFoldOp {
 }
 
 /// Map a binary operator to a numeric fold, or `None` if the operator is not
-/// foldable (logical/bitwise/shift/pow/vector operations, string append, …).
+/// foldable by the arithmetic/comparison core (logical/bitwise/shift/pow/vector
+/// operations, string append, …).
+///
+/// [`operator_fold`] is the operator-level entry point: it covers the numeric
+/// core *and* the bit-oriented and power folds.
 ///
 /// `Dot` maps to multiplication: a scalar dot product is multiplication, while a
 /// vector dot product has vector operands (which are never tracked as constants,
@@ -115,7 +119,7 @@ pub fn numeric_fold_op(op: BinaryOp) -> Option<NumericFoldOp> {
     BinaryOp::Add => Some(NumericFoldOp::Arith(ArithOp::Add)),
     BinaryOp::Sub => Some(NumericFoldOp::Arith(ArithOp::Sub)),
     BinaryOp::Mul => Some(NumericFoldOp::Arith(ArithOp::Mul)),
-    BinaryOp::Div => Some(NumericFoldOp::Arith(ArithOp::Div)),
+    BinaryOp::Div | BinaryOp::HadamardDiv => Some(NumericFoldOp::Arith(ArithOp::Div)),
     BinaryOp::Mod => Some(NumericFoldOp::Arith(ArithOp::Rem)),
     BinaryOp::Dot => Some(NumericFoldOp::Arith(ArithOp::Mul)),
     BinaryOp::Eq => Some(NumericFoldOp::Cmp(CmpOp::Eq)),
@@ -232,6 +236,219 @@ pub fn fold_cmp(
       None => return EvalResult::Unknown,
     };
     EvalResult::Value(ConstValue::Bool(cmp_u128(op, l, r)))
+  }
+}
+
+/// A shift operator supported by the fold core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShiftOp {
+  Shl,
+  Shr,
+  UShr,
+}
+
+/// A bitwise operator supported by the fold core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitwiseOp {
+  And,
+  Or,
+  Xor,
+}
+
+/// Fold a constant power.
+///
+/// The interpreter's `Pow` converts both operands to `f64` and rejects a
+/// non-finite result (including NaN). Only float-typed bases are folded: an
+/// integer `^` currently keeps the integer *result type* while the runtime
+/// value is the float bit pattern, so the analyzer leaves it on the runtime
+/// path rather than baking that representation into a global.
+pub fn fold_pow(lhs: &ConstValue, rhs: &ConstValue) -> EvalResult {
+  let (Some(base), Some(exp)) = (to_f64(lhs), to_f64(rhs)) else {
+    return EvalResult::Unknown;
+  };
+  let result = base.powf(exp);
+  if result.is_finite() {
+    EvalResult::Value(ConstValue::float(result))
+  } else {
+    EvalResult::Trap
+  }
+}
+
+/// Fold a constant shift of declared type `info`.
+///
+/// Shifts follow the interpreter's 64-bit semantics: the value is shifted as an
+/// `i64`/`u64`, a count outside `0..64` yields zero, and the result is then
+/// reduced to the declared width (the same truncation a store performs).
+pub fn fold_shift(
+  op: ShiftOp,
+  info: &NumericTypeInfo,
+  lhs: &ConstValue,
+  rhs: &ConstValue,
+) -> EvalResult {
+  if info.is_signed {
+    let Some(l) = to_i128(lhs) else {
+      return EvalResult::Unknown;
+    };
+    let Some(r) = to_i128(rhs) else {
+      return EvalResult::Unknown;
+    };
+    let count = if (0..64).contains(&r) {
+      Some(r as u32)
+    } else {
+      None
+    };
+    let raw: i64 = match (op, count) {
+      (_, None) => 0,
+      (ShiftOp::Shl, Some(count)) => (l as i64).wrapping_shl(count),
+      (ShiftOp::Shr, Some(count)) => (l as i64) >> count,
+      // Unsigned right shift reinterprets the signed value's bits.
+      (ShiftOp::UShr, Some(count)) => ((l as i64) as u64 >> count) as i64,
+    };
+    EvalResult::Value(ConstValue::Int(wrap_signed(raw as i128, info.bits) as i64))
+  } else {
+    let Some(l) = to_u128(lhs) else {
+      return EvalResult::Unknown;
+    };
+    let Some(r) = to_u128(rhs) else {
+      return EvalResult::Unknown;
+    };
+    let count = if r < 64 { Some(r as u32) } else { None };
+    let raw: u64 = match (op, count) {
+      (_, None) => 0,
+      (ShiftOp::Shl, Some(count)) => (l as u64).wrapping_shl(count),
+      (ShiftOp::Shr | ShiftOp::UShr, Some(count)) => (l as u64) >> count,
+    };
+    EvalResult::Value(ConstValue::Uint(
+      wrap_unsigned(raw as u128, info.bits) as u64
+    ))
+  }
+}
+
+/// Fold a constant bitwise operation of declared type `info`.
+pub fn fold_bitwise(
+  op: BitwiseOp,
+  info: &NumericTypeInfo,
+  lhs: &ConstValue,
+  rhs: &ConstValue,
+) -> EvalResult {
+  if info.is_signed {
+    let (Some(l), Some(r)) = (to_i128(lhs), to_i128(rhs)) else {
+      return EvalResult::Unknown;
+    };
+    let raw = match op {
+      BitwiseOp::And => l & r,
+      BitwiseOp::Or => l | r,
+      BitwiseOp::Xor => l ^ r,
+    };
+    EvalResult::Value(ConstValue::Int(wrap_signed(raw, info.bits) as i64))
+  } else {
+    let (Some(l), Some(r)) = (to_u128(lhs), to_u128(rhs)) else {
+      return EvalResult::Unknown;
+    };
+    let raw = match op {
+      BitwiseOp::And => l & r,
+      BitwiseOp::Or => l | r,
+      BitwiseOp::Xor => l ^ r,
+    };
+    EvalResult::Value(ConstValue::Uint(wrap_unsigned(raw, info.bits) as u64))
+  }
+}
+
+/// Fold a constant text concatenation (`a ~ b`).
+///
+/// The interpreter's `Concat` joins the two byte sequences and records the
+/// result's byte and character counts, so the fold is the concatenated string.
+/// Array operands are not text constants and therefore stay on the runtime path.
+pub fn fold_concat(lhs: &ConstValue, rhs: &ConstValue) -> EvalResult {
+  match (lhs, rhs) {
+    (ConstValue::Text(left), ConstValue::Text(right)) => {
+      let mut joined = String::with_capacity(left.len() + right.len());
+      joined.push_str(left);
+      joined.push_str(right);
+      EvalResult::Value(ConstValue::Text(joined))
+    }
+    _ => EvalResult::Unknown,
+  }
+}
+
+/// Fold a constant bitwise inversion (`invert x`).
+///
+/// The interpreter inverts the full 64-bit value and the store truncates to the
+/// declared width, so the fold reduces to `info.bits` as well.
+pub fn fold_bit_not(info: &NumericTypeInfo, src: &ConstValue) -> EvalResult {
+  if info.is_signed {
+    let Some(value) = to_i128(src) else {
+      return EvalResult::Unknown;
+    };
+    let raw = !(value as i64);
+    EvalResult::Value(ConstValue::Int(wrap_signed(raw as i128, info.bits) as i64))
+  } else {
+    let Some(value) = to_u128(src) else {
+      return EvalResult::Unknown;
+    };
+    let raw = !(value as u64);
+    EvalResult::Value(ConstValue::Uint(
+      wrap_unsigned(raw as u128, info.bits) as u64
+    ))
+  }
+}
+
+/// The constant fold selected by a binary operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpFold {
+  /// Arithmetic or comparison, keyed off the declared numeric type.
+  Numeric(NumericFoldOp),
+  /// A bit shift of the declared width.
+  Shift(ShiftOp),
+  /// `and` / `or` / `xor` on bit patterns.
+  Bitwise(BitwiseOp),
+  /// `^` (floating-point operand types only).
+  Pow,
+}
+
+/// Map a binary operator to its constant fold, or `None` when the operator has
+/// no constant fold (logical operators on booleans, `~`, vector/array `dot` and
+/// `cross` reach IR generation only through the array path).
+pub fn operator_fold(op: BinaryOp) -> Option<OpFold> {
+  Some(match op {
+    // Both left shifts are the same bit operation: the declared signedness
+    // decides the result type, not the instruction.
+    BinaryOp::UnsignedLeftShift | BinaryOp::SignedLeftShift => OpFold::Shift(ShiftOp::Shl),
+    BinaryOp::UnsignedRightShift => OpFold::Shift(ShiftOp::UShr),
+    BinaryOp::SignedRightShift => OpFold::Shift(ShiftOp::Shr),
+    BinaryOp::BitAnd => OpFold::Bitwise(BitwiseOp::And),
+    BinaryOp::BitOr => OpFold::Bitwise(BitwiseOp::Or),
+    BinaryOp::BitXor => OpFold::Bitwise(BitwiseOp::Xor),
+    BinaryOp::Pow => OpFold::Pow,
+    other => OpFold::Numeric(numeric_fold_op(other)?),
+  })
+}
+
+/// Fold one binary operation of declared operand type `info`.
+///
+/// `checked_overflow` applies to signed/unsigned `+`/`-`/`*` only. A power with
+/// an integer operand type folds to `Unknown`: the interpreter's `Pow` converts
+/// both operands to `f64` yet is emitted with the integer result type (see
+/// [`fold_pow`]), so its runtime value disagrees with that type.
+pub fn fold_binary_op(
+  fold: OpFold,
+  info: &NumericTypeInfo,
+  checked_overflow: bool,
+  lhs: &ConstValue,
+  rhs: &ConstValue,
+) -> EvalResult {
+  match fold {
+    OpFold::Numeric(NumericFoldOp::Arith(op)) => fold_binary(op, info, checked_overflow, lhs, rhs),
+    OpFold::Numeric(NumericFoldOp::Cmp(op)) => fold_cmp(op, info, lhs, rhs),
+    OpFold::Shift(op) => fold_shift(op, info, lhs, rhs),
+    OpFold::Bitwise(op) => fold_bitwise(op, info, lhs, rhs),
+    OpFold::Pow => {
+      if info.is_float {
+        fold_pow(lhs, rhs)
+      } else {
+        EvalResult::Unknown
+      }
+    }
   }
 }
 

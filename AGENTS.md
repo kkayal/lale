@@ -142,14 +142,14 @@ Do **not** run `cargo clean` after every change — it forces a full rebuild
 (~30 s for dependencies plus the compiler, ~1 min including the test binaries).
 Clean on events, not on edits:
 
-| Trigger                                                  | Action                            |
-| -------------------------------------------------------- | --------------------------------- |
-| Ordinary edit → build → test loop                        | Do nothing                        |
-| Finished a profile, rustflags, or toolchain change       | `cargo clean` once                |
+| Trigger                                                   | Action                            |
+| --------------------------------------------------------- | --------------------------------- |
+| Ordinary edit → build → test loop                         | Do nothing                        |
+| Finished a profile, rustflags, or toolchain change        | `cargo clean` once                |
 | Finished a dependency upgrade (`Cargo.toml`/`Cargo.lock`) | `cargo clean` once                |
-| Interrupted a build (Ctrl-C during codegen or linking)   | `cargo clean`                     |
-| Stale fingerprints or linker errors naming missing files | `cargo clean -p lale` first       |
-| Only want disk space back, not a full rebuild            | `rm -rf target/debug/incremental` |
+| Interrupted a build (Ctrl-C during codegen or linking)    | `cargo clean`                     |
+| Stale fingerprints or linker errors naming missing files  | `cargo clean -p lale` first       |
+| Only want disk space back, not a full rebuild             | `rm -rf target/debug/incremental` |
 
 Cargo keeps a separate compiled copy of a crate for every distinct build
 configuration — a combination of profile, compiler flags, and dependency set —
@@ -692,6 +692,8 @@ Global-scope variable definitions (which become IR globals) are detected via the
 - `in_user_function = false` → variable is global-scope → creates IR global
 - `in_user_function = true` → variable is function-local → creates stack alloca
 
+**Per-iteration exception.** A declaration inside a loop body re-executes on every pass, so it is frame-local even at the top level (and the synthetic `loop var` counter is frame-local by construction). `try_generate_var_def`, `generate_shape_only_var_def`, and `try_generate_unsafe_decl` therefore ask `is_module_level_definition`, which combines `in_user_function`, `is_loop_var`, and `loop_stack.is_empty()`. This is not scope-stack counting: the loop stack records the _code-generation context_, and the rule mirrors semantic analysis's `loop_depth > 0` per-iteration treatment.
+
 Set `in_user_function = true` at the start of `try_generate_fn_def`, restore at the end.
 
 ## Interpreter: No Silent Zero-Value Fallbacks
@@ -718,6 +720,10 @@ No other non-C handler may be added without a record.
 - **No per-function boilerplate.** All extern handlers are dispatched through a single `call_extern` function with thin match arms (3–10 lines each). Four helper functions (`get_int_arg`, `get_ptr_arg`, `mem_read_bytes`, `mem_write_bytes`) handle the repetitive work of extracting typed arguments and translating between simulated and real memory.
 - **The memory model is the constraint.** The interpreter's `Value::Pointer { base, offset }` is an index into `MemoryManager`, not a real host address. This is documented in `doc/ARCHITECTURE.md` §4.8. Every FFI call requires translation: read bytes from `MemoryManager` into a real buffer, then pass to the OS. This translation is unavoidable — but it belongs in centralized helpers, not scattered across handlers.
 
+### Aggregate Layout in `MemoryManager`
+
+`MemoryManager::store_value` and `load_value_at` are the single layout authority; change them together. An ordinary struct-typed field is **flattened recursively at its ABI offset**, so `outer + inner + field` is a real address and a nested `inline` field can be written through a reference (LDP-0003 §2.1.8, §3.2.3). An **enum slot is the exception**: its payload fields are stored whole in the word representation the `switch` binding and the destructor read (T-044), so do not flatten them. `GetFieldPtr` materialises an in-register field with the same typed layout, and `load_complex_mem` only inserts the value `load_value_at` returns.
+
 ### Adding a New Extern
 
 1. Declare it in the stdlib as `import fn` (not hardcoded in `add_stdlib_externs()` — that is the deprecated pattern)
@@ -734,7 +740,9 @@ No other non-C handler may be added without a record.
 
 ## Known Constraints
 
-- Two scopes only: global and function-local (intentional design)
+- Two runtime scopes only: global and function-local. A test suite substitutes
+  suite scope for global scope and keeps each suite isolated
+  (ARCHITECTURE.md §4.5.7c)
 - No implicit type coercion. All conversions explicit (intentional design)
 - 1-based array indexing (mathematical convention)
 

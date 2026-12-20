@@ -1,21 +1,27 @@
-//! Tests for compile-time array bounds checking.
+//! Array indexing bounds: static 1-based violations and runtime extent checks.
 //!
-//! This test suite covers array indexing validation:
-//! - Lower bounds checking (indices must be >= 1)
-//! - Upper bounds checking (indices must be <= array size)
-//! - Multi-dimensional array checks
+//! An array type carries no extent (LDP-0003 §2.1.1, §2.1.4): the live count is
+//! a descriptor word, so an index past the end is checked **at run time** and
+//! aborts with the standard bounds message. Only what is statically knowable is
+//! rejected during semantic analysis — a literal index below 1 violates the
+//! 1-based rule regardless of any extent.
 //!
-//! NOTE: These tests verify the semantic analysis works correctly.
-//! Currently, the grammar only supports array indexing in limited contexts
-//! (assignments with identifiers directly). Once full postfix operator support
-//! is implemented, additional patterns can be tested.
+//! The suite therefore has two halves:
+//!
+//! - semantic-analysis tests (`analyze_code`) for literal 0 / negative indices
+//!   and for accesses that are statically valid;
+//! - interpreter tests (`run_lale`) for an index past the live count, at both
+//!   the semantic and the rectangular forms.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use lale::ast_builder::build_program;
 use lale::semantic_analysis::{AnalyzerResults, analyze_ast};
 use lale::{LaleParser, Rule};
 use pest::Parser;
 
-// ==================== HELPER FUNCTIONS ====================
+// ==================== HELPERS ====================
 
 fn analyze_code(code: &str) -> lale::semantic_analysis::OwnedAnalyzer {
   let pairs = LaleParser::parse(Rule::program, code).expect("Parse failed");
@@ -43,13 +49,65 @@ fn error_string(analyzer: &lale::semantic_analysis::OwnedAnalyzer) -> String {
     .join("; ")
 }
 
+/// Run Lale code through the interpreter and capture `(stdout, stderr, success)`.
+fn run_lale(code: &str) -> (String, String, bool) {
+  let mut child = Command::new(env!("CARGO_BIN_EXE_lale"))
+    .current_dir(env!("CARGO_MANIFEST_DIR"))
+    .args(["run", "--no-color", "-"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("failed to spawn lale");
+
+  {
+    let mut stdin = child.stdin.take().expect("failed to open stdin");
+    stdin
+      .write_all(code.as_bytes())
+      .expect("failed to write to stdin");
+  }
+
+  let output = child.wait_with_output().expect("failed to wait for lale");
+  (
+    String::from_utf8_lossy(&output.stdout).to_string(),
+    String::from_utf8_lossy(&output.stderr).to_string(),
+    output.status.success(),
+  )
+}
+
+/// Assert that a program aborts at run time with a bounds message containing
+/// `needle`, and that the abort is not an internal compiler error.
+fn assert_bounds_abort_mentioning(code: &str, needle: &str) {
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(!success, "out-of-range index must abort; stdout: {stdout}");
+  assert!(
+    stderr.contains("index out of bounds"),
+    "expected a bounds message, got: {stderr}"
+  );
+  assert!(
+    stderr.contains(needle),
+    "expected {needle:?} in the message, got: {stderr}"
+  );
+  assert!(
+    !stderr.contains("internal compiler error"),
+    "the abort must not be an ICE, got: {stderr}"
+  );
+}
+
+/// Assert that a program aborts at run time with a bounds message naming the
+/// live element count, and that the abort is not an internal compiler error.
+fn assert_bounds_abort(code: &str, elements: u64) {
+  assert_bounds_abort_mentioning(code, &format!("elements={elements}"));
+}
+
 // ==================== LOWER BOUNDS TESTS (>= 1) ====================
 
 #[test]
 fn test_array_index_zero_error() {
   let code = r#"
-var arr as u32[5] = [1, 2, 3, 4, 5]
-var y as u32 = arr[0]
+var arr as array of u32 = [1, 2, 3, 4, 5]
+var y as u32 = 0
+y = arr[0]
 "#;
   let analyzer = analyze_code(code);
   assert!(!analyzer.is_valid());
@@ -59,8 +117,9 @@ var y as u32 = arr[0]
 #[test]
 fn test_array_index_negative_error() {
   let code = r#"
-var arr as i32[10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-var y as i32 = arr[-1]
+var arr as array of i32 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+var y as i32 = 0
+y = arr[-1]
 "#;
   let analyzer = analyze_code(code);
   assert!(!analyzer.is_valid());
@@ -70,49 +129,45 @@ var y as i32 = arr[-1]
 #[test]
 fn test_array_index_negative_large_error() {
   let code = r#"
-var arr as i32[5] = [1, 2, 3, 4, 5]
-var y as i32 = arr[-100]
+var arr as array of i32 = [1, 2, 3, 4, 5]
+var y as i32 = 0
+y = arr[-100]
 "#;
   let analyzer = analyze_code(code);
   assert!(!analyzer.is_valid());
   assert!(has_error_containing(&analyzer, "Array index must be >= 1"));
 }
 
-// ==================== UPPER BOUNDS TESTS (>= size) ====================
+// ==================== UPPER BOUNDS TESTS (runtime aborts) ====================
 
 #[test]
-fn test_array_index_exceeds_size_error() {
+fn test_array_index_exceeds_count_aborts_at_runtime() {
   let code = r#"
-var arr as u32[5] = [1, 2, 3, 4, 5]
-var y as u32 = arr[6]
+var arr as array of u32 = [1, 2, 3, 4, 5]
+var y as u32 = 0
+y = arr[6]
 "#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid());
-  assert!(has_error_containing(&analyzer, "Array index out of bounds"));
-  assert!(has_error_containing(&analyzer, "dimension 1 has size 5"));
+  assert_bounds_abort(code, 5);
 }
 
 #[test]
-fn test_array_index_way_out_of_bounds_error() {
+fn test_array_index_way_out_of_bounds_aborts_at_runtime() {
   let code = r#"
-var arr as f64[3] = [1.0, 2.0, 3.0]
-var y as f64 = arr[100]
+var arr as array of f64 = [1.0, 2.0, 3.0]
+var y as f64 = 0
+y = arr[100]
 "#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid());
-  assert!(has_error_containing(&analyzer, "Array index out of bounds"));
-  assert!(has_error_containing(&analyzer, "dimension 1 has size 3"));
+  assert_bounds_abort(code, 3);
 }
 
 #[test]
-fn test_array_index_one_past_boundary_error() {
+fn test_array_index_one_past_boundary_aborts_at_runtime() {
   let code = r#"
-var arr as i32[7] = [1, 2, 3, 4, 5, 6, 7]
-var y as i32 = arr[8]
+var arr as array of i32 = [1, 2, 3, 4, 5, 6, 7]
+var y as i32 = 0
+y = arr[8]
 "#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid());
-  assert!(has_error_containing(&analyzer, "Array index out of bounds"));
+  assert_bounds_abort(code, 7);
 }
 
 // ==================== VALID ARRAY ACCESS TESTS ====================
@@ -120,8 +175,9 @@ var y as i32 = arr[8]
 #[test]
 fn test_array_index_first_element_valid() {
   let code = r#"
-var arr as u32[5] = [1, 2, 3, 4, 5]
-var y as u32 = arr[1]
+var arr as array of u32 = [1, 2, 3, 4, 5]
+var y as u32 = 0
+y = arr[1]
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Error: {}", error_string(&analyzer));
@@ -130,8 +186,9 @@ var y as u32 = arr[1]
 #[test]
 fn test_array_index_last_element_valid() {
   let code = r#"
-var arr as i32[10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-var y as i32 = arr[10]
+var arr as array of i32 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+var y as i32 = 0
+y = arr[10]
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Error: {}", error_string(&analyzer));
@@ -140,8 +197,9 @@ var y as i32 = arr[10]
 #[test]
 fn test_array_index_middle_element_valid() {
   let code = r#"
-var arr as f64[7] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
-var y as f64 = arr[4]
+var arr as array of f64 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+var y as f64 = 0
+y = arr[4]
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Error: {}", error_string(&analyzer));
@@ -150,10 +208,13 @@ var y as f64 = arr[4]
 #[test]
 fn test_array_small_size_all_valid() {
   let code = r#"
-var arr as u8[3] = [10, 20, 30]
-var a as u8 = arr[1]
-var b as u8 = arr[2]
-var c as u8 = arr[3]
+var arr as array of u8 = [10, 20, 30]
+var a as u8 = 0
+a = arr[1]
+var b as u8 = 0
+b = arr[2]
+var c as u8 = 0
+c = arr[3]
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Error: {}", error_string(&analyzer));
@@ -162,45 +223,42 @@ var c as u8 = arr[3]
 // ==================== MULTI-DIMENSIONAL ARRAY TESTS ====================
 
 #[test]
-fn test_matrix_first_dimension_out_of_bounds() {
+fn test_matrix_first_dimension_out_of_bounds_aborts() {
   let code = r#"
-var matrix as i32[3][3] = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
-var x as i32 = matrix[4][1]
+var matrix as 2D array of i32 = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+var x as i32 = 0
+x = matrix[4][1]
 "#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid());
-  assert!(has_error_containing(&analyzer, "Array index out of bounds"));
-  assert!(has_error_containing(&analyzer, "dimension 1 has size 3"));
+  // A rectangular array lists every index against every extent (§2.1.4).
+  assert_bounds_abort_mentioning(code, "index=[4, 1], dimensions=[3, 3]");
 }
 
 #[test]
-fn test_matrix_second_dimension_out_of_bounds() {
+fn test_matrix_second_dimension_out_of_bounds_aborts() {
   let code = r#"
-var matrix as f64[2][4] = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
-var x as f64 = matrix[1][5]
+var matrix as 2D array of f64 = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]]
+var x as f64 = 0
+x = matrix[1][5]
 "#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid());
-  assert!(has_error_containing(&analyzer, "Array index out of bounds"));
-  assert!(has_error_containing(&analyzer, "dimension 2 has size 4"));
+  assert_bounds_abort_mentioning(code, "index=[1, 5], dimensions=[2, 4]");
 }
 
 #[test]
-fn test_matrix_both_dimensions_out_of_bounds() {
+fn test_matrix_both_dimensions_out_of_bounds_aborts() {
   let code = r#"
-var matrix as u32[2][2] = [[1, 2], [3, 4]]
-var x as u32 = matrix[3][3]
+var matrix as 2D array of u32 = [[1, 2], [3, 4]]
+var x as u32 = 0
+x = matrix[3][3]
 "#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid());
-  assert!(has_error_containing(&analyzer, "Array index out of bounds"));
+  assert_bounds_abort_mentioning(code, "index=[3, 3], dimensions=[2, 2]");
 }
 
 #[test]
 fn test_matrix_first_dim_zero_error() {
   let code = r#"
-var matrix as i32[3][3] = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
-var x as i32 = matrix[0][1]
+var matrix as 2D array of i32 = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+var x as i32 = 0
+x = matrix[0][1]
 "#;
   let analyzer = analyze_code(code);
   assert!(!analyzer.is_valid());
@@ -210,8 +268,9 @@ var x as i32 = matrix[0][1]
 #[test]
 fn test_matrix_second_dim_zero_error() {
   let code = r#"
-var matrix as i32[3][3] = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
-var x as i32 = matrix[1][0]
+var matrix as 2D array of i32 = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+var x as i32 = 0
+x = matrix[1][0]
 "#;
   let analyzer = analyze_code(code);
   assert!(!analyzer.is_valid());
@@ -221,11 +280,15 @@ var x as i32 = matrix[1][0]
 #[test]
 fn test_matrix_valid_access_all_corners() {
   let code = r#"
-var matrix as f64[3][4] = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]
-var a as f64 = matrix[1][1]
-var b as f64 = matrix[1][4]
-var c as f64 = matrix[3][1]
-var d as f64 = matrix[3][4]
+var matrix as 2D array of f64 = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]
+var a as f64 = 0
+a = matrix[1][1]
+var b as f64 = 0
+b = matrix[1][4]
+var c as f64 = 0
+c = matrix[3][1]
+var d as f64 = 0
+d = matrix[3][4]
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Error: {}", error_string(&analyzer));
@@ -236,9 +299,10 @@ var d as f64 = matrix[3][4]
 #[test]
 fn test_array_variable_index_no_error_at_compile_time() {
   let code = r#"
-var arr as u32[5] = [1, 2, 3, 4, 5]
+var arr as array of u32 = [1, 2, 3, 4, 5]
 var idx as u32 = 3
-var y as u32 = arr[idx]
+var y as u32 = 0
+y = arr[idx]
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Error: {}", error_string(&analyzer));
@@ -247,9 +311,10 @@ var y as u32 = arr[idx]
 #[test]
 fn test_array_expression_index_no_error_at_compile_time() {
   let code = r#"
-var arr as i32[10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+var arr as array of i32 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 var i as i32 = 2
-var y as i32 = arr[i + 1]
+var y as i32 = 0
+y = arr[i + 1]
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Error: {}", error_string(&analyzer));
@@ -260,43 +325,43 @@ var y as i32 = arr[i + 1]
 #[test]
 fn test_array_size_one_valid() {
   let code = r#"
-var arr as u32[1] = [42]
-var y as u32 = arr[1]
+var arr as array of u32 = [42]
+var y as u32 = 0
+y = arr[1]
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Error: {}", error_string(&analyzer));
 }
 
 #[test]
-fn test_array_size_one_out_of_bounds() {
+fn test_array_size_one_out_of_bounds_aborts() {
   let code = r#"
-var arr as u32[1] = [42]
-var y as u32 = arr[2]
+var arr as array of u32 = [42]
+var y as u32 = 0
+y = arr[2]
 "#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid());
-  assert!(has_error_containing(&analyzer, "Array index out of bounds"));
+  assert_bounds_abort(code, 1);
 }
 
 #[test]
 fn test_large_array_boundary_valid() {
   let code = r#"
-var arr as i32[1000] = [fill with 0]
-var y as i32 = arr[1000]
+var arr as array of i32 of 1000 elements filled with 0
+var y as i32 = 0
+y = arr[1000]
 "#;
   let analyzer = analyze_code(code);
   assert!(analyzer.is_valid(), "Error: {}", error_string(&analyzer));
 }
 
 #[test]
-fn test_large_array_one_past_boundary() {
+fn test_large_array_one_past_boundary_aborts() {
   let code = r#"
-var arr as i32[1000] = [1, 2, 3, 4, 5]
-var y as i32 = arr[1001]
+var arr as array of i32 of 1000 elements filled with 0
+var y as i32 = 0
+y = arr[1001]
 "#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid());
-  assert!(has_error_containing(&analyzer, "Array index out of bounds"));
+  assert_bounds_abort(code, 1000);
 }
 
 // ==================== COMBINED ERROR TESTS ====================
@@ -304,10 +369,12 @@ var y as i32 = arr[1001]
 #[test]
 fn test_multiple_array_errors_in_same_program() {
   let code = r#"
-var arr1 as u32[5] = [1, 2, 3, 4, 5]
-var arr2 as i32[3] = [10, 20, 30]
-var x as u32 = arr1[0]
-var y as i32 = arr2[4]
+var arr1 as array of u32 = [1, 2, 3, 4, 5]
+var arr2 as array of i32 = [10, 20, 30]
+var x as u32 = 0
+x = arr1[0]
+var y as i32 = 0
+y = arr2[-1]
 "#;
   let analyzer = analyze_code(code);
   assert!(!analyzer.is_valid());
@@ -321,13 +388,16 @@ var y as i32 = arr2[4]
 #[test]
 fn test_multiple_sequential_array_accesses() {
   let code = r#"
-var arr as f64[5] = [1.0, 2.0, 3.0, 4.0, 5.0]
-var a as f64 = arr[1]
-var b as f64 = arr[2]
-var c as f64 = arr[6]
-var d as f64 = arr[7]
+var arr as array of f64 = [1.0, 2.0, 3.0, 4.0, 5.0]
+var a as f64 = 0
+a = arr[1]
+var b as f64 = 0
+b = arr[2]
+var c as f64 = 0
+c = arr[6]
+var d as f64 = 0
+d = arr[7]
 "#;
-  let analyzer = analyze_code(code);
-  assert!(!analyzer.is_valid());
-  assert!(has_error_containing(&analyzer, "Array index out of bounds"));
+  // Valid accesses do not hide the first out-of-range one at run time.
+  assert_bounds_abort(code, 5);
 }

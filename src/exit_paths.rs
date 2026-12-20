@@ -195,10 +195,19 @@ fn collect_callees_from_stmts(stmts: &[Stmt], callees: &mut HashSet<String>) {
         }
       }
       Stmt::VarDef(def) => {
-        collect_callees_from_expr(&def.value, callees);
+        if let Some(value) = &def.value {
+          collect_callees_from_expr(value, callees);
+        }
       }
       Stmt::Assign(assign) => {
         collect_callees_from_expr(&assign.value, callees);
+      }
+      Stmt::Grow(grow) => {
+        collect_callees_from_expr(&grow.amount, callees);
+        collect_callees_from_expr(&grow.value, callees);
+      }
+      Stmt::Shrink(shrink) => {
+        collect_callees_from_expr(&shrink.amount, callees);
       }
       Stmt::CompoundAssign(ca) => {
         collect_callees_from_expr(&ca.value, callees);
@@ -495,10 +504,19 @@ fn collect_from_statements(stmts: &[Stmt], paths: &mut Vec<ExitPath>, is_debug: 
         }
       }
       Stmt::VarDef(def) => {
-        collect_from_expr(&def.value, paths);
+        if let Some(value) = &def.value {
+          collect_from_expr(value, paths);
+        }
       }
       Stmt::Assign(assign) => {
         collect_from_expr(&assign.value, paths);
+      }
+      Stmt::Grow(grow) => {
+        collect_from_expr(&grow.amount, paths);
+        collect_from_expr(&grow.value, paths);
+      }
+      Stmt::Shrink(shrink) => {
+        collect_from_expr(&shrink.amount, paths);
       }
       Stmt::CompoundAssign(ca) => {
         collect_from_expr(&ca.value, paths);
@@ -586,6 +604,9 @@ fn collect_from_expr(expr: &Expr, paths: &mut Vec<ExitPath>) {
       }
       if let Some(val) = &arr.fill {
         collect_from_expr(val, paths);
+      }
+      if let Some(count) = &arr.fill_count {
+        collect_from_expr(count, paths);
       }
     }
     Expr::ArrayIndex(ai) => {

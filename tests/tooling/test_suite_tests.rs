@@ -516,6 +516,197 @@ fn test_run_roundtrip_flag_executes_reconstructed_ir() {
   assert!(output.contains("hello roundtrip"), "got: {}", output);
 }
 
+/// An `inline` array field is a fixed `[N x T]` in the struct's own bytes. Its
+/// IR carries `getfieldptr`/`load`/`extractarrayelem` with array types in the
+/// type operands, so the printed module must survive serialization and the
+/// `Ptr(Array)` → `Array` constructor conversion must not reach an ICE
+/// (LDP-0003 §3.2.1).
+#[test]
+fn test_roundtrip_with_inline_array_field() {
+  let code = r#"
+type Sample
+    t as f64
+    values as inline array of i32 of 3 elements
+end type
+
+type Grid
+    tag as i32
+    cells as inline 2D array of i32 of 2 by 2 elements
+end type
+
+var s as Sample = Sample(1.0, [1, 2, 3])
+s.values[2] = 9 as i32
+write s.values[2]
+
+var g as Grid = Grid(4, [[1, 2], [3, 4]])
+write g.cells[2][2]
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with an inline array field must succeed");
+  assert_eq!(output.trim(), "9\n4", "got: {output}");
+}
+
+/// A function taking a dynamic array by value must survive IR serialization: its
+/// qualified name embeds the type spelling (`array of i32`), which the IR
+/// tokenizer can only re-read if the name is sanitized. Before the fix this
+/// failed with `expected '(', found Some(Ident("of"))`.
+#[test]
+fn test_roundtrip_with_dynamic_array_parameter() {
+  let code = r#"
+fn show(xs as array of i32) returns i32
+    return xs[1] + xs[2] as i32
+end fn
+
+fn check() returns nothing
+    var a as array of i32 = [10, 20]
+    write show(a)
+end fn
+
+check()
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with an array parameter must succeed");
+  assert_eq!(output.trim(), "30", "got: {output}");
+}
+
+/// An array of an owning element type carries its descriptor as a struct value
+/// whose name is the type rendering (`array<%text>`). The name reaches
+/// `alloca`, `load`, `store`, `destroy`, `buildstruct`, and `extractfield`, so
+/// the tokenizer's split at `<` and `>` must not break the round trip.
+#[test]
+fn test_roundtrip_with_text_element_array() {
+  let code = r#"
+fn first(ys as array of text) returns text
+    return ys[1]
+end fn
+
+fn check() returns nothing
+    var xs as array of text = ["alice", "bob"]
+    write first(xs)
+    write xs
+end fn
+
+check()
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with a text-element array must succeed");
+  assert_eq!(output.trim(), "alice\n[alice, bob]", "got: {output}");
+}
+
+/// An array parameter spells `array of f64` in the source type; the mangled
+/// name must stay consistent between the caller and the callee.
+#[test]
+fn test_roundtrip_with_array_parameter() {
+  let code = r#"
+fn dot_of(copy v as array of f64) returns f64
+    return v ⋅ v
+end fn
+
+fn check() returns nothing
+    var v as array of f64 = [1.5, 2.5, 3.0]
+    write dot_of(v)
+end fn
+
+check()
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with an array parameter must succeed");
+  assert_eq!(output.trim(), "17.5", "got: {output}");
+}
+
+/// An optional array type spells `2D array of f64?`. The `?` arrives as its own
+/// token after the type, and the helper struct must carry a tokenizable name.
+/// Both previously broke the IR round trip. The argument is an *owning* array:
+/// it converts into the optional payload on the way in.
+#[test]
+fn test_roundtrip_with_optional_array_parameter() {
+  let code = r#"
+fn trace(v as 2D array of f64?) returns f64
+    if v has value
+        var inner as 2D array of f64 = value of v
+        return inner[1][1] + inner[2][2]
+    else
+        return 0.0 as f64
+    end if
+end fn
+
+var base as 2D array of f64 = [[1.0, 2.0], [2.0, 5.0]]
+write trace(base)
+"#;
+  let output = run_lale(code, &["--roundtrip"])
+    .expect("roundtrip with an optional array parameter must succeed");
+  assert_eq!(output.trim(), "6", "got: {output}");
+}
+
+/// Locals of optional aggregate type exercise the `alloca 2D array<f64>?`,
+/// `store ... 2D array<f64>?` and `none` instruction forms. The present value
+/// arrives from a call that returns an array literal through the optional.
+#[test]
+fn test_roundtrip_with_optional_array_local() {
+  let code = r#"
+fn build(flag as bool) returns 2D array of f64?
+    if flag
+        return [[1.5, 2.5], [3.5, 4.5]]
+    else
+        return nothing
+    end if
+end fn
+
+fn check() returns nothing
+    var present as 2D array of f64? = build(true)
+    var absent as 2D array of f64? = build(false)
+    if present has value
+        var inner as 2D array of f64 = value of present
+        write "{inner}"
+    else
+        write "missing"
+    end if
+    if absent has no value
+        write "absent"
+    else
+        move on
+    end if
+end fn
+
+check()
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with an optional array local must succeed");
+  assert!(
+    output.contains("[[1.5, 2.5], [3.5, 4.5]]"),
+    "present optional must carry its value, got: {output}"
+  );
+  assert!(
+    output.contains("absent"),
+    "nothing must stay absent, got: {output}"
+  );
+}
+
+/// Regression: the scalar optional spelling (`i32?`) keeps its fused marker.
+#[test]
+fn test_roundtrip_with_optional_scalar() {
+  let code = r#"
+fn maybe_int(flag as bool) returns i32?
+    if flag
+        return 7 as i32
+    else
+        return nothing
+    end if
+end fn
+
+var v as i32? = nothing
+v = maybe_int(true)
+if v has value
+    write value of v
+else
+    write "absent"
+end if
+"#;
+  let output =
+    run_lale(code, &["--roundtrip"]).expect("roundtrip with an optional scalar must succeed");
+  assert_eq!(output.trim(), "7", "got: {output}");
+}
+
 #[test]
 fn test_lale_test_subcommand_reports_failures() {
   let code = r#"
@@ -1315,6 +1506,30 @@ test suite S
 
     test case C
         write label
+    end test case
+end test suite
+"#;
+  let (_stdout, stderr, status) = run_lale_test_full(code, &[]);
+  assert!(status.success(), "stderr: {}", stderr);
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {}", stderr);
+  assert!(stderr.contains("Pass: S / C"), "stderr: {}", stderr);
+}
+
+#[test]
+fn test_suite_array_var_grows_and_shrinks_without_leaking() {
+  // A suite variable is the test-mode substitute for a global scope; resizing
+  // it must follow the global storage path and free its heap payload at exit.
+  let code = r#"
+test suite S
+    var shared as array of text = ["a", "b"]
+
+    test case C
+        grow shared by ["c"]
+        assert shared.elements == 3
+        assert shared[3] == "c"
+        shrink shared by 2
+        assert shared.elements == 1
+        assert shared[1] == "a"
     end test case
 end test suite
 "#;

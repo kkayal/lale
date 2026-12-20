@@ -108,7 +108,8 @@ fn only_taken_branch_signature_is_registered() {
          return 5 as i32\n\
      end fn\n\
      #end if\n\
-     var x as u64 in <ns> = sample()\n\
+     var x as u64 in <ns> = 0\n\
+     x = sample()\n\
      write \"signature ok\"\n",
   );
   assert!(success, "the taken branch's signature must win: {stderr}");

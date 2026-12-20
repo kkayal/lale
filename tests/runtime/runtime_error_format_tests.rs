@@ -49,24 +49,27 @@ const RESET: &str = "\x1b[0m";
 
 #[test]
 fn bounds_check_always_colors() {
-  let code = "var arr as i32[3] = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
+  let code =
+    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = 0\n_ = arr[idx]\n";
   let expected =
-    format!("{RED}ERROR at -:3:19: array index out of bounds (index=5, length=3){RESET}\n");
+    format!("{RED}ERROR at -:4:8: array index out of bounds (index=5, elements=3){RESET}\n");
   assert_abort_stderr(code, &["--color", "always"], &expected);
 }
 
 #[test]
 fn bounds_check_never_is_plain() {
-  let code = "var arr as i32[3] = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
-  let expected = "ERROR at -:3:19: array index out of bounds (index=5, length=3)\n";
+  let code =
+    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = 0\n_ = arr[idx]\n";
+  let expected = "ERROR at -:4:8: array index out of bounds (index=5, elements=3)\n";
   assert_abort_stderr(code, &["--color", "never"], expected);
 }
 
 #[test]
 fn bounds_check_auto_is_plain_when_piped() {
   // The child's stderr is a pipe (not a TTY), so `auto` resolves to no color.
-  let code = "var arr as i32[3] = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = arr[idx]\n";
-  let expected = "ERROR at -:3:19: array index out of bounds (index=5, length=3)\n";
+  let code =
+    "var arr as array of i32 = [10, 20, 30]\nvar idx as i32 = 5\nvar _ as i32 = 0\n_ = arr[idx]\n";
+  let expected = "ERROR at -:4:8: array index out of bounds (index=5, elements=3)\n";
   assert_abort_stderr(code, &["--color", "auto"], expected);
 }
 
@@ -74,19 +77,19 @@ fn bounds_check_auto_is_plain_when_piped() {
 
 #[test]
 fn checked_overflow_always_colors_with_call_stack() {
-  let code = "fn inc(x as i8) returns i8\n  return x + 1\nend fn\n\nvar a as i8 = 127\nvar _ as i8 = inc(a)\n";
+  let code = "fn inc(x as i8) returns i8\n  return x + 1\nend fn\n\nvar a as i8 = 127\nvar _ as i8 = 0\n_ = inc(a)\n";
   let expected = format!(
     "{RED}ERROR at -:2:12: integer overflow in signed addition (i8){RESET}\n\n\
-     Call stack (most recent first):\n  1. inc_i8  at -:6\n"
+     Call stack (most recent first):\n  1. inc_i8  at -:7\n"
   );
   assert_abort_stderr(code, &["--color", "always"], &expected);
 }
 
 #[test]
 fn checked_overflow_never_is_plain() {
-  let code = "fn inc(x as i8) returns i8\n  return x + 1\nend fn\n\nvar a as i8 = 127\nvar _ as i8 = inc(a)\n";
+  let code = "fn inc(x as i8) returns i8\n  return x + 1\nend fn\n\nvar a as i8 = 127\nvar _ as i8 = 0\n_ = inc(a)\n";
   let expected = "ERROR at -:2:12: integer overflow in signed addition (i8)\n\n\
-     Call stack (most recent first):\n  1. inc_i8  at -:6\n";
+     Call stack (most recent first):\n  1. inc_i8  at -:7\n";
   assert_abort_stderr(code, &["--color", "never"], expected);
 }
 
@@ -94,7 +97,7 @@ fn checked_overflow_never_is_plain() {
 
 #[test]
 fn nan_always_colors() {
-  let code = "var a as f64 = (-1.0) ^ 0.5\nwrite a\n";
+  let code = "var a as f64 = 0\na = (-1.0) ^ 0.5\nwrite a\n";
   let expected =
     format!("{RED}ERROR: float power produced NaN — Lale treats NaN as an error{RESET}\n");
   assert_abort_stderr(code, &["--color", "always"], &expected);
@@ -102,7 +105,7 @@ fn nan_always_colors() {
 
 #[test]
 fn nan_never_is_plain() {
-  let code = "var a as f64 = (-1.0) ^ 0.5\nwrite a\n";
+  let code = "var a as f64 = 0\na = (-1.0) ^ 0.5\nwrite a\n";
   let expected = "ERROR: float power produced NaN — Lale treats NaN as an error\n";
   assert_abort_stderr(code, &["--color", "never"], expected);
 }
@@ -122,4 +125,37 @@ fn infinity_never_is_plain() {
   let expected =
     "ERROR: float multiplication produced infinity — Lale treats infinity as an error\n";
   assert_abort_stderr(code, &["--color", "never"], expected);
+}
+
+// ==================== Fatal instruction errors ====================
+
+/// A failing instruction must abort the run. `execute_block_with_return` used
+/// to print `Runtime error: …` and continue, so the process exited 0 after a
+/// failed argument copy (silent-errors audit, HIGH).
+#[test]
+fn instruction_error_aborts_instead_of_continuing() {
+  let code = r#"
+fn f(copy s as text) returns nothing
+    write "inside f"
+end fn
+
+var t as text = "x"
+f(t)
+write "done"
+"#;
+  let (stdout, stderr, success) = run_lale_stderr(&["--no-color", "--alloc-fail-at", "1"], code);
+  let stderr_text = String::from_utf8_lossy(&stderr);
+  let stdout_text = String::from_utf8_lossy(&stdout);
+  assert!(
+    !success,
+    "an instruction error must abort the run, not continue: {stderr_text}"
+  );
+  assert!(
+    stderr_text.contains("allocation failed while copying a text value"),
+    "the failing copy must be reported: {stderr_text}"
+  );
+  assert!(
+    !stdout_text.contains("inside f") && !stdout_text.contains("done"),
+    "execution must stop at the failing instruction; stdout: {stdout_text:?}"
+  );
 }

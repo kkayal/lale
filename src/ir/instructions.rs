@@ -101,39 +101,44 @@ pub enum Instruction {
     base: ValueId,
     exp: ValueId,
   },
-  /// Vector cross product: dst = lhs × rhs
-  Cross {
-    dst: ValueId,
-    lhs: ValueId,
-    rhs: ValueId,
-  },
-  /// Vector dot product: dst = lhs · rhs
+  /// Scalar dot product: dst = lhs ⋅ rhs. On numbers the operation is
+  /// multiplication; array dot products are generated as loops (LDP-0003 §3.7).
   Dot {
     dst: ValueId,
     lhs: ValueId,
     rhs: ValueId,
   },
-  /// Build a 2-component vector from element values
-  BuildVec2 {
-    dst: ValueId,
-    elements: [ValueId; 2],
-  },
-  /// Build a 3-component vector from element values
-  BuildVec3 {
-    dst: ValueId,
-    elements: [ValueId; 3],
-  },
-  /// Build a 4-component vector from element values
-  BuildVec4 {
-    dst: ValueId,
-    elements: [ValueId; 4],
-  },
-  /// Extract an element from a vector value
-  ExtractVecElement {
+  /// Determinant of a square rank-2 rectangular array of floating-point
+  /// elements (LDP-0003 §3.7). `src` is the descriptor **address** and `dst`
+  /// receives the scalar result. The elimination is the canonical
+  /// partial-pivoting LU (§3.7), so every backend that implements this
+  /// instruction produces the same bits.
+  Determinant {
     dst: ValueId,
     src: ValueId,
-    index: u32,
-    inner_ty: IrType,
+    element: IrType,
+  },
+  /// Inverse of a square rank-2 rectangular floating-point array (LDP-0003
+  /// §3.7). `src` is the descriptor **address**; `dst` receives the optional
+  /// form of the rank-2 array: absent when a pivot is exactly zero (the
+  /// singularity test).
+  Inverse {
+    dst: ValueId,
+    src: ValueId,
+    element: IrType,
+  },
+  /// Extract an element from a fixed-array value by a runtime linear index.
+  ///
+  /// A fixed array (`[N x T]`, an `inline` struct field) is normally
+  /// addressable, and indexing then goes through pointer arithmetic. A field
+  /// read from an **rvalue** struct has no storage, so its value is extracted
+  /// from the in-register array instead (LDP-0003 §3.2.1). `index` is the
+  /// 0-based row-major element index; the caller emits the bounds check.
+  ExtractArrayElement {
+    dst: ValueId,
+    src: ValueId,
+    index: ValueId,
+    element_ty: IrType,
   },
 
   // ========== Bitwise Operations ==========
@@ -277,6 +282,13 @@ pub enum Instruction {
   /// Zero check: verify operand != 0, call __lale_error if violated (for div/mod by zero)
   ZeroCheck {
     operand: ValueId,
+    parts: Vec<RenderPart>,
+  },
+  /// Fail unless `condition` is true: render `parts` and abort otherwise.
+  /// Used for resize preconditions (count and shape checks, allocation failure)
+  /// that must be verified before the target is modified (LDP-0003 §2.1.8).
+  FailUnless {
+    condition: ValueId,
     parts: Vec<RenderPart>,
   },
 
@@ -434,6 +446,22 @@ pub enum Instruction {
   /// pointers are copied shallowly. Used for by-value aggregate parameters.
   DeepCopy { dst: ValueId, src: ValueId },
 
+  // ========== Ownership Primitives (LDP-0003 §3.1.2) ==========
+  /// Move a value: `dst` takes over `src`, and `src` is left moved-from
+  /// (`null`). A moved-from value owns nothing, so destroying it is a no-op.
+  /// The *binding* rules that decide when a value is moved rather than copied
+  /// are defined by LDP-0003 §3.1.2; this is only the runtime primitive.
+  Move { dst: ValueId, src: ValueId },
+  /// Destroy a value: recursively release every heap-owned buffer it reaches.
+  /// Static payloads (a global's initialiser) are never released. This is the
+  /// ownership-aware counterpart of a bytewise overwrite: a descriptor copy is
+  /// not a deep copy, and a destructor must not be either.
+  ///
+  /// `ty` is the value's IR type. It is what lets the destructor reach the
+  /// payload of a descriptor: a dynamic array is a pointer to a descriptor in
+  /// memory, and the owned buffer is the `ptr` field the descriptor holds.
+  Destroy { value: ValueId, ty: IrType },
+
   // ========== Struct Operations ==========
   /// Build a struct value from individual field values: dst = struct { fields... }
   /// The struct_name identifies which struct type is being constructed.
@@ -546,8 +574,9 @@ impl Instruction {
       | Instruction::CheckedNeg { dst, .. }
       | Instruction::PtrDiff { dst, .. }
       | Instruction::Pow { dst, .. }
-      | Instruction::Cross { dst, .. }
-      | Instruction::Dot { dst, .. } => Some(*dst),
+      | Instruction::Dot { dst, .. }
+      | Instruction::Determinant { dst, .. }
+      | Instruction::Inverse { dst, .. } => Some(*dst),
 
       // Bitwise
       Instruction::BitAnd { dst, .. }
@@ -610,17 +639,14 @@ impl Instruction {
       Instruction::Concat { dst, .. } => Some(*dst),
       Instruction::TextCopy { dst, .. } => Some(*dst),
       Instruction::DeepCopy { dst, .. } => Some(*dst),
+      Instruction::Move { dst, .. } => Some(*dst),
 
       // Struct ops
       Instruction::BuildStruct { dst, .. }
       | Instruction::ExtractField { dst, .. }
       | Instruction::InsertField { dst, .. }
       | Instruction::StructFieldPtr { dst, .. }
-      // Vector constructors
-      | Instruction::BuildVec2 { dst, .. }
-      | Instruction::BuildVec3 { dst, .. }
-      | Instruction::BuildVec4 { dst, .. }
-      | Instruction::ExtractVecElement { dst, .. } => Some(*dst),
+      | Instruction::ExtractArrayElement { dst, .. } => Some(*dst),
 
       // Optional ops
       Instruction::Some { dst, .. }
@@ -634,6 +660,7 @@ impl Instruction {
       Instruction::Store { .. }
       | Instruction::BoundsCheck { .. }
       | Instruction::ZeroCheck { .. }
+      | Instruction::FailUnless { .. }
       | Instruction::TestBegin { .. }
       | Instruction::TestFail { .. }
       | Instruction::TestEnd
@@ -644,7 +671,8 @@ impl Instruction {
       | Instruction::Ret { .. }
       | Instruction::RetVoid
       | Instruction::CallVoid { .. }
-      | Instruction::AssertUnit { .. } => None,
+      | Instruction::AssertUnit { .. }
+      | Instruction::Destroy { .. } => None,
     }
   }
 
@@ -660,7 +688,6 @@ impl Instruction {
       | Instruction::CheckedAdd { lhs, rhs, .. }
       | Instruction::CheckedSub { lhs, rhs, .. }
       | Instruction::CheckedMul { lhs, rhs, .. }
-      | Instruction::Cross { lhs, rhs, .. }
       | Instruction::Dot { lhs, rhs, .. }
       | Instruction::PtrDiff { lhs, rhs, .. }
       | Instruction::Pow {
@@ -686,6 +713,9 @@ impl Instruction {
       | Instruction::Concat { lhs, rhs, .. } => vec![*lhs, *rhs],
       Instruction::TextCopy { src, .. } => vec![*src],
       Instruction::DeepCopy { src, .. } => vec![*src],
+      Instruction::Move { src, .. } => vec![*src],
+      Instruction::Destroy { value, .. } => vec![*value],
+      Instruction::Determinant { src, .. } | Instruction::Inverse { src, .. } => vec![*src],
 
       // Unary ops
       Instruction::Neg { src, .. }
@@ -733,13 +763,13 @@ impl Instruction {
       // Zero check
       Instruction::ZeroCheck { operand, .. } => vec![*operand],
 
+      // Precondition check
+      Instruction::FailUnless { condition, .. } => vec![*condition],
+
       // Struct ops
       Instruction::BuildStruct { fields, .. } => fields.clone(),
-      Instruction::BuildVec2 { elements, .. } => elements.to_vec(),
-      Instruction::BuildVec3 { elements, .. } => elements.to_vec(),
-      Instruction::BuildVec4 { elements, .. } => elements.to_vec(),
       Instruction::ExtractField { src, .. } => vec![*src],
-      Instruction::ExtractVecElement { src, .. } => vec![*src],
+      Instruction::ExtractArrayElement { src, index, .. } => vec![*src, *index],
       Instruction::InsertField { src, val, .. } => vec![*src, *val],
       Instruction::StructFieldPtr { struct_ptr, .. } => vec![*struct_ptr],
 
