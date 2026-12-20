@@ -21,7 +21,7 @@ use all from std.core  // Memory management from Core Level
 
 import fn signature _open(path as pointer, flags as i32, mode as i32) returns i32
 import fn signature _read(fd as i32, buf as pointer, count as i64) returns i64
-import fn signature _write(fd as i32, buf as pointer, count as u64) returns i64
+import fn signature _write(fd as i32, buf as pointer, count as u64 in <bytes>) returns i64
 import fn signature _close(fd as i32) returns i32
 import fn signature _lseeki64(fd as i32, offset as i64, whence as i32) returns i64
 

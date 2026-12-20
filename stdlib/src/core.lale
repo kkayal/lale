@@ -126,7 +126,7 @@ end fn
         import fn signature clock_gettime(clock_id as i32, tp as pointer) returns i32
 
         // POSIX write: used only for the failure message below (fd 2 = stderr).
-        import fn signature write(fd as i32, buf as pointer, count as u64) returns i64
+        import fn signature write(fd as i32, buf as pointer, count as u64 in <bytes>) returns i64
 
         // Monotonic boot-relative elapsed time in nanoseconds.
         // Wraps clock_gettime(CLOCK_BOOTTIME, &ts) and scales seconds to nanoseconds.
@@ -190,7 +190,7 @@ end fn
         import fn signature mach_timebase_info(info as pointer) returns i32
 
         // POSIX write: used only for the failure message below (fd 2 = stderr).
-        import fn signature write(fd as i32, buf as pointer, count as u64) returns i64
+        import fn signature write(fd as i32, buf as pointer, count as u64 in <bytes>) returns i64
 
         // Monotonic boot-relative elapsed time in nanoseconds.
         export fn __lale_read_uptime() returns u64 in <ns>
@@ -198,7 +198,7 @@ end fn
 
             var info as mach_timebase_info_data_t = mach_timebase_info_data_t(0, 0)
             var rc as i32 = mach_timebase_info(pointer to info)
-            when rc != 0
+            when rc != 0 or info.denom == 0
                 var msg as text = "mach_timebase_info failed; no usable boot-time clock\n"
                 var msg_ptr as pointer = msg.ptr
                 var msg_bytes as u64 = msg.bytes
@@ -209,14 +209,20 @@ end fn
             var numer as u64 = info.numer as u64
             var denom as u64 = info.denom as u64
 
-            // Exact split, so the intermediate never overflows the 64-bit multiply:
-            // q = ticks / denom, r = ticks % denom, and r < denom, therefore
-            // q * denom * numer / denom == q * numer exactly, and r * numer stays
-            // small unless denom * numer itself exceeds 2^64.
-            var q as u64 = ticks / denom
-            var r as u64 = ticks % denom
-            var total as u64 in <ns> = q * numer + (r * numer) / denom
-            return total
+            if denom != 0
+                // Exact split, so the intermediate never overflows the 64-bit multiply:
+                // q = ticks / denom, r = ticks % denom, and r < denom, therefore
+                // q * denom * numer / denom == q * numer exactly, and r * numer stays
+                // small unless denom * numer itself exceeds 2^64.
+                var q as u64 = ticks / denom
+                var r as u64 = ticks % denom
+                var total as u64 in <ns> = q * numer + (r * numer) / denom
+                return total
+            else
+                // The `when` above already rejects a zero denominator; this
+                // branch is the guard proof and a defensive exit.
+                exit program 1
+            end if
         end fn
 
     #when #windows:
@@ -246,7 +252,7 @@ end fn
         import fn signature clock_time_get(clock_id as i32, precision as u64, ts as pointer) returns i32
 
         // POSIX-shaped write: used only for the failure message below (fd 2).
-        import fn signature write(fd as i32, buf as pointer, count as u64) returns i64
+        import fn signature write(fd as i32, buf as pointer, count as u64 in <bytes>) returns i64
 
         // Monotonic elapsed time in nanoseconds, measured from runtime start.
         export fn __lale_read_uptime() returns u64 in <ns>

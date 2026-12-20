@@ -43,11 +43,15 @@ write "file_io module loaded"
   }
 
   let output = child.wait_with_output().expect("Failed to wait on child");
+  let stderr = String::from_utf8_lossy(&output.stderr);
 
   assert!(
     output.status.success(),
-    "File I/O stdlib should load and run successfully.\nStderr: {}",
-    String::from_utf8_lossy(&output.stderr)
+    "File I/O stdlib should load and run successfully.\nStderr: {stderr}"
+  );
+  assert!(
+    !stderr.contains("Compile-time warning"),
+    "the standard library should compile without compiler warnings.\nStderr: {stderr}"
   );
 }
 
