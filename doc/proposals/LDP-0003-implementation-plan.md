@@ -49,6 +49,7 @@ per-phase notes.
 | Fill clause                                       | Implemented              | Phase 8; D1 rows                               |
 | Ownership stress suite                            | Implemented              | Phase 11.15; `ldp0003_ownership_stress_tests`  |
 | Review follow-up                                  | Implemented              | Phase 11; D1–D9 decided and implemented        |
+| Cross-document consistency review                 | Complete                 | 2026-11-27; all findings fixed (see below)     |
 | “Count never changes” stack lowering              | Planned                  | Phase 9; best-effort, never a semantic promise |
 | Compiler OOM robustness                           | Implemented              | Phase 10; `compiler_oom_tests`; no cap         |
 | Cross-backend conformance                         | Pending AOT              | C4-6 / A-6; roadmap §3.2 deliverables 5 and 9  |
@@ -3665,6 +3666,30 @@ single item (~1–2 days).
 **Depends on.** All met (2026-11-27): decisions D1–D6 and the fixes in
 [T-054], [T-055], and [T-045]. Nothing in Phases 1–10 changes.
 
+## Cross-document consistency review (2026-11-27)
+
+**Goal.** After Phase 11 landed, re-read the proposal, this plan, `TODO.md`,
+`roadmap.md`, `lale.md`, and `ARCHITECTURE.md` against each other and against
+the implementation, and close any remaining contradiction or stale statement.
+This is a review of the document set, not a new phase: no design or semantic
+rule changed.
+
+**Outcome.** All findings are fixed (2026-11-27); no open item remains from the
+review. The fixes did not change the test count.
+
+| #       | Finding                                                                                                                                                                                                                                                                                                                         | Resolution                                                                                                                                                                                                    |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1.1     | `byte` was listed as a valid subscript, accepted by semantic analysis, and then hit an internal compiler error in IR generation (`IrType::Byte` is not an integer index).                                                                                                                                                       | Removed `byte` from `is_integer_type_name`; proposal §2.1.4 and `lale.md` state that `byte` is a raw octet, not a number; `test_array_index_requires_an_integer_type` covers the rejection.                   |
+| 1.2     | `ARCHITECTURE.md` §4.5.10 showed `a / b` as an array operator although `/` is rejected and `⊘` is the quotient; the diagnostic did not show a copyable glyph.                                                                                                                                                                   | Table row is now `a + b`, `a - b`, `a ⊘ b`, `a % b`; the `/` diagnostics quote the operands around `⊘` (`a ⊘ b`, `xs ⊘ ys`) and the array-scalar form names `a ⊘ b`; tests assert both.                       |
+| 1.3     | The enum destructors indexed the flat enum slot instead of loading the active variant, contradicting `ARCHITECTURE.md` §4.7.                                                                                                                                                                                                    | Fixed as H-11 (annex): the destructors and text pass load the active variant struct and walk the variant-relative field path; `enum_variant_with_two_text_fields_releases_both` and the sibling tests pin it. |
+| 2.1–2.3 | Proposal §4.2 still said “planned … apply on approval”, §8.1.1 stopped at Phase 8, and §8.1.3 listed already-done work as open.                                                                                                                                                                                                 | §4.2 is “Specification changes (applied with acceptance)”; §8.1.1 reads through Phase 11; the applied/done §8.1.3 bullets (including the copy-cost warning wording) are marked ✅.                            |
+| 2.4–2.5 | Proposal metadata and the view-layer questions needed their decided form.                                                                                                                                                                                                                                                       | `status: accepted`, `implemented: null` with Status notes; §8.1.1 view-layer questions are out of scope for 1.0.0 (2.0.0).                                                                                    |
+| 3       | Stale statuses in this plan (Phase 11.1 row, open-points T-045, C4-2/C4-3 residuals, preconditions), `TODO.md` ([T-038] Progress missing Phase 8 and showing Phase 11 as ⬜, T-040/T-044 follow-ups, T-056/T-057 decision text), the reviewer guide (annex index, phase range, test count), and the synthesis (§9 P1/P2, §8.3). | All corrected to the implemented state; the reviewer guide cites 35 zero-extent tests and phases 1–11.                                                                                                        |
+| 4       | `lale.md` gaps: `vec2`/`vec3`/`vec4` wording, three vs five read-only members, old per-dimension bounds messages, missing `unsafe decl` cleanup-free rule, fill deep-copy, zero-before-product, singleton-slice `grow`, and the temporary embedded-string leak caveat.                                                          | All documented in `lale.md`.                                                                                                                                                                                  |
+| 5       | `ARCHITECTURE.md` stale: §5.9 wrapper-layer index translation, §4.8 `length=10`, §5.12 only the rank-1 bounds message, IR format 1.1, §4.7 missing `ExtractArrayElement`/`Move`/`Destroy`, and the D1/D2/D9 rules missing from §5.14d/§5.9/§5.17.                                                                               | All corrected; §5.9 gains an Index Types subsection, §5.14d the `ref`-argument rule, §5.17 the assignment-wrap rule; IR serialisation shows `2.0`.                                                            |
+| 6       | `roadmap.md`: 255 grammar rules / 85 IR instructions, 55 tests in the wrong path, “`length of` also applies to vectors”.                                                                                                                                                                                                        | Now 285 / 86, 63 tests in `tests/tooling/test_suite_tests.rs`, and rank-1 arrays.                                                                                                                             |
+| 3(d)    | Phase 10 (compiler OOM robustness) had never been started.                                                                                                                                                                                                                                                                      | Implemented as its own phase: `src/compiler_oom.rs`, `tests/tooling/compiler_oom_tests.rs`, `ARCHITECTURE.md` §4.11.                                                                                          |
+
 ## Deferred (not planned here)
 
 Per the version plan (§6.2) and roadmap §3.2.1:
@@ -3780,8 +3805,23 @@ value (survivors plus added elements) remains (§4.2.4, Annex B).
   `vec2`/`vec3`/`vec4`/matrix operation is the failure the audit exists to
   prevent; the inventory must run before any removal.
 - **Stack-lowering escape** (Phase 9) — a missed escape route would let a frame
-  buffer outlive its storage. The analysis must fail closed (keep the heap), and
-  every de-optimisation route needs its own fixture.
+  buffer outlive its storage. A lowered array's descriptor points at an `alloca`
+  in the function's frame; if a pointer or descriptor derived from it survives
+  the return — stored in a global or suite variable, returned, passed to FFI,
+  converted to a raw `pointer`, or exposed through an `inline` field — a later
+  read or write reaches dead stack memory. That is silent wrong behaviour (or a
+  crash) rather than a compile error, and it is the one failure mode the
+  “best-effort, never a semantic promise” framing does not cure: an unlowered
+  array is always safe, a wrongly lowered one is not. The analysis must
+  therefore **fail closed** (keep the heap on any doubt); every de-optimisation
+  route (`grow`, `shrink`, reassignment, a runtime count, `.ptr` passed to FFI,
+  `pointer to`, an `inline` field, a return, and a global/suite store) needs its
+  own fixture; and a returned local is excluded until the return path is
+  reconciled — §6.1.3 assumes a return materialises a heap copy, while the
+  current return path moves the payload. The same fail-closed obligation covers
+  the fixed-slot and owning-element rules: `Destroy` must still run element
+  destructors exactly once under stack provenance, and the frame owns no heap
+  payload.
 - **Compiler OOM reporting** (Phase 10) — the allocator hook must not allocate
   while reporting, and cannot intercept an OS `SIGKILL`. It must fail closed (a
   clean message and exit) wherever the allocator returns null.
@@ -4231,7 +4271,8 @@ o.inner.values` and the implicit reference an inline read produces write
 After the category-1 fixes, the C3-2 equality tests, the C3-3 Hadamard-division
 work, the resize-diagnostic alignment, the C4-3 copy-dispatch fix, the
 resize-failure tests, the Phase 11 follow-up (direct items, D1–D9, H-10/H-11),
-and the Phase 10 compiler-OOM tests: **4,054 tests** in the `lale` package
+the Phase 10 compiler-OOM tests, and the cross-document consistency review
+(`byte` rejection, `a ⊘ b` diagnostics): **4,054 tests** in the `lale` package
 (**4,055** in the workspace), clippy-clean, and the acceptance matrix is green
 for every row the tests exercise. `lale-validate` reports **0 HIGH / 1 MEDIUM /
 139 LOW** — the pre-Phase-11 baseline. `examples/complex.lale` hashes to

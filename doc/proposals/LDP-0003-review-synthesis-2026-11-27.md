@@ -1,20 +1,22 @@
 # LDP-0003 Review Synthesis — 2026-11-27
 
 **Type.** Synthesis of three reviews: one independent implementation review (the
-self-review, findings R1–R12) and two external reviews (findings E1–E7). This
-file is a **review record**, not part of the design: it does not change LDP-0003,
-its implementation plan, or the compiler.
+self-review, findings R1–R12) and two external reviews (findings E1–E7), plus a
+follow-up cross-document consistency review (Section 11). This file is a
+**review record**, not part of the design: it does not change LDP-0003, its
+implementation plan, or the compiler.
 
 **Subject.** [LDP-0003](LDP-0003-dynamic-arrays-and-views.md) (normative) and
 [its implementation plan](LDP-0003-implementation-plan.md).
 
 **Sources.** (1) AI self-review, findings R1–R12; (2) first external review,
-findings E1–E4; (3) second external review, findings E5–E7. All dated
-2026-11-27.
+findings E1–E4; (3) second external review, findings E5–E7; (4) follow-up
+cross-document consistency review, Section 11. All dated 2026-11-27.
 
 **Coverage.** Section 3 records the self-review findings, Section 8 the two
-external reviews' findings (attributed to their reviewers), and Section 9 the
-combined release gates. The external findings are not merged into R1–R12.
+external reviews' findings (attributed to their reviewers), Section 9 the
+combined release gates, and Section 11 the follow-up cross-document review.
+The external findings are not merged into R1–R12.
 
 **Baseline re-run for the self-review.** `cargo nextest run --workspace` — 4,015
 passed, 0 failed; `cargo test --workspace --doc` — 13 passed, 1 ignored;
@@ -29,7 +31,8 @@ owner — plan Phase 11, `TODO.md`, or the roadmap — and §10 classifies each 
 **direct** (ready to implement) or **decision** (needs a direction from the
 project owner first). The first review's four findings were already tracked;
 the second review adds one new documentation nit (E7) and sharpens the scope of
-E3 (E6), not a new defect.
+E3 (E6), not a new defect. All findings of the three reviews and of the
+follow-up cross-document review (Section 11) are now closed.
 
 ## 1. Method of the self-review
 
@@ -705,7 +708,7 @@ with a future backend; P3 is backlog.
 | Release sign-off — P0 | Prevents declaring the 1.0.0 implementation release-ready | **All closed 2026-11-27.** T-055, T-054, T-045, R1, R2, R3 (the ICE; the width decision is resolved as D2). R4 is closed by D9 (wrap). Both external reviews treat T-055/T-054/T-045 as P0; the second allows an explicit 1.0.0 deviation entry instead of a fix, which preserves honesty but weakens the ownership guarantee — the fix was chosen. |
 | Release sign-off — P1 | Resolve before release or waive explicitly                | **All resolved 2026-11-27.** R3's width rule (D2), R5 (D3), R6 (D4), C4-7 / Phase 10 (compiler OOM robustness), the ABI-stability contract (D8 / [T-057]), the first external review's status table, module-boundary tests, and ownership stress suite.                                                                                             |
 | Verification — P2     | Activates with the AOT backend; not a defect              | C4-6 / A-6 (Tier C), A-7 (C-side linkage), and native C interoperability.                                                                                                                                                                                                                                                                           |
-| Backlog — P3          | Quality, diagnostics, performance; does not block release | R7–R12; Phase 9 stack lowering (planned optimisation, never a semantic promise).                                                                                                                                                                                                                                                                    |
+| Backlog — P3          | Quality, diagnostics, performance; does not block release | R7–R12; Phase 9 stack lowering (planned optimisation, never a semantic promise; its escape risk and fail-closed mitigation are recorded in the plan’s Risks section).                                                                                                                                                                               |
 
 **Deferred (tracked elsewhere).** Reference-liveness (`drop r`) and recoverable
 allocation failure (`may fail`) are deferred to **1.1** and tracked in
@@ -797,3 +800,32 @@ with the variant-relative field index instead of reading the active variant
 struct (H-11) — both fixed and pinned in the plan's annex. A string literal and
 `copy of x` are the two explicit exceptions to D1's addressable-argument rule,
 because a literal is static storage and `copy of` is the scratch-copy idiom.
+
+## 11. Cross-document consistency review (2026-11-27)
+
+After Phase 11 landed, the proposal, the implementation plan, `TODO.md`,
+`roadmap.md`, `lale.md`, and `ARCHITECTURE.md` were re-read against each other
+and against the implementation. The review introduced no design change; it
+closed the remaining contradictions and stale statements in the document set.
+The full resolution table is the plan's “Cross-document consistency review
+(2026-11-27)” section.
+
+| #       | Finding                                                                                                                                                            | Status                                                                                                                                   |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| 1.1     | `byte` documented and accepted as a subscript, but rejected in IR generation (internal compiler error).                                                            | ✅ Fixed: removed from the accepted subscript types (`is_integer_type_name`, proposal §2.1.4, `lale.md`); rejection test added.          |
+| 1.2     | `ARCHITECTURE.md` §4.5.10 listed `a / b` for arrays; the `/` diagnostic had no copyable `a ⊘ b`.                                                                   | ✅ Fixed: table uses `a ⊘ b`; the diagnostics quote `a ⊘ b` (or the actual operands); tests added.                                       |
+| 1.3     | Enum destructors indexed the flat slot against §4.7's variant-load rule.                                                                                           | ✅ Fixed as H-11 (annex).                                                                                                                |
+| 2.1–2.5 | Proposal §4.2/§8.1.1/§8.1.3 stale wording; metadata and view-layer question status.                                                                                | ✅ Fixed: applied wording, through Phase 11, `implemented: null` + Status notes, §8.1.1 out-of-scope note.                               |
+| 3       | Stale statuses in the plan, `TODO.md`, reviewer guide, and this synthesis.                                                                                         | ✅ Fixed: Phase 11.1 row, T-045/C4-2, C4-3 residuals, [T-038] Progress, T-040/T-044/T-056/T-057, guide index/test count, §9 P1/P2, §8.3. |
+| 4       | `lale.md` gaps (read-only members, bounds messages, `unsafe decl`, fill deep-copy, zero-before-product, singleton-slice `grow`, temp-string leak, vector wording). | ✅ Fixed.                                                                                                                                |
+| 5       | `ARCHITECTURE.md` stale (§5.9 FFI wrapper text, §4.8 example, §5.12 list form, IR format 2.0, §4.7 instructions, D1/D2/D9 rules).                                  | ✅ Fixed.                                                                                                                                |
+| 6       | `roadmap.md` stale counts and vector wording.                                                                                                                      | ✅ Fixed.                                                                                                                                |
+| 3(d)    | Phase 10 compiler-OOM robustness had not been started.                                                                                                             | ✅ Implemented (Phase 10; `compiler_oom_tests`; ARCHITECTURE §4.11).                                                                     |
+
+**Final state.** No finding of the three reviews or of this cross-document
+review remains open. The remaining open items are the intentionally deferred or
+planned ones: Phase 9 (best-effort stack lowering, never a semantic promise;
+its escape risk and fail-closed mitigation are in the plan's Risks section),
+C4-6 / A-6 / A-7 (activate with the AOT backend), `may fail` and
+reference-liveness (1.1), ranged views (2.0.0), and the general `TODO.md` items
+transferred out of the array scope (T-005, T-047, T-052, …).
