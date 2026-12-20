@@ -337,8 +337,9 @@ write numbers[5]   // 50 — the last element
 
 Any **integer** type is a valid subscript: `u64` is the canonical count type
 (the descriptor's element-count fields), but `u8`/`u16`/`u32`, `i8`/`i16`/
-`i32`, `i64`, and `byte` are accepted too, and the access widens the value to
-the comparison width. A non-integer subscript is rejected:
+`i32`, and `i64` are accepted too, and the access widens the value to the
+comparison width. `byte` is a raw octet, deliberately not a number, so it is
+not a subscript type. A non-integer subscript is rejected:
 
 ```text
 ERROR at program.lale:3:9: array index must have an integer type, not 'f64'

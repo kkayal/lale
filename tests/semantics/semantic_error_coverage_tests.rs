@@ -904,6 +904,22 @@ end fn
 "#,
     "`/` is not defined between two arrays",
   );
+  // The diagnostic puts the operands around `⊘` so the glyph can be copied
+  // straight from the message (it is hard to type on ordinary keyboards).
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var a as array of i32 = [1, 2]
+  var b as array of i32 = [3, 4]
+  write a / b
+end fn
+"#,
+  );
+  assert!(
+    has_error(&analyzer, "Use `a ⊘ b`"),
+    "the array-division error quotes the element-wise quotient: {:?}",
+    analyzer.get_errors()
+  );
   assert_error(
     r#"
 fn f() returns nothing
@@ -912,6 +928,19 @@ fn f() returns nothing
 end fn
 "#,
     "`/` is not defined between an array",
+  );
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var a as array of i32 = [1, 2]
+  write a / 2
+end fn
+"#,
+  );
+  assert!(
+    has_error(&analyzer, "`a ⊘ b` to divide two arrays"),
+    "the array-scalar error quotes the element-wise quotient: {:?}",
+    analyzer.get_errors()
   );
 }
 
@@ -3739,6 +3768,14 @@ var flag as bool = true
 write xs[flag]
 "#,
     "array index must have an integer type, not 'bool'",
+  );
+  assert_error(
+    r#"
+var xs as array of i32 = [10, 20]
+var raw as byte = 0x01
+write xs[raw]
+"#,
+    "array index must have an integer type, not 'byte'",
   );
 }
 

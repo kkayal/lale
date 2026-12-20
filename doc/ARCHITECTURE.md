@@ -1511,7 +1511,7 @@ semantic contracts; code generation for them is described in §4.7.10.
 
 | Form                               | Operands                                                                              | Result                                                                                              |
 | ---------------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `a + b`, `a - b`, `a / b`, `a % b` | Two rectangular arrays, same rank and identical element type                          | Same shape; each element uses the scalar operator's type and unit rules                             |
+| `a + b`, `a - b`, `a ⊘ b`, `a % b` | Two rectangular arrays, same rank and identical element type                          | Same shape; each element uses the scalar operator's type and unit rules                             |
 | `s * a`, `a * s`                   | A scalar and an array of any rank                                                     | Same shape as `a`; the scalar must have the element type                                            |
 | `u ⋅ v`, `u dot v`                 | Two rank-1 numeric arrays with equal element counts                                   | A scalar of the element type; the product of the operand units                                      |
 | `u ⨯ v`, `u cross v`               | Two rank-1 numeric arrays, exactly 3 elements each                                    | A rank-1 array of 3 elements; the units multiply                                                    |

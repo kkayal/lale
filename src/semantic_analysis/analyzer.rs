@@ -10601,7 +10601,7 @@ fn check_array_binary_operation(
       BinaryOp::Div => {
         return Err(format!(
           "`/` is not defined between an array ('{array_type}') and a scalar ('{scalar_type}'): \
-           use `*` with the reciprocal to scale every element, or `⊘` to divide two arrays \
+           use `*` with the reciprocal to scale every element, or `a ⊘ b` to divide two arrays \
            (LDP-0003 §3.7)"
         ));
       }
@@ -10703,12 +10703,20 @@ fn check_array_binary_operation(
   // `/` between two arrays has no matrix meaning and no element-wise meaning:
   // Lale has no matrix division, and the element-wise division is `⊘`.
   if bin.operator == BinaryOp::Div {
-    return Err(
-      "`/` is not defined between two arrays: Lale has no matrix division. Use `⊘` for \
+    // Quote the element-wise quotient with the operands in place so the `⊘`
+    // glyph can be copied straight from the diagnostic (it is hard to type).
+    let left = ExpressionAnalyzer::expr_to_string(&bin.left);
+    let right = ExpressionAnalyzer::expr_to_string(&bin.right);
+    let quotient = if left == "expression" || right == "expression" {
+      "a ⊘ b".to_string()
+    } else {
+      format!("{left} ⊘ {right}")
+    };
+    return Err(format!(
+      "`/` is not defined between two arrays: Lale has no matrix division. Use `{quotient}` for \
        element-wise (Hadamard) division; for a square, invertible matrix compute `inverse` and \
        multiply explicitly (LDP-0003 §3.7)"
-        .to_string(),
-    );
+    ));
   }
 
   // `*` between two arrays is matrix multiplication, never an element-wise
@@ -11513,10 +11521,12 @@ impl<'a> SemanticAnalyzer<'a> {
   }
 
   /// True for the source spellings of Lale's integer types.
+  /// True for an integer subscript type (LDP-0003 §2.1.4). `byte` is a raw
+  /// octet, deliberately not a number, so it is not an integer type.
   fn is_integer_type_name(name: &str) -> bool {
     matches!(
       name,
-      "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "byte"
+      "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
     )
   }
 

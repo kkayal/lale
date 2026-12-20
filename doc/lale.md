@@ -1032,9 +1032,10 @@ write matrix[1][5]     // ❌ runtime error: second dimension out of bounds (5 >
 the 1-based rule. An index against a live extent is checked at runtime, since the
 extent is a value known only while the program runs.
 
-An index may have **any integer type** — `u32`, `i64`, `byte`, and so on — not
-only `u64`. The access widens it to compare with the live count. A non-integer
-subscript is a compile error:
+An index may have **any integer type** — `u32`, `i64`, and so on — not only
+`u64`. The access widens it to compare with the live count. `byte` is a raw
+octet, not a number, so it is not a subscript type. A non-integer subscript is
+a compile error:
 
 ```text
 ERROR at program.lale:2:9: array index must have an integer type, not 'f64'
