@@ -826,6 +826,11 @@ pub struct SemanticAnalyzer<'a> {
   /// parameter aliases the caller's storage: it may mutate elements but may not
   /// be rebound or returned (LDP-0003 §8.1.2).
   ref_params: std::collections::HashSet<String>,
+  /// Function-local variables currently eligible for the count-never-changes
+  /// stack lowering (LDP-0003 §6.1.3). Cleared for a variable as soon as a
+  /// resize, whole-variable write, or escaping use is seen. Mirrors the
+  /// `variables.stack_lowerable` column, which is what IR generation reads.
+  stack_lowerable_names: std::collections::HashSet<String>,
   /// Moved-from and reachability state along the current linear path.
   flow: FlowState,
   /// Entry state of the branch currently being visited (one per `begin_branch`).
@@ -1114,6 +1119,7 @@ impl<'a> SemanticAnalyzer<'a> {
       shared_mutations: Vec::new(),
       shared_borrows: Vec::new(),
       ref_params: std::collections::HashSet::new(),
+      stack_lowerable_names: std::collections::HashSet::new(),
       flow: FlowState::default(),
       flow_entry_stack: Vec::new(),
       flow_exits_stack: Vec::new(),
@@ -3421,6 +3427,7 @@ impl<'a> SemanticAnalyzer<'a> {
         && let Some(name) = lvalue_root_name(arg)
       {
         self.symbols.mark_variable_shared(&name);
+        self.block_stack_lowering(&name);
         // The callee can write through the parameter, so the argument is no
         // longer a compile-time constant seed (LDP-0003 §2.1.6).
         self.mutated_array_globals.insert(name);
@@ -3867,6 +3874,59 @@ impl<'a> SemanticAnalyzer<'a> {
     if self.array_var_extents.contains_key(name) {
       self.array_var_extents.insert(name.to_string(), None);
     }
+  }
+
+  /// Revoke stack-lowering eligibility for a local variable (LDP-0003 §6.1.3).
+  /// Called for every escaping or mutating use; a variable that was never
+  /// eligible costs nothing.
+  fn block_stack_lowering(&mut self, name: &str) {
+    if self.stack_lowerable_names.remove(name) {
+      self.symbols.set_stack_lowerable(name, false);
+    }
+  }
+
+  /// The root name of a bare identifier expression (through parentheses).
+  fn bare_identifier_root(expr: &Expr) -> Option<String> {
+    match expr {
+      Expr::Identifier(id) if id.path.len() == 1 => Some(id.name().to_string()),
+      Expr::Grouped(inner) => Self::bare_identifier_root(inner),
+      _ => None,
+    }
+  }
+
+  /// The static element count of an array initialiser, when it is provably
+  /// constant and positive.
+  ///
+  /// A literal or fill carries its extents in its own syntax; `.dimensions` has
+  /// one element per dimension of its operand. A copy from another array keeps
+  /// the heap in this increment, so it is not eligible. `None` means the count
+  /// is a runtime value (or zero, which needs no payload slot).
+  fn static_stack_lowerable_count(&mut self, value_expr: &Expr, rank: u64) -> Option<u64> {
+    let mut expr = value_expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    let shape: Vec<u64> = match expr {
+      Expr::ArrayLiteral(literal) => self.literal_array_shape(literal)?,
+      Expr::MemberAccess(access) if access.member.node == "dimensions" => {
+        let object_type = self.expr_type(&access.object);
+        let target = match TypeInference::strip_reference_prefix(&object_type) {
+          Some((_, inner)) => inner.to_string(),
+          None => object_type,
+        };
+        let object_rank = TypeInference::dynamic_array_rank(&target)?;
+        vec![object_rank]
+      }
+      _ => return None,
+    };
+    let extents = shape.get(..rank as usize)?;
+    if extents.contains(&0) {
+      return None;
+    }
+    let count = extents
+      .iter()
+      .try_fold(1u64, |acc, extent| acc.checked_mul(*extent))?;
+    (count > 0).then_some(count)
   }
 
   /// The shape of an array literal when it is statically evident: the extent of
@@ -5771,6 +5831,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.frozen_roots.clear();
     self.frozen_paths.clear();
     self.ref_params.clear();
+    self.stack_lowerable_names.clear();
     self.flow = FlowState::default();
     self.flow_entry_stack.clear();
     self.flow_exits_stack.clear();
@@ -6615,6 +6676,29 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.record_array_shape(&def.name.node, shape);
     }
 
+    // Record count-never-changes stack-lowering eligibility (LDP-0003 §6.1.3):
+    // a function-local dynamic array with a provably constant positive count.
+    // Escaping or mutating uses revoke the flag later in the function walk.
+    let stack_lowerable = matches!(self.symbols.current_scope(), VarScope::Function { .. })
+      && !self.in_test_case
+      && !def.is_export
+      && !def.is_import
+      && self.loop_depth == 0
+      && !self.is_sibling_join(&def.name.node)
+      && !TypeInference::type_string_contains_reference(&branch_ty)
+      && !TypeInference::is_optional_type(&branch_ty)
+      && TypeInference::dynamic_array_rank(&branch_ty)
+        .and_then(|rank| self.static_stack_lowerable_count(value_expr, rank))
+        .is_some();
+    self
+      .symbols
+      .set_stack_lowerable(&def.name.node, stack_lowerable);
+    if stack_lowerable {
+      self.stack_lowerable_names.insert(def.name.node.clone());
+    } else {
+      self.stack_lowerable_names.remove(&def.name.node);
+    }
+
     // Track pointer provenance for escape checking: a local pointer variable
     // initialized from `pointer to <local>`.
     if let Some(source) = self.pointer_to_local_source(value_expr) {
@@ -6787,6 +6871,22 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
       self.mark_symbol_used(&assign.target.node[1]);
       return;
+    }
+
+    // Count-never-changes stack lowering (LDP-0003 §6.1.3): a whole-variable
+    // write, or storing an array into a global/suite variable, a field, or an
+    // element, makes the storage ineligible. Element writes to the variable
+    // itself leave the count unchanged and stay eligible.
+    if assign.indices.is_empty() && assign.target.node.len() == 1 {
+      if self.symbols.shared_storage_of(target_name).is_some() {
+        if let Some(root) = Self::bare_identifier_root(&assign.value) {
+          self.block_stack_lowering(&root);
+        }
+      } else {
+        self.block_stack_lowering(target_name);
+      }
+    } else if let Some(root) = Self::bare_identifier_root(&assign.value) {
+      self.block_stack_lowering(&root);
     }
 
     // Writing through an index, a field, or a `ref` parameter is a use of the
@@ -7286,6 +7386,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // A resize makes the target a runtime value; a global seeded from it can no
     // longer be folded (LDP-0003 §2.1.6).
     if let Some(root) = grow.target.node.first() {
+      self.block_stack_lowering(root);
       self.symbols.mark_variable_reassigned(root);
       self.mutated_array_globals.insert(root.clone());
     }
@@ -7481,6 +7582,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // A resize makes the target a runtime value; a global seeded from it can no
     // longer be folded (LDP-0003 §2.1.6).
     if let Some(root) = shrink.target.node.first() {
+      self.block_stack_lowering(root);
       self.symbols.mark_variable_reassigned(root);
       self.mutated_array_globals.insert(root.clone());
     }
@@ -7534,6 +7636,21 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// Analyze compound assignment statement.
   fn visit_compound_assign(&mut self, compound: &CompoundAssignStmt) {
     self.visit_expr(&compound.value);
+    // Stack lowering (LDP-0003 §6.1.3): a whole-variable compound write or a
+    // store into long-lived storage disqualifies the source variable.
+    if compound.indices.is_empty() && compound.target.node.len() == 1 {
+      if let Some(root) = compound.target.node.first() {
+        if self.symbols.shared_storage_of(root).is_some() {
+          if let Some(value_root) = Self::bare_identifier_root(&compound.value) {
+            self.block_stack_lowering(&value_root);
+          }
+        } else {
+          self.block_stack_lowering(root);
+        }
+      }
+    } else if let Some(root) = Self::bare_identifier_root(&compound.value) {
+      self.block_stack_lowering(&root);
+    }
     if let Some(root) = compound.target.node.first() {
       self.symbols.mark_variable_reassigned(root);
       self.mutated_array_globals.insert(root.clone());
@@ -8083,6 +8200,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let outer_frozen_roots = std::mem::take(&mut self.frozen_roots);
     let outer_frozen_paths = std::mem::take(&mut self.frozen_paths);
     let outer_ref_params = std::mem::take(&mut self.ref_params);
+    let outer_stack_lowerable = std::mem::take(&mut self.stack_lowerable_names);
     let outer_flow = std::mem::take(&mut self.flow);
     let outer_flow_entry = std::mem::take(&mut self.flow_entry_stack);
     let outer_flow_exits = std::mem::take(&mut self.flow_exits_stack);
@@ -8180,6 +8298,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.frozen_roots = outer_frozen_roots;
     self.frozen_paths = outer_frozen_paths;
     self.ref_params = outer_ref_params;
+    self.stack_lowerable_names = outer_stack_lowerable;
     self.flow = outer_flow;
     self.flow_entry_stack = outer_flow_entry;
     self.flow_exits_stack = outer_flow_exits;
@@ -8647,6 +8766,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       (Some(value), Some(expected_type)) => {
         // Return with a value - check type compatibility
         self.visit_expr(value);
+        // Returning a local moves its payload out of the frame, so a
+        // stack-lowered buffer would dangle (LDP-0003 §6.1.3).
+        if let Some(name) = Self::moved_identifier(value) {
+          self.block_stack_lowering(&name);
+        }
 
         // A `ref` array parameter aliases the caller's storage; returning it
         // would hand the caller's array to the return slot (LDP-0003 §3.1.4).
@@ -8714,6 +8838,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       (Some(value), None) => {
         // No expected type (shouldn't happen in valid code)
         self.visit_expr(value);
+        if let Some(name) = Self::moved_identifier(value) {
+          self.block_stack_lowering(&name);
+        }
         self.check_escaping_pointer_in_return(value, &ret.location);
       }
       (None, Some(expected_type)) => {
@@ -9211,6 +9338,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // can no longer be treated as a compile-time constant for div-zero analysis.
       if let Some(name) = lvalue_root_name(&un.operand) {
         self.symbols.mark_variable_shared(&name);
+        self.block_stack_lowering(&name);
         // Writes through the pointer mutate the origin, so it is no longer a
         // compile-time constant seed (LDP-0003 §2.1.6).
         self.mutated_array_globals.insert(name);
@@ -9230,6 +9358,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // not an address escape, so it does not mark the origin `is_shared` (which
       // would also make it un-borrowable).
       if let Some(root) = lvalue_root_name(&un.operand) {
+        self.block_stack_lowering(&root);
         self.symbols.mark_variable_reassigned(&root);
         self.mutated_array_globals.insert(root);
       }
@@ -9954,6 +10083,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         // (LDP-0003 §2.1.6).
         "ptr" => {
           if let Some(root) = lvalue_root_name(&acc.object) {
+            self.block_stack_lowering(&root);
             // A write through the payload pointer changes the value, so the
             // declared initialiser is not the value at every use.
             self.symbols.mark_variable_reassigned(&root);

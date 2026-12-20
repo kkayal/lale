@@ -84,6 +84,7 @@ This document describes the internal architecture of the Lale compiler for devel
    - 4.10 [Validation Tool](#410-validation-tool)
      - [Validation Stages](#validation-stages)
    - 4.11 [Compiler Out-of-Memory Handling](#411-compiler-out-of-memory-handling)
+   - 4.12 [Count-Never-Changes Stack Lowering](#412-count-never-changes-stack-lowering)
 5. [Language Design Decisions](#5-language-design-decisions)
    - 5.1 [UTF‑8 Everywhere](#51-utf8-everywhere)
    - 5.2 [Inferred Properties: No `const` or `mutability` Keywords (SSA-Based)](#52-inferred-properties-no-const-or-mutability-keywords-ssa-based)
@@ -2406,6 +2407,11 @@ on return:
   temporary — and frees each slot, skipping only allocas whose ownership was
   transferred (consumed `text` returns, the return slot itself).
 
+A stack-lowered array payload is such an alloca (§4.12): its descriptor's
+`Destroy` clears the `ptr` word, and `release_buffer` skips `Storage::Stack`, so
+its owning element destructors run without freeing the frame slot; the alloca
+pass above reclaims the slot.
+
 This replaces the earlier per-scope / per-return auto-free, which freed only the
 allocas emitted so far and therefore leaked variables declared after an early
 `return`. The interpreter and future AOT backends now share one mental model:
@@ -2765,6 +2771,70 @@ unmatched phase filter and a disarmed injection leave the program unaffected.
   interpretation). It does not cover the interpreter's Lale-heap allocations,
   which are managed by `MemoryManager`/`AllocLog` and report through the
   runtime-error path.
+
+---
+
+### 4.12 Count-Never-Changes Stack Lowering
+
+#### Decision
+
+An array's default representation is a heap-allocated element buffer
+(LDP-0003 §2.1.1, §6.1.2). When a function-local array has a provably constant
+positive element count and its data pointer cannot escape the frame, the
+compiler may instead place the elements in a fixed-size **frame slot** — an
+`alloca` whose storage ends with the function call — and keep the descriptor
+(`{ ptr = slot address, rank, count, capacity = count }`) pointing at it. The
+observable value is identical to the heap form; only the storage changes.
+This lowering (LDP-0003 §6.1.3, plan Phase 9) is **best-effort and never a
+semantic promise**: any missed or doubtful case keeps the heap payload, so no
+program's meaning depends on it.
+
+#### Eligibility (fail closed)
+
+The semantic analyzer records a per-variable `stack_lowerable` flag in the
+`variables` SQLite table (`src/semantic_analysis/analyzer.rs`,
+`SqliteSymbolManager::set_stack_lowerable`). The flag starts true only for a
+function-local dynamic-array declaration whose count is statically known and
+positive (a literal, a static fill, or a `.dimensions` binding). It is cleared
+whenever the variable is resized (`grow` / `shrink`), reassigned, passed as a
+`ref` argument, referenced (`ref to`), addressed (`pointer to`), has `.ptr`
+read, stored in a field, element, global, or suite variable, or returned.
+Declarations inside a loop body, in a test case, or of an optional or reference
+type are not eligible, and a copy binding (`var b as array of T = a`) keeps the
+heap in this increment.
+
+IR generation (`IrGenerator::stack_lowering_plan`) requires the database flag
+**and** a positive constant count it can fold itself; if either check fails the
+array is built on the heap. This double gate is what makes the analysis fail
+closed: the analyzer may be more conservative than the flag, never less.
+
+#### IR and destruction
+
+The generator emits `alloca [N x T]` (named `stack_payload`) for the buffer,
+bitcasts it to a raw pointer, and stores that address in the descriptor's `ptr`
+word. No `__lale_malloc_u64` call is made for the payload, so the allocation
+count and `--alloc-fail-at` steps are unchanged for non-owning elements. A
+zero count keeps the null-pointer shape and needs no slot.
+
+For owning elements, the normal element-destructor loop still runs and destroys
+every element exactly once. The descriptor's `Destroy` clears the `ptr` word,
+but the interpreter's `release_buffer` does not release a `Storage::Stack`
+region: the frame owns the slot and reclaims it through the alloca pass
+(§4.8, Stack Frame Reclamation). The partial-copy cleanup frame likewise
+destroys the elements it already stored and skips freeing a stack payload.
+
+#### AOT readiness and tests
+
+The lowering lives entirely in the generated IR (an ordinary `Alloca` plus the
+descriptor stores), so a future AOT backend reuses it without a new
+instruction. The frame slot's footprint is `N × sizeof(T)`, the same as the heap
+payload; an AOT backend may cap the lowering on very large constant counts to
+avoid exhausting the native stack, since the lowering is best-effort and the
+heap remains the default. The regression suite is
+`tests/runtime/stack_lowering_tests.rs`: it asserts the frame slot and absent
+payload allocation for literals, static fills, and `.dimensions`, round-trip
+preservation, owning-element destruction, and one de-optimisation fixture per
+escape route.
 
 ---
 

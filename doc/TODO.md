@@ -3605,10 +3605,11 @@ acceptance matrix, and per-phase implementation notes are in
 
 #### Status
 
-🟢 Implemented through Phase 11. The functional 1.0.0 array design and the
-2026-11-27 review follow-up (direct items and decisions D1–D9) are in place,
-as is Phase 10 (compiler OOM robustness, C4-7). Phase 9 (the best-effort §6.1.3
-stack lowering) remains planned. The heap form is the current representation.
+🟢 Implemented through Phase 11, plus Phase 9 (the best-effort §6.1.3 stack
+lowering) and Phase 10 (compiler OOM robustness, C4-7). The functional 1.0.0
+array design and the 2026-11-27 review follow-up (direct items and decisions
+D1–D9) are in place. The heap remains the default representation; the stack
+lowering is an optimisation only and is never a semantic promise.
 
 #### Open verification
 
@@ -3627,7 +3628,7 @@ A-7).
 (`ref`/`copy`/`readonly ref`). Ranged views (`view of T`, `xs[a to b]`) are
 deferred to 2.0.0; `may fail` and reference-liveness (`drop r`) to 1.1. The
 best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
-(Phase 9).
+(Phase 9, implemented).
 
 #### Progress
 
@@ -3650,8 +3651,15 @@ best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
   bracketed fill value, the explicit-count growth form is removed, and a
   statically zero fill is rejected (a runtime zero is a no-op that does not
   evaluate the value).
-- ⬜ Phase 9: the best-effort “count never changes” stack lowering (§6.1.3) —
-  planned; the heap form is the current representation.
+- ✅ Phase 9: the best-effort “count never changes” stack lowering (§6.1.3) —
+  a function-local array with a provably constant count and a non-escaping
+  payload uses an `alloca [N x T]` frame slot instead of a heap payload. The
+  analyzer records `variables.stack_lowerable` and clears it on every escape or
+  mutation; IR generation re-checks eligibility and keeps the heap on any
+  doubt. The interpreter skips `Storage::Stack` in `release_buffer` while still
+  destroying owning elements. Tests: `tests/runtime/stack_lowering_tests.rs`;
+  contract: `ARCHITECTURE.md §4.12`. A copy binding and all de-optimisation
+  routes keep the heap.
 - ✅ Phase 10: compiler OOM robustness (C4-7) — `src/compiler_oom.rs` and the
   `lale` global allocator print a fixed out-of-memory message (naming the fold
   phase when applicable) and exit 1; no language size cap. Tests:

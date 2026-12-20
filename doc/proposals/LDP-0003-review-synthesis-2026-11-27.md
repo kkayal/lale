@@ -708,7 +708,7 @@ with a future backend; P3 is backlog.
 | Release sign-off — P0 | Prevents declaring the 1.0.0 implementation release-ready | **All closed 2026-11-27.** T-055, T-054, T-045, R1, R2, R3 (the ICE; the width decision is resolved as D2). R4 is closed by D9 (wrap). Both external reviews treat T-055/T-054/T-045 as P0; the second allows an explicit 1.0.0 deviation entry instead of a fix, which preserves honesty but weakens the ownership guarantee — the fix was chosen. |
 | Release sign-off — P1 | Resolve before release or waive explicitly                | **All resolved 2026-11-27.** R3's width rule (D2), R5 (D3), R6 (D4), C4-7 / Phase 10 (compiler OOM robustness), the ABI-stability contract (D8 / [T-057]), the first external review's status table, module-boundary tests, and ownership stress suite.                                                                                             |
 | Verification — P2     | Activates with the AOT backend; not a defect              | C4-6 / A-6 (Tier C), A-7 (C-side linkage), and native C interoperability.                                                                                                                                                                                                                                                                           |
-| Backlog — P3          | Quality, diagnostics, performance; does not block release | R7–R12; Phase 9 stack lowering (planned optimisation, never a semantic promise; its escape risk and fail-closed mitigation are recorded in the plan’s Risks section).                                                                                                                                                                               |
+| Backlog — P3          | Quality, diagnostics, performance; does not block release | R7–R12; Phase 9 stack lowering — ✅ implemented 2026-12-20 (best-effort optimisation, never a semantic promise; the accepted escape risk and its fail-closed mitigation are in the plan’s Risks section).                                                                                                                                           |
 
 **Deferred (tracked elsewhere).** Reference-liveness (`drop r`) and recoverable
 allocation failure (`may fail`) are deferred to **1.1** and tracked in
@@ -821,11 +821,13 @@ The full resolution table is the plan's “Cross-document consistency review
 | 5       | `ARCHITECTURE.md` stale (§5.9 FFI wrapper text, §4.8 example, §5.12 list form, IR format 2.0, §4.7 instructions, D1/D2/D9 rules).                                  | ✅ Fixed.                                                                                                                                |
 | 6       | `roadmap.md` stale counts and vector wording.                                                                                                                      | ✅ Fixed.                                                                                                                                |
 | 3(d)    | Phase 10 compiler-OOM robustness had not been started.                                                                                                             | ✅ Implemented (Phase 10; `compiler_oom_tests`; ARCHITECTURE §4.11).                                                                     |
+| 3(e)    | Phase 9 stack lowering was planned, not implemented.                                                                                                               | ✅ Implemented 2026-12-20 (Phase 9; `stack_lowering_tests`; ARCHITECTURE §4.12).                                                         |
 
 **Final state.** No finding of the three reviews or of this cross-document
-review remains open. The remaining open items are the intentionally deferred or
-planned ones: Phase 9 (best-effort stack lowering, never a semantic promise;
-its escape risk and fail-closed mitigation are in the plan's Risks section),
-C4-6 / A-6 / A-7 (activate with the AOT backend), `may fail` and
-reference-liveness (1.1), ranged views (2.0.0), and the general `TODO.md` items
-transferred out of the array scope (T-005, T-047, T-052, …).
+review remains open. Phase 9 (best-effort stack lowering, never a semantic
+promise) is implemented (2026-12-20; its accepted escape risk and fail-closed
+mitigation are in the plan's Risks section). The remaining open items are the
+intentionally deferred or backend-dependent ones: C4-6 / A-6 / A-7 (activate
+with the AOT backend), `may fail` and reference-liveness (1.1), ranged views
+(2.0.0), and the general `TODO.md` items transferred out of the array scope
+(T-005, T-047, T-052, …).

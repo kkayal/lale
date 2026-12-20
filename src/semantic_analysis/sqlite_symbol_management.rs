@@ -310,6 +310,10 @@ CREATE TABLE IF NOT EXISTS variables (
   -- folding, and a JSON-style encoding. See ARCHITECTURE.md §4.5.7a.
   is_shared BOOLEAN NOT NULL DEFAULT FALSE,
   is_reassigned BOOLEAN NOT NULL DEFAULT FALSE,
+  -- Stack-lowering eligibility (LDP-0003 §6.1.3): TRUE only while a
+  -- function-local dynamic array has a statically constant positive count and
+  -- no reassignment, resize, or escaping use. Best-effort optimisation state.
+  stack_lowerable BOOLEAN NOT NULL DEFAULT FALSE,
   const_value TEXT,
   PRIMARY KEY (function_qualified_name, simple_name),
   FOREIGN KEY (function_qualified_name) REFERENCES functions(qualified_name),
@@ -433,6 +437,7 @@ CREATE TABLE IF NOT EXISTS metadata (
       "ALTER TABLE variables ADD COLUMN pass_mode TEXT NOT NULL DEFAULT 'copy'",
       "ALTER TABLE variables ADD COLUMN is_shared BOOLEAN NOT NULL DEFAULT FALSE",
       "ALTER TABLE variables ADD COLUMN is_reassigned BOOLEAN NOT NULL DEFAULT FALSE",
+      "ALTER TABLE variables ADD COLUMN stack_lowerable BOOLEAN NOT NULL DEFAULT FALSE",
       "ALTER TABLE variables ADD COLUMN const_value TEXT",
       "ALTER TABLE type_defs ADD COLUMN start_pos INTEGER DEFAULT 0",
       "ALTER TABLE type_defs ADD COLUMN end_pos INTEGER DEFAULT 0",
@@ -2650,6 +2655,56 @@ CREATE TABLE IF NOT EXISTS metadata (
     };
     if let Err(e) = stmt.execute(params![name, fqn, is_global]) {
       ice!("mark_variable_shared execute: {}", e);
+    }
+  }
+
+  /// Record whether a function-local variable is eligible for the
+  /// count-never-changes stack lowering (LDP-0003 §6.1.3).
+  ///
+  /// Best-effort optimisation state: TRUE only while the variable has a
+  /// statically constant positive count and no escaping or resizing use. Any
+  /// doubt clears the flag, which keeps the buffer on the heap.
+  pub fn set_stack_lowerable(&mut self, name: &str, lowerable: bool) {
+    let (fqn, is_global) = match self.resolve_variable_key(name) {
+      Ok(Some(key)) => key,
+      Ok(None) => return,
+      Err(e) => ice!("set_stack_lowerable: {}", e),
+    };
+
+    let mut stmt = match self.conn.prepare_cached(
+      "UPDATE variables SET stack_lowerable = ?4 \
+       WHERE simple_name = ?1 AND function_qualified_name IS ?2 \
+         AND is_global = ?3",
+    ) {
+      Ok(s) => s,
+      Err(e) => ice!("set_stack_lowerable prepare: {}", e),
+    };
+    if let Err(e) = stmt.execute(params![name, fqn, is_global, lowerable]) {
+      ice!("set_stack_lowerable execute: {}", e);
+    }
+  }
+
+  /// Whether a function-local variable carries the stack-lowering eligibility
+  /// flag (LDP-0003 §6.1.3). Keyed by the function's qualified name so IR
+  /// generation can ask without depending on the analyzer's current scope.
+  pub fn function_variable_is_stack_lowerable(
+    &self,
+    function_qualified_name: &str,
+    name: &str,
+  ) -> bool {
+    let mut stmt = match self.conn.prepare_cached(
+      "SELECT stack_lowerable FROM variables \
+       WHERE function_qualified_name = ?1 AND simple_name = ?2 AND is_global = 0 \
+         LIMIT 1",
+    ) {
+      Ok(s) => s,
+      Err(e) => ice!("function_variable_is_stack_lowerable prepare: {}", e),
+    };
+
+    match stmt.query_row(params![function_qualified_name, name], |row| row.get(0)) {
+      Ok(flag) => flag,
+      Err(rusqlite::Error::QueryReturnedNoRows) => false,
+      Err(e) => ice!("function_variable_is_stack_lowerable query: {}", e),
     }
   }
 

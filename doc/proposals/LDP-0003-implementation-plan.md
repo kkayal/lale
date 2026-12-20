@@ -37,22 +37,22 @@ This table is the current state, not the historical phase log. It is updated
 at each phase close so a reviewer does not have to reconstruct status from the
 per-phase notes.
 
-| Component                                         | Status                   | Evidence                                       |
-| ------------------------------------------------- | ------------------------ | ---------------------------------------------- |
-| Grammar and type recognition                      | Implemented              | Phase 1; parse and recognition tests           |
-| Descriptor, ABI layout, ownership provenance      | Implemented              | Phase 2; ABI §3.2, layout tests                |
-| Value semantics, static storage, jagged lifecycle | Implemented              | Phase 3; copy/move/destroy and leak tests      |
-| References, freeze, `grow` / `shrink`             | Implemented              | Phase 4; freeze and resize tests               |
-| FFI import boundary                               | Implemented              | Phase 5; F1 conformance rows                   |
-| Vector/matrix operator migration                  | Implemented              | Phase 6; M1 and P1 rows                        |
-| C export (`export C fn`)                          | Structurally implemented | Phase 7; C-side linkage pending AOT (A-7)      |
-| Fill clause                                       | Implemented              | Phase 8; D1 rows                               |
-| Ownership stress suite                            | Implemented              | Phase 11.15; `ldp0003_ownership_stress_tests`  |
-| Review follow-up                                  | Implemented              | Phase 11; D1–D9 decided and implemented        |
-| Cross-document consistency review                 | Complete                 | 2026-11-27; all findings fixed (see below)     |
-| “Count never changes” stack lowering              | Planned                  | Phase 9; best-effort, never a semantic promise |
-| Compiler OOM robustness                           | Implemented              | Phase 10; `compiler_oom_tests`; no cap         |
-| Cross-backend conformance                         | Pending AOT              | C4-6 / A-6; roadmap §3.2 deliverables 5 and 9  |
+| Component                                         | Status                   | Evidence                                                               |
+| ------------------------------------------------- | ------------------------ | ---------------------------------------------------------------------- |
+| Grammar and type recognition                      | Implemented              | Phase 1; parse and recognition tests                                   |
+| Descriptor, ABI layout, ownership provenance      | Implemented              | Phase 2; ABI §3.2, layout tests                                        |
+| Value semantics, static storage, jagged lifecycle | Implemented              | Phase 3; copy/move/destroy and leak tests                              |
+| References, freeze, `grow` / `shrink`             | Implemented              | Phase 4; freeze and resize tests                                       |
+| FFI import boundary                               | Implemented              | Phase 5; F1 conformance rows                                           |
+| Vector/matrix operator migration                  | Implemented              | Phase 6; M1 and P1 rows                                                |
+| C export (`export C fn`)                          | Structurally implemented | Phase 7; C-side linkage pending AOT (A-7)                              |
+| Fill clause                                       | Implemented              | Phase 8; D1 rows                                                       |
+| Ownership stress suite                            | Implemented              | Phase 11.15; `ldp0003_ownership_stress_tests`                          |
+| Review follow-up                                  | Implemented              | Phase 11; D1–D9 decided and implemented                                |
+| Cross-document consistency review                 | Complete                 | 2026-11-27; all findings fixed (see below)                             |
+| “Count never changes” stack lowering              | Implemented              | Phase 9; `stack_lowering_tests`; best-effort, never a semantic promise |
+| Compiler OOM robustness                           | Implemented              | Phase 10; `compiler_oom_tests`; no cap                                 |
+| Cross-backend conformance                         | Pending AOT              | C4-6 / A-6; roadmap §3.2 deliverables 5 and 9                          |
 
 ## Guiding order
 
@@ -79,10 +79,10 @@ It is repeated here because the rest of the plan follows it:
 6. Then the FFI boundary (Phase 5).
 7. Then the vector/matrix operator migration (Phase 6).
 8. The `C` modifier comes **last** among the source phases (Phase 7).
-9. The best-effort **“count never changes” stack lowering** (§6.1.3) follows the
-   completed array lifecycle and fill work (Phase 9). It is an optimisation
-   only: a missed case keeps the heap form, and it can never change a program's
-   meaning.
+9. The best-effort **“count never changes” stack lowering** (§6.1.3) followed
+   the completed array lifecycle and fill work (Phase 9, implemented). It is an
+   optimisation only: a missed case keeps the heap form, and it can never change
+   a program's meaning.
 10. **(C4-7 addendum)** A compiler-robustness phase (Phase 10): a failed
     compiler allocation must print a clear out-of-memory message and exit with a
     defined status, not abort inside the allocator. It adds no language size
@@ -3407,7 +3407,7 @@ new form.
 **Effort.** ~4–5 days: grammar 0.5, AST/lowering 0.5, semantic checks 1,
 IR cleanup 0.25, migration 1, tests 1, docs 0.5.
 
-## Phase 9 — The “count never changes” stack lowering (optimisation)
+## Phase 9 — The “count never changes” stack lowering (optimisation) (implemented)
 
 **Goal.** Implement §6.1.3: when a function-local array's element count is
 provably constant and its data pointer cannot escape the frame, place the
@@ -3426,7 +3426,9 @@ keeps the array on the heap.
 - The binding is function-local — never a module-level array (its buffer is
   already static, §2.1.6) and never a `use`d module's global.
 - The initialiser fixes the count at compile time: a literal, a static fill, or
-  a copy whose count is the same constant.
+  a `.dimensions` binding. A copy from another array (`var b as array of T = a`)
+  keeps the heap in this increment, and a declaration inside a loop body, in a
+  test case, or of an optional or reference type is not eligible.
 - Every element has a fixed positive size (`ir_type_size` is known).
 - The variable is never resized (`grow` / `shrink`), never reassigned, and never
   a `ref` / view target that can outlive the frame.
@@ -3451,9 +3453,11 @@ keeps the array on the heap.
    storage** (the existing `Storage` provenance already has a stack case) so
    `Destroy` frees no heap buffer but still destroys owning elements. A zero
    count keeps the null-pointer shape and needs no slot.
-4. **Interpreter.** Ensure a frame-backed payload is not entered in `AllocLog`
-   and is skipped by the payload free while element destructors still run. The
-   frame slot is reclaimed with the frame.
+4. **Interpreter.** A frame slot is allocated through the existing `Alloca`
+   path (`Storage::Stack`), so it is excluded from heap-leak reports and
+   reclaimed by the frame cleanup. `release_buffer` skips a `Storage::Stack`
+   payload while the element destructors still run; the descriptor's `Destroy`
+   clears the `ptr` word instead of freeing the slot.
 5. **AOT-readiness.** Keep the lowering in the IR (alloca + descriptor), not in
    an interpreter-only path, so a future backend reuses it. If the existing
    `Alloca` + descriptor construction suffices, add no new instruction.
@@ -3462,8 +3466,9 @@ keeps the array on the heap.
      `__lale_malloc_u64` for the payload; element reads, writes, `size of`, and
      owning-element destruction are unchanged; no heap free for the payload.
    - Each de-optimisation route keeps the heap: `grow`, `shrink`, reassignment,
-     a runtime count, `.ptr` passed to FFI, `pointer to`, an `inline` field, a
-     return, and a global/suite store.
+     a runtime count, `.ptr` passed to FFI, `pointer to`, `ref to`, a `ref`
+     argument, an `inline` field, a return, a loop-body declaration, and a
+     global/suite store. A copy binding also keeps the heap.
    - A `.dimensions` temporary (a constant `rank`-element array) lowers too.
    - `--roundtrip` preserves the lowered form and the output.
    - An `--alloc-fail-at` sweep shows the stack-lowered payload adds no step to
@@ -3477,6 +3482,21 @@ keeps the array on the heap.
 changes observable behavior; every de-optimisation fixture keeps the heap form;
 owning elements are destructed exactly once; the full suite, clippy, doctests,
 and the example hash are unchanged.
+
+**Result (implemented 2026-12-20).** The semantic analyzer records the flag as
+`variables.stack_lowerable` (SQLite) and clears it on every resize, write, or
+escaping use; IR generation re-checks eligibility and folds the count itself
+(`stack_lowering_plan`), failing closed to the heap on any doubt. A lowered
+local emits `alloca [N x T]` named `stack_payload`, bitcasts it to the
+`ptr` word, and skips `__lale_malloc_u64`; a zero count keeps the null-pointer
+shape. The interpreter's `release_buffer` skips `Storage::Stack` regions, so the
+frame cleanup reclaims the slot and owning-element destructors run exactly once;
+the partial-copy cleanup destroys copied elements without freeing a stack slot.
+A fill whose seed owns heap data is materialised once before the copy loop, so
+the per-slot `text` copies read a stable pointer and no temporary string leaks.
+Tests live in `tests/runtime/stack_lowering_tests.rs`; `ARCHITECTURE.md` §4.12
+records the contract and `lale.md` states the optimisation is invisible and
+never a guarantee.
 
 **Effort.** Medium (~3–5 days): analysis and escape scan 1–1.5, IR/interpreter 1,
 tests 1, docs 0.5.
@@ -3637,7 +3657,7 @@ implemented**; the chosen option is shown in the last column.
   compilation.
 - **D7** — the proposal's front matter reads `status: accepted` with the
   decided date; `implemented` stays `null` because the proposal as a whole
-  (views, Phases 9–10) is not delivered (LDP-0001 §3.2). A trailing Status
+  (the 2.0.0 view layer) is not delivered (LDP-0001 §3.2). A trailing Status
   notes section records the 1.0.0 delivery.
 - **D8** — `ABI_SPECIFICATION.md` §3.2's layout invariants are version-scoped.
 - **D9** — `coerce_optional_assignment` wraps a non-optional RHS at every
@@ -3719,57 +3739,57 @@ The following table traces each normative requirement to its phase, responsible
 subsystem, verification method, and release gate. "Phase" is the immediate
 check; "1.0.0" means it is also a final acceptance gate.
 
-| Requirement                                                      | Phase       | Subsystem                 | Verification                                                                   | Gate  |
-| ---------------------------------------------------------------- | ----------- | ------------------------- | ------------------------------------------------------------------------------ | ----- |
-| `array of T` / rank prefix recognised                            | 1           | parser, semantic          | parse + recognition test; grep checklist                                       | Phase |
-| Rectangular vs jagged distinction                                | 1           | semantic                  | initialiser-shape tests                                                        | Phase |
-| `ref of` / `view of` / `readonly` gated                          | 1           | grammar, semantic         | gated-rejection tests                                                          | Phase |
-| Bracket spellings removed atomically                             | 3d (switch) | grammar, AST, IR          | build + migrated tests                                                         | Phase |
-| Operator/diagnostic rename (§4.2.14)                             | 2b-ii       | semantic, interpreter     | rename + `.elements` tests                                                     | Phase |
-| `array of T` reaches IR as a dynamic array                       | 2b-i        | IR, interpreter           | descriptor tests                                                               | Phase |
-| `inline` field-only modifier                                     | 1           | grammar, semantic         | context-rejection tests                                                        | Phase |
-| Static extents preserved to IR                                   | 2           | IR, symbol, serialisation | extent round-trip test                                                         | Phase |
-| Descriptor layout (rank-1 32 B, no capacity)                     | 2           | IR, ABI, interpreter      | offset/size tests                                                              | Phase |
-| Aggregate layout (alignment, padding)                            | 2           | IR, interpreter, FFI      | ABI layout tests                                                               | Phase |
-| Ownership provenance (heap vs non-heap)                          | 2           | interpreter, runtime      | mutation + destruction tests                                                   | Phase |
-| Clone/move/destroy of nested values                              | 2           | IR, interpreter           | deep-copy vs descriptor-copy tests                                             | Phase |
-| IR serialisation (`array<i32>`)                                  | 2           | IR                        | round-trip tests                                                               | Phase |
-| Read-only descriptor fields                                      | 2           | semantic                  | assignment-rejection tests                                                     | Phase |
-| Deep copy / move / moved-from                                    | 3           | semantic, IR              | copy/move tests                                                                | Phase |
-| Static folding + static→heap transition                          | 3           | IR, interpreter           | global mutation + leak test                                                    | Phase |
-| Jagged lifecycle (recursive ownership)                           | 3           | interpreter               | nested-array move/destroy tests                                                | Phase |
-| Optional dynamic arrays (`array of T?`)                          | 4b-0        | semantic, IR, interpreter | optional-array construct/copy/destroy                                          | Phase |
-| Dynamic-array struct fields                                      | 4b-1        | semantic, IR, ABI         | field construct/copy/destroy + layout                                          | Phase |
-| Fill grammar (§4.2.13)                                           | 3           | grammar                   | fill-literal tests                                                             | Phase |
-| Freeze tracking (six cases)                                      | 4           | semantic                  | freeze-rejection tests                                                         | Phase |
-| Reference-origin validation                                      | 4           | semantic                  | rvalue-rejection tests                                                         | Phase |
-| Escape checks (return/store local/param)                         | 4           | semantic                  | escape-rejection tests                                                         | Phase |
-| Global-reference eligibility                                     | 4           | semantic                  | whole-module scan tests                                                        | Phase |
-| `ref of text` / `ref of binary` + freeze                         | 4           | semantic                  | text/binary freeze tests                                                       | Phase |
-| `grow`/`shrink` behaviour (§2.1.8)                               | 4b-2        | semantic, interpreter     | survivor-move/zero-extent tests                                                | Phase |
-| `ref to` / `copy of` creation                                    | 4           | grammar, semantic         | origin/rvalue tests                                                            | Phase |
-| FFI boundary (pointer/count, no marshalling)                     | 5           | FFI                       | arity/type tests                                                               | Phase |
-| FFI unit warning/error                                           | 5           | unit analysis             | unit tests                                                                     | Phase |
-| FFI return forms + two zero rules                                | 5           | FFI                       | return-form + pointer tests                                                    | Phase |
-| Return-type ownership (`copy` import-only)                       | 5           | grammar, semantic         | return-grammar tests                                                           | Phase |
-| Vector/matrix migration (no silent drops)                        | 6           | semantic, IR, interpreter | full inventory tests                                                           | Phase |
-| determinant/inverse bit-determinism                              | 6           | interpreter               | P1 Tier C                                                                      | Phase |
-| `export C fn`                                                    | 7           | grammar, semantic, IR     | plain-name + C-type-rule tests                                                 | Phase |
-| “Count never changes” stack lowering (§6.1.3)                    | 9           | semantic, IR, interpreter | IR/allocation-count + de-optimisation tests                                    | Phase |
-| Compiler OOM robustness (no size cap; C4-7)                      | 10          | compiler allocator, CLI   | forced-allocation-failure subprocess test; message + exit status               | 1.0.0 |
-| `ref` argument is addressable (R1)                               | 11.1        | semantic                  | positive/negative call tests                                                   | 1.0.0 |
-| Per-function state isolation (R2)                                | 11.2        | semantic                  | four regression tests                                                          | 1.0.0 |
-| Index typing (R3a/R3b)                                           | 11.3–11.4   | semantic, IR              | non-integer rejection; width-rule tests                                        | 1.0.0 |
-| Static-zero `grow` fill (R5)                                     | 11.5        | semantic                  | literal-zero rejection; runtime-zero no-eval                                   | 1.0.0 |
-| Optional-array `ref` parameter (R6)                              | 11.6        | semantic                  | reject/specify tests                                                           | 1.0.0 |
-| Located AST-build errors (R7)                                    | 11.7        | AST builder               | `file:line:col` assertions                                                     | Phase |
-| Debug unit rendering (R8)                                        | 11.8        | interpreter               | `"unit": "elements"` assertions                                                | Phase |
-| Inline extent message (R9)                                       | 11.9        | semantic                  | message assertion                                                              | Phase |
-| Documentation pass (R11/E7)                                      | 11.10       | docs                      | prettier + markdownlint; grep checklist                                        | Phase |
-| Row → test traceability (R12)                                    | 11.11       | docs, tests               | all 89 rows resolve                                                            | Phase |
-| Ownership stress suite (process)                                 | 11.15       | IR, interpreter           | leak detector + `--alloc-fail-at` sweep                                        | 1.0.0 |
-| ABI descriptor contract (process)                                | 11.17       | docs, ABI                 | layout statements present                                                      | 1.0.0 |
-| Declared capabilities; read-only-reference note (§4.2.1, §4.2.2) | 1, 4        | docs, semantic            | `ARCHITECTURE.md §5.2` / `§5.14d` present; `readonly` grammar + variance tests | 1.0.0 |
+| Requirement                                                      | Phase       | Subsystem                 | Verification                                                                                               | Gate  |
+| ---------------------------------------------------------------- | ----------- | ------------------------- | ---------------------------------------------------------------------------------------------------------- | ----- |
+| `array of T` / rank prefix recognised                            | 1           | parser, semantic          | parse + recognition test; grep checklist                                                                   | Phase |
+| Rectangular vs jagged distinction                                | 1           | semantic                  | initialiser-shape tests                                                                                    | Phase |
+| `ref of` / `view of` / `readonly` gated                          | 1           | grammar, semantic         | gated-rejection tests                                                                                      | Phase |
+| Bracket spellings removed atomically                             | 3d (switch) | grammar, AST, IR          | build + migrated tests                                                                                     | Phase |
+| Operator/diagnostic rename (§4.2.14)                             | 2b-ii       | semantic, interpreter     | rename + `.elements` tests                                                                                 | Phase |
+| `array of T` reaches IR as a dynamic array                       | 2b-i        | IR, interpreter           | descriptor tests                                                                                           | Phase |
+| `inline` field-only modifier                                     | 1           | grammar, semantic         | context-rejection tests                                                                                    | Phase |
+| Static extents preserved to IR                                   | 2           | IR, symbol, serialisation | extent round-trip test                                                                                     | Phase |
+| Descriptor layout (rank-1 32 B, no capacity)                     | 2           | IR, ABI, interpreter      | offset/size tests                                                                                          | Phase |
+| Aggregate layout (alignment, padding)                            | 2           | IR, interpreter, FFI      | ABI layout tests                                                                                           | Phase |
+| Ownership provenance (heap vs non-heap)                          | 2           | interpreter, runtime      | mutation + destruction tests                                                                               | Phase |
+| Clone/move/destroy of nested values                              | 2           | IR, interpreter           | deep-copy vs descriptor-copy tests                                                                         | Phase |
+| IR serialisation (`array<i32>`)                                  | 2           | IR                        | round-trip tests                                                                                           | Phase |
+| Read-only descriptor fields                                      | 2           | semantic                  | assignment-rejection tests                                                                                 | Phase |
+| Deep copy / move / moved-from                                    | 3           | semantic, IR              | copy/move tests                                                                                            | Phase |
+| Static folding + static→heap transition                          | 3           | IR, interpreter           | global mutation + leak test                                                                                | Phase |
+| Jagged lifecycle (recursive ownership)                           | 3           | interpreter               | nested-array move/destroy tests                                                                            | Phase |
+| Optional dynamic arrays (`array of T?`)                          | 4b-0        | semantic, IR, interpreter | optional-array construct/copy/destroy                                                                      | Phase |
+| Dynamic-array struct fields                                      | 4b-1        | semantic, IR, ABI         | field construct/copy/destroy + layout                                                                      | Phase |
+| Fill grammar (§4.2.13)                                           | 3           | grammar                   | fill-literal tests                                                                                         | Phase |
+| Freeze tracking (six cases)                                      | 4           | semantic                  | freeze-rejection tests                                                                                     | Phase |
+| Reference-origin validation                                      | 4           | semantic                  | rvalue-rejection tests                                                                                     | Phase |
+| Escape checks (return/store local/param)                         | 4           | semantic                  | escape-rejection tests                                                                                     | Phase |
+| Global-reference eligibility                                     | 4           | semantic                  | whole-module scan tests                                                                                    | Phase |
+| `ref of text` / `ref of binary` + freeze                         | 4           | semantic                  | text/binary freeze tests                                                                                   | Phase |
+| `grow`/`shrink` behaviour (§2.1.8)                               | 4b-2        | semantic, interpreter     | survivor-move/zero-extent tests                                                                            | Phase |
+| `ref to` / `copy of` creation                                    | 4           | grammar, semantic         | origin/rvalue tests                                                                                        | Phase |
+| FFI boundary (pointer/count, no marshalling)                     | 5           | FFI                       | arity/type tests                                                                                           | Phase |
+| FFI unit warning/error                                           | 5           | unit analysis             | unit tests                                                                                                 | Phase |
+| FFI return forms + two zero rules                                | 5           | FFI                       | return-form + pointer tests                                                                                | Phase |
+| Return-type ownership (`copy` import-only)                       | 5           | grammar, semantic         | return-grammar tests                                                                                       | Phase |
+| Vector/matrix migration (no silent drops)                        | 6           | semantic, IR, interpreter | full inventory tests                                                                                       | Phase |
+| determinant/inverse bit-determinism                              | 6           | interpreter               | P1 Tier C                                                                                                  | Phase |
+| `export C fn`                                                    | 7           | grammar, semantic, IR     | plain-name + C-type-rule tests                                                                             | Phase |
+| “Count never changes” stack lowering (§6.1.3)                    | 9           | semantic, IR, interpreter | `stack_lowering_tests`: IR slot/no-malloc, de-optimisation fixtures, `.dimensions`, roundtrip, alloc sweep | Phase |
+| Compiler OOM robustness (no size cap; C4-7)                      | 10          | compiler allocator, CLI   | forced-allocation-failure subprocess test; message + exit status                                           | 1.0.0 |
+| `ref` argument is addressable (R1)                               | 11.1        | semantic                  | positive/negative call tests                                                                               | 1.0.0 |
+| Per-function state isolation (R2)                                | 11.2        | semantic                  | four regression tests                                                                                      | 1.0.0 |
+| Index typing (R3a/R3b)                                           | 11.3–11.4   | semantic, IR              | non-integer rejection; width-rule tests                                                                    | 1.0.0 |
+| Static-zero `grow` fill (R5)                                     | 11.5        | semantic                  | literal-zero rejection; runtime-zero no-eval                                                               | 1.0.0 |
+| Optional-array `ref` parameter (R6)                              | 11.6        | semantic                  | reject/specify tests                                                                                       | 1.0.0 |
+| Located AST-build errors (R7)                                    | 11.7        | AST builder               | `file:line:col` assertions                                                                                 | Phase |
+| Debug unit rendering (R8)                                        | 11.8        | interpreter               | `"unit": "elements"` assertions                                                                            | Phase |
+| Inline extent message (R9)                                       | 11.9        | semantic                  | message assertion                                                                                          | Phase |
+| Documentation pass (R11/E7)                                      | 11.10       | docs                      | prettier + markdownlint; grep checklist                                                                    | Phase |
+| Row → test traceability (R12)                                    | 11.11       | docs, tests               | all 89 rows resolve                                                                                        | Phase |
+| Ownership stress suite (process)                                 | 11.15       | IR, interpreter           | leak detector + `--alloc-fail-at` sweep                                                                    | 1.0.0 |
+| ABI descriptor contract (process)                                | 11.17       | docs, ABI                 | layout statements present                                                                                  | 1.0.0 |
+| Declared capabilities; read-only-reference note (§4.2.1, §4.2.2) | 1, 4        | docs, semantic            | `ARCHITECTURE.md §5.2` / `§5.14d` present; `readonly` grammar + variance tests                             | 1.0.0 |
 
 ✅ Tests for resizing **failure** exist:
 `rank_one_grow_allocation_failure_leaves_the_old_array_intact`,
@@ -3804,24 +3824,28 @@ value (survivors plus added elements) remains (§4.2.4, Annex B).
 - **Migration audit completeness** (Phase 6) — silently dropping a
   `vec2`/`vec3`/`vec4`/matrix operation is the failure the audit exists to
   prevent; the inventory must run before any removal.
-- **Stack-lowering escape** (Phase 9) — a missed escape route would let a frame
-  buffer outlive its storage. A lowered array's descriptor points at an `alloca`
-  in the function's frame; if a pointer or descriptor derived from it survives
-  the return — stored in a global or suite variable, returned, passed to FFI,
+- **Stack-lowering escape** (Phase 9) — ✅ **Accepted risk** (implemented,
+  mitigated fail closed). A missed escape route would let a frame buffer outlive
+  its storage: a lowered array's descriptor points at an `alloca` in the
+  function's frame, so if a pointer or descriptor derived from it survives the
+  return — stored in a global or suite variable, returned, passed to FFI,
   converted to a raw `pointer`, or exposed through an `inline` field — a later
   read or write reaches dead stack memory. That is silent wrong behaviour (or a
   crash) rather than a compile error, and it is the one failure mode the
   “best-effort, never a semantic promise” framing does not cure: an unlowered
-  array is always safe, a wrongly lowered one is not. The analysis must
-  therefore **fail closed** (keep the heap on any doubt); every de-optimisation
-  route (`grow`, `shrink`, reassignment, a runtime count, `.ptr` passed to FFI,
-  `pointer to`, an `inline` field, a return, and a global/suite store) needs its
-  own fixture; and a returned local is excluded until the return path is
-  reconciled — §6.1.3 assumes a return materialises a heap copy, while the
-  current return path moves the payload. The same fail-closed obligation covers
-  the fixed-slot and owning-element rules: `Destroy` must still run element
-  destructors exactly once under stack provenance, and the frame owns no heap
-  payload.
+  array is always safe, a wrongly lowered one is not. The risk is accepted
+  because the lowering is an optimisation that never changes a program's
+  meaning as long as the analysis fails closed: the analyzer clears
+  `variables.stack_lowerable` on every known escape or mutation route, IR
+  generation re-checks eligibility and keeps the heap on any doubt, and every
+  route (`grow`, `shrink`, reassignment, a runtime count, `.ptr`, `pointer to`,
+  `ref to`, a `ref` argument, an `inline` field, a return, a loop-body
+  declaration, a global/suite store, and a copy binding) has a fixture in
+  `tests/runtime/stack_lowering_tests.rs`. A returned local stays excluded
+  because the current return path moves the payload while §6.1.3 assumes a heap
+  copy. The fixed-slot and owning-element obligations are met: `Destroy` still
+  runs element destructors exactly once under stack provenance and the frame
+  owns no heap payload.
 - **Compiler OOM reporting** (Phase 10) — the allocator hook must not allocate
   while reporting, and cannot intercept an OS `SIGKILL`. It must fail closed (a
   clean message and exit) wherever the allocator returns null.
@@ -4261,8 +4285,8 @@ o.inner.values` and the implicit reference an inline read produces write
   `readonly` grammar (Phase 1) and the read-only reference tests (Phase 4), and
   the corresponding `ARCHITECTURE.md` subsections exist.
 - ✅ §6.1.3's “count never changes” stack lowering is **Phase 9** — a 1.0.0,
-  best-effort optimisation. The proposal's §6.2 table already places it in
-  1.0.0.
+  best-effort optimisation, implemented on 2026-12-20 (`ARCHITECTURE.md` §4.12).
+  The proposal's §6.2 table places it in 1.0.0.
 - The phase verification paragraphs keep their original test counts. They are
   snapshots, not current claims; this annex records the current count instead.
 
@@ -4271,10 +4295,10 @@ o.inner.values` and the implicit reference an inline read produces write
 After the category-1 fixes, the C3-2 equality tests, the C3-3 Hadamard-division
 work, the resize-diagnostic alignment, the C4-3 copy-dispatch fix, the
 resize-failure tests, the Phase 11 follow-up (direct items, D1–D9, H-10/H-11),
-the Phase 10 compiler-OOM tests, and the cross-document consistency review
-(`byte` rejection, `a ⊘ b` diagnostics): **4,054 tests** in the `lale` package
-(**4,055** in the workspace), clippy-clean, and the acceptance matrix is green
-for every row the tests exercise. `lale-validate` reports **0 HIGH / 1 MEDIUM /
-139 LOW** — the pre-Phase-11 baseline. `examples/complex.lale` hashes to
-`b370a8c7cffb7b3c28045df6d41dc7cbe5641a3e6e2448a2ba8c714f9b765ac7`, plain and
-with `--roundtrip`.
+the Phase 10 compiler-OOM tests, the Phase 9 stack-lowering tests, and the
+cross-document consistency review (`byte` rejection, `a ⊘ b` diagnostics):
+**4,062 tests** in the `lale` package (**4,063** in the workspace), clippy-clean,
+and the acceptance matrix is green for every row the tests exercise.
+`lale-validate` reports **0 HIGH / 1 MEDIUM / 139 LOW**. `examples/complex.lale`
+hashes to `b370a8c7cffb7b3c28045df6d41dc7cbe5641a3e6e2448a2ba8c714f9b765ac7`,
+plain and with `--roundtrip`.

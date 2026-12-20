@@ -1121,6 +1121,12 @@ the number of allocations stays predictable.
 A literal is constructed directly in the variable it initialises, with no
 intermediate temporary.
 
+The compiler may keep a local array's elements in a fixed slot in the current
+function call instead of the heap when it can prove the count never changes and
+the buffer cannot outlive the call. This storage optimisation is invisible to
+the program — reads, writes, copies, and passing work the same way — and is
+never a guarantee.
+
 ##### Resizing with `grow` and `shrink`
 
 A dynamic array can change its element count after it is created. `grow` appends,

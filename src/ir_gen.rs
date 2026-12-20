@@ -306,6 +306,11 @@ pub struct IrGenerator<'a> {
   symbol_manager: Option<&'a crate::semantic_analysis::SqliteSymbolManager>,
   /// Current function name (for __function__ compiler constant)
   current_function: Option<String>,
+  /// The current function's database-qualified name, used to look up the
+  /// Qualified function name used by the symbol database while generating a
+  /// user-defined function body, so the stack-lowering flag stored per variable
+  /// can be queried (LDP-0003 §6.1.3). `None` outside a user-defined function.
+  current_fn_db_name: Option<String>,
   /// Current function return type (for optional wrapping in returns)
   current_return_type: Option<IrType>,
   /// The shared epilogue block (single cleanup path for all returns).
@@ -425,10 +430,24 @@ enum CopyCleanup {
     count: ValueId,
     /// The element type, which decides how each copied element is destroyed.
     element: IrType,
+    /// Whether the payload lives in a frame slot (LDP-0003 §6.1.3). The frame
+    /// reclaims the slot, so the failure cleanup must destroy the elements it
+    /// holds but must not free the payload as a heap buffer.
+    payload_is_stack: bool,
   },
   /// An owning aggregate value already copied (a struct field, or a value stored
   /// by a nested copy). The failure path releases its heap buffers.
   Value { value: ValueId, ty: IrType },
+}
+
+/// How a function-local array initialiser qualifies for the count-never-changes
+/// stack lowering (LDP-0003 §6.1.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StackArrayPlan {
+  /// A literal or fill clause whose shape folds to a compile-time constant.
+  Literal,
+  /// A `.dimensions` result, whose count is the operand's rank.
+  Dimensions,
 }
 
 impl<'a> IrGenerator<'a> {
@@ -503,6 +522,7 @@ impl<'a> IrGenerator<'a> {
       loop_header_stack: Vec::new(),
       symbol_manager: None,
       current_function: None,
+      current_fn_db_name: None,
       current_return_type: None,
       current_epilogue: None,
       current_return_slot: None,
@@ -4404,6 +4424,25 @@ impl<'a> IrGenerator<'a> {
     // rule). The synthetic `loop var` counter is likewise frame-local.
     let is_global = self.is_module_level_definition(var_def.is_loop_var);
 
+    // Count-never-changes stack lowering (LDP-0003 §6.1.3): a function-local
+    // array with a provably constant positive count whose payload cannot escape
+    // the frame keeps its elements in a fixed frame slot. A `.dimensions`
+    // binding has no literal to build in place, so it is generated here; a
+    // literal is handled in the array branch below.
+    if !is_global && !self.is_sibling_join(&var_name) {
+      let candidate = match &var_def.type_annotation {
+        Some(annotation) => Some(self.type_name_to_ir_type(annotation)),
+        None if self.is_dimensions_expr(value_expr) => Some(IrType::dynamic_array(IrType::U64, 1)),
+        None => None,
+      };
+      if let Some(ty) = candidate
+        && let Some((StackArrayPlan::Dimensions, count)) =
+          self.stack_lowering_plan(&var_name, &ty, value_expr)
+      {
+        return self.generate_stack_lowered_dimensions_var(var_def, &ty, count, value_expr);
+      }
+    }
+
     // A module-level initialiser is a compile-time constant (LDP-0003 §2.1.6),
     // so fold it **before** generating the value. Generating the constructor
     // first would emit its allocation instructions and run them at module load
@@ -4556,7 +4595,7 @@ impl<'a> IrGenerator<'a> {
       let temporary = self
         .builder
         .alloca_named(inner_type.clone(), "optional_array_literal");
-      self.initialize_dynamic_array_from_literal(temporary, &element, rank, arr_lit, &[])?;
+      self.initialize_dynamic_array_from_literal(temporary, &element, rank, arr_lit, &[], None)?;
       let descriptor = self.builder.load(temporary, inner_type);
       let wrapped = self.builder.some(descriptor);
       self.builder.store(wrapped, allocation);
@@ -4596,7 +4635,28 @@ impl<'a> IrGenerator<'a> {
         if global_id.is_none() {
           self.emit_dynamic_array_destroy(allocation, ir_type.clone());
         }
-        self.initialize_dynamic_array_from_literal(allocation, &element, rank, arr_lit, &[])?;
+        // Count-never-changes stack lowering (LDP-0003 §6.1.3): when the
+        // declaration qualifies, the payload lives in a fixed frame slot.
+        let stack_payload = match self.stack_lowering_plan(&var_name, &ir_type, value_expr) {
+          Some((StackArrayPlan::Literal, count)) => Some(
+            self
+              .allocate_stack_array_payload(&ir_type, count)
+              .ok_or_else(|| {
+                CompileError::Generic(format!(
+                  "cannot allocate a frame slot of {count} element(s) for '{var_name}'"
+                ))
+              })?,
+          ),
+          _ => None,
+        };
+        self.initialize_dynamic_array_from_literal(
+          allocation,
+          &element,
+          rank,
+          arr_lit,
+          &[],
+          stack_payload,
+        )?;
         self.define_var(var_name, allocation, ir_type, global_id);
         return Ok(());
       }
@@ -4792,6 +4852,242 @@ impl<'a> IrGenerator<'a> {
   /// constant (LDP-0003 §2.1.6).
   fn is_module_level_definition(&self, is_loop_var: bool) -> bool {
     !self.in_user_function && !is_loop_var && self.loop_stack.is_empty()
+  }
+
+  /// The expression inside parentheses, if any.
+  fn ungrouped_expr(mut expr: &Expr) -> &Expr {
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    expr
+  }
+
+  /// The compile-time `u64` value of an extent or count expression.
+  fn const_u64_expr(&self, expr: &Expr) -> Option<u64> {
+    match self.eval_const_typed(expr, Some(&IrType::U64)) {
+      EvalResult::Value(ConstValue::Uint(value)) => Some(value),
+      EvalResult::Value(ConstValue::Int(value)) if value >= 0 => Some(value as u64),
+      _ => None,
+    }
+  }
+
+  /// The product of static extents, or `None` when a zero extent makes the
+  /// array empty (such an array needs no payload slot at all).
+  fn stacked_array_count_from_extents(extents: &[u64]) -> Option<u64> {
+    if extents.contains(&0) {
+      return None;
+    }
+    let count = extents
+      .iter()
+      .try_fold(1u64, |acc, extent| acc.checked_mul(*extent))?;
+    (count > 0).then_some(count)
+  }
+
+  /// Decide whether this initialiser qualifies for stack lowering and, if so,
+  /// which plan builds it and how many elements its frame slot needs
+  /// (LDP-0003 §6.1.3).
+  fn stack_array_plan(
+    &self,
+    value_expr: &Expr,
+    array_type: &IrType,
+  ) -> Option<(StackArrayPlan, u64)> {
+    let IrType::DynamicArray { element, rank } = array_type else {
+      return None;
+    };
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 {
+      return None;
+    }
+    let expr = Self::ungrouped_expr(value_expr);
+    let (plan, count) = match expr {
+      Expr::ArrayLiteral(literal) => {
+        if literal.fill.is_some() {
+          if literal.fill_dims.is_empty() {
+            if *rank != 1 {
+              return None;
+            }
+            let count = self.const_u64_expr(literal.fill_count.as_deref()?)?;
+            (StackArrayPlan::Literal, count)
+          } else {
+            if literal.fill_dims.len() as u64 != *rank {
+              return None;
+            }
+            let mut extents = Vec::with_capacity(literal.fill_dims.len());
+            for extent in &literal.fill_dims {
+              extents.push(self.const_u64_expr(extent)?);
+            }
+            (
+              StackArrayPlan::Literal,
+              Self::stacked_array_count_from_extents(&extents)?,
+            )
+          }
+        } else {
+          // A ragged or malformed literal is not a lowering candidate; the heap
+          // path reports the shape error when it builds the literal.
+          let Ok((extents, _)) = Self::rectangular_literal_shape(*rank, literal) else {
+            return None;
+          };
+          (
+            StackArrayPlan::Literal,
+            Self::stacked_array_count_from_extents(&extents)?,
+          )
+        }
+      }
+      Expr::MemberAccess(access)
+        if access.member.node == "dimensions" && self.is_dimensions_expr(expr) =>
+      {
+        // `.dimensions` returns a rank-1 `array of u64` with one element per
+        // dimension of the operand — a compile-time-constant count.
+        if !matches!(element.as_ref(), IrType::U64) || *rank != 1 {
+          return None;
+        }
+        let object_type = self.lookup_expr_type(&access.object);
+        let target = match TypeInference::strip_reference_prefix(&object_type) {
+          Some((_, inner)) => inner.to_string(),
+          None => object_type,
+        };
+        let object_rank = TypeInference::dynamic_array_rank(&target)?;
+        (StackArrayPlan::Dimensions, object_rank)
+      }
+      // A copy (`var b as array of T = a`) keeps the heap in this increment:
+      // it needs a copy-into-slot path, and a missed case simply stays on the
+      // heap (LDP-0003 §6.1.3).
+      _ => return None,
+    };
+    if count == 0 {
+      return None;
+    }
+    let total_bytes = count.checked_mul(element_size as u64)?;
+    // The interpreter's `compute_type_size` measures a slot in `i64`; a larger
+    // demand keeps the heap so the checked allocation path reports it cleanly.
+    if total_bytes > i64::MAX as u64 {
+      return None;
+    }
+    Some((plan, count))
+  }
+
+  /// Whether a local array declaration qualifies for stack lowering, and the
+  /// plan and constant count to build it (LDP-0003 §6.1.3).
+  ///
+  /// The semantic analyzer's per-variable flag is the gate: it has already
+  /// cleared the flag for any escaping or resizing use, so a `true` flag here
+  /// means the narrow escape check passed. Anything IR generation cannot decide
+  /// returns `None`, which keeps the heap (fail closed).
+  fn stack_lowering_plan(
+    &self,
+    var_name: &str,
+    ir_type: &IrType,
+    value_expr: &Expr,
+  ) -> Option<(StackArrayPlan, u64)> {
+    if !self.in_user_function || !self.loop_stack.is_empty() || self.is_sibling_join(var_name) {
+      return None;
+    }
+    if !matches!(ir_type, IrType::DynamicArray { .. }) {
+      return None;
+    }
+    let db_name = self.current_fn_db_name.as_deref()?;
+    let manager = self.symbol_manager?;
+    if !manager.function_variable_is_stack_lowerable(db_name, var_name) {
+      return None;
+    }
+    self.stack_array_plan(value_expr, ir_type)
+  }
+
+  /// Allocate the frame slot a stack-lowered array's payload will live in.
+  fn allocate_stack_array_payload(&mut self, array_type: &IrType, count: u64) -> Option<ValueId> {
+    let IrType::DynamicArray { element, .. } = array_type else {
+      return None;
+    };
+    let element_size = self.ir_type_size(element);
+    if element_size <= 0 || count == 0 {
+      return None;
+    }
+    let total_bytes = count.checked_mul(element_size as u64)?;
+    if total_bytes > i64::MAX as u64 {
+      return None;
+    }
+    let slot_type = IrType::Array {
+      element: element.clone(),
+      size: count,
+    };
+    let typed = self.builder.alloca_named(slot_type, "stack_payload");
+    Some(self.builder.bitcast(typed, IrType::raw_ptr()))
+  }
+
+  /// The operand of a `.dimensions` access, through parentheses.
+  fn dimensions_operand_expr(expr: &Expr) -> Option<&Expr> {
+    match Self::ungrouped_expr(expr) {
+      Expr::MemberAccess(access) if access.member.node == "dimensions" => Some(&access.object),
+      _ => None,
+    }
+  }
+
+  /// Generate a `.dimensions` binding whose payload lives in a fixed frame slot
+  /// (LDP-0003 §6.1.3). The extents are copied into the slot and the rank-1
+  /// descriptor points at it; the observable value matches the heap form.
+  fn generate_stack_lowered_dimensions_var(
+    &mut self,
+    var_def: &VarDefStmt,
+    ir_type: &IrType,
+    count: u64,
+    value_expr: &Expr,
+  ) -> CompileResult<()> {
+    let var_name = var_def.name.node.clone();
+    let operand = Self::dimensions_operand_expr(value_expr).ok_or_else(|| {
+      CompileError::Generic(format!(
+        "stack-lowered `.dimensions` binding '{var_name}' has no dimension operand"
+      ))
+    })?;
+    let (words, _rank) = self.dynamic_array_count_words(operand)?.ok_or_else(|| {
+      CompileError::Generic(format!(
+        "`.dimensions` requires array storage with a descriptor for '{var_name}'"
+      ))
+    })?;
+    if words.len() as u64 != count {
+      return Err(CompileError::Generic(format!(
+        "stack-lowered `.dimensions` binding '{var_name}' has {} dimension word(s), but its \
+         frame slot holds {count}",
+        words.len()
+      )));
+    }
+    let allocation = self.builder.alloca_named(ir_type.clone(), &var_name);
+    let payload = self
+      .allocate_stack_array_payload(ir_type, count)
+      .ok_or_else(|| {
+        CompileError::Generic(format!(
+          "cannot allocate a frame slot of {count} element(s) for '{var_name}'"
+        ))
+      })?;
+    for (index, word) in words.iter().enumerate() {
+      let offset = self.builder.const_int(IrType::I64, (index as i64) * 8);
+      let address = self.builder.add(payload, offset, IrType::raw_ptr());
+      self.builder.store(*word, address);
+    }
+    let fields = crate::ir::dynamic_array_descriptor_fields(1).ok_or_else(|| {
+      CompileError::Generic("no dynamic-array descriptor layout for rank 1".to_string())
+    })?;
+    let field_offset = |name: &str| -> CompileResult<u64> {
+      fields
+        .iter()
+        .find(|field| field.name == name)
+        .map(|field| field.offset)
+        .ok_or_else(|| {
+          CompileError::Generic(format!(
+            "dynamic-array descriptor for rank 1 has no '{name}' field"
+          ))
+        })
+    };
+    self.builder.store(payload, allocation);
+    let rank_word = self.builder.const_uint(IrType::U64, 1);
+    let rank_address = self.add_descriptor_offset(allocation, field_offset("rank")?);
+    self.builder.store(rank_word, rank_address);
+    let count_word = self.builder.const_uint(IrType::U64, count);
+    let count_address = self.add_descriptor_offset(allocation, field_offset("count")?);
+    self.builder.store(count_word, count_address);
+    let capacity_address = self.add_descriptor_offset(allocation, field_offset("capacity")?);
+    self.builder.store(count_word, capacity_address);
+    self.define_var(var_name, allocation, ir_type.clone(), None);
+    Ok(())
   }
 
   /// Generate a declaration whose value is its stated shape (LDP-0003 §2.1.11).
@@ -5585,7 +5881,7 @@ impl<'a> IrGenerator<'a> {
     };
     if let Expr::ArrayLiteral(literal) = expr {
       let slot = self.builder.alloca(array_type.clone());
-      self.initialize_dynamic_array_from_literal(slot, element, *rank, literal, &[])?;
+      self.initialize_dynamic_array_from_literal(slot, element, *rank, literal, &[], None)?;
       return Ok(self.builder.load(slot, array_type.clone()));
     }
     let value = self.try_generate_expr_with_resolved_type(expr, Some(array_type))?;
@@ -5649,7 +5945,14 @@ impl<'a> IrGenerator<'a> {
         let temporary = self
           .builder
           .alloca_named(inner.clone(), "optional_array_literal");
-        self.initialize_dynamic_array_from_literal(temporary, &element, rank, literal, &[])?;
+        self.initialize_dynamic_array_from_literal(
+          temporary,
+          &element,
+          rank,
+          literal,
+          &[],
+          None,
+        )?;
         let descriptor = self.builder.load(temporary, inner.clone());
         self.builder.some(descriptor)
       }
@@ -7223,8 +7526,13 @@ impl<'a> IrGenerator<'a> {
         payload,
         count,
         element,
+        payload_is_stack,
       } => {
         self.emit_element_destroy_range(*payload, *count, element, "alloc.cleanup");
+        if *payload_is_stack {
+          // The frame owns the slot; the enclosing frame cleanup reclaims it.
+          return;
+        }
         if !self.builder.module().has_extern_func("__lale_free_pointer") {
           ice!(
             "`__lale_free_pointer` is not declared, so a failed copy cannot release its partial \
@@ -7699,13 +8007,16 @@ impl<'a> IrGenerator<'a> {
       })
       .collect();
     let param_texts: Vec<&str> = param_types.iter().map(|s| s.as_str()).collect();
+    // The symbol database keys a function's variables by the mangled qualified
+    // name, even for a C-ABI export whose IR symbol stays plain (LDP-0003 §3.3).
+    let db_fn_name = crate::semantic_analysis::QualifiedFunctionName::new(&fn_name, param_texts).0;
     // A C-ABI export keeps its plain name: that string is the C symbol the
     // linker must find, with no parameter suffix (LDP-0003 §3.3). Every other
     // function uses the mangled qualified name.
     let ir_fn_name = if fn_def.is_c_abi {
       fn_name.clone()
     } else {
-      crate::semantic_analysis::QualifiedFunctionName::new(&fn_name, param_texts).0
+      db_fn_name.clone()
     };
 
     // Convert return type
@@ -7796,12 +8107,14 @@ impl<'a> IrGenerator<'a> {
     let prev_func = self.builder.get_current_func();
     let prev_block = self.builder.get_current_block();
     let prev_function_name = self.current_function.clone();
+    let prev_fn_db_name = self.current_fn_db_name.clone();
     let prev_return_type = self.current_return_type.clone();
     let prev_epilogue = self.current_epilogue;
     let prev_return_slot = self.current_return_slot;
 
     // Set current function name (use simple name for internal tracking)
     self.current_function = Some(fn_name.clone());
+    self.current_fn_db_name = Some(db_fn_name);
     self.current_return_type = Some(return_type.clone());
 
     // Use the plain name for a C-ABI export, the qualified name otherwise
@@ -7958,6 +8271,7 @@ impl<'a> IrGenerator<'a> {
     self.builder.set_current_func(prev_func);
     self.builder.set_current_block(prev_block);
     self.current_function = prev_function_name;
+    self.current_fn_db_name = prev_fn_db_name;
     self.current_return_type = prev_return_type;
     self.current_epilogue = prev_epilogue;
     self.current_return_slot = prev_return_slot;
@@ -10233,7 +10547,8 @@ impl<'a> IrGenerator<'a> {
           // carry that copy's cleanup frames: if this literal's payload cannot
           // be allocated, the enclosing payload is not yet complete either.
           let frames = self.copy_frames.clone();
-          self.initialize_dynamic_array_from_literal(slot, &element, rank, arr_lit, &frames)?;
+          self
+            .initialize_dynamic_array_from_literal(slot, &element, rank, arr_lit, &frames, None)?;
           let descriptor = self.builder.load(slot, array_type.clone());
           if wrap_optional {
             let optional_type = IrType::optional(array_type);
@@ -16501,6 +16816,7 @@ impl<'a> IrGenerator<'a> {
     rank: u64,
     arr_lit: &ArrayLiteral,
     outer: &[CopyCleanup],
+    stack_payload: Option<ValueId>,
   ) -> CompileResult<()> {
     // The new `[fill N elements with v]` form states its own count and fills a
     // rank-1 array (LDP-0003 §4.2.13).
@@ -16511,21 +16827,25 @@ impl<'a> IrGenerator<'a> {
             .to_string(),
         ));
       }
-      return self
-        .initialize_dynamic_array_fill(allocation, element, count_expr, value_expr, outer);
+      return self.initialize_dynamic_array_fill(
+        allocation,
+        element,
+        count_expr,
+        value_expr,
+        outer,
+        stack_payload,
+      );
     }
     // A rank-N uniform fill (`of 3 by 4 elements filled with v`) states its extents
     // in `fill_dims`; the value is replicated row-major over the whole block.
-    if let Some(value_expr) = arr_lit.fill.as_deref()
-      && !arr_lit.fill_dims.is_empty()
-    {
+    if arr_lit.fill.is_some() && !arr_lit.fill_dims.is_empty() {
       return self.initialize_dynamic_array_fill_rank_n(
         allocation,
         element,
         rank,
-        &arr_lit.fill_dims,
-        value_expr,
+        arr_lit,
         outer,
+        stack_payload,
       );
     }
     // The literal's shape gives the per-dimension extents and the flat,
@@ -16573,9 +16893,14 @@ impl<'a> IrGenerator<'a> {
     }
     let element_size = element_size as u64;
 
+    let payload_is_stack = stack_payload.is_some();
     let payload = if count == 0 {
       // Zero-product shape: a null `ptr` and no payload allocation (§4.2.4).
       self.builder.const_null()
+    } else if let Some(slot) = stack_payload {
+      // Count-never-changes stack lowering (LDP-0003 §6.1.3): the frame slot is
+      // the payload; no heap allocation is made.
+      slot
     } else {
       if !self.builder.module().has_extern_func("__lale_malloc_u64") {
         return Err(CompileError::Generic(
@@ -16590,15 +16915,17 @@ impl<'a> IrGenerator<'a> {
         ))
       })?;
       let size = self.builder.const_uint(IrType::U64, bytes);
-      let payload = self.emit_checked_alloc_at(
+      self.emit_checked_alloc_at(
         size,
         "building an array literal",
         Some(arr_lit.location.source_file.clone()),
         arr_lit.location.line as i64,
         arr_lit.location.col as i64,
         outer,
-      )?;
+      )?
+    };
 
+    if count != 0 {
       for (index, elem_expr) in elements.iter().enumerate() {
         let offset = self
           .builder
@@ -16613,6 +16940,7 @@ impl<'a> IrGenerator<'a> {
           payload,
           count: stored,
           element: (*element).clone(),
+          payload_is_stack,
         });
         let saved_copy_frames = std::mem::replace(&mut self.copy_frames, frames.clone());
         let elem_result = self.generate_dynamic_array_element_value(elem_expr, element, &frames);
@@ -16641,8 +16969,7 @@ impl<'a> IrGenerator<'a> {
         }
         self.builder.store(elem_val, elem_ptr);
       }
-      payload
-    };
+    }
 
     self.builder.store(payload, allocation);
     let rank_word = self.builder.const_uint(IrType::U64, rank);
@@ -16698,7 +17025,7 @@ impl<'a> IrGenerator<'a> {
     ) = (element, inner_literal)
     {
       let slot = self.builder.alloca(element.clone());
-      self.initialize_dynamic_array_from_literal(slot, inner, *rank, literal, outer)?;
+      self.initialize_dynamic_array_from_literal(slot, inner, *rank, literal, outer, None)?;
       return Ok(self.builder.load(slot, element.clone()));
     }
     self.try_generate_expr_with_resolved_type(expr, Some(element))
@@ -16740,6 +17067,7 @@ impl<'a> IrGenerator<'a> {
     count_expr: &Expr,
     value_expr: &Expr,
     outer: &[CopyCleanup],
+    stack_payload: Option<ValueId>,
   ) -> CompileResult<()> {
     let element_size = self.ir_type_size(element);
     if element_size <= 0 {
@@ -16810,19 +17138,35 @@ impl<'a> IrGenerator<'a> {
       } else {
         value
       };
-    if !self.builder.module().has_extern_func("__lale_malloc_u64") {
-      return Err(CompileError::Generic(
-        "`__lale_malloc_u64` is not declared in this module, so a dynamic array payload \
-         cannot be allocated"
-          .to_string(),
-      ));
-    }
+    // Materialise an owning seed once before the copy loop: a literal `text`
+    // seed carries its bytes inline, and extracting the data pointer per
+    // iteration would allocate a fresh temporary string on every copy.
+    let value = if self.type_owns_heap_data(element) {
+      let seed_slot = self.builder.alloca(element.clone());
+      self.builder.store(value, seed_slot);
+      self.builder.load(seed_slot, element.clone())
+    } else {
+      value
+    };
     let elem_size = self.builder.const_uint(IrType::U64, element_size as u64);
-    let bytes = self
-      .builder
-      .checked_mul(count, elem_size, IrType::U64, String::new(), 0, 0);
-    let payload =
-      self.emit_checked_alloc_at(bytes, "building a filled array", None, 0, 0, outer)?;
+    let payload_is_stack = stack_payload.is_some();
+    let payload = if let Some(slot) = stack_payload {
+      // Count-never-changes stack lowering (LDP-0003 §6.1.3): the frame slot is
+      // the payload; no heap allocation is made.
+      slot
+    } else {
+      if !self.builder.module().has_extern_func("__lale_malloc_u64") {
+        return Err(CompileError::Generic(
+          "`__lale_malloc_u64` is not declared in this module, so a dynamic array payload \
+           cannot be allocated"
+            .to_string(),
+        ));
+      }
+      let bytes = self
+        .builder
+        .checked_mul(count, elem_size, IrType::U64, String::new(), 0, 0);
+      self.emit_checked_alloc_at(bytes, "building a filled array", None, 0, 0, outer)?
+    };
 
     // Loop: for i in 0..count, store the value at payload + i * element_size.
     let counter = self.builder.alloca(IrType::U64);
@@ -16852,6 +17196,7 @@ impl<'a> IrGenerator<'a> {
       payload,
       count: i_val,
       element: element.clone(),
+      payload_is_stack,
     });
     let slot_value = if self.type_owns_heap_data(element) {
       self.emit_owned_value_copy_guarded(value, element, &frames)
@@ -16888,10 +17233,16 @@ impl<'a> IrGenerator<'a> {
     allocation: ValueId,
     element: &IrType,
     rank: u64,
-    dim_exprs: &[Expr],
-    value_expr: &Expr,
+    arr_lit: &ArrayLiteral,
     outer: &[CopyCleanup],
+    stack_payload: Option<ValueId>,
   ) -> CompileResult<()> {
+    let Some(value_expr) = arr_lit.fill.as_deref() else {
+      return Err(CompileError::Generic(
+        "a rank-N fill clause has no fill value".to_string(),
+      ));
+    };
+    let dim_exprs = &arr_lit.fill_dims;
     let element_size = self.ir_type_size(element);
     if element_size <= 0 {
       return Err(CompileError::Generic(format!(
@@ -16976,7 +17327,17 @@ impl<'a> IrGenerator<'a> {
       } else {
         value
       };
-    if !self.builder.module().has_extern_func("__lale_malloc_u64") {
+    // Materialise an owning seed once before the copy loop: a literal `text`
+    // seed carries its bytes inline, and extracting the data pointer per
+    // iteration would allocate a fresh temporary string on every copy.
+    let value = if self.type_owns_heap_data(element) {
+      let seed_slot = self.builder.alloca(element.clone());
+      self.builder.store(value, seed_slot);
+      self.builder.load(seed_slot, element.clone())
+    } else {
+      value
+    };
+    if !self.builder.module().has_extern_func("__lale_malloc_u64") && stack_payload.is_none() {
       return Err(CompileError::Generic(
         "`__lale_malloc_u64` is not declared in this module, so a dynamic array payload \
          cannot be allocated"
@@ -16984,11 +17345,17 @@ impl<'a> IrGenerator<'a> {
       ));
     }
     let elem_size = self.builder.const_uint(IrType::U64, element_size as u64);
-    let bytes = self
-      .builder
-      .checked_mul(product, elem_size, IrType::U64, String::new(), 0, 0);
-    let payload =
-      self.emit_checked_alloc_at(bytes, "building a filled array", None, 0, 0, outer)?;
+    let payload_is_stack = stack_payload.is_some();
+    let payload = if let Some(slot) = stack_payload {
+      // Count-never-changes stack lowering (LDP-0003 §6.1.3): the frame slot is
+      // the payload; no heap allocation is made.
+      slot
+    } else {
+      let bytes = self
+        .builder
+        .checked_mul(product, elem_size, IrType::U64, String::new(), 0, 0);
+      self.emit_checked_alloc_at(bytes, "building a filled array", None, 0, 0, outer)?
+    };
 
     let counter = self.builder.alloca(IrType::U64);
     self.builder.store(zero, counter);
@@ -17012,6 +17379,7 @@ impl<'a> IrGenerator<'a> {
         payload,
         count: i_val,
         element: element.clone(),
+        payload_is_stack,
       });
       self.emit_owned_value_copy_guarded(value, element, &frames)
     } else {
@@ -17651,6 +18019,7 @@ impl<'a> IrGenerator<'a> {
       payload: destination_payload,
       count: index,
       element: element.clone(),
+      payload_is_stack: false,
     });
     let copied = if matches!(element, IrType::DynamicArray { .. }) {
       // Recurse through the inner descriptor's address so an owning innermost

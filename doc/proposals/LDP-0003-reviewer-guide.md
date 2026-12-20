@@ -68,9 +68,9 @@ phase records only for the topic under review.
 - **The proposal's metadata is now `accepted`.** LDP-0003 was flipped from
   `status: draft` on 2026-11-27 (decision D7), with `decided` set to that date
   and `implemented` left `null`, after the P0 gate in synthesis §9 closed. The
-  proposal as a whole includes the 2.0.0 view layer and plan Phases 9–10, so
-  LDP-0001 §3.2 keeps it `accepted`; a trailing Status notes section records the
-  1.0.0 delivery. The flip is a release record, not a new design decision.
+  proposal as a whole includes the 2.0.0 view layer, so LDP-0001 §3.2 keeps it
+  `accepted`; a trailing Status notes section records the 1.0.0 delivery. The
+  flip is a release record, not a new design decision.
 
 ## 4. The acceptance matrix
 
@@ -203,27 +203,31 @@ until it is probed. A “✅ Resolved” entry cites the change and the regressi
 test; a “☑” entry means the array document is done with the question but the
 language still has the issue, with a numbered `TODO.md` owner.
 
-## 7. Phase 9 — planned, not delivered
+## 7. Phase 9 — implemented (best-effort stack lowering)
 
 Phase 9 implements §6.1.3's “count never changes” **stack lowering**: when a
 function-local array's element count is provably constant and its data pointer
 cannot escape the frame, keep the descriptor but place the element buffer in a
 fixed frame slot instead of the heap. The observable value is identical; only
-the storage changes.
+the storage changes. It is implemented (2026-12-20; `ARCHITECTURE.md` §4.12,
+`tests/runtime/stack_lowering_tests.rs`).
 
 Three things a reviewer should know:
 
 1. **It is best-effort and never a semantic promise.** A missed case simply
    keeps the array on the heap. No program's meaning depends on it.
-2. **The heap form is the current representation.** Phase 9 is not implemented;
-   `TODO.md` [T-038] marks it “⬜ Phase 9 … planned”.
+2. **The heap remains the default.** `TODO.md` [T-038] marks Phase 9 `✅`; the
+   analyzer clears `variables.stack_lowerable` on every resize, write, or
+   escaping use, IR generation re-checks eligibility and fails closed to the
+   heap, and every de-optimisation route has a fixture (including copies, which
+   keep the heap in this increment).
 3. **The return path is a precondition.** The current return path _moves_ a
    local's payload, so §6.1.3's “a return materialises a heap copy” assumption
-   must not be relied on until the return path is reconciled. The plan states
-   this restriction; the lowering's escape check fails closed.
+   is not relied on: a local that may be returned disables the lowering. The
+   escape check fails closed.
 
-The optimisation is not part of the 1.0.0 language contract. Its risk entry is
-in the plan's Risks section; its exit criteria require that every
+The optimisation is not part of the 1.0.0 language contract. Its accepted risk
+entry is in the plan's Risks section; the tests assert that every
 de-optimisation route keeps the heap form and that observable behavior does not
 change.
 
@@ -245,20 +249,21 @@ implemented (2026-11-27).
 The table lists what a reviewer could still find **open**. Rows closed on
 2026-11-27 are marked ✅ and kept for the record.
 
-| Item               | Nature                                                                                                                                                                 | Activation / owner                                             |
-| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| C4-6 / A-6         | Tier C is unverified until a second backend exists                                                                                                                     | roadmap §3.2 deliverables 5 (AOT) and 9 (conformance suite)    |
-| C4-6 / A-7         | `export C fn`'s C-side linkage is structural only                                                                                                                      | roadmap §3.2 deliverable 4 (C callback ABI under AOT)          |
-| ✅ C4-7 / Phase 10 | A compiler allocation failure prints a clear message and exits 1; no language size cap                                                                                 | Implemented (2026-11-27); `ARCHITECTURE.md` §4.11              |
-| T-005              | An integer `^` runs in floating point, so it cannot fold                                                                                                               | `TODO.md`; general language issue                              |
-| T-047              | Reciprocal units cannot be written                                                                                                                                     | `TODO.md`; general unit grammar                                |
-| T-052              | A member read of a constant struct/enum global does not fold                                                                                                           | `TODO.md`; general constant-folding issue                      |
-| ✅ R1–R12          | Array-scoped review findings, diagnostics, rendering, documentation, traceability                                                                                      | Implemented 2026-11-27; plan Phase 11                          |
-| ✅ D1–D9           | Decisions on the `ref` temporary, index width, static-zero grow, optional-array `ref`, ownership defects, module diagnostics, metadata, ABI scope, optional assignment | Implemented 2026-11-27; plan Phase 11 register                 |
-| ✅ T-045           | A dependency module's semantic diagnostics are dropped                                                                                                                 | Fixed; each module's diagnostics are reported against its path |
-| ✅ T-054, T-055    | Enum text-destructor leak; struct-field aliasing and old-field leak                                                                                                    | Fixed; independent of the array design                         |
-| ✅ T-056, T-057    | Optional-assignment clearing; descriptor layout stability                                                                                                              | Fixed (D9 wrap; D8 version-scoped layout)                      |
-| ✅ T-058           | A write through a reference or field is reported “unused”                                                                                                              | Fixed (R10)                                                    |
+| Item               | Nature                                                                                                                                                                 | Activation / owner                                                      |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| C4-6 / A-6         | Tier C is unverified until a second backend exists                                                                                                                     | roadmap §3.2 deliverables 5 (AOT) and 9 (conformance suite)             |
+| C4-6 / A-7         | `export C fn`'s C-side linkage is structural only                                                                                                                      | roadmap §3.2 deliverable 4 (C callback ABI under AOT)                   |
+| ✅ C4-7 / Phase 10 | A compiler allocation failure prints a clear message and exits 1; no language size cap                                                                                 | Implemented (2026-11-27); `ARCHITECTURE.md` §4.11                       |
+| ✅ Phase 9         | Best-effort “count never changes” stack lowering; never a semantic promise                                                                                             | Implemented 2026-12-20; `stack_lowering_tests`, `ARCHITECTURE.md` §4.12 |
+| T-005              | An integer `^` runs in floating point, so it cannot fold                                                                                                               | `TODO.md`; general language issue                                       |
+| T-047              | Reciprocal units cannot be written                                                                                                                                     | `TODO.md`; general unit grammar                                         |
+| T-052              | A member read of a constant struct/enum global does not fold                                                                                                           | `TODO.md`; general constant-folding issue                               |
+| ✅ R1–R12          | Array-scoped review findings, diagnostics, rendering, documentation, traceability                                                                                      | Implemented 2026-11-27; plan Phase 11                                   |
+| ✅ D1–D9           | Decisions on the `ref` temporary, index width, static-zero grow, optional-array `ref`, ownership defects, module diagnostics, metadata, ABI scope, optional assignment | Implemented 2026-11-27; plan Phase 11 register                          |
+| ✅ T-045           | A dependency module's semantic diagnostics are dropped                                                                                                                 | Fixed; each module's diagnostics are reported against its path          |
+| ✅ T-054, T-055    | Enum text-destructor leak; struct-field aliasing and old-field leak                                                                                                    | Fixed; independent of the array design                                  |
+| ✅ T-056, T-057    | Optional-assignment clearing; descriptor layout stability                                                                                                              | Fixed (D9 wrap; D8 version-scoped layout)                               |
+| ✅ T-058           | A write through a reference or field is reported “unused”                                                                                                              | Fixed (R10)                                                             |
 
 Deferred by design (1.1 or later, not review findings): `may fail` and
 reference-liveness (`drop r`). Deferred to 2.0.0: ranged views, `readonly view`,
@@ -280,11 +285,11 @@ cargo test --workspace --doc
 cargo run --bin lale-validate
 ```
 
-Recorded baseline at 2026-11-27:
+Recorded baseline at 2026-12-20:
 
 | Check           | Result                                                           |
 | --------------- | ---------------------------------------------------------------- |
-| `cargo nextest` | 4,055 passed, 0 skipped (workspace; 4,054 in the `lale` package) |
+| `cargo nextest` | 4,063 passed, 0 skipped (workspace; 4,062 in the `lale` package) |
 | clippy          | clean, `-D warnings`                                             |
 | doctests        | 13 passed, 1 ignored                                             |
 | `lale-validate` | 0 HIGH / 1 MEDIUM / 139 LOW (140)                                |

@@ -20,6 +20,7 @@ mod optional_array_tests;
 mod overflow_tests;
 mod ownership_tests;
 mod runtime_error_format_tests;
+mod stack_lowering_tests;
 mod static_folding_tests;
 mod struct_array_field_tests;
 mod struct_layout_tests;

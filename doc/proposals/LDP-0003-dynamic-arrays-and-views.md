@@ -3773,36 +3773,36 @@ the whole compact block (§2.1.7), so a dimension grow or shrink is
 
 ### 6.2 Version plan
 
-| Feature                                                                                   | Planned for                               | Notes                                                                                                                            |
-| ----------------------------------------------------------------------------------------- | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Dynamic array type `array of T` (runtime count)                                           | Lale 1.0.0                                | one array type for every count                                                                                                   |
-| Array type notation `array of T`; rank prefix `2D` / `3D`                                 | Lale 1.0.0                                | brackets never spell a type; `[]` is the empty literal (§2.1.9, §2.1.12)                                                         |
-| Complete initialisation, bounds checking                                                  | Lale 1.0.0                                | core correctness guarantees                                                                                                      |
-| Deep-copy value semantics; `ref` / `copy`                                                 | Lale 1.0.0                                | ownership rules per §3.1.2                                                                                                       |
-| Compiler-managed array memory (auto-free)                                                 | Lale 1.0.0                                | as `text` / `binary`                                                                                                             |
-| `grow` / `shrink` / `by` resizing                                                         | Lale 1.0.0                                | arrays are dynamic; resizing is intrinsic                                                                                        |
-| `inline array of T of n elements` fixed struct fields                                     | Lale 1.0.0                                | C-compatible layout                                                                                                              |
-| References (`ref of T`: arrays, `text`, `binary`; `inline` fields, FFI `ref`, `ref to x`) | Lale 1.0.0                                | whole-range, non-owning; the 1.0.0 half of non-owning access                                                                     |
-| `readonly` references                                                                     | Lale 1.0.0                                | declared capability modifier (§3.1.4); replaces `const ref`                                                                      |
-| `readonly` views                                                                          | Lale 2.0.0                                | the same modifier on `view of T`                                                                                                 |
-| FFI ownership `ref` / `copy` / `readonly ref`                                             | Lale 1.0.0                                | C → Lale direction                                                                                                               |
-| Array rendering (§3.4)                                                                    | Lale 1.0.0                                | plain `write`, JSON `debug`                                                                                                      |
-| View rendering (§3.4)                                                                     | Lale 2.0.0                                | the same rules applied to a view                                                                                                 |
-| "Count never changes" stack lowering (best-effort)                                        | Planned for 1.0.0 (best-effort; may slip) | optimisation only; never a semantic promise; not part of the 1.0.0 language contract                                             |
-| Ranged **views** (`view of T`, `xs[a to b]`)                                              | Lale 2.0.0                                | sub-range windows; the deferred part of non-owning access                                                                        |
-| Freeze rule for references                                                                | Lale 1.0.0                                | `grow` / `shrink` / reassignment of an array; reassignment of `text` / `binary`                                                  |
-| Freeze rule for ranged views                                                              | Lale 2.0.0                                | `shrink` / reassignment only; a view survives growth                                                                             |
-| Recoverable allocation failure (`may fail`)                                               | later version                             | 1.0.0 is abort-only on failure; adding it later is additive                                                                      |
-| `inline array of T of len elements` (flexible field)                                      | later version                             | needs variable-sized-struct semantics                                                                                            |
-| `view of view of T`                                                                       | later version                             | additive, non-breaking                                                                                                           |
-| Compiler-inferred read-only references (`ARCHITECTURE.md §5.14d`)                         | Lale 2.0.0                                | inference, not declaration                                                                                                       |
-| Escaping references via provenance / lifetime analysis                                    | later version                             | additive relaxation of the 1.0.0 "references never escape" rule (§3.1.4, §8.1.2)                                                 |
-| Zero-copy + own at the FFI boundary                                                       | Lale 2.0.0                                | `unsafe`, additive                                                                                                               |
-| `usize` / `isize` (pointer-sized integers)                                                | Lale 2.0.0                                | 1.0.0 FFI uses `u64`/`i64` (roadmap §1)                                                                                          |
-| Rectangular multidimensional arrays                                                       | Lale 1.0.0                                | contiguous row-major live block; per-dimension counts, no spare capacity; reshape moves survivors and destructs dropped elements |
-| Jagged nested arrays (`array of array of T`)                                              | Lale 1.0.0                                | explicit nested form; rows may differ in size                                                                                    |
-| Replacing specialised vector and matrix data types with arrays                            | Lale 1.0.0                                | migrate supported operations to shape-checked array operators; audit literals, ABI, and existing programs                        |
-| Generics                                                                                  | separate concern                          | needed for "any element type", independent of this design                                                                        |
+| Feature                                                                                   | Planned for                                     | Notes                                                                                                                            |
+| ----------------------------------------------------------------------------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Dynamic array type `array of T` (runtime count)                                           | Lale 1.0.0                                      | one array type for every count                                                                                                   |
+| Array type notation `array of T`; rank prefix `2D` / `3D`                                 | Lale 1.0.0                                      | brackets never spell a type; `[]` is the empty literal (§2.1.9, §2.1.12)                                                         |
+| Complete initialisation, bounds checking                                                  | Lale 1.0.0                                      | core correctness guarantees                                                                                                      |
+| Deep-copy value semantics; `ref` / `copy`                                                 | Lale 1.0.0                                      | ownership rules per §3.1.2                                                                                                       |
+| Compiler-managed array memory (auto-free)                                                 | Lale 1.0.0                                      | as `text` / `binary`                                                                                                             |
+| `grow` / `shrink` / `by` resizing                                                         | Lale 1.0.0                                      | arrays are dynamic; resizing is intrinsic                                                                                        |
+| `inline array of T of n elements` fixed struct fields                                     | Lale 1.0.0                                      | C-compatible layout                                                                                                              |
+| References (`ref of T`: arrays, `text`, `binary`; `inline` fields, FFI `ref`, `ref to x`) | Lale 1.0.0                                      | whole-range, non-owning; the 1.0.0 half of non-owning access                                                                     |
+| `readonly` references                                                                     | Lale 1.0.0                                      | declared capability modifier (§3.1.4); replaces `const ref`                                                                      |
+| `readonly` views                                                                          | Lale 2.0.0                                      | the same modifier on `view of T`                                                                                                 |
+| FFI ownership `ref` / `copy` / `readonly ref`                                             | Lale 1.0.0                                      | C → Lale direction                                                                                                               |
+| Array rendering (§3.4)                                                                    | Lale 1.0.0                                      | plain `write`, JSON `debug`                                                                                                      |
+| View rendering (§3.4)                                                                     | Lale 2.0.0                                      | the same rules applied to a view                                                                                                 |
+| "Count never changes" stack lowering (best-effort)                                        | Lale 1.0.0 (best-effort; may slip; implemented) | optimisation only; never a semantic promise; not part of the 1.0.0 language contract                                             |
+| Ranged **views** (`view of T`, `xs[a to b]`)                                              | Lale 2.0.0                                      | sub-range windows; the deferred part of non-owning access                                                                        |
+| Freeze rule for references                                                                | Lale 1.0.0                                      | `grow` / `shrink` / reassignment of an array; reassignment of `text` / `binary`                                                  |
+| Freeze rule for ranged views                                                              | Lale 2.0.0                                      | `shrink` / reassignment only; a view survives growth                                                                             |
+| Recoverable allocation failure (`may fail`)                                               | later version                                   | 1.0.0 is abort-only on failure; adding it later is additive                                                                      |
+| `inline array of T of len elements` (flexible field)                                      | later version                                   | needs variable-sized-struct semantics                                                                                            |
+| `view of view of T`                                                                       | later version                                   | additive, non-breaking                                                                                                           |
+| Compiler-inferred read-only references (`ARCHITECTURE.md §5.14d`)                         | Lale 2.0.0                                      | inference, not declaration                                                                                                       |
+| Escaping references via provenance / lifetime analysis                                    | later version                                   | additive relaxation of the 1.0.0 "references never escape" rule (§3.1.4, §8.1.2)                                                 |
+| Zero-copy + own at the FFI boundary                                                       | Lale 2.0.0                                      | `unsafe`, additive                                                                                                               |
+| `usize` / `isize` (pointer-sized integers)                                                | Lale 2.0.0                                      | 1.0.0 FFI uses `u64`/`i64` (roadmap §1)                                                                                          |
+| Rectangular multidimensional arrays                                                       | Lale 1.0.0                                      | contiguous row-major live block; per-dimension counts, no spare capacity; reshape moves survivors and destructs dropped elements |
+| Jagged nested arrays (`array of array of T`)                                              | Lale 1.0.0                                      | explicit nested form; rows may differ in size                                                                                    |
+| Replacing specialised vector and matrix data types with arrays                            | Lale 1.0.0                                      | migrate supported operations to shape-checked array operators; audit literals, ABI, and existing programs                        |
+| Generics                                                                                  | separate concern                                | needed for "any element type", independent of this design                                                                        |
 
 The layering is deliberate: 1.0.0 ships **owned arrays plus a narrow
 whole-range reference**, and defers **ranged views**, **recoverable
@@ -4200,11 +4200,9 @@ complete or the feature is implemented.
 
 **Blocking Lale 1.0.0:** none --- all 1.0.0 design decisions are settled
 and recorded in §8.1.2. The 1.0.0 specification is complete and the
-implementation is complete through Phase 11 --- Phases 1–8, 10 (compiler OOM
-robustness), and 11 (review follow-up); Phase 9, the best-effort stack
-lowering, remains a planned optimisation (see
-`doc/proposals/LDP-0003-implementation-plan.md`); §4.1 is the historical gap
-list that drove that work.
+implementation is complete through Phase 11 --- Phases 1–11, including the
+best-effort stack lowering (Phase 9) and compiler OOM robustness (Phase 10);
+§4.1 is the historical gap list that drove that work.
 
 **For the ranged-view layer and later versions:**
 
@@ -4800,13 +4798,19 @@ cleanup itself must never double-free or leak.
 
 ## Status notes
 
+- 2026-12-20 — Phase 9 (the best-effort “count never changes” stack lowering,
+  §6.1.3) is implemented: a function-local array with a provably constant count
+  and a non-escaping payload uses a frame slot; the observable value is
+  unchanged and the lowering is never a semantic promise. The proposal as a
+  whole remains accepted, not fully implemented (the ranged-view layer is
+  2.0.0), so `implemented` stays `null`.
 - 2026-11-27 — Accepted (decided 2026-11-27). The 1.0.0 dynamic-array and
   whole-range reference layer is implemented. The ranged-view layer (§3.5) is
   out of scope for LDP-0003's 1.0.0 delivery and is tracked as `roadmap.md`
-  §3.3 item 10 (2.0.0); plan Phases 9 (best-effort stack lowering) and 10
-  (compiler OOM robustness) remain planned. The proposal as a whole is
-  therefore accepted, not implemented (LDP-0001 §3.2), so `implemented` stays
-  `null`.
+  §3.3 item 10 (2.0.0); plan Phase 9 (best-effort stack lowering) and Phase 10
+  (compiler OOM robustness) were planned at that date (both are now implemented;
+  Phase 9 on 2026-12-20). The proposal as a whole is therefore accepted, not
+  implemented (LDP-0001 §3.2), so `implemented` stays `null`.
 - 2026-11-27 — The §4.2 specification changes were applied, and the
   view-layer questions in §8.1.1 were recorded as out of scope for the 1.0.0
   delivery.

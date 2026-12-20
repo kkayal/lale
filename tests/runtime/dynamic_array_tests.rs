@@ -1686,9 +1686,12 @@ check()
   let (_, stderr, success) = run_lale(code);
   assert!(success, "the uncapped run must succeed: {stderr}");
 
-  // The seed owns two text buffers and stays live on every abort; each failure
-  // must release the payload and the slots already filled.
-  for index in 1..=7 {
+  // `ys` is stack-lowered (its count is a compile-time constant), so its
+  // payload is a frame slot and adds no heap allocation step; the six
+  // allocations are the seed's and the slots' text copies. The seed owns two
+  // text buffers and stays live on every abort; each failure must release the
+  // slots already filled.
+  for index in 1..=6 {
     let n = index.to_string();
     let (_, stderr, success) =
       run_lale_with_args(&["run", "--no-color", "--alloc-fail-at", &n, "-"], code);
@@ -1752,6 +1755,8 @@ end type
 fn check() returns nothing
     var words as array of text = ["aa", "bb"]
     var xs as array of Pair = [Pair(words[1], words[2])]
+    var r as ref of array of Pair = ref to xs
+    write r.elements
     write xs[1].first
 end fn
 
@@ -1760,17 +1765,20 @@ check()
   let (_, stderr, success) = run_lale(code);
   assert!(success, "the uncapped run must succeed: {stderr}");
 
-  // The `words` array is the live source: the literal payload and both argument
-  // copies must be released on failure, so every abort leaves its three buffers
-  // behind.
-  for index in 2..=4 {
+  // `words` is stack-lowered (constant count), so its payload lives in the frame
+  // and only its two word-string buffers remain heap-owned. `ref to xs` keeps
+  // `xs` on the heap, so the literal payload and both argument copies must be
+  // released on failure. The three capped allocations are the literal payload
+  // (1) and the two copied arguments (2, 3); every abort leaves only the live
+  // source's two string buffers behind.
+  for index in 1..=3 {
     let n = index.to_string();
     let (_, stderr, success) =
       run_lale_with_args(&["run", "--no-color", "--alloc-fail-at", &n, "-"], code);
     assert!(!success, "allocation {index} must fail: {stderr}");
     assert_eq!(
       heap_leak_count(&stderr),
-      3,
+      2,
       "a failure after the source is live must leave only the source's buffers \
        (allocation {index}): {stderr}"
     );

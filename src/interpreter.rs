@@ -2899,8 +2899,17 @@ fn destroy_descriptor(mm: &mut MemoryManager, descriptor: i64) -> Result<(), Box
 }
 
 /// Release `base` when the program owns it, and deallocate a heap buffer.
-/// Static payloads are never released (LDP-0003 §3.1.2).
+/// Static payloads are never released (LDP-0003 §3.1.2). A stack-lowered
+/// payload lives in a frame slot (`Storage::Stack`), which the frame cleanup
+/// reclaims; destroying its descriptor must clear the pointer but leave the
+/// slot alone (LDP-0003 §6.1.3).
 fn release_buffer(mm: &mut MemoryManager, base: i64) {
+  if matches!(
+    mm.regions.get(&base).map(|region| region.storage),
+    Some(Storage::Stack)
+  ) {
+    return;
+  }
   if mm.release_owned(base) {
     ALLOC_LOG.with(|log| {
       #[allow(clippy::unwrap_used, clippy::expect_used)]
