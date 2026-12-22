@@ -461,6 +461,95 @@ pub enum Instruction {
   /// payload of a descriptor: a dynamic array is a pointer to a descriptor in
   /// memory, and the owned buffer is the `ptr` field the descriptor holds.
   Destroy { value: ValueId, ty: IrType },
+  /// Register `value` on the failure-path cleanup stack: if execution aborts
+  /// before the normal destruction releases it, the owned buffers are released
+  /// during unwinding (LDP-0005 §2.2.1, criterion 49). The value itself is not
+  /// consumed; a later `CleanupRelease` removes the registration on the path
+  /// that takes ownership or destroys it.
+  CleanupRegister { value: ValueId, ty: IrType },
+  /// Remove the failure-path cleanup registration for `value` on the normal
+  /// path (the statement temporary is destroyed, moved into storage, or the
+  /// captured copy is destroyed after the operation).
+  CleanupRelease { value: ValueId },
+
+  // ========== Lexicon Operations (LDP-0005 §3.7, §4.3) ==========
+  // IR syntax (one instruction per line, matching the other families):
+  //   %d = lexinit
+  //   %d = lexget %c, %k, <value-type>
+  //   %d = lexexists %c, %k, <value-type>
+  //   %d = lexset %c, %k, %v, <value-type>
+  //   %d = lexremove %c, %k, <value-type>
+  //   %d = lexelements %c
+  //   %d = lexslots %c
+  //   %d = lexentryat %c, %slot, <value-type>
+  //   %d = lexcopy %c, <value-type>
+  //   %d = lexequal %lhs, %rhs, <value-type>
+  // `%c` is a pointer to the lexicon descriptor slot for every operation except
+  // `lexinit`, which produces an empty descriptor value. `%d` for `lexset` and
+  // `lexremove` is a bool-like success flag; `lexentryat` returns the struct
+  // `{ alive: bool, key: text, value: T }` for one entry slot. `lexset` and
+  // `lexremove` return a i1-like success flag (`%d` is 0 on a
+  // failed allocation / missing key). `lexentryat` returns a struct value
+  // `{ alive: bool, key: text, value: T }` for one entry slot, so traversal
+  // lowering reads the slot once and extracts fields with `ExtractField`.
+  /// Create the empty lexicon descriptor: dst = lexinit
+  LexiconInit { dst: ValueId },
+  /// Look up a key: dst = lexget container, key, value-type (dst is `T?`)
+  LexiconGet {
+    dst: ValueId,
+    container: ValueId,
+    key: ValueId,
+    value_ty: IrType,
+  },
+  /// Membership test: dst = lexexists container, key, value-type (dst is `bool`)
+  LexiconExists {
+    dst: ValueId,
+    container: ValueId,
+    key: ValueId,
+    value_ty: IrType,
+  },
+  /// Insert or overwrite: dst = lexset container, key, value, value-type
+  /// (dst is the success flag; failure leaves the lexicon unchanged).
+  LexiconSet {
+    dst: ValueId,
+    container: ValueId,
+    key: ValueId,
+    value: ValueId,
+    value_ty: IrType,
+  },
+  /// Remove a key: dst = lexremove container, key, value-type
+  /// (dst is the success flag; a missing key does not mutate the lexicon).
+  LexiconRemove {
+    dst: ValueId,
+    container: ValueId,
+    key: ValueId,
+    value_ty: IrType,
+  },
+  /// Read the live entry count (`.elements`): dst = lexelements container
+  LexiconElements { dst: ValueId, container: ValueId },
+  /// Read the used slot count (traversal): dst = lexslots container
+  LexiconSlotCount { dst: ValueId, container: ValueId },
+  /// Read one entry slot: dst = lexentryat container, slot, value-type.
+  /// The result is the in-register enum/struct value `{ alive, key, value }`.
+  LexiconEntryAt {
+    dst: ValueId,
+    container: ValueId,
+    slot: ValueId,
+    value_ty: IrType,
+  },
+  /// Deep-copy a lexicon descriptor and its buffers: dst = lexcopy container, value-type
+  LexiconCopy {
+    dst: ValueId,
+    container: ValueId,
+    value_ty: IrType,
+  },
+  /// Deep content equality: dst = lexequal lhs, rhs, value-type (dst is `bool`)
+  LexiconEqual {
+    dst: ValueId,
+    lhs: ValueId,
+    rhs: ValueId,
+    value_ty: IrType,
+  },
 
   // ========== Struct Operations ==========
   /// Build a struct value from individual field values: dst = struct { fields... }
@@ -653,6 +742,18 @@ impl Instruction {
       | Instruction::None { dst }
       | Instruction::UnwrapOptional { dst, .. } => Some(*dst),
 
+      // Lexicon ops
+      Instruction::LexiconInit { dst }
+      | Instruction::LexiconGet { dst, .. }
+      | Instruction::LexiconExists { dst, .. }
+      | Instruction::LexiconSet { dst, .. }
+      | Instruction::LexiconRemove { dst, .. }
+      | Instruction::LexiconElements { dst, .. }
+      | Instruction::LexiconSlotCount { dst, .. }
+      | Instruction::LexiconEntryAt { dst, .. }
+      | Instruction::LexiconCopy { dst, .. }
+      | Instruction::LexiconEqual { dst, .. } => Some(*dst),
+
       // Error stack ops
       Instruction::PopError { dst, .. } | Instruction::ErrorCount { dst, .. } => Some(*dst),
 
@@ -672,7 +773,9 @@ impl Instruction {
       | Instruction::RetVoid
       | Instruction::CallVoid { .. }
       | Instruction::AssertUnit { .. }
-      | Instruction::Destroy { .. } => None,
+      | Instruction::Destroy { .. }
+      | Instruction::CleanupRegister { .. }
+      | Instruction::CleanupRelease { .. } => None,
     }
   }
 
@@ -715,7 +818,28 @@ impl Instruction {
       Instruction::DeepCopy { src, .. } => vec![*src],
       Instruction::Move { src, .. } => vec![*src],
       Instruction::Destroy { value, .. } => vec![*value],
+      Instruction::CleanupRegister { value, .. } => vec![*value],
+      Instruction::CleanupRelease { value } => vec![*value],
       Instruction::Determinant { src, .. } | Instruction::Inverse { src, .. } => vec![*src],
+
+      // Lexicon ops
+      Instruction::LexiconInit { .. } => Vec::new(),
+      Instruction::LexiconGet { container, key, .. }
+      | Instruction::LexiconExists { container, key, .. }
+      | Instruction::LexiconRemove { container, key, .. } => vec![*container, *key],
+      Instruction::LexiconSet {
+        container,
+        key,
+        value,
+        ..
+      } => vec![*container, *key, *value],
+      Instruction::LexiconElements { container, .. }
+      | Instruction::LexiconSlotCount { container, .. }
+      | Instruction::LexiconCopy { container, .. } => vec![*container],
+      Instruction::LexiconEntryAt {
+        container, slot, ..
+      } => vec![*container, *slot],
+      Instruction::LexiconEqual { lhs, rhs, .. } => vec![*lhs, *rhs],
 
       // Unary ops
       Instruction::Neg { src, .. }

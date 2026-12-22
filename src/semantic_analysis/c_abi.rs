@@ -11,17 +11,18 @@
 //!   their elements are stored contiguously (LDP-0003 §3.2.1).
 //! - **Rejected:** `array of T` (a descriptor has no C layout), `text` /
 //!   `binary` (fat pointers that are *marshaled* at the boundary, never a C
-//!   type), `T?`, an enum (its tag/union layout is unspecified), any reference,
-//!   `f16` (no portable C type), `char` (a Unicode scalar value, not C `char`),
-//!   and a `type` carrying one of those — including an owning array field, whose
-//!   buffer only Lale's allocator may free.
+//!   type), `lexicon` (no C layout and no language-defined serialisation format,
+//!   LDP-0005 §4), `T?`, an enum (its tag/union layout is unspecified), any
+//!   reference, `f16` (no portable C type), `char` (a Unicode scalar value, not C
+//!   `char`), and a `type` carrying one of those — including an owning array
+//!   field, whose buffer only Lale's allocator may free.
 //!
 //! The arguments are **canonical type spellings** as produced by
 //! `TypeInference::type_name_to_string` — the same strings the symbol database
 //! stores for parameters and fields.
 
 use crate::semantic_analysis::sqlite_symbol_management::SqliteSymbolManager;
-use crate::semantic_analysis::type_compatibility::TypeInference;
+use crate::semantic_analysis::type_compatibility::{TypeInference, is_optional_owning_type};
 
 /// Why `type_str` cannot cross a C-ABI export boundary, or `None` when it can.
 pub fn c_abi_type_problem(manager: &SqliteSymbolManager, type_str: &str) -> Option<String> {
@@ -43,9 +44,16 @@ fn type_problem_at(
         .to_string(),
     );
   }
-  if TypeInference::is_optional_type(type_str) {
+  if is_optional_owning_type(type_str) {
     return Some(
       "an optional (`T?`) has no C representation; use a sentinel value or a separate flag field"
+        .to_string(),
+    );
+  }
+  if crate::semantic_analysis::type_compatibility::is_lexicon_type_str(type_str) {
+    return Some(
+      "a lexicon has no C layout and no language-defined serialisation format; walk the \
+       lexicon in Lale and pass keys/values explicitly (LDP-0005 §4, criterion 47)"
         .to_string(),
     );
   }

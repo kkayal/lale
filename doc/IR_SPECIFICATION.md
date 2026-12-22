@@ -9,6 +9,8 @@ Representation (IR) text format. It is produced by `src/ir/printer.rs` and
 consumed by `src/ir/parser.rs`. The interpreter and future AOT backends consume
 this format.
 
+> **Terminology:** Terms in this specification follow the [Lale Terminology](terminology.md) guide, the project’s terminology standard for Lale documents. For an illustrated explanation of the value-level terms used here — variable, binding, storage slot, descriptor, reference, origin, copy, and move — read it. The terminology guide is non-normative for language rules and may lag behind this specification.
+
 The IR itself is a **block-based control-flow graph (CFG)** with single-assignment
 (SSA) values. It is not a structured tree and contains no `phi` or `Select` nodes:
 mutable and cross-branch values flow through memory (`alloca`/`load`/`store`)
@@ -157,13 +159,27 @@ positions in `params` whose runtime values provide the result's extents.
 | `array<T>`                    | dynamic array, rank 1        |
 | `2D array<T>` … `ND array<T>` | dynamic array, rank N        |
 | `[N x T]`                     | inline fixed array (field)   |
+| `lexicon<K, V>`               | lexicon descriptor           |
 | `%Name`                       | struct reference             |
 | `T?`                          | optional                     |
+| `ref<T>`                      | non-owning reference value   |
 
 `array<T>` carries the element type and the rank only. Extents are values, not
 part of the type: `array of i32 of 5 elements` and `array of i32` are the same
 IR type (LDP-0003 §2.1.1, §2.1.10). `[N x T]` survives for an `inline` field,
 which has compile-time extents and no descriptor.
+
+`ref<T>` is a non-owning reference value and is always **8 bytes**, 8-byte
+aligned. The target type determines what the pointer designates (LDP-0013
+§3.1.4): for count-carrying targets (`array<T>`, `text`, `binary`) it points at
+a materialised copy of the target's descriptor, whose payload bytes stay shared
+with the origin; for storage targets (scalars, `ptr<T>`, structs, enums,
+optionals, lexicons) it points at the origin's storage slot. `readonly` is a
+compile-time capability only: it has no runtime bit and no separate IR type,
+so writable and read-only references share `ref<T>` and are distinguished before
+IR generation. The reference representation adds no IR syntax or serialisation
+change. `lexicon<K, V>` is the 56-byte insertion-ordered lexicon descriptor of
+LDP-0005 §3.7 on the 64-bit hosts 1.0.0 supports.
 
 Nested pointer and array types use nested angle brackets, e.g.
 `ptr<ptr<i32>>`, `2D array<f64>`.

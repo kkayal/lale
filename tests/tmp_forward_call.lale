@@ -1,0 +1,12 @@
+fn a() returns i32
+    return b()
+end fn
+
+fn b() returns i32
+    return 1
+end fn
+
+fn check() returns nothing
+    write a()
+end fn
+check()

@@ -20,7 +20,7 @@ impl ExpressionAnalyzer {
       Expr::HexLiteral(lit) => lit.value.clone(),
       Expr::CharLiteral(lit) => format!("'{}'", lit.value),
       Expr::BoolLiteral(lit) => lit.value.to_string(),
-      Expr::StringLiteral(_) => "\"string\"".to_string(),
+      Expr::StringLiteral(_) => "\"text\"".to_string(),
       Expr::Grouped(inner) => Self::expr_to_string(inner),
       Expr::HasValue(inner) => format!("({} has value)", Self::expr_to_string(inner)),
       Expr::HasNoValue(inner) => format!("({} has no value)", Self::expr_to_string(inner)),

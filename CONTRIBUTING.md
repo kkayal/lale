@@ -2,7 +2,7 @@
 
 Thanks for your interest in contributing to Lale! This guide explains how to get started, how to submit changes, and the conventions the project follows.
 
-[Website](https://lale-lang.dev) · [README](README.md) · [User Guide](doc/lale.md) · [Architecture](doc/ARCHITECTURE.md)
+[Website](https://lale-lang.dev) · [README](README.md) · [User Guide](doc/lale.md) · [Terminology](doc/terminology.md) · [Architecture](doc/ARCHITECTURE.md)
 
 ---
 
@@ -92,7 +92,7 @@ Denied lints (`clippy::unwrap_used`, `clippy::expect_used`) are crate-wide. Each
 
 ## Documentation
 
-Two kinds of rules apply to documentation: **formatting** and **voice**.
+Three kinds of rules apply to documentation: **formatting**, **terminology**, and **voice**.
 
 ### Formatting
 
@@ -105,19 +105,41 @@ npx prettier --write doc/*.md README.md CONTRIBUTING.md
 
 ASCII art and other whitespace-sensitive content must be enclosed in a fenced code block with the `text` language identifier so the formatters leave it alone.
 
+### Terminology
+
+All Lale documents — the user guide, architecture, specifications, roadmap,
+backlog, README, and draft LDPs — use the vocabulary defined in
+[`doc/terminology.md`](doc/terminology.md), which is the project’s terminology
+standard. That document is non-normative for language rules, but its
+terminology is binding for project prose.
+
+- Use **reference** and **take a reference** for Lale’s non-owning `ref of T`;
+  do not use _borrow_ or _borrowing_ for Lale concepts.
+- Use **reference value** and **reference variable** in precise prose rather
+  than _handle_.
+- `type` is the Lale construct; _struct_ is acceptable as an explanatory
+  synonym when the focus is on the composite shape.
+- Frozen design records (accepted or implemented LDPs, LDP-0001 §4.1) keep
+  their historical wording, as do literal Rust APIs and compiler identifiers.
+  Update draft documents normally.
+
+When an accepted LDP or specification changes a concept covered there, update
+`doc/terminology.md` alongside the normative change.
+
 ### Documentation philosophy
 
 Lale follows an **educational documentation philosophy**. The guiding principle is:
 
 > **Never use specialist vocabulary as a prerequisite for understanding the explanation of that vocabulary.**
 
-Lale is intended to be approachable to people who are technically capable but are not professional software engineers or compiler experts — an engineer, scientist, technician, or a technically minded student. They may understand units, equations, measurements, and data structures without knowing terms such as _SSA_, _ABI_, _borrow checking_, or _IR lowering_.
+Lale is intended to be approachable to people who are technically capable but are not professional software engineers or compiler experts — an engineer, scientist, technician, or a technically minded student. They may understand units, equations, measurements, and data structures without knowing terms such as _SSA_, _ABI_, Rust’s _borrow checking_, or _IR lowering_.
 
-| Layer                        | Target                            | Style                                               |
-| ---------------------------- | --------------------------------- | --------------------------------------------------- |
-| User Guide (`doc/lale.md`)   | High-school student               | Concrete, assumes little prior programming          |
-| Code comments + Architecture | Technically capable non-CS reader | Technical terms allowed, but explained on first use |
-| Source code itself           | Experienced developer             | Conventional technical notation; do not simplify    |
+| Layer                              | Target                                         | Style                                                                    |
+| ---------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------ |
+| User Guide (`doc/lale.md`)         | High-school student                            | Concrete, assumes little prior programming                               |
+| Terminology (`doc/terminology.md`) | Engineer/scientist new to compiler terminology | Example-driven glossary; terminology standard, non-normative about rules |
+| Code comments + Architecture       | Technically capable non-CS reader              | Technical terms allowed, but explained on first use                      |
+| Source code itself                 | Experienced developer                          | Conventional technical notation; do not simplify                         |
 
 **Wrong**:
 

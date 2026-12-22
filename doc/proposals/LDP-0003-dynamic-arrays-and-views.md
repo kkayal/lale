@@ -1,7 +1,7 @@
 ---
 number: LDP-0003
 title: Dynamic Arrays and Views
-status: accepted
+status: superseded
 scope: language
 milestone: 1.0.0
 author: Kağan Kayal
@@ -10,7 +10,7 @@ created: 2026-11-10
 decided: 2026-11-27
 implemented: null # 1.0.0 array/reference layer delivered 2026-11-27; views are 2.0.0 — see Status notes
 supersedes: null
-superseded-by: null
+superseded-by: LDP-0013
 docs-touched:
   - doc/ARCHITECTURE.md
   - doc/ABI_SPECIFICATION.md
@@ -20,6 +20,8 @@ docs-touched:
 ---
 
 # Dynamic Arrays and Views
+
+> **Terminology companion (non-normative):** For an illustrated explanation of the terms used in this record — variable, binding, storage slot, origin, descriptor, reference, copy, and move — see the [Lale Language Model](../terminology.md). It explains the vocabulary only; this record defines the rules.
 
 ## Contents
 
@@ -1106,9 +1108,10 @@ Notes:
 
 - **Return: transfer, or a heap copy.** A returned array cannot be
   freed by the callee (it would be lost). If its buffer is on the
-  **heap**, ownership moves to the caller with **no copy**. If the
-  buffer was placed on the **stack** by the count-never-changes
-  lowering (§6.1.3), it cannot outlive the frame, so the return
+  **heap**, ownership moves to the caller **without copying the heap
+  payload**. If the buffer was placed on the **stack** by the
+  count-never-changes lowering (§6.1.3), it cannot outlive the frame, so
+  the return
   **materialises a heap copy**. If the buffer is a module-level
   array's **static** storage (§2.1.6), returning it also **materialises
   a heap copy** --- static storage must never be handed to the heap
@@ -1134,8 +1137,9 @@ Notes:
   `var a as array of i32 = f()` binds an **rvalue** (a temporary value
   with no name --- a call result, a conditional expression, or another
   temporary), so the temporary is **moved** into `a`: one allocation,
-  no copy, and nothing left to release. Binding an **lvalue** (a named
-  place --- a variable, an element, a field) still copies:
+  without copying the heap payload, and nothing left to release. Binding
+  an **lvalue** (a named place --- a variable, an element, a field) still
+  copies:
   `var a as array of i32 = b` deep-copies `b`, and
   `var a as array of i32 = m[1]` copies the stored row. A literal is
   constructed directly in `a`. This is the ordinary value-semantics
@@ -1145,8 +1149,9 @@ Notes:
   array argument to a by-value parameter (no modifier) follows the
   same rule as binding: an **rvalue** argument --- a call result, a
   `copy of …` expression, or another temporary --- is **moved** (one
-  allocation, no copy), while an **lvalue** argument (a variable,
-  element, or field) is deep-copied. This is what makes
+  allocation, without copying the heap payload), while an **lvalue**
+  argument (a variable, element, or field) is deep-copied. This is what
+  makes
   `sum(copy of s.values)` a single copy: `copy of s.values` produces a
   temporary, and the temporary moves into the parameter. The compiler
   warns when an explicit `copy of` is **redundant** --- for example
@@ -1159,8 +1164,9 @@ Notes:
 - **Reassignment --- rvalue moves, lvalue copies.** `a = b` with an
   **lvalue** `b` deep-copies (the "Reassignment order" rule above);
   `a = f()` with an **rvalue** `f()` **moves** the call's result into
-  `a` --- no copy, and `a`'s old buffer is released --- symmetric with
-  binding (§above). This keeps the accumulation idiom
+  `a` --- without copying the heap payload, and `a`'s old buffer is
+  released --- symmetric with binding (§above). This keeps the accumulation
+  idiom
   `xs = append_one(xs)` at one copy per call, not two (§3.1.1).
 - **`ref` duration.** A `ref` array parameter refers to the caller's
   storage only for the duration of the call; the callee must not
@@ -5105,6 +5111,11 @@ cleanup itself must never double-free or leak.
 
 ## Status notes
 
+- 2026-12-23 — Superseded by [LDP-0013](LDP-0013-dynamic-arrays-views-and-general-references.md)
+  (`status: superseded`, `superseded-by: LDP-0013`).
+- 2026-12-22 — Editorial clarification: a move copies the fixed-size value
+  representation (descriptor or inline value) to the destination and leaves the
+  source moved-from; it does not copy the heap payload. No semantic change.
 - 2026-12-20 — The best-effort “count never changes” stack lowering (§6.1.3) is
   implemented: a function-local array with a provably constant count and a
   non-escaping payload uses a frame slot; the observable value is unchanged and

@@ -37,6 +37,7 @@ pub mod const_eval;
 pub mod const_value;
 pub mod error_types;
 pub mod expression_analysis;
+pub mod lexicon_effects;
 pub mod memory_safety;
 pub mod module_resolver;
 pub mod qualified_names;

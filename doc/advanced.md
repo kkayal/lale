@@ -4,6 +4,8 @@
 
 This guide collects advanced techniques and idioms for Lale programmers who are already comfortable with the basics in [lale.md](lale.md).
 
+> **Terminology:** Terms in this guide follow the [Lale Terminology](terminology.md) guide, the project’s terminology standard for Lale documents. For an illustrated explanation of the lower-level terms used here and in the design records — variable, binding, storage slot, descriptor, reference, origin, copy, and move — read it. The terminology guide is non-normative for language rules; the user guide and LDPs remain authoritative.
+
 ## Visitor Pattern: Data and Operations
 
 In object-oriented languages such as Java, C#, or C++, the **Visitor Pattern** is a common technique for keeping a data structure separate from the operations performed on it.

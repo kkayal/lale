@@ -1210,7 +1210,10 @@ fn compute_completions() -> Vec<CompletionItem> {
     ("move on", "No-op statement"),
     ("missing code", "Stub placeholder for unimplemented code"),
     ("exit program", "Exit with optional exit code"),
-    ("copy", "Pass parameter by copy (not reference)"),
+    (
+      "copy",
+      "Parameter copy acknowledgement: `copy x as T` (silences the aggregate-copy warning)",
+    ),
     // ---- Error handling ----
     ("add error", "Add an error message"),
     (
@@ -1220,8 +1223,19 @@ fn compute_completions() -> Vec<CompletionItem> {
     ("last error", "Retrieve the most recent error"),
     // ---- Unary / binary operators ----
     ("pointer to", "Create pointer to variable"),
+    ("ref to", "Create a reference to stored storage: `ref to x`"),
+    ("copy of", "Create an owned copy: `copy of x`"),
+    (
+      "readonly",
+      "Read-only reference wrapper: `readonly ref of T` / `readonly view of T`",
+    ),
+    ("ref", "Reference type: `ref of T`"),
+    ("view", "View type (deferred): `view of T`"),
     ("value of", "Extract value from optional type"),
-    ("value at", "Dereference pointer"),
+    (
+      "value at",
+      "Read a reference target: `value at r`; raw pointer form: `unsafe value at p`",
+    ),
     ("has value", "Check if optional has a value"),
     ("has no value", "Check if optional has no value"),
     ("unsafe bitcast", "Unsafe type cast"),
@@ -1738,5 +1752,34 @@ mod tests {
       "stdlib function imports should resolve without 'not exported' errors, got: {:?}",
       errors
     );
+  }
+
+  #[test]
+  #[allow(clippy::unwrap_used)]
+  fn lexicon_contextual_words_are_classified_for_semantic_tokens() {
+    // The LSP's semantic-token span map is built from the tokenizer's
+    // classification; the contextual lexicon words must surface as keywords
+    // when they are used as constructs (LDP-0005 §4, criteria 44/45).
+    let source = "fn f() returns nothing\n\
+        var t as lexicon of text to i64 = {}\n\
+        loop over t with k and v\n\
+            when k in t exists\n\
+                remove k from t\n\
+            end when\n\
+        end loop\n\
+    end fn\n";
+    let tokens = tokenize(source).expect("source must tokenize");
+    for word in ["lexicon", "over", "exists", "remove"] {
+      assert!(
+        tokens
+          .iter()
+          .any(|token| token.text == word && token.kind == TokenKind::Keyword),
+        "expected `{word}` to be classified as a keyword token, got: {:?}",
+        tokens
+          .iter()
+          .filter(|token| token.text == word)
+          .collect::<Vec<_>>()
+      );
+    }
   }
 }

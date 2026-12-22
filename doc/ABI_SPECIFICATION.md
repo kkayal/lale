@@ -7,6 +7,8 @@
 This document freezes the runtime contract shared by the interpreter and future
 AOT backends.
 
+> **Terminology:** Terms in this specification follow the [Lale Terminology](terminology.md) guide, the project’s terminology standard for Lale documents. For a plain-language, example-driven explanation of _value_, _descriptor_, _storage slot_, _buffer_, _reference_, and _origin_, read it. The terminology guide is non-normative for language rules and may lag behind this specification.
+
 **Design decision:** Lale uses a canonical, private **AAPCS64-based internal ABI**
 for Lale-to-Lale code, and the **platform C ABI** at the FFI boundary. Internal
 determinism is preserved; native interop is direct.
@@ -43,29 +45,46 @@ Lale-to-Lale code. It is fixed and deterministic.
 
 ### Type layout
 
-| Type                                | Size / alignment                                                                                                    |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `bool`                              | 1 byte (0 = false, 1 = true)                                                                                        |
-| `i8` / `u8`                         | 1 byte                                                                                                              |
-| `byte`                              | 1 byte                                                                                                              |
-| `i16` / `u16` / `f16`               | 2 bytes, 2-byte aligned                                                                                             |
-| `i32` / `u32` / `f32`               | 4 bytes, 4-byte aligned                                                                                             |
-| `i64` / `u64` / `f64`               | 8 bytes, 8-byte aligned                                                                                             |
-| `char`                              | 4 bytes, 4-byte aligned                                                                                             |
-| `pointer`                           | 8 bytes, 8-byte aligned                                                                                             |
-| `f128` (future)                     | 16 bytes, 16-byte aligned                                                                                           |
-| `array of T` (rank 1)               | 32 bytes: `{ ptr, rank, count, capacity }`, 8-byte aligned                                                          |
-| `rD array of T` (rank r > 1)        | `8 * (2 + r)` bytes: `{ ptr, rank, count_1 ... count_r }`, 8-byte aligned                                           |
-| `inline array of T of n elements`   | `n * sizeof(T)` contiguous bytes, alignment of `T`                                                                  |
-| struct                              | fields in declaration order, AAPCS64 padding/alignment                                                              |
-| enum, as a value                    | one `i64` discriminant word plus a payload region sized for the widest variant                                      |
-| enum variant struct (compiler-only) | discriminant at offset 0; **every payload field starts on an 8-byte boundary**, regardless of its natural alignment |
+| Type                                | Size / alignment                                                                                                             |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `bool`                              | 1 byte (0 = false, 1 = true)                                                                                                 |
+| `i8` / `u8`                         | 1 byte                                                                                                                       |
+| `byte`                              | 1 byte                                                                                                                       |
+| `i16` / `u16` / `f16`               | 2 bytes, 2-byte aligned                                                                                                      |
+| `i32` / `u32` / `f32`               | 4 bytes, 4-byte aligned                                                                                                      |
+| `i64` / `u64` / `f64`               | 8 bytes, 8-byte aligned                                                                                                      |
+| `char`                              | 4 bytes, 4-byte aligned                                                                                                      |
+| `pointer`                           | 8 bytes, 8-byte aligned                                                                                                      |
+| `ref of T` / `readonly ref of T`    | 8 bytes, 8-byte aligned: pointer to a descriptor copy (count-carrying target) or to the origin storage slot (storage target) |
+| `f128` (future)                     | 16 bytes, 16-byte aligned                                                                                                    |
+| `lexicon of K to V` (internal only) | 56-byte descriptor (LDP-0005 §3.7), 8-byte aligned; no C layout                                                              |
+| `array of T` (rank 1)               | 32 bytes: `{ ptr, rank, count, capacity }`, 8-byte aligned                                                                   |
+| `rD array of T` (rank r > 1)        | `8 * (2 + r)` bytes: `{ ptr, rank, count_1 ... count_r }`, 8-byte aligned                                                    |
+| `inline array of T of n elements`   | `n * sizeof(T)` contiguous bytes, alignment of `T`                                                                           |
+| struct                              | fields in declaration order, AAPCS64 padding/alignment                                                                       |
+| enum, as a value                    | one `i64` discriminant word plus a payload region sized for the widest variant                                               |
+| enum variant struct (compiler-only) | discriminant at offset 0; **every payload field starts on an 8-byte boundary**, regardless of its natural alignment          |
 
 A variant struct is internal: it is how the compiler writes and reads an enum's
 payload, never a type a C caller sees. Its word alignment is what lets the enum's
 fixed slot of eight-byte words represent a sub-word field (`i8`, `bool`, `u8`)
 whose natural position would not fall on a word boundary. Ordinary structs keep
 their natural AAPCS64 layout.
+
+**References.** A reference value is always one 8-byte pointer, aligned to 8
+bytes, whatever its target type:
+
+- A **count-carrying** target (`array of T`, `text`, `binary`) points at a
+  materialised copy of the target's descriptor; the descriptor's payload bytes
+  remain shared with the origin.
+- A **storage** target (scalars, `pointer`, struct, enum, `T?`, `lexicon`) points
+  at the origin's storage slot, so reads and writes go through that slot.
+
+`readonly` is a **compile-time-only** capability. There is no runtime bit in the
+8-byte value; a writable and a `readonly` reference have identical bits, and the
+writable form may be passed where a `readonly` one is expected. `readonly` denies
+writes through that holder only; the owner, another alias, or the foreign side
+may still mutate the target.
 
 ### Optional type `T?`
 
@@ -161,10 +180,11 @@ rD array of T = { ptr: pointer, rank: u64, count_1: u64, ..., count_r: u64 }
     zero-count **rank-1** reference keeps the origin pointer verbatim instead of
     nulling it (F1.01, F1.07); a rectangular zero-product descriptor has a null
     `ptr` (F1.03).
-  - `ref to` an owning rank-1 array: the reference copies the origin's
-    descriptor, so `capacity` is the origin's capacity and may exceed `count`.
-  - `ref to` a rectangular array: the reference copies the counts; there is no
-    capacity to copy.
+  - `ref to` an owning rank-1 array: the reference value points at a materialised
+    copy of the origin's descriptor, so `capacity` is the origin's capacity and
+    may exceed `count`.
+  - `ref to` a rectangular array: the reference value points at a copy of the
+    descriptor counts; there is no capacity to copy.
 - An owning array with a zero-product shape has a **null `ptr`** and no payload
   allocation. That invariant applies to owning arrays only; a zero-count
   reference keeps its origin pointer, as described above.
@@ -221,15 +241,25 @@ its parameters).
 - Boolean `bool` maps to a C `_Bool`-compatible 1-byte value.
 - `text` is marshaled (it has no C representation).
 - `T?` and other Lale-only types are marshaled to C-compatible forms.
+- A reference (`ref of T` / `readonly ref of T`) has **no C representation** and
+  is rejected as an `import fn` or `export C fn` parameter (including when
+  nested in a struct or other aggregate). Every Lale parameter is passed by
+  value (LDP-0012); a C function that needs to mutate caller storage takes a
+  `pointer` parameter instead. The import-only return contracts
+  (`returns ref of …` / `returns readonly ref of …`) are the sole exception and
+  are described below.
+- A `lexicon of K to V` has **no C layout** and no language-defined serialisation
+  format, and is rejected as an `import fn` or `export C fn` parameter or return
+  type, including when nested in a struct, enum, optional, or array.
 
 **An `export C fn` has no marshalling layer**: the declaration is the C
 signature, so only types with a C layout may appear in it. The permitted set
 and the rejected forms are enumerated in LDP-0003 §3.3; this section fixes
-their layout. `array of T`, `text`, `binary`, `T?`, enums, references, `f16`,
-and `char` are rejected, and a `type` is accepted only when every field is (an
-`inline array` field is a contiguous block). Passing an array to C takes two explicit parameters, a
-`pointer` and an element count; every such call uses the ordinary argument
-rules.
+their layout. `array of T`, `text`, `binary`, `T?`, enums, references,
+`lexicon of …`, `f16`, and `char` are rejected, and a `type` is accepted only
+when every field is (an `inline array` field is a contiguous block). Passing an
+array to C takes two explicit parameters, a `pointer` and an element count;
+every such call uses the ordinary argument rules.
 
 ### Imported return contracts (arrays, `text`, `binary`)
 
@@ -253,8 +283,9 @@ Each extent names a **`u64` parameter** of the declaration; its runtime value is
 the count. An array states its extents inside its type (`of n elements`, one per
 dimension, outermost first); `text` and `binary` state one count after the type
 (`of n chars`, `of n bytes`). A `copy` deep-copies the buffer (per element when
-the element type owns heap data); a `ref` / `readonly ref` stores the descriptor
-in a Lale frame slot and yields a non-owning reference.
+the element type owns heap data); a `ref` / `readonly ref` materialises the
+descriptor in a Lale frame slot and yields an 8-byte non-owning reference value
+pointing at it.
 
 **Zero and null rules at the boundary** (LDP-0003 §3.3.2, §4.2.5; conformance
 rows F1.01–F1.07):
@@ -275,9 +306,11 @@ rows F1.01–F1.07):
   bind untrusted data as `binary of n bytes` instead. `chars == 0` builds an
   empty descriptor without dereferencing the pointer.
 
-`readonly ref` is a Lale-side marker only. It cannot stop the foreign side (or
+`readonly ref` is a Lale-side marker only: it is a compile-time capability with
+no runtime bit in the reference value. It cannot stop the foreign side (or
 another alias, or another thread) from mutating the buffer, so it does not
-license optimisation that assumes the data is stable.
+license optimisation that assumes the data is stable. The returned reference
+value itself uses the same 8-byte representation described in §2.
 
 **Units at the boundary.** A mismatch against a **declared** parameter unit is
 an error. Passing a unit-carrying value to a **unitless** foreign parameter

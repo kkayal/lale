@@ -602,15 +602,16 @@ write z
 
 #[test]
 fn test_warn_ref_argument_invalidates_constant() {
-  // Passing `x` to a `ref` parameter lets the callee mutate it, so after the
-  // call `x` is no longer a constant — the division must warn.
+  // Passing `x` by `ref to` to a reference-typed parameter lets the callee
+  // mutate it, so after the call `x` is no longer a constant — the division
+  // must warn.
   let code = r#"
-fn f(ref a as f64) returns nothing
-    a = a * 2.0
+fn f(a as ref of f64) returns nothing
+    value at a = (value at a) * 2.0
 end fn
 
 var x as f64 = 5.0
-f(x)
+f(ref to x)
 var n as f64 = 42.0
 var z as f64 = 0
 z = n / x
@@ -619,7 +620,7 @@ write z
   let (_success, output) = run_lale(code);
   assert!(
     output.contains("not provably non-zero"),
-    "Should warn: `f(x)` passes x by ref and invalidates it, got: {}",
+    "Should warn: `f(ref to x)` passes x by reference and invalidates it, got: {}",
     output
   );
 }

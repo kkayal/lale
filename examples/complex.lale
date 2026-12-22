@@ -64,9 +64,9 @@ end fn
 // Let's define a new type (other languages call this struct, class, record, etc.)
 // A trajectory sample: time, horizontal position, height.
 type Sample
-    t as f64 /// elapsed time
-    x as f64 /// horizontal position
-    y as f64 /// height
+    t as f64 in <s> /// elapsed time
+    x as f64 in <m> /// horizontal position
+    y as f64 in <m> /// height
 end type
 
 // Simulation state (global scope).
@@ -75,7 +75,7 @@ end type
 // Lale knows that all three elements of a sample are floating point and
 // interprets 0 as such and not as an integer. There is no implicit conversion
 // There is no need to write 0.0
-var samples as array of Sample of 41 elements filled with Sample(0, 0, 0)
+var samples as array of Sample of 41 elements filled with Sample(0 <s>, 0 <m>, 0 <m>)
 
 var Δt as f64 in <s> = 0.05 <s>
 var x as f64 in <m> = 0 <m> as f64 // both type and unit are checked
@@ -144,7 +144,7 @@ end loop
 // The `HEAP LEAK` report is a development aid: it is printed only when the
 // program runs in debug mode (the default). `lale run --release` omits it.
 fn writeSummary() returns i32
-    var fd_opt as i32? = openFile("trajectory.csv", "w")
+    var fd_opt as i32? = openFile("trajectory.csv", ref to "w")
     when fd_opt has no value return -1 as i32 end when
     var fd as i32 = value of fd_opt          // now we know it is present
     var _ as i64 = writeFile(fd, "t,x,y\n")  // `_` discards the returned count
@@ -214,6 +214,34 @@ when end_time >= start_time
 end when
 
 warn "Projectile simulation: end"
+write "" // Add a new line
+
+// Demonstrate that we can pass an array to a function without specifying its size
+// This works because the size of an array is a runtime property and not part of the type
+fn sum(xs as readonly ref of array of i32) returns i32
+    var total as i32 = 0
+    loop var i as u64 from 1 to xs.elements
+        total = total + xs[i]
+    end loop
+    return total
+end fn
+
+// The initial size of the array is inferred from the initial values
+var a as array of i32 = [10, 20, 30, 40, 50]
+var b as array of i32 = [1, 2, 3]
+
+// Now call the sum function
+write "sum(ref to a) = {sum(ref to a)}"   // 150
+debug sum(ref to b)   // 6
+
+write "\n"
+
+write "samples[1] = {samples[1]}"
+debug samples[1]
+write "p⃗ = {p⃗}"
+debug p⃗
+write "Δt = {Δt}"
+debug Δt
 
 // Lale has testing built into the language. A `test suite` groups related
 // `test case`s; each case behaves like a small function with its own local

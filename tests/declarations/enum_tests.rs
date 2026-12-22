@@ -563,3 +563,72 @@ write describe(copied)
     "The word-aligned layout marker must survive IR serialisation"
   );
 }
+
+#[test]
+fn test_switch_binding_write_through_roundtrips() {
+  // A payload binding aliases the enum's field storage (T-044), so a mutation
+  // through it — including a reallocating `grow` — is visible in the enum and
+  // survives IR serialisation.
+  let code = r#"
+enum Payload
+    Empty
+    Numbers(array of i32)
+    Named(text)
+end enum
+
+var p as Payload = Numbers([1, 2])
+switch p
+    case Numbers(xs):
+        grow xs by [3, 4]
+        write "binding {xs.elements} {xs[4]}"
+    case Empty: write "empty"
+    case Named(n): write "named {n}"
+end switch
+switch p
+    case Numbers(xs2): write "enum {xs2.elements} {xs2[4]}"
+    case Empty: write "empty"
+    case Named(n2): write "named {n2}"
+end switch
+
+var q as Payload = Named("old")
+switch q
+    case Named(name):
+        name = "new"
+        write "binding {name}"
+    case Empty: write "empty"
+    case Numbers(xs3): write "numbers"
+end switch
+switch q
+    case Named(name2): write "enum {name2}"
+    case Empty: write "empty"
+    case Numbers(xs4): write "numbers"
+end switch
+"#;
+  let out = run_lale(code);
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  let stderr = String::from_utf8_lossy(&out.stderr);
+  assert!(out.status.success(), "Stderr: {}", stderr);
+  assert_eq!(
+    stdout.trim(),
+    "binding 4 4\nenum 4 4\nbinding new\nenum new",
+    "stderr: {}",
+    stderr
+  );
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "Write-through must not leak the replaced buffers, stderr: {}",
+    stderr
+  );
+
+  let roundtrip = run_lale_roundtrip(code);
+  assert!(
+    roundtrip.status.success(),
+    "Round trip failed, stderr: {}",
+    String::from_utf8_lossy(&roundtrip.stderr)
+  );
+  assert_eq!(
+    String::from_utf8_lossy(&roundtrip.stdout),
+    stdout,
+    "Write-through bindings must survive IR serialisation"
+  );
+}

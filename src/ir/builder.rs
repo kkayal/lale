@@ -1380,6 +1380,135 @@ impl IrBuilder {
     self.emit(Instruction::Destroy { value, ty });
   }
 
+  /// Register an owned value for failure-path cleanup (LDP-0005 criterion 49).
+  pub fn cleanup_register(&mut self, value: ValueId, ty: IrType) {
+    self.emit(Instruction::CleanupRegister { value, ty });
+  }
+
+  /// Remove a failure-path cleanup registration on the normal path.
+  pub fn cleanup_release(&mut self, value: ValueId) {
+    self.emit(Instruction::CleanupRelease { value });
+  }
+
+  // ========== Lexicon Operations (LDP-0005 §3.7) ==========
+
+  /// Create an empty lexicon descriptor value (`dst = lexinit`).
+  pub fn lexicon_init(&mut self, value_ty: IrType) -> ValueId {
+    let dst = self.alloc_value(IrType::text_lexicon(value_ty));
+    self.emit(Instruction::LexiconInit { dst });
+    dst
+  }
+
+  /// Look up a key in the lexicon whose descriptor slot `container` addresses.
+  /// Returns an optional value of `value_ty`.
+  pub fn lexicon_get(&mut self, container: ValueId, key: ValueId, value_ty: IrType) -> ValueId {
+    let dst = self.alloc_value(IrType::optional(value_ty.clone()));
+    self.emit(Instruction::LexiconGet {
+      dst,
+      container,
+      key,
+      value_ty,
+    });
+    dst
+  }
+
+  /// Membership test for a key. Returns a `bool`.
+  pub fn lexicon_exists(&mut self, container: ValueId, key: ValueId, value_ty: IrType) -> ValueId {
+    let dst = self.alloc_value(IrType::Bool);
+    self.emit(Instruction::LexiconExists {
+      dst,
+      container,
+      key,
+      value_ty,
+    });
+    dst
+  }
+
+  /// Insert or overwrite a key. Returns the `bool` success flag.
+  pub fn lexicon_set(
+    &mut self,
+    container: ValueId,
+    key: ValueId,
+    value: ValueId,
+    value_ty: IrType,
+  ) -> ValueId {
+    let dst = self.alloc_value(IrType::Bool);
+    self.emit(Instruction::LexiconSet {
+      dst,
+      container,
+      key,
+      value,
+      value_ty,
+    });
+    dst
+  }
+
+  /// Remove a key. Returns the `bool` success flag.
+  pub fn lexicon_remove(&mut self, container: ValueId, key: ValueId, value_ty: IrType) -> ValueId {
+    let dst = self.alloc_value(IrType::Bool);
+    self.emit(Instruction::LexiconRemove {
+      dst,
+      container,
+      key,
+      value_ty,
+    });
+    dst
+  }
+
+  /// Read the live entry count (`.elements`). Returns a `u64`.
+  pub fn lexicon_elements(&mut self, container: ValueId) -> ValueId {
+    let dst = self.alloc_value(IrType::U64);
+    self.emit(Instruction::LexiconElements { dst, container });
+    dst
+  }
+
+  /// Read the used slot count (traversal). Returns a `u64`.
+  pub fn lexicon_slot_count(&mut self, container: ValueId) -> ValueId {
+    let dst = self.alloc_value(IrType::U64);
+    self.emit(Instruction::LexiconSlotCount { dst, container });
+    dst
+  }
+
+  /// Read one entry slot as `{ alive, key, value }`.
+  pub fn lexicon_entry_at(
+    &mut self,
+    container: ValueId,
+    slot: ValueId,
+    value_ty: IrType,
+  ) -> ValueId {
+    let dst = self.alloc_value(IrType::struct_ref("lexicon_entry"));
+    self.emit(Instruction::LexiconEntryAt {
+      dst,
+      container,
+      slot,
+      value_ty,
+    });
+    dst
+  }
+
+  /// Deep-copy a lexicon descriptor and its buffers into fresh storage.
+  pub fn lexicon_copy(&mut self, container: ValueId, value_ty: IrType) -> ValueId {
+    let dst = self.alloc_value(IrType::text_lexicon(value_ty.clone()));
+    self.emit(Instruction::LexiconCopy {
+      dst,
+      container,
+      value_ty,
+    });
+    dst
+  }
+
+  /// Deep content equality of two lexicon descriptors. Returns a `bool`.
+  pub fn lexicon_equal(&mut self, lhs: ValueId, rhs: ValueId, value_ty: IrType) -> ValueId {
+    let dst = self.alloc_value(IrType::Bool);
+    self.emit(Instruction::LexiconEqual {
+      dst,
+      lhs,
+      rhs,
+      value_ty,
+    });
+    dst
+  }
+
   // ========== text Struct Operations ==========
 
   /// Allocate a text struct on the stack and initialize with ptr, bytes, chars.

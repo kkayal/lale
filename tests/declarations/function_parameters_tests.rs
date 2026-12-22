@@ -1,42 +1,74 @@
 use lale::{LaleParser, Rule};
 use pest::Parser;
 
-/// Tests for function parameter passing: by-value (default), `copy`, and `ref`.
+/// Tests for function parameter passing under LDP-0012.
 ///
-/// These verify the grammar accepts `ref` as a parameter modifier, and that the
-/// runtime semantics match `doc/ARCHITECTURE.md` §5.14d (see also
-/// `doc/lale.md` §Functions, "Parameter Passing"):
-/// - the default (no modifier) and `copy` copy the argument by value, so
+/// Every parameter is passed by value. `copy` is a definition-site annotation
+/// that acknowledges the copy and silences the aggregate-copy warning; a
+/// reference-typed parameter is spelled `xs as ref of T` (or `readonly ref of
+/// T`) and the caller passes a reference explicitly with `ref to x`. The
+/// legacy `ref x as T` parameter modifier no longer parses.
+///
+/// These tests verify the grammar and the runtime semantics:
+/// - the default (no annotation) and `copy` copy the argument by value, so
 ///   mutation inside the function is not visible to the caller;
-/// - `ref` passes a mutable reference, so mutation is visible to the caller;
+/// - a `ref of T` parameter aliases the caller's storage, so mutation through
+///   `value at` or a projection is visible to the caller;
 /// - an aggregate parameter with no modifier warns at the definition site,
-///   while `copy`, `ref`, `pointer`, and primitive-vector parameters do not.
+///   while `copy`, reference-typed, `pointer`, and primitive-vector parameters
+///   do not.
 
 // ==================== GRAMMAR ====================
 
 #[test]
-fn test_fn_parameter_ref() {
-  let result = LaleParser::parse(Rule::fn_parameter, "ref x as u32");
+fn test_reference_typed_parameter_parses() {
+  assert!(LaleParser::parse(Rule::fn_parameter, "x as ref of u32").is_ok());
+  assert!(LaleParser::parse(Rule::fn_parameter, "x as readonly ref of u32").is_ok());
+}
+
+#[test]
+fn test_reference_typed_parameter_with_unit() {
+  let result = LaleParser::parse(Rule::fn_parameter, "distance as ref of f64 in <m>");
   assert!(result.is_ok());
 }
 
 #[test]
-fn test_fn_parameter_ref_with_unit() {
-  let result = LaleParser::parse(Rule::fn_parameter, "ref distance as f64 in <m>");
+fn test_parameters_mixed_copy_and_reference_type() {
+  let result = LaleParser::parse(Rule::parameters, "copy a as u32, b as ref of f64");
   assert!(result.is_ok());
 }
 
 #[test]
-fn test_parameters_mixed_copy_and_ref() {
-  let result = LaleParser::parse(Rule::parameters, "copy a as u32, ref b as f64");
-  assert!(result.is_ok());
+fn test_legacy_ref_parameter_modifier_no_longer_parses() {
+  assert!(
+    LaleParser::parse(Rule::fn_parameter, "ref x as u32").is_err(),
+    "the removed `ref` parameter modifier must not parse"
+  );
+  assert!(LaleParser::parse(Rule::fn_parameter, "ref distance as f64 in <m>").is_err());
+  assert!(LaleParser::parse(Rule::fn_parameter, "ref b as f64").is_err());
 }
 
 #[test]
-fn test_ref_keyword_is_distinct_from_copy() {
-  assert!(LaleParser::parse(Rule::kw_ref, "ref").is_ok());
-  assert!(LaleParser::parse(Rule::kw_ref, "copy").is_err());
+fn test_ref_word_is_distinct_from_copy_keyword() {
+  assert!(LaleParser::parse(Rule::ref_word, "ref").is_ok());
+  assert!(LaleParser::parse(Rule::ref_word, "copy").is_err());
+  assert!(LaleParser::parse(Rule::kw_copy, "copy").is_ok());
   assert!(LaleParser::parse(Rule::kw_copy, "ref").is_err());
+}
+
+/// LDP-0012 §3.6: `ParameterPassMode::ByRef` is removed. The exhaustive match
+/// is a compile-time check that only the two by-value forms exist.
+#[test]
+fn test_parameter_pass_mode_has_no_by_ref_variant() {
+  use lale::ast::definitions::ParameterPassMode;
+  fn is_explicit_copy(mode: ParameterPassMode) -> bool {
+    match mode {
+      ParameterPassMode::ByValue => false,
+      ParameterPassMode::ByValueExplicit => true,
+    }
+  }
+  assert!(!is_explicit_copy(ParameterPassMode::ByValue));
+  assert!(is_explicit_copy(ParameterPassMode::ByValueExplicit));
 }
 
 // ==================== EXECUTION ====================
@@ -102,22 +134,22 @@ write m
   }
 
   #[test]
-  fn test_ref_mutation_visible() {
+  fn test_reference_parameter_mutation_visible() {
     let code = r#"
-fn double(ref x as i32) returns nothing
-    x = x * 2
+fn double(x as ref of i32) returns nothing
+    value at x = (value at x) * 2 as i32
 end fn
 
 var n as i32 = 21
-double(n)
+double(ref to n)
 write n
 "#;
     let (stdout, stderr, success) = run_lale(code);
-    assert!(success);
+    assert!(success, "program failed: {stderr}");
     assert_eq!(stdout.trim(), "42");
     assert!(
       !stderr.contains("copied by value"),
-      "`ref` should not warn, got: {stderr}"
+      "a reference-typed parameter does not copy, got: {stderr}"
     );
   }
 
@@ -143,20 +175,16 @@ show(p)
       "expected aggregate copy warning, got: {stderr}"
     );
     assert!(
-      stderr.contains("A struct or enum has no read-only handle"),
-      "a struct has no read-only handle and the warning must say so, got: {stderr}"
+      stderr.contains("fn show(p as readonly ref of Point)") && stderr.contains("show(ref to p)"),
+      "the struct advice must offer a read-only reference and its call form, got: {stderr}"
     );
     assert!(
-      stderr.contains("fn show(ref p as Point)"),
-      "the struct advice must offer the writable `ref`, got: {stderr}"
-    );
-    assert!(
-      !stderr.contains("readonly ref of Point"),
-      "`readonly ref` is not defined for a struct, got: {stderr}"
+      stderr.contains("fn show(p as ref of Point)"),
+      "the struct advice must also offer the writable reference, got: {stderr}"
     );
   }
 
-  /// The advice printed for a struct parameter is directly usable: the `ref`
+  /// The advice printed for a struct parameter is directly usable: the `ref of`
   /// form it suggests compiles and lets the callee mutate the caller's value,
   /// without the by-value copy warning.
   #[test]
@@ -167,24 +195,24 @@ type Point
     y as i32
 end type
 
-fn bump(ref p as Point) returns nothing
-    p.x = p.x + 1 as i32
+fn bump(p as ref of Point) returns nothing
+    p.x = (p.x) + 1 as i32
 end fn
 
 fn check() returns nothing
     var p as Point = Point(1, 2)
-    bump(p)
+    bump(ref to p)
     write p.x
 end fn
 
 check()
 "#;
     let (stdout, stderr, success) = run_lale(code);
-    assert!(success, "the `ref` advice must compile: {stderr}");
+    assert!(success, "the reference advice must compile: {stderr}");
     assert_eq!(stdout.trim(), "2", "stderr: {stderr}");
     assert!(
       !stderr.contains("copied by value"),
-      "`ref` must not trigger the copy warning, got: {stderr}"
+      "a reference-typed parameter must not trigger the copy warning, got: {stderr}"
     );
   }
 
@@ -209,8 +237,8 @@ echo(greeting)
       "a `text` parameter must be offered a read-only reference and its call form, got: {stderr}"
     );
     assert!(
-      !stderr.contains("fn echo(ref s as text)"),
-      "`ref` on a text buys nothing (it cannot be rebound), got: {stderr}"
+      stderr.contains("fn echo(s as ref of text)"),
+      "a `text` parameter must also be offered a writable reference, got: {stderr}"
     );
   }
 
@@ -258,16 +286,16 @@ type Point
     y as i32
 end type
 
-fn set_x(ref p as Point) returns nothing
-    p = Point(99, 2)
+fn set_x(p as ref of Point) returns nothing
+    value at p = Point(99, 2)
 end fn
 
 var p as Point = Point(1, 2)
-set_x(p)
+set_x(ref to p)
 write p.x
 "#;
-    let (stdout, _stderr, success) = run_lale(code);
-    assert!(success);
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "program failed: {stderr}");
     assert_eq!(stdout.trim(), "99");
   }
 
@@ -287,28 +315,28 @@ write a[1]
     assert_eq!(stdout.trim(), "1");
   }
 
-  /// A `ref` dynamic-array parameter aliases the caller's array: element writes
-  /// inside the callee are visible to the caller (LDP-0003 §3.1.4).
+  /// A `ref of array of T` parameter aliases the caller's array: element writes
+  /// inside the callee are visible to the caller (LDP-0013 §3.1.4).
   #[test]
   fn test_array_ref_parameter_aliases_the_caller() {
     let code = r#"
-fn mutate(ref arr as array of i32) returns nothing
-    arr[1] = 99
+fn mutate(arr as ref of array of i32) returns nothing
+    arr[1] = 99 as i32
 end fn
 
 var a as array of i32 = [1, 2, 3]
-mutate(a)
+mutate(ref to a)
 write a[1]
 "#;
     let (stdout, stderr, success) = run_lale(code);
     assert!(
       success,
-      "a `ref` array parameter must be accepted: {stderr}"
+      "a `ref of array of i32` parameter must be accepted: {stderr}"
     );
     assert_eq!(
       stdout.trim(),
       "99",
-      "a `ref` parameter must write the caller's element; stderr: {stderr}"
+      "a reference parameter must write the caller's element; stderr: {stderr}"
     );
   }
 
@@ -523,5 +551,241 @@ write p.name
       !stderr.contains("HEAP LEAK"),
       "unexpected heap leak: {stderr}"
     );
+  }
+
+  // ==================== REFERENCE VALUE SEMANTICS (LDP-0013) ====================
+
+  /// A storage reference sees the owner's reassignment: no freeze, no `taken`
+  /// mark (LDP-0013 §3.1.4, R1.04).
+  #[test]
+  fn test_storage_reference_sees_origin_reassignment() {
+    let code = r#"
+fn check() returns nothing
+    var n as i32 = 7
+    var r as ref of i32 = ref to n
+    n = 4 as i32
+    write value at r
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "program failed: {stderr}");
+    assert_eq!(stdout.trim(), "4", "stderr: {stderr}");
+  }
+
+  /// `value at r` writes and reads the origin slot; `readonly ref` is a static
+  /// capability only (LDP-0013 R1.03).
+  #[test]
+  fn test_storage_reference_value_at_reads_and_writes() {
+    let code = r#"
+fn check() returns nothing
+    var n as i32 = 7
+    var r as ref of i32 = ref to n
+    value at r = 9 as i32
+    write n
+    write value at r
+    var ro as readonly ref of i32 = ref to n
+    write value at ro
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "program failed: {stderr}");
+    assert_eq!(stdout.trim(), "9\n9\n9", "stderr: {stderr}");
+  }
+
+  /// An optional target is a storage reference: reads reflect presence and the
+  /// payload, and assignment through `value at` follows the wrap rule (R1.05).
+  #[test]
+  fn test_optional_reference_value_at_reads_and_writes() {
+    let code = r#"
+fn check() returns nothing
+    var o as i32? = nothing
+    var r as ref of i32? = ref to o
+    value at r = 5 as i32
+    write o has value
+    when o has value
+        write value of o
+    end when
+    var seen as i32? = value at r
+    when seen has value
+        write value of seen
+    end when
+    value at r = nothing
+    write o has no value
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "program failed: {stderr}");
+    assert_eq!(stdout.trim(), "true\n5\n5\ntrue", "stderr: {stderr}");
+  }
+
+  /// `ref to "literal"` yields a readonly reference; a read-only parameter
+  /// accepts it at the call site (LDP-0012 §3.2.4, R1.06/R1.11).
+  #[test]
+  fn test_readonly_reference_parameter_accepts_literal() {
+    let code = r#"
+fn show(s as readonly ref of text) returns nothing
+    write value at s
+end fn
+
+fn check() returns nothing
+    show(ref to "literal")
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "program failed: {stderr}");
+    assert_eq!(stdout.trim(), "literal", "stderr: {stderr}");
+  }
+
+  /// A bare pure `text` literal has static storage and is accepted directly
+  /// where a `readonly ref of text` parameter is expected (LDP-0012 §3.2.4,
+  /// §3.6 rule 2).
+  #[test]
+  fn test_readonly_reference_parameter_accepts_bare_literal() {
+    let code = r#"
+fn show(s as readonly ref of text) returns nothing
+    write value at s
+    write s.bytes
+end fn
+
+fn check() returns nothing
+    show("literal")
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "program failed: {stderr}");
+    assert_eq!(stdout.trim(), "literal\n7", "stderr: {stderr}");
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "a literal reference argument must not leak: {stderr}"
+    );
+  }
+
+  /// `copy of r` materialises an owned copy of a reference; the copy is
+  /// independent of the origin (LDP-0012 §3.2.5, R1.12).
+  #[test]
+  fn test_copy_of_reference_yields_owned_copy() {
+    let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2]
+    var r as ref of array of i32 = ref to xs
+    var c as array of i32 = copy of r
+    c[1] = 9 as i32
+    write xs[1]
+    write c[1]
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "program failed: {stderr}");
+    assert_eq!(stdout.trim(), "1\n9", "stderr: {stderr}");
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "copy of a reference must not leak: {stderr}"
+    );
+  }
+
+  /// Passing an owning value to a reference-typed parameter without `ref to`
+  /// is a type error naming `ref to` (LDP-0012 §3.2, R1.11).
+  #[test]
+  fn test_reference_parameter_requires_ref_to_argument() {
+    let code = r#"
+fn bump(x as ref of i32) returns nothing
+    value at x = (value at x) + 1 as i32
+end fn
+
+fn check() returns nothing
+    var n as i32 = 1
+    bump(n)
+end fn
+
+check()
+"#;
+    let (_stdout, stderr, success) = run_lale(code);
+    assert!(!success, "an owning argument must be rejected");
+    assert!(
+      stderr.contains("pass a reference explicitly with `ref to n`"),
+      "the diagnostic must name the required `ref to` spelling, got: {stderr}"
+    );
+  }
+
+  /// A writable count-carrying reference allows element mutation visible in
+  /// the owning array (LDP-0013 R1.08).
+  #[test]
+  fn test_reference_element_write_is_visible_in_origin() {
+    let code = r#"
+fn check() returns nothing
+    var xs as array of i32 = [1, 2]
+    var r as ref of array of i32 = ref to xs
+    r[1] = 9 as i32
+    write xs[1]
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "program failed: {stderr}");
+    assert_eq!(stdout.trim(), "9", "stderr: {stderr}");
+  }
+
+  /// A lexicon reference mutates the origin's content in place; the origin
+  /// binding is not replaced and `.elements` agrees (LDP-0013 R1.09).
+  #[test]
+  fn test_lexicon_reference_content_mutation_is_visible() {
+    let code = r#"
+fn add(t as ref of lexicon of text to i64) returns nothing
+    "k" in t = 1
+end fn
+
+fn check() returns nothing
+    var lex as lexicon of text to i64 = {}
+    var r as ref of lexicon of text to i64 = ref to lex
+    add(ref to lex)
+    "j" in r = 2
+    write r.elements == lex.elements
+    write lex.elements
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "program failed: {stderr}");
+    assert_eq!(stdout.trim(), "true\n2", "stderr: {stderr}");
+  }
+
+  /// Existing reference values forward directly to a reference-typed parameter;
+  /// no `ref to` is needed to pass a reference value (LDP-0005 rev 34 Q1).
+  #[test]
+  fn test_reference_value_forwards_directly() {
+    let code = r#"
+fn bump(x as ref of i32) returns nothing
+    value at x = (value at x) + 1 as i32
+end fn
+
+fn forward(x as ref of i32) returns nothing
+    bump(x)
+end fn
+
+fn check() returns nothing
+    var n as i32 = 1
+    forward(ref to n)
+    write n
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "program failed: {stderr}");
+    assert_eq!(stdout.trim(), "2", "stderr: {stderr}");
   }
 }

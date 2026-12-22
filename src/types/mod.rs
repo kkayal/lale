@@ -728,6 +728,26 @@ mod tests {
   }
 
   #[test]
+  fn test_parse_degree_celsius() {
+    let u = NormalizedUnit::parse("°C");
+    assert_eq!(u.components.get("°C").copied(), Some(rat(1)));
+    assert_ne!(u, NormalizedUnit::parse("K"));
+  }
+
+  #[test]
+  fn test_parse_degree_celsius_bracketed() {
+    let u = NormalizedUnit::parse("<°C>");
+    assert_eq!(u.components.get("°C").copied(), Some(rat(1)));
+  }
+
+  #[test]
+  fn test_parse_degree_celsius_compound() {
+    let u = NormalizedUnit::parse("°C/m");
+    assert_eq!(u.components.get("°C").copied(), Some(rat(1)));
+    assert_eq!(u.components.get("m").copied(), Some(rat(-1)));
+  }
+
+  #[test]
   fn test_parse_fraction_slash() {
     // U+2044 FRACTION SLASH should be treated as division
     let u = NormalizedUnit::parse("m⁄s");

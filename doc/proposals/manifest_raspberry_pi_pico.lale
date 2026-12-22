@@ -1,0 +1,109 @@
+// manifest_raspberry_pi_pico.lale
+// Raspberry Pi Pico (original first-generation board, RP2040).
+//
+// This manifest intentionally targets ONLY the non-wireless original Pico.
+// It does not target Pico 2, Pico W, Pico WH, or Pico H.
+//
+// GPIO instance numbering is a Lale-level 1-based ordinal, NOT the GPIO number.
+// Mapping:
+//   pin  1..23 -> GP0..GP22
+//   pin 24..26 -> GP26..GP28
+//
+// ADC mapping:
+//   adc 1 -> ADC0 / GP26 (physical pin 31)
+//   adc 2 -> ADC1 / GP27 (physical pin 32)
+//   adc 3 -> ADC2 / GP28 (physical pin 34)
+//
+// GP29 / ADC3 is deliberately omitted: on the original Pico board it is
+// connected to the VSYS measurement divider and is not an exposed header GPIO.
+// GP23 and GP24 are used for board power-control / VBUS-sense functions.
+// GP25 is reserved here for the on-board LED rather than exposed as a general pin.
+//
+// This file declares channel-to-hook bindings only. The platform/BSP must
+// provide the corresponding hook implementations with the ABI-derived
+// sensor_reading / actuator_response return types and uptime timestamps.
+
+export manifest raspberry_pi_pico
+
+    // Three externally accessible ADC inputs. RP2040 ADC readings are 12-bit;
+    // u16 is used as the payload type because Lale's integer type is wider.
+    kind adc as u16 in <counts>
+        pull 1 from __pico_adc_gp26
+        pull 2 from __pico_adc_gp27
+        pull 3 from __pico_adc_gp28
+    end kind
+
+    // Digital GPIO available on the 40-pin header.
+    // Every instance supports both digital input and digital output.
+    kind pin as bool
+        pull 1 from __pico_gpio_gp0_read
+        push 1 to __pico_gpio_gp0_write
+        pull 2 from __pico_gpio_gp1_read
+        push 2 to __pico_gpio_gp1_write
+        pull 3 from __pico_gpio_gp2_read
+        push 3 to __pico_gpio_gp2_write
+        pull 4 from __pico_gpio_gp3_read
+        push 4 to __pico_gpio_gp3_write
+        pull 5 from __pico_gpio_gp4_read
+        push 5 to __pico_gpio_gp4_write
+        pull 6 from __pico_gpio_gp5_read
+        push 6 to __pico_gpio_gp5_write
+        pull 7 from __pico_gpio_gp6_read
+        push 7 to __pico_gpio_gp6_write
+        pull 8 from __pico_gpio_gp7_read
+        push 8 to __pico_gpio_gp7_write
+        pull 9 from __pico_gpio_gp8_read
+        push 9 to __pico_gpio_gp8_write
+        pull 10 from __pico_gpio_gp9_read
+        push 10 to __pico_gpio_gp9_write
+        pull 11 from __pico_gpio_gp10_read
+        push 11 to __pico_gpio_gp10_write
+        pull 12 from __pico_gpio_gp11_read
+        push 12 to __pico_gpio_gp11_write
+        pull 13 from __pico_gpio_gp12_read
+        push 13 to __pico_gpio_gp12_write
+        pull 14 from __pico_gpio_gp13_read
+        push 14 to __pico_gpio_gp13_write
+        pull 15 from __pico_gpio_gp14_read
+        push 15 to __pico_gpio_gp14_write
+        pull 16 from __pico_gpio_gp15_read
+        push 16 to __pico_gpio_gp15_write
+        pull 17 from __pico_gpio_gp16_read
+        push 17 to __pico_gpio_gp16_write
+        pull 18 from __pico_gpio_gp17_read
+        push 18 to __pico_gpio_gp17_write
+        pull 19 from __pico_gpio_gp18_read
+        push 19 to __pico_gpio_gp18_write
+        pull 20 from __pico_gpio_gp19_read
+        push 20 to __pico_gpio_gp19_write
+        pull 21 from __pico_gpio_gp20_read
+        push 21 to __pico_gpio_gp20_write
+        pull 22 from __pico_gpio_gp21_read
+        push 22 to __pico_gpio_gp21_write
+        pull 23 from __pico_gpio_gp22_read
+        push 23 to __pico_gpio_gp22_write
+        pull 24 from __pico_gpio_gp26_read
+        push 24 to __pico_gpio_gp26_write
+        pull 25 from __pico_gpio_gp27_read
+        push 25 to __pico_gpio_gp27_write
+        pull 26 from __pico_gpio_gp28_read
+        push 26 to __pico_gpio_gp28_write
+    end kind
+
+    // On-board LED, connected to GP25 on the original non-wireless Pico.
+    // Output-only: this is an actuator channel, not a general-purpose pin.
+    kind led as bool
+        push 1 to __pico_led_gp25_write
+    end kind
+end manifest
+
+// Hardware notes:
+// - ADC inputs are limited by the Pico's analogue input range; do not apply
+//   voltages above the board's permitted ADC input/reference range.
+// - GP26..GP28 are shared between digital GPIO and ADC functions. Applications
+//   must not assume both functions can be used simultaneously without suitable
+//   pin/peripheral configuration.
+// - This manifest does not declare a DAC: RP2040 has no native DAC peripheral.
+//   PWM-based analogue-like output would need a separately named channel kind
+//   and corresponding semantics; it is not represented as a true DAC here.
+// - No barometer or other external sensor is populated on the standard Pico.

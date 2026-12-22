@@ -142,13 +142,18 @@ pub enum Stmt {
   UnsafeDecl(UnsafeDeclStmt),
   /// Assignment to existing variable: `x = 5`
   Assign(AssignStmt),
+  /// Lexicon insertion/overwrite: `key in lex = value`
+  LexiconAssign(Box<LexiconAssignStmt>),
+  /// Lexicon entry removal: `remove key from lex`
+  LexiconRemove(LexiconRemoveStmt),
   /// Grow an owning array: `grow xs by 2 = [7, 8]`
   Grow(GrowStmt),
   /// Shrink an owning array: `shrink xs by 3`
   Shrink(ShrinkStmt),
   /// Compound assignment: `x += 5`
   CompoundAssign(CompoundAssignStmt),
-  /// Assignment through pointer: `value at ptr = value`
+  /// Assignment through a reference (`value at r = value`) or a raw pointer
+  /// (`unsafe value at ptr = value`).
   ValueAtAssign(ValueAtAssignStmt),
   /// Function definition: `fn foo() returns nothing ... end fn`
   FnDef(FnDefStmt),
@@ -541,6 +546,37 @@ pub struct AssignStmt {
   pub comments: AttachedComments,
 }
 
+/// Lexicon insertion or overwrite: `key in lex = value` (LDP-0005 §2.2).
+///
+/// The receiver is a full expression so compound receivers
+/// (`key in arr[i] = value`) and `ref` parameters are represented the same way.
+#[derive(Debug, Clone)]
+pub struct LexiconAssignStmt {
+  /// The key expression (evaluated after the receiver).
+  pub key: Expr,
+  /// The mutable lexicon receiver (evaluated first).
+  pub container: Expr,
+  /// The value to insert or assign.
+  pub value: Expr,
+  /// Location spanning the entire statement.
+  pub location: SourceLocation,
+  /// Comments attached to this statement.
+  pub comments: AttachedComments,
+}
+
+/// Lexicon entry removal: `remove key from lex` (LDP-0005 §2.2).
+#[derive(Debug, Clone)]
+pub struct LexiconRemoveStmt {
+  /// The key expression (evaluated after the receiver).
+  pub key: Expr,
+  /// The mutable lexicon receiver (evaluated first).
+  pub container: Expr,
+  /// Location spanning the entire statement.
+  pub location: SourceLocation,
+  /// Comments attached to this statement.
+  pub comments: AttachedComments,
+}
+
 /// Compound assignment operators.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompoundOp {
@@ -580,23 +616,28 @@ pub struct CompoundAssignStmt {
   pub comments: AttachedComments,
 }
 
-/// Assignment through a pointer: `value at ptr = value`.
+/// Assignment through a reference or a raw pointer.
 ///
-/// Writes a value to a memory location pointed to by an expression.
+/// `value at r = v` writes through the reference `r` (LDP-0012 §3.3.5);
+/// `unsafe value at p = v` writes to the memory location `p` points to.
 ///
 /// # Example
 ///
 /// ```lale
 /// var p as pointer = pointer to x
-/// value at p = 42
-/// value at (buf + 1 as u64) = (0 as i8)
+/// unsafe value at p = 42
+/// unsafe value at (buf + 1 as u64) = (0 as i8)
 /// ```
 #[derive(Debug, Clone)]
 pub struct ValueAtAssignStmt {
-  /// The pointer expression (can be complex like ptr + offset).
+  /// The target expression: a reference for the safe form, or a raw pointer for
+  /// the `unsafe` form (can be complex like ptr + offset).
   pub pointer: Expr,
-  /// The value being written to memory.
+  /// The value being written.
   pub value: Expr,
+  /// True when written as `unsafe value at … = …` over a raw pointer; false for
+  /// the safe `value at r = …` reference write (LDP-0012 §3.3.5).
+  pub is_unsafe: bool,
   /// Location spanning the entire statement.
   pub location: SourceLocation,
   /// Comments attached to this statement.
@@ -985,6 +1026,8 @@ impl TestSuiteStmt {
 pub struct LoopStmt {
   /// Optional iteration range (e.g., `i as i32 from 1 to 10`).
   pub range: Option<Range>,
+  /// Optional lexicon traversal header (`loop over lex with key and value`).
+  pub traversal: Option<LexiconTraversal>,
   /// Optional entry condition (checked once before entering the loop).
   pub pre_condition: Option<Condition>,
   /// Loop body statements.
@@ -995,6 +1038,22 @@ pub struct LoopStmt {
   pub location: SourceLocation,
   /// Comments attached to this statement.
   pub comments: AttachedComments,
+}
+
+/// Lexicon traversal header: `loop over <lexicon> with <key> and <value>`.
+///
+/// The variables are declared at traversal entry; the first is the key type
+/// (`text` in v1.0) and the second the declared value type (LDP-0005 §2.3).
+#[derive(Debug, Clone)]
+pub struct LexiconTraversal {
+  /// The traversed lexicon expression.
+  pub container: Expr,
+  /// The key loop variable (freely chosen name).
+  pub key_var: Spanned<String>,
+  /// The value loop variable (freely chosen name).
+  pub value_var: Spanned<String>,
+  /// Location spanning the traversal header.
+  pub location: SourceLocation,
 }
 
 /// Return statement.
@@ -1262,12 +1321,12 @@ pub enum AttachedComment {
   Comment(CommentStmt),
 }
 
-/// Ownership wrapper on a type (LDP-0003 §4.2.11).
+/// Ownership wrapper on a type (LDP-0003 §4.2.11, LDP-0012 §3.3).
 ///
 /// `Owned` is the ordinary owning type. `Ref` is `ref of T` (a non-owning reference),
 /// `View` is `view of T` (a deferred ranged view), and either may be `readonly`.
-/// Only `Owned` is implemented; the other forms parse so semantic analysis can report
-/// "not implemented yet" rather than a syntax error.
+/// Wrappers nest as written: `ref of view of T` stores
+/// `ownership = Ref { .. }` and `nested_ownership = [View { .. }]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TypeOwnership {
   /// An ordinary owning type.
@@ -1292,7 +1351,7 @@ pub enum TypeOwnership {
 /// Represents a type annotation as written in source code, including the base
 /// primitive or user-defined type, the array element and rank
 /// (`2D array of i32` stores `i32` plus rank 2), and the optional marker (`T?`
-/// sets `is_optional`).
+/// sets `optional_depth`).
 ///
 /// # Examples
 ///
@@ -1301,7 +1360,9 @@ pub enum TypeOwnership {
 /// array of i32        -> base_type = I32, array_element = Some(<`i32`>), rank 1
 /// 2D array of i32     -> base_type = I32, array_element = Some(<`array of i32`>), rank 2
 /// array of array of i32 -> array_element = Some(<`array of i32`>), rank 1 (jagged)
-/// f64?                -> base_type = F64, is_optional = true
+/// f64?                -> base_type = F64, optional_depth = 1
+/// text??              -> base_type = Text, optional_depth = 2
+/// lexicon of text to f64 -> lexicon_key = Some(text), lexicon_value = Some(f64)
 /// ```
 pub struct TypeName {
   /// The base type.
@@ -1310,6 +1371,12 @@ pub struct TypeName {
   /// every other spelling. The grammar also accepts a nested element type (`array of array of T`),
   /// which is the explicit **jagged** form (LDP-0003 §4.2.12).
   pub array_element: Option<Box<TypeName>>,
+  /// For a lexicon `lexicon of <key> to <value>` — the key type. Retained in
+  /// the AST so semantic analysis can name a non-`text` key in its diagnostic
+  /// (LDP-0005 §2, criterion 2).
+  pub lexicon_key: Option<Box<TypeName>>,
+  /// For a lexicon `lexicon of <key> to <value>` — the value type.
+  pub lexicon_value: Option<Box<TypeName>>,
   /// For a rectangular array `ND array of T` — the rank N (1 for `array of T`, 2 for
   /// `2D array of T`, and so on). `0` for a non-array type. The jagged form
   /// `array of array of T` is rank 1 with a nested `array_element`.
@@ -1321,16 +1388,19 @@ pub struct TypeName {
   /// The builder moves this into the declaration's initialiser and clears it;
   /// semantic analysis rejects it in every other type position.
   pub fill_value: Option<Box<Expr>>,
-  /// Whether this is an optional type (`T?`).
-  pub is_optional: bool,
-  /// Ownership wrapper: `Owned` for an ordinary type, `ref of T` / `view of T` otherwise
-  /// (LDP-0003 §4.2.11).
+  /// Number of optional markers (`T?` is 1, `T??` is 2; 0 is not optional).
+  /// Multi-`?` is LDP-0005 §4 amendment 1; nested optionals are consumed one
+  /// layer at a time (`has value` / `value of`).
+  pub optional_depth: u32,
+  /// The outermost ownership wrapper: `Owned` for an ordinary type, `ref of T` /
+  /// `view of T` otherwise (LDP-0003 §4.2.11).
   pub ownership: TypeOwnership,
-  /// How many times a `ref of` / `view of` wrapper was applied on top of another
-  /// ownership wrapper (`ref of ref of T` records 1). Lale 1.0.0 rejects nesting
-  /// (LDP-0003 §3.1.4), but the parser records it so semantic analysis can report
-  /// the restriction instead of silently flattening the wrapper.
-  pub reference_nesting: u32,
+  /// Inner ownership wrappers beyond `ownership`, from outermost to innermost.
+  /// `ref of view of T` records `ownership = Ref { .. }` and
+  /// `nested_ownership = [View { .. }]`; `ref of T` and owning types have an
+  /// empty vector. This preserves each wrapper's kind so diagnostics can
+  /// distinguish `ref of view of T` from `ref of ref of T` (LDP-0003 §3.1.4).
+  pub nested_ownership: Vec<TypeOwnership>,
   /// Location of the type name.
   pub location: SourceLocation,
 }
@@ -1347,9 +1417,49 @@ impl TypeName {
     self.array_element.is_some()
   }
 
+  /// True when this type is a lexicon — `lexicon of T to U`.
+  pub fn is_lexicon(&self) -> bool {
+    self.lexicon_value.is_some()
+  }
+
+  /// Whether this type carries at least one optional marker (`T?`).
+  pub fn is_optional(&self) -> bool {
+    self.optional_depth > 0
+  }
+
   /// True for a non-owning reference type (`ref of T` / `view of T`).
   pub fn is_reference(&self) -> bool {
     !matches!(self.ownership, TypeOwnership::Owned)
+  }
+
+  /// All ownership wrappers from outermost to innermost. Empty for owning types.
+  /// `ref of view of T` yields `[Ref { .. }, View { .. }]`.
+  pub fn ownership_chain(&self) -> Vec<TypeOwnership> {
+    if matches!(self.ownership, TypeOwnership::Owned) {
+      return Vec::new();
+    }
+    let mut chain = Vec::with_capacity(1 + self.nested_ownership.len());
+    chain.push(self.ownership);
+    chain.extend(self.nested_ownership.iter().copied());
+    chain
+  }
+
+  /// True when an ownership wrapper is applied to another wrapper
+  /// (`ref of ref of T`, `ref of view of T`, …).
+  pub fn has_nested_ownership(&self) -> bool {
+    !self.nested_ownership.is_empty()
+  }
+
+  /// Wrap this type with `wrapper` as the new outermost ownership wrapper,
+  /// preserving any existing wrapper chain. `Owned` is a no-op.
+  pub fn wrap_ownership(&mut self, wrapper: TypeOwnership) {
+    if matches!(wrapper, TypeOwnership::Owned) {
+      return;
+    }
+    let mut chain = self.ownership_chain();
+    chain.insert(0, wrapper);
+    self.ownership = chain[0];
+    self.nested_ownership = chain[1..].to_vec();
   }
 
   /// True for the **jagged** form, where the element type is itself an array
@@ -1404,28 +1514,22 @@ pub struct Unit {
   pub location: SourceLocation,
 }
 
-/// How a function parameter is passed.
+/// Whether a function parameter carries the explicit `copy` annotation.
 ///
-/// Written at the parameter declaration (never at the call site). The default
-/// is by-value; `copy` is an explicit by-value acknowledgement that silences the
-/// aggregate-copy warning; `ref` is a mutable reference to the caller's variable.
+/// Every parameter is passed by value (LDP-0012 §3.1). There is no `ref` pass
+/// mode; a parameter that needs non-owning access declares a `ref of T` type and
+/// the caller writes `ref to x`. `copy` is only a definition-site annotation
+/// that acknowledges the by-value copy and silences the aggregate-copy warning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ParameterPassMode {
   /// No modifier — copied by value (warns for aggregate types).
   #[default]
   ByValue,
-  /// `copy` keyword — explicit by-value copy (silences the aggregate warning).
+  /// `copy` keyword — explicit by-value acknowledgement (silences the aggregate warning).
   ByValueExplicit,
-  /// `ref` keyword — mutable reference to the caller's variable.
-  ByRef,
 }
 
 impl ParameterPassMode {
-  /// True when this parameter is passed by mutable reference.
-  pub fn is_ref(&self) -> bool {
-    matches!(self, Self::ByRef)
-  }
-
   /// True when `copy` was written explicitly (by-value, no warning).
   pub fn is_explicit_copy(&self) -> bool {
     matches!(self, Self::ByValueExplicit)
@@ -1436,15 +1540,18 @@ impl ParameterPassMode {
     match self {
       Self::ByValue => "copy",
       Self::ByValueExplicit => "copy_explicit",
-      Self::ByRef => "ref",
     }
   }
 
   /// Reconstruct from the stable string form persisted in the symbol database.
+  ///
+  /// Legacy rows carrying `pass_mode = 'ref'` are mapped to `ByValue`: the `ref`
+  /// parameter pass mode was removed (LDP-0012 §3.6) and a database row must not
+  /// resurrect it.
   pub fn from_db_str(s: &str) -> Self {
     match s {
-      "ref" => Self::ByRef,
       "copy_explicit" => Self::ByValueExplicit,
+      "ref" => Self::ByValue,
       _ => Self::ByValue,
     }
   }
@@ -1453,7 +1560,8 @@ impl ParameterPassMode {
 /// Function parameter.
 #[derive(Debug, Clone)]
 pub struct Parameter {
-  /// How this parameter is passed (by value, explicit copy, or by reference).
+  /// Whether the parameter has an explicit `copy` annotation (every parameter
+  /// is passed by value; LDP-0012 §3.1).
   pub pass_mode: ParameterPassMode,
   /// The parameter name with its source location.
   pub name: Spanned<String>,
@@ -1659,6 +1767,12 @@ pub enum Expr {
   StringLiteral(StringLiteral),
   /// Array literal
   ArrayLiteral(ArrayLiteral),
+  /// Lexicon literal: `{ "a": 1, "b": 2 }`
+  LexiconLiteral(LexiconLiteral),
+  /// Key-first lexicon lookup: `key in lexicon`
+  KeyIn(KeyInExpr),
+  /// Membership suffix: `expr exists` (meaningful on a key-in lookup)
+  Exists(Box<Expr>),
   /// Function call as expression
   FnCallExpr(FnCall),
   /// Member access: `obj.field`
@@ -1779,8 +1893,10 @@ pub enum UnaryOp {
   RefTo,
   /// Owning copy: `copy of x` (LDP-0003 §3.1.4)
   CopyOf,
-  /// Dereference: `value at x`
+  /// Safe reference read: `value at r` (LDP-0012 §3.3.5, LDP-0013 §3.1.4).
   ValueAt,
+  /// Raw-pointer dereference: `unsafe value at p`.
+  UnsafeValueAt,
   /// Unsafe bit reinterpretation: `unsafe bitcast value at x`
   UnsafeBitcast,
   /// Optional extraction: `value of x`
@@ -1930,6 +2046,43 @@ pub struct ArrayLiteral {
   /// including a rank-1 fill, whose single extent is `fill_count`.
   pub fill_dims: Vec<Expr>,
   /// Location of the array literal.
+  pub location: SourceLocation,
+}
+
+/// Lexicon literal: `{ key: value, ... }` (LDP-0005 §2).
+///
+/// An empty literal `{}` is typed contextually from its declaration or
+/// assignment target. Entries evaluate in source order, key then value.
+#[derive(Debug, Clone)]
+pub struct LexiconLiteral {
+  /// The entries in source order.
+  pub entries: Vec<LexiconEntry>,
+  /// Location of the literal.
+  pub location: SourceLocation,
+}
+
+/// One `key: value` entry of a lexicon literal.
+#[derive(Debug, Clone)]
+pub struct LexiconEntry {
+  /// The key expression.
+  pub key: Expr,
+  /// The value expression.
+  pub value: Expr,
+  /// Location spanning the entry.
+  pub location: SourceLocation,
+}
+
+/// Key-first lexicon lookup expression: `key in lexicon` (LDP-0005 §2.2).
+///
+/// The receiver is evaluated first and is captured for the operation's
+/// duration; the key expression is evaluated second, exactly once each.
+#[derive(Debug, Clone)]
+pub struct KeyInExpr {
+  /// The key expression.
+  pub key: Box<Expr>,
+  /// The lexicon receiver expression.
+  pub container: Box<Expr>,
+  /// Location of the whole key-in expression.
   pub location: SourceLocation,
 }
 

@@ -319,6 +319,10 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
     Rule::var => Ok(vec![Stmt::VarDef(build_var_def(pair)?)]),
     Rule::unsafe_decl => Ok(vec![Stmt::UnsafeDecl(build_unsafe_decl(pair)?)]),
     Rule::assign => Ok(vec![Stmt::Assign(build_assign(pair)?)]),
+    Rule::lexicon_assign => Ok(vec![Stmt::LexiconAssign(Box::new(build_lexicon_assign(
+      pair,
+    )?))]),
+    Rule::remove_stmt => Ok(vec![Stmt::LexiconRemove(build_remove_stmt(pair)?)]),
     Rule::grow_stmt => Ok(vec![Stmt::Grow(build_grow(pair)?)]),
     Rule::shrink_stmt => Ok(vec![Stmt::Shrink(build_shrink(pair)?)]),
     Rule::compound_assign => Ok(vec![Stmt::CompoundAssign(build_compound_assign(pair)?)]),
@@ -370,12 +374,14 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
         type_annotation: Some(TypeName {
           base_type: BaseType::Text,
           array_element: None,
+          lexicon_key: None,
+          lexicon_value: None,
           rank: 0,
           array_dimensions: vec![],
           fill_value: None,
-          is_optional: false,
+          optional_depth: 0,
           ownership: TypeOwnership::Owned,
-          reference_nesting: 0,
+          nested_ownership: Vec::new(),
           location: stdin.location.clone(),
         }),
         unit: None,
@@ -988,6 +994,72 @@ fn build_assign(pair: Pair<Rule>) -> Result<AssignStmt, String> {
   })
 }
 
+/// Build a lexicon insertion/overwrite statement (`key in lex = value`).
+fn build_lexicon_assign(pair: Pair<Rule>) -> Result<LexiconAssignStmt, String> {
+  let fallback_location = location_from_pair(&pair);
+  let (comments, remaining, content_location) = extract_comments(pair);
+  let location = content_location.unwrap_or(fallback_location);
+  let mut key_in = None;
+  let mut value = None;
+
+  for inner in remaining {
+    match inner.as_rule() {
+      Rule::key_in_expr => key_in = Some(expr_parser::build_key_in_expr(inner)?),
+      Rule::expression => value = Some(expr_parser::build_expression(inner)?),
+      _ => unexpected!(inner, "build_lexicon_assign", &location),
+    }
+  }
+
+  let key_in = key_in.ok_or("lexicon assignment requires a `key in lexicon` target")?;
+  let (key, container) = match key_in {
+    Expr::KeyIn(key_in) => (key_in.key, key_in.container),
+    _ => {
+      return Err(located(
+        &location,
+        "lexicon assignment requires a `key in lexicon` target",
+      ));
+    }
+  };
+
+  Ok(LexiconAssignStmt {
+    key: *key,
+    container: *container,
+    value: value.ok_or("lexicon assignment requires a value expression")?,
+    location,
+    comments,
+  })
+}
+
+/// Build a lexicon removal statement (`remove key from lex`).
+fn build_remove_stmt(pair: Pair<Rule>) -> Result<LexiconRemoveStmt, String> {
+  let fallback_location = location_from_pair(&pair);
+  let (comments, remaining, content_location) = extract_comments(pair);
+  let location = content_location.unwrap_or(fallback_location);
+  let mut key = None;
+  let mut container = None;
+
+  for inner in remaining {
+    match inner.as_rule() {
+      Rule::expression => {
+        let expr = expr_parser::build_expression(inner)?;
+        if key.is_none() {
+          key = Some(expr);
+        } else {
+          container = Some(expr);
+        }
+      }
+      _ => unexpected!(inner, "build_remove_stmt", &location),
+    }
+  }
+
+  Ok(LexiconRemoveStmt {
+    key: key.ok_or("removal requires a key expression")?,
+    container: container.ok_or("removal requires a lexicon receiver")?,
+    location,
+    comments,
+  })
+}
+
 /// Build a `grow` statement (LDP-0003 §2.1.8).
 fn build_grow(pair: Pair<Rule>) -> Result<GrowStmt, String> {
   let fallback_location = location_from_pair(&pair);
@@ -1216,20 +1288,26 @@ fn build_value_at_assign(pair: Pair<Rule>) -> Result<ValueAtAssignStmt, String> 
   let location = content_location.unwrap_or(fallback_location);
   let mut pointer: Option<Expr> = None;
   let mut value: Option<Expr> = None;
+  let mut is_unsafe = false;
 
   for inner in remaining {
-    if inner.as_rule() == Rule::expression {
-      if pointer.is_none() {
-        pointer = Some(expr_parser::build_expression(inner)?);
-      } else if value.is_none() {
-        value = Some(expr_parser::build_expression(inner)?);
+    match inner.as_rule() {
+      Rule::unsafe_word => is_unsafe = true,
+      Rule::expression => {
+        if pointer.is_none() {
+          pointer = Some(expr_parser::build_expression(inner)?);
+        } else if value.is_none() {
+          value = Some(expr_parser::build_expression(inner)?);
+        }
       }
+      _ => unexpected!(inner, "build_value_at_assign", &location),
     }
   }
 
   Ok(ValueAtAssignStmt {
-    pointer: pointer.ok_or("value at assign requires a pointer expression")?,
+    pointer: pointer.ok_or("value at assign requires a target expression")?,
     value: value.ok_or("value at assign requires a value expression")?,
+    is_unsafe,
     location,
     comments,
   })
@@ -1381,7 +1459,6 @@ fn build_parameter(pair: Pair<Rule>) -> Result<Parameter, String> {
   for inner in pair.into_inner() {
     match inner.as_rule() {
       Rule::kw_copy => pass_mode = ParameterPassMode::ByValueExplicit,
-      Rule::kw_ref => pass_mode = ParameterPassMode::ByRef,
       Rule::single_identifier => {
         name = Some(Spanned::new(
           inner.as_str().to_string(),
@@ -1967,6 +2044,7 @@ fn build_loop(pair: Pair<Rule>) -> Result<LoopStmt, String> {
   let location = location_from_pair(&pair);
   let (comments, remaining, _content_location) = extract_comments(pair);
   let mut range = None;
+  let mut traversal = None;
   let mut pre_condition = None;
   let mut body = Vec::new();
   let mut post_condition = None;
@@ -1975,6 +2053,7 @@ fn build_loop(pair: Pair<Rule>) -> Result<LoopStmt, String> {
   for inner in remaining {
     match inner.as_rule() {
       Rule::range => range = Some(build_range(inner)?),
+      Rule::traversal_header => traversal = Some(build_traversal_header(inner)?),
       Rule::condition => {
         // First condition before any body statements is entry condition
         // Second condition (after body) is exit condition
@@ -1996,11 +2075,42 @@ fn build_loop(pair: Pair<Rule>) -> Result<LoopStmt, String> {
 
   Ok(LoopStmt {
     range,
+    traversal,
     pre_condition,
     body,
     post_condition,
     location,
     comments,
+  })
+}
+
+/// Build a lexicon traversal header (`over <lexicon> with <key> and <value>`).
+fn build_traversal_header(pair: Pair<Rule>) -> Result<LexiconTraversal, String> {
+  let location = location_from_pair(&pair);
+  let mut container = None;
+  let mut key_var = None;
+  let mut value_var = None;
+
+  for inner in pair.into_inner() {
+    match inner.as_rule() {
+      Rule::expression => container = Some(expr_parser::build_expression(inner)?),
+      Rule::single_identifier => {
+        let var = Spanned::new(inner.as_str().to_string(), location_from_pair(&inner));
+        if key_var.is_none() {
+          key_var = Some(var);
+        } else {
+          value_var = Some(var);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  Ok(LexiconTraversal {
+    container: container.ok_or("traversal requires a lexicon expression")?,
+    key_var: key_var.ok_or("traversal requires a key loop variable")?,
+    value_var: value_var.ok_or("traversal requires a value loop variable")?,
+    location,
   })
 }
 

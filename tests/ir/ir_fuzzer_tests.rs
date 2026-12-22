@@ -262,3 +262,95 @@ fn fuzz_comparison_ops_no_panic() {
   builder.ret(eq_result);
   let _module = builder.build();
 }
+
+// ==================== LEXICON FUZZING ====================
+
+#[test]
+fn fuzz_lexicon_operations_no_panic() {
+  let mut builder = IrBuilder::new("fuzz_lexicon");
+
+  let mut text_def = lale::ir::module::StructDef::new("text");
+  text_def.add_field("ptr", IrType::ptr(IrType::I8));
+  text_def.add_field("bytes", IrType::U64);
+  text_def.add_field("chars", IrType::U64);
+  builder.module_mut().add_struct(text_def);
+
+  builder.start_function("test_lexicon", IrType::Void, Linkage::Internal);
+
+  // Fixed-seed key reused by every lexicon instruction.
+  let key_ptr = builder.const_string_ptr("key");
+  let key_len = builder.const_int(IrType::I64, 3);
+  let key_chars = builder.const_int(IrType::I64, 3);
+  let key = builder.build_text_value(key_ptr, key_len, key_chars);
+
+  let value_types = [
+    IrType::I64,
+    IrType::U64,
+    IrType::F64,
+    IrType::Bool,
+    IrType::struct_ref("text"),
+    IrType::optional(IrType::I64),
+    IrType::text_lexicon(IrType::I64),
+  ];
+
+  for value_ty in &value_types {
+    let slot = builder.alloca(IrType::text_lexicon(value_ty.clone()));
+    let empty = builder.lexicon_init(value_ty.clone());
+    builder.store(empty, slot);
+
+    let value = match value_ty {
+      IrType::I64 => builder.const_int(IrType::I64, 42),
+      IrType::U64 => builder.const_uint(IrType::U64, 42),
+      IrType::F64 => builder.const_float(IrType::F64, 1.5),
+      IrType::Bool => builder.const_bool(true),
+      IrType::Struct { name } if name == "text" => {
+        let ptr = builder.const_string_ptr("value");
+        let len = builder.const_int(IrType::I64, 5);
+        let chars = builder.const_int(IrType::I64, 5);
+        builder.build_text_value(ptr, len, chars)
+      }
+      IrType::Optional(inner) if matches!(inner.as_ref(), IrType::I64) => {
+        let inner_val = builder.const_int(IrType::I64, 9);
+        builder.some(inner_val)
+      }
+      IrType::Lexicon { .. } => builder.lexicon_init(IrType::I64),
+      _ => unreachable!("fixed fuzzer value types are handled above"),
+    };
+
+    let _set = builder.lexicon_set(slot, key, value, value_ty.clone());
+    let _exists = builder.lexicon_exists(slot, key, value_ty.clone());
+    let _get = builder.lexicon_get(slot, key, value_ty.clone());
+    let _elements = builder.lexicon_elements(slot);
+    let _slots = builder.lexicon_slot_count(slot);
+
+    let slot_index = builder.const_uint(IrType::U64, 0);
+    let _entry = builder.lexicon_entry_at(slot, slot_index, value_ty.clone());
+
+    let copy = builder.lexicon_copy(slot, value_ty.clone());
+    let copy_slot = builder.alloca(IrType::text_lexicon(value_ty.clone()));
+    builder.store(copy, copy_slot);
+    let _equal = builder.lexicon_equal(slot, copy_slot, value_ty.clone());
+    let _removed = builder.lexicon_remove(slot, key, value_ty.clone());
+
+    builder.destroy(slot, IrType::text_lexicon(value_ty.clone()));
+    builder.destroy(copy_slot, IrType::text_lexicon(value_ty.clone()));
+  }
+
+  // Explicit-key and nested lexicon descriptor types stay printable/parseable.
+  let explicit = IrType::lexicon(IrType::U8, IrType::I64);
+  let _explicit_slot = builder.alloca(explicit);
+
+  builder.ret_void();
+
+  let module = builder.build();
+  lale::ir::verifier::Verifier::verify_module(&module).expect("fuzzed lexicon IR must verify");
+
+  let printed = lale::ir::print_module(&module);
+  let parsed = lale::ir::parse_module(&printed).expect("fuzzed lexicon IR must parse");
+  assert_eq!(
+    lale::ir::print_module(&parsed),
+    printed,
+    "lexicon IR must round-trip through print/parse"
+  );
+  lale::ir::verifier::Verifier::verify_module(&parsed).expect("parsed lexicon IR must verify");
+}

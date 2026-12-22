@@ -215,6 +215,8 @@ When creating or modifying markdown documents, run the following tools in order:
 
 This prevents `prettier` and `markdownlint-cli2` from reformatting or flagging the content.
 
+**Terminology**: All Lale documents follow `doc/terminology.md`, the project's terminology standard. Use **reference** and **take a reference** for Lale's non-owning `ref of T` (not _borrow_/_borrowing_), and prefer **reference value**/**reference variable** over _handle_. Frozen accepted/implemented LDPs and literal Rust APIs or compiler identifiers keep their wording; update draft documents normally.
+
 ## Documentation Philosophy: Explain Specialist Terms on First Use
 
 Lale documentation is written for a technically capable reader who is **not** necessarily trained in compiler construction. The audience is an engineer, scientist, technician, or a technically minded student.
@@ -356,7 +358,7 @@ advises subtracting the smaller value from the larger or guarding the subtractio
 **Detection Rules**:
 
 - If both operands are compile-time constants (literals **or** variables whose value is provably constant and cannot change): compare their values at compile time.
-- If either operand's value is unknown (a parameter, a runtime value, or a variable that was reassigned / address-taken / `ref`-passed / `export`ed / `import`ed): reject conservatively with an explanation to use signed arithmetic.
+- If either operand's value is unknown (a parameter, a runtime value, or a variable that was reassigned / address-taken / referenced with `ref to` / `export`ed / `import`ed): reject conservatively with an explanation to use signed arithmetic.
 - Integer overflow in `+`/`-`/`*`/`⋅` (signed and unsigned) on **constant** operands is detected at compile time via `check_integer_overflow` (folds `expr_const_value_typed` → `const_eval`; rejects `EvalResult::Trap`). Non-constant operands trap at runtime (`CheckedAdd`/`CheckedMul`); `--unchecked-overflow` disables both.
 
 ### No Default Type Assumptions

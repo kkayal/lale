@@ -370,6 +370,37 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
     });
   }
 
+  fn visit_lexicon_assign(&mut self, assign: &LexiconAssignStmt) {
+    self.print_node("LexiconAssign", &assign.location);
+
+    self.with_indent(|printer| {
+      printer.print_attached_comments(&assign.comments);
+
+      printer.print_label("container");
+      printer.with_indent(|p| p.visit_expr(&assign.container));
+
+      printer.print_label("key");
+      printer.with_indent(|p| p.visit_expr(&assign.key));
+
+      printer.print_label("value");
+      printer.with_indent(|p| p.visit_expr(&assign.value));
+    });
+  }
+
+  fn visit_lexicon_remove(&mut self, remove: &LexiconRemoveStmt) {
+    self.print_node("LexiconRemove", &remove.location);
+
+    self.with_indent(|printer| {
+      printer.print_attached_comments(&remove.comments);
+
+      printer.print_label("container");
+      printer.with_indent(|p| p.visit_expr(&remove.container));
+
+      printer.print_label("key");
+      printer.with_indent(|p| p.visit_expr(&remove.key));
+    });
+  }
+
   fn visit_compound_assign(&mut self, compound: &CompoundAssignStmt) {
     self.print_node("CompoundAssign", &compound.location);
 
@@ -407,12 +438,21 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
   }
 
   fn visit_value_at_assign(&mut self, value_at: &ValueAtAssignStmt) {
-    self.print_node("ValueAtAssign", &value_at.location);
+    let label = if value_at.is_unsafe {
+      "UnsafeValueAtAssign"
+    } else {
+      "ValueAtAssign"
+    };
+    self.print_node(label, &value_at.location);
 
     self.with_indent(|printer| {
       printer.print_attached_comments(&value_at.comments);
 
-      printer.print_label("pointer");
+      printer.print_label(if value_at.is_unsafe {
+        "pointer"
+      } else {
+        "reference"
+      });
       printer.with_indent(|p| p.visit_expr(&value_at.pointer));
 
       printer.print_label("value");
@@ -662,6 +702,19 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
 
     self.with_indent(|printer| {
       printer.print_attached_comments(&loop_stmt.comments);
+      if let Some(traversal) = &loop_stmt.traversal {
+        printer.print_node("traversal", &traversal.location);
+        printer.with_indent(|p| {
+          p.print_leaf("key_var", &traversal.key_var.node, &traversal.key_var.span);
+          p.print_leaf(
+            "value_var",
+            &traversal.value_var.node,
+            &traversal.value_var.span,
+          );
+          p.print_label("container");
+          p.with_indent(|pp| pp.visit_expr(&traversal.container));
+        });
+      }
       if let Some(range) = &loop_stmt.range {
         printer.print_node("range", &range.location);
         printer.with_indent(|p| p.visit_range(range));
@@ -1001,6 +1054,38 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
     });
   }
 
+  fn visit_lexicon_literal(&mut self, lit: &LexiconLiteral) {
+    self.print_node("LexiconLiteral", &lit.location);
+
+    self.with_indent(|p| {
+      for entry in &lit.entries {
+        p.print_node("entry", &entry.location);
+        p.with_indent(|pp| {
+          pp.print_label("key");
+          pp.with_indent(|ppp| ppp.visit_expr(&entry.key));
+          pp.print_label("value");
+          pp.with_indent(|ppp| ppp.visit_expr(&entry.value));
+        });
+      }
+    });
+  }
+
+  fn visit_key_in(&mut self, key_in: &KeyInExpr) {
+    self.print_node("KeyIn", &key_in.location);
+
+    self.with_indent(|p| {
+      p.print_label("container");
+      p.with_indent(|pp| pp.visit_expr(&key_in.container));
+      p.print_label("key");
+      p.with_indent(|pp| pp.visit_expr(&key_in.key));
+    });
+  }
+
+  fn visit_exists(&mut self, expr: &Expr) {
+    self.print_node("Exists", &SourceLocation::dummy());
+    self.with_indent(|p| p.visit_expr(expr));
+  }
+
   fn visit_fn_call_expr(&mut self, fn_call: &FnCall) {
     let target = fn_call.target.node.join(".");
     self.print_node(&format!("FnCallExpr({})", target), &fn_call.location);
@@ -1088,6 +1173,13 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
 
   fn visit_type_name(&mut self, type_name: &TypeName) {
     let mut desc = format!("{:?}", type_name.base_type);
+    if let (Some(key), Some(value)) = (&type_name.lexicon_key, &type_name.lexicon_value) {
+      let key =
+        crate::semantic_analysis::type_compatibility::TypeInference::type_name_to_string(key);
+      let value =
+        crate::semantic_analysis::type_compatibility::TypeInference::type_name_to_string(value);
+      desc = format!("lexicon of {key} to {value}");
+    }
     if !type_name.array_dimensions.is_empty() {
       // Build string representation of array dimensions from expression literals
       let dims = type_name
@@ -1105,19 +1197,36 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
         .join("][");
       desc = format!("{}[{}]", desc, dims);
     }
+    // Render the ownership wrapper chain from innermost to outermost so the
+    // printer shows `ref of view of T` distinctly from `ref of ref of T`.
+    for wrapper in type_name.ownership_chain().iter().rev() {
+      match wrapper {
+        TypeOwnership::Owned => {}
+        TypeOwnership::Ref { readonly } => {
+          let prefix = if *readonly {
+            "readonly ref of "
+          } else {
+            "ref of "
+          };
+          desc = format!("{prefix}{desc}");
+        }
+        TypeOwnership::View { readonly } => {
+          let prefix = if *readonly {
+            "readonly view of "
+          } else {
+            "view of "
+          };
+          desc = format!("{prefix}{desc}");
+        }
+      }
+    }
     self.print_node(&format!("type: {}", desc), &type_name.location);
   }
 
   fn visit_parameter(&mut self, param: &Parameter) {
     let mut desc = param.name.node.clone();
-    match param.pass_mode {
-      ParameterPassMode::ByValue => {}
-      ParameterPassMode::ByValueExplicit => {
-        desc = format!("copy {}", desc);
-      }
-      ParameterPassMode::ByRef => {
-        desc = format!("ref {}", desc);
-      }
+    if param.pass_mode.is_explicit_copy() {
+      desc = format!("copy {}", desc);
     }
     self.print_node(&format!("param: {}", desc), &param.location);
 

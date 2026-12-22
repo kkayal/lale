@@ -6,6 +6,8 @@
 
 This document describes the internal architecture of the Lale compiler for developers who want to understand, maintain, or extend the compiler. It also serves to onboard new contributors.
 
+> **Terminology:** Terms in this document follow the [Lale Terminology](terminology.md) guide, the project’s terminology standard for Lale documents. For an illustrated explanation of the source-level terms used here — variable, binding, storage slot, origin, descriptor, reference, copy, and move — read it. The terminology guide is non-normative for language rules and may lag behind the normative specifications; where the two differ, this document and the other normative sources win.
+
 ---
 
 ## Table of Contents
@@ -43,6 +45,7 @@ This document describes the internal architecture of the Lale compiler for devel
      - [4.5.8 SQLite‑Backed Symbol Table](#458-sqlitebacked-symbol-table)
      - [4.5.9 Database Infrastructure for Path Names](#459-database-infrastructure-for-path-names)
      - [4.5.10 Array Operators](#4510-array-operators)
+     - [4.5.11 Lexicon Types and Traversal Analysis](#4511-lexicon-types-and-traversal-analysis)
    - 4.6 [Module System](#46-module-system)
      - [`use` vs. `import`](#use-vs-import)
      - [Module Resolution](#module-resolution)
@@ -68,6 +71,7 @@ This document describes the internal architecture of the Lale compiler for devel
    - 4.8 [Interpreter Backend](#48-interpreter-backend)
      - [Design: Split Representation](#design-split-representation)
      - [Memory Layout: The Lale ABI](#memory-layout-the-lale-abi)
+     - [Lexicon Runtime: Descriptor, Algorithm, and Invariants](#lexicon-runtime-descriptor-algorithm-and-invariants)
      - [Allocation and Leak Detection](#allocation-and-leak-detection)
      - [Stack Frame Reclamation](#stack-frame-reclamation)
      - [Bounds Checking](#bounds-checking)
@@ -103,7 +107,7 @@ This document describes the internal architecture of the Lale compiler for devel
    - 5.14a [The `text` Type](#514a-the-text-type)
    - 5.14b [`text` Compiler-Managed Memory: A Deliberate Design Compromise](#514b-text-compiler-managed-memory-a-deliberate-design-compromise)
    - 5.14c [Fat Text (`ptr` + `bytes`): Why Not Null‑Terminated?](#514c-fat-text-ptr-bytes-fat-pointer-with-ffi-nulltermination)
-   - 5.14d [Function Parameter Passing: Copy by Value, `copy`, and `ref`](#514d-function-parameter-passing-copy-by-value-copy-and-ref)
+   - 5.14d [Function Parameter Passing: Copy by Value, `copy`, and Reference Values](#514d-function-parameter-passing-copy-by-value-copy-and-reference-values)
    - 5.14e [The `binary` Type and the `byte` Type](#514e-the-binary-type-and-the-byte-type)
    - 5.15 [Semantic Conversions: Numeric‑to‑Character](#515-semantic-conversions-numerictocharacter)
    - 5.16 [Read as String, Convert Explicitly](#516-read-as-string-convert-explicitly)
@@ -116,6 +120,7 @@ This document describes the internal architecture of the Lale compiler for devel
    - 5.23 [Field Encapsulation via `private`](#523-field-encapsulation-via-private)
    - 5.24 [`switch` — Value Comparison and Enum Matching](#524-switch-value-comparison-and-enum-matching)
    - 5.25 [Integer Overflow Traps by Default](#525-integer-overflow-traps-by-default)
+   - 5.31 [The `lexicon` Container](#531-the-lexicon-container)
 6. [Error Catalog](#6-error-catalog)
 7. [Appendices](#7-appendices)
    - [Adding a New Language Feature](#adding-a-new-language-feature)
@@ -726,10 +731,12 @@ The `SemanticAnalyzer` performs static analysis to enforce type safety, physical
 src/semantic_analysis/
 ├── mod.rs               # Module exports and public API
 ├── analyzer.rs          # Core SemanticAnalyzer implementing AstVisitor
+├── c_abi.rs             # C-ABI export type rules (rejects lexicons and other non-C types)
 ├── const_eval.rs        # Typed binary folding for compile-time constant evaluation
 ├── const_value.rs       # Compile-time constant value and SQLite (de)serialization
 ├── error_types.rs       # Error types and reporting infrastructure
 ├── expression_analysis.rs # Expression utilities and pointer detection
+├── lexicon_effects.rs   # Interprocedural effect summaries for traversal and freeze checks
 ├── memory_safety.rs     # Memory safety validation for pointer and cast operations
 ├── module_resolver.rs   # Module resolution: discovery, DAG, circular-import detection
 ├── qualified_names.rs   # Qualified-name natural keys for the symbol-table schema
@@ -902,38 +909,60 @@ The semantic analyzer detects escaping pointers and reports errors; raw `allocat
 
 Lale uses a single `pointer` primitive rather than typed pointers. The full design rationale is given in Section 5.14 (Raw Pointers Only). In brief: the semantic analyzer tracks the pointed‑to type via the `pointer_to_type` field, but the programmer works with an opaque pointer type that carries no type annotation, keeping the language simple while still allowing compile‑time validation of bit widths and semantics at dereference.
 
-##### Borrowing Long-Lived Storage (References)
+##### References to Long-Lived Storage
 
-A **reference** (`ref of T`, LDP-0003 §3.1.4) is a non-owning handle that carries a
-copy of its origin's descriptor. Like a raw pointer, it never escapes the function
-that creates or receives it. Taking a reference to **long-lived storage** — a
-module global, or a test-suite variable, which plays the global role inside its
-suite (§4.5.7c) — needs a stronger proof: a write in _another_ function can replace
-the storage after the borrowing function's per-function freeze pass has finished.
+A **reference** (`ref of T`, LDP-0003 §3.1.4, LDP-0013 §3.1.4) is a non-owning
+reference value. Every reference value is represented as an **8-byte pointer**
+(`IrType::Reference`): for count-carrying targets (`array of T`, `text`,
+`binary`) it points at a materialised copy of the origin's descriptor, and for
+storage targets (scalars, `pointer`, `type`, enum, optional, and `lexicon`) it
+points at the origin's storage slot. Like a raw pointer, a reference never
+escapes the function that creates or receives it.
 
-`ref to <origin>` is accepted only when all three conditions hold:
+**Escape.** Returning a reference, or storing it in long-lived storage (a module
+global or a test-suite variable), is rejected; the rule is transitive through a
+`type`, enum, optional, array, or lexicon that carries one. Collections cannot
+hold references (`array of ref of T` and `lexicon of text to ref of T` are
+rejected), while a single `type` field may hold a reference. Returning a
+reference received as a parameter or returned by FFI is also rejected.
 
-1. **Internal linkage.** Exported and imported globals are never borrowable,
-   because no single module can prove their stability.
+**Long-lived storage eligibility.** Taking a reference to **long-lived
+storage** — a module global, or a test-suite variable, which plays the global
+role inside its suite (§4.5.7c) — differs by target kind:
+
+- A **storage reference** may point at any global or imported variable of a
+  storage-target type. The slot address is stable for the whole run and
+  reassignment updates the same slot, so no whole-module replacement proof is
+  needed; writes through the reference reach the current value in the slot.
+- A **count-carrying reference** freezes its origin only according to the
+  per-function `taken` mark. A write in _another_ function can replace the
+  storage after that pass has finished, so `ref to <origin>` is accepted only
+  when all three conditions hold:
+
+1. **Internal linkage.** No count-carrying reference may be taken to an
+   exported or imported global, because no single module can prove its
+   stability.
 2. **Never exposed.** The storage is never address-taken (`pointer to x`), never
-   passed as a `ref` argument, and never exported or imported. The symbol table's
-   `is_shared` flag records exactly this exposure: a callee reached through `ref`
-   may replace the storage, and the compiler does not analyse callee bodies
-   inter-procedurally.
-3. **Never replaced at or above the borrowed path.** A whole-module pass
-   collects every write into long-lived storage as it analyses the module; the
-   borrow is rejected when a recorded write path is the borrowed path or an
-   **ancestor** of it. A write to a _descendant_ is permitted.
+   exported or imported, and no call can replace it through a reference
+   argument. The symbol table's `is_shared` flag records address-taken/export/
+   import exposure, and the whole-module pass composes callee replacement
+   summaries through reference arguments, so a recorded replacement path rejects
+   the reference.
+3. **Never replaced at or above the referenced path.** A whole-module pass
+   collects every write into long-lived storage as it analyses the module;
+   taking the reference is rejected when a recorded write path is the referenced
+   path or an **ancestor** of it. A write to a _descendant_ is permitted.
 
 The path rule is deliberately **structural**, matching the reference freeze rule
-of LDP-0003 §3.1.4: writing an element neither moves the buffer nor changes the
-count, so it does not invalidate a reference to the enclosing array. Descendant
-writes matter only to a reference that names the written sub-object itself.
+of LDP-0013 §3.1.4: writing an element neither moves the buffer nor changes the
+count, so it does not invalidate a count-carrying reference to the enclosing
+array. Descendant writes matter only to a reference that names the written
+sub-object itself.
 
-**What the rule permits.** A borrow is legal when no recorded write replaces the
-borrowed object or one of its ancestors:
+**What the rule permits.** A count-carrying reference is legal when no recorded
+write replaces the referenced object or one of its ancestors:
 
-| Borrow                      | Write         | Result                                              |
+| Reference                   | Write         | Result                                              |
 | --------------------------- | ------------- | --------------------------------------------------- |
 | `ref to g`                  | `g = …`       | **rejected** (the whole variable is an ancestor)    |
 | `ref to g`                  | `g[1] = v`    | allowed (descendant write)                          |
@@ -945,62 +974,65 @@ borrowed object or one of its ancestors:
 | `ref to g[i]` (runtime `i`) | `g[2] = …`    | **rejected** (an unknown index matches any element) |
 
 **Which statements record a write.** Each statement that writes into long-lived
-storage contributes the path it can replace. A borrow is rejected when a recorded
-path is the borrowed path or a prefix of it; a longer recorded path writes
-_inside_ the borrowed object and is allowed.
+storage contributes the path it can replace. Taking the reference is rejected
+when a recorded path is the referenced path or a prefix of it; a longer recorded
+path writes _inside_ the referenced object and is allowed.
 
-| Statement                      | Recorded path | Note                                        |
-| ------------------------------ | ------------- | ------------------------------------------- |
-| `g = v`, `g = nothing`         | `g`           | whole-variable replacement                  |
-| `grow g by n`, `shrink g by n` | `g`           | the descriptor moves or is rebuilt          |
-| `grow dimension d of g by n`   | `g`           | one descriptor covers the whole rectangle   |
-| `s.items = v`                  | `s.items`     | field replacement                           |
-| `g[1] = v`, `g[1] += v`        | `g[1]`        | element replacement                         |
-| `grow g[1] by n`               | `g[1]`        | jagged-row replacement                      |
-| `s.items[1] = v`               | `s.items[1]`  | element inside a field                      |
-| `g[i] = v` (runtime `i`)       | `g[?]`        | an unknown index matches any index          |
-| read, `copy of`, by-value call | —             | nothing is replaced                         |
-| `r[1] = v` through `ref to g`  | —             | element write through the copied descriptor |
+| Statement                      | Recorded path | Note                                      |
+| ------------------------------ | ------------- | ----------------------------------------- |
+| `g = v`, `g = nothing`         | `g`           | whole-variable replacement                |
+| `grow g by n`, `shrink g by n` | `g`           | the descriptor moves or is rebuilt        |
+| `grow dimension d of g by n`   | `g`           | one descriptor covers the whole rectangle |
+| `s.items = v`                  | `s.items`     | field replacement                         |
+| `g[1] = v`, `g[1] += v`        | `g[1]`        | element replacement                       |
+| `grow g[1] by n`               | `g[1]`        | jagged-row replacement                    |
+| `s.items[1] = v`               | `s.items[1]`  | element inside a field                    |
+| `g[i] = v` (runtime `i`)       | `g[?]`        | an unknown index matches any index        |
+| read, `copy of`, by-value call | —             | nothing is replaced                       |
+| `r[1] = v` through `ref to g`  | —             | element write through the descriptor copy |
 
 Two rows need their own explanation:
 
 - **An unknown index matches any index, in both directions.** `ref to g[i]` with a
   runtime `i` is rejected when any write replaces a `g[<constant>]`, and a write
-  `g[i] = v` with a runtime `i` rejects a borrow of any `g[<constant>]`.
-- **A write through a reference is not a replacement.** `r` is a local copy of
-  the descriptor whose `ptr` addresses `g`'s payload, so `r[1] = v` changes an
-  element in place: it neither moves the buffer nor changes the count. The write
-  is recorded against the local `r`, not against `g`, so a borrow of `g` stays
-  valid.
+  `g[i] = v` with a runtime `i` rejects a reference to any `g[<constant>]`.
+- **A write through a reference is not a replacement.** `r` is an 8-byte
+  reference value pointing at a descriptor copy whose `ptr` addresses `g`'s
+  payload, so `r[1] = v` changes an element in place: it neither moves the buffer
+  nor changes the count. The write is recorded against the local `r`, not against
+  `g`, so a reference to `g` stays valid.
 
-Exposure is separate from the path rule: passing `g` by `ref`, taking
-`pointer to g`, or exporting or importing it records no write, but it sets
-`is_shared`, which rejects every borrow rooted at `g` (condition 2 above),
+Exposure is separate from the path rule: taking `pointer to g`, exporting or
+importing `g`, or a call whose reference argument can replace it records no
+direct write, but it sets `is_shared` or contributes a replacement path, which
+rejects every count-carrying reference rooted at `g` (condition 2 above),
 whatever this table permits.
 
 The analysis is **conservative** in ways that are documented rather than silent:
 
-- It is **order-free**: a write that happens before the borrow still disqualifies
-  the global, because the rule is “provably never replaced or resized”, not “not
-  replaced after this point” (LDP-0003 §8.1.2).
-- **Exposure disqualifies absolutely**: a global whose address is ever taken, or
-  that is ever passed by `ref`, is un-borrowable even when no write is visible.
+- It is **order-free**: a write that happens before the reference is taken still
+  disqualifies the global, because the rule is “provably never replaced or
+  resized”, not “not replaced after this point” (LDP-0003 §8.1.2).
+- **Exposure disqualifies absolutely**: no count-carrying reference may be taken
+  to a global whose address is ever taken or that is ever exported or imported,
+  even when no write is visible.
 - The scan is **per module** and needs no cross-module pass: exported and
   imported globals are rejected categorically, so no other module can invalidate
-  a borrow that survives the check.
+  a reference that survives the check.
 
-A reference carried inside a `type` value (`Holder(ref to xs)`) is a **binding**
-too. The freeze walk descends into constructor arguments and member/index chains,
-so the origin is frozen exactly as for a direct `ref to` binding. A **transient**
+A **count-carrying** reference carried inside a `type` value (`Holder(ref to
+xs)`) is a **binding** too. The freeze walk descends into constructor arguments
+and member/index chains, so the origin is frozen exactly as for a direct `ref
+to` binding; a storage reference does not freeze its origin. A **transient**
 reference — an ordinary call argument, or the operand of `copy of` — is consumed by
 the expression and does not freeze its origin.
 
-Implementation: `SemanticAnalyzer::record_shared_borrow` records each `ref to`,
-`record_shared_mutation` records each write into `SharedStorageId` storage, and
-`check_shared_storage_borrows` runs at the end of the module's visit (after all
-functions, so the write set is complete). `SharedStorageId` distinguishes the
-module scope from each named suite scope, keeping suites isolated
-(`§4.5.7c`).
+Implementation: `SemanticAnalyzer::record_shared_borrow` records each
+count-carrying `ref to`, `record_shared_mutation` records each write into
+`SharedStorageId` storage, and `check_shared_storage_borrows` runs at the end of
+the module's visit (after all functions, so the write set is complete).
+`SharedStorageId` distinguishes the module scope from each named suite scope,
+keeping suites isolated (`§4.5.7c`).
 
 #### 4.5.6 Unit Analysis
 
@@ -1084,8 +1116,8 @@ the SQLite `variables` table as three columns:
 
 - `const_value` (the serialized value, `NULL` when unknown) — the _current_ known value, updated
   on every write;
-- `is_shared` (TRUE once the storage could be mutated out of the compiler's sight — `pointer to`,
-  `ref`, or `export`/`import`) — sticky;
+- `is_shared` (TRUE once the storage could be mutated out of the compiler's sight — `pointer to`
+  or `export`/`import`) — sticky;
 - `is_reassigned` (TRUE once the variable is assigned with `=` / `+=` etc.) — sticky.
 
 These give rise to **two** derived predicates, both exposed by the `variable_constants` view:
@@ -1098,20 +1130,20 @@ These give rise to **two** derived predicates, both exposed by the `variable_con
   is what IR constant propagation reads (`lookup_effectively_constant_value`).
 
 The distinction matters because `const_value` is flow-sensitive: it is written on a `var`
-definition or a straight-line assignment and cleared — or the variable is marked shared — the
-moment any of the following could let it change:
+definition or a straight-line assignment and cleared — or the variable is marked shared or
+reassigned — the moment any of the following could let it change:
 
 - a plain assignment (`x = …`) or a compound assignment (`x += …`, `x /= …`) _inside a branch or
   loop body_ (the value is unknown at the join, so it is conservatively cleared rather than
   re-established; it is also marked `is_reassigned`);
 - taking its address with `pointer to x` (a pointer can write through the address);
-- passing it as a `ref` argument (the callee holds a mutable view of the caller's variable);
+- taking a reference to it with `ref to x` (a writable `ref of T` can write through the origin);
 - being declared `export` or `import` (shared with another module or with C/FFI, hence mutable
   out of the compiler's sight).
 
 `is_shared` and `is_reassigned` are sticky: once set, no later write can unset them. `arr[i]` and
 `p.field` are unwrapped to their root variable (`lvalue_root_name`), so `pointer to arr[i]` or
-passing an element by `ref` invalidates the whole aggregate.
+referencing an element invalidates the whole aggregate.
 
 A `var` defined in sibling branches of the same construct is a **join**: its value may differ
 across branches, so it is conservatively treated as non-constant after the join (even if both
@@ -1432,7 +1464,7 @@ CREATE TABLE variables (
   is_global BOOLEAN NOT NULL DEFAULT 0,
   is_parameter BOOLEAN NOT NULL DEFAULT 0,
   param_index INTEGER,
-  pass_mode TEXT NOT NULL DEFAULT 'copy',
+  pass_mode TEXT NOT NULL DEFAULT 'copy',  -- 'copy' | 'copy_explicit'; legacy 'ref' rows load as by-value
   linkage TEXT NOT NULL DEFAULT 'Internal',
   visibility TEXT NOT NULL DEFAULT 'Private',
   storage_class TEXT NOT NULL DEFAULT 'Auto',
@@ -1495,6 +1527,8 @@ CREATE TABLE metadata (
 --   variables(simple_name), type_defs(module_path),
 --   type_def_fields(type_def_qualified_name)
 ```
+
+**Parameter `pass_mode`.** The column persists only a parameter's copy annotation: `copy` (no modifier) or `copy_explicit` (`copy`). Every parameter is passed by value (LDP-0012 §3.1); there is no `ref` pass mode. Legacy rows storing `ref` are mapped to `ParameterPassMode::ByValue` on load, and the parser no longer accepts a `ref` parameter modifier.
 
 #### 4.5.9 Database Infrastructure for Path Names
 
@@ -1623,6 +1657,145 @@ has no unary `-`.
 **Units.** Because the rule is "the scalar operation applies per element", the
 existing unit rules already cover arrays: `+` and `-` require equal units and
 keep them, `/` divides them, and scalar `*` multiplies them.
+
+#### 4.5.11 Lexicon Types and Traversal Analysis
+
+A **lexicon** is the built-in associative container of LDP-0005: a mapping in
+which each entry is keyed by a runtime `text` value and carries a value of one
+declared type. (An _associative container_ stores entries under computed keys
+rather than at numeric positions.) The source type is `lexicon of <key> to
+<value>`; the symbol table stores the same canonical string. The AST keeps the
+key type even though 1.0.0 restricts it to `text`, so a diagnostic can name an
+offending non-`text` key. `TypeInference::types_compatible` requires identical
+lexicon types, and `is_lexicon_type_str` / `lexicon_type_parts` in
+`type_compatibility.rs` are the shared helpers used by semantic analysis, unit
+computation, C-ABI checking, and IR generation.
+
+**Type and unit rules.**
+
+| Rule                                                                                                | Where / diagnostic                                                                                                                                                                                                                                                     |
+| --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Key type must be `text` in 1.0.0                                                                    | `visit_type_name` and key-in analysis; reports the 1.0.0 restriction and the offending type                                                                                                                                                                            |
+| Value type must not be or contain `ref` or `view`                                                   | `visit_type_name`: `type_contains_reference` and `type_name_contains_view` walk arrays, lexicons, structs, and enums                                                                                                                                                   |
+| `ref of lexicon` / `readonly ref of lexicon`                                                        | valid 1.0.0 reference types (LDP-0012/LDP-0013); `ref of ref of T` and `ref of view of T` are rejected by `validate_reference_source`; lexicon reference targets are storage slots                                                                                     |
+| Readonly reference mutation                                                                         | `visit_lexicon_assign` / `visit_lexicon_remove` reject insertion, overwrite, and removal through a `readonly ref of lexicon`                                                                                                                                           |
+| Whole-lexicon replacement through a reference                                                       | `visit_value_at_assign` / `try_generate_value_at_assign` reject `value at r = other` when the reference target is a lexicon                                                                                                                                            |
+| Reference receivers                                                                                 | `lexicon_parts_with_reference` / `is_lexicon_type_str_through_reference` accept reads, membership, `.elements`, traversal, and writable content mutation through a reference receiver                                                                                  |
+| Empty literal `{}` needs a lexicon context                                                          | `visit_var_def` / `visit_assign`; the declaration or assignment target supplies the key and value types (criterion 11)                                                                                                                                                 |
+| Duplicate compiler-resolvable literal key                                                           | `visit_lexicon_literal`; constant text variables and folded `~` concatenations are resolved, not only plain string literals                                                                                                                                            |
+| Literal entries must match the value type and unit                                                  | every entry is checked against the declaration's unit (or the first concrete entry unit when no declaration unit exists), not only the first entry                                                                                                                     |
+| `key in lex` yields `T?` (nested optionals preserved), requires a `text` key and a lexicon receiver | `visit_key_in`; an undefined key variable uses the ordinary undefined-variable diagnostic                                                                                                                                                                              |
+| `key in lex exists` is the only boolean membership form                                             | `visit_exists`; a bare read in a condition gets the ordinary `Condition must be boolean` diagnostic                                                                                                                                                                    |
+| Mutation receiver must be a mutable lvalue                                                          | `visit_lexicon_assign` / `visit_lexicon_remove`; a by-value call result or a literal is rejected                                                                                                                                                                       |
+| `.elements` is read-only `u64 in <elements>`                                                        | `visit_member_access` / `UnitComputer`; every other member is rejected; `[...]` indexing is rejected in `visit_array_index`; a quoted key after `.` is a parse error                                                                                                   |
+| Only `==` and `!=` are defined on a lexicon                                                         | `check_binary_type_compatibility`; equality requires the same lexicon type on both sides and a value type with a defined `==` (`binary` and aggregates carrying it are rejected; scalars, optionals, arrays, structs/enums with equality, and nested lexicons qualify) |
+| Module-level lexicon initializer must be a compile-time constant; `unsafe decl` is rejected         | `is_constant_initializer`; the declaration is diagnosed before IR generation                                                                                                                                                                                           |
+| C FFI rejects lexicons                                                                              | `import fn`: `visit_fn_signature` / `type_contains_lexicon`; `export C fn`: `c_abi.rs::c_abi_type_problem`; both reject a lexicon nested in a struct, enum, optional, or array                                                                                         |
+
+`UnitComputer::expr_unit` gives `.elements` the `elements` unit and propagates a
+lexicon's declaration unit to reads and to the traversal's value variable.
+`type_owns_heap_data` in the analyzer and IR generation knows lexicons, including
+enum variants whose payload carries one, so copying and destruction follow the
+owning-value rules.
+
+**Traversal stability and receiver freeze.** A _structural mutation_ of a
+lexicon is an insertion or overwrite, a removal, or a replacement of the whole
+lexicon. Because a traversal walks the entry buffer in order, a structural
+mutation of the traversed lexicon inside its own `loop over` would invalidate the
+walk; it is therefore a compile-time error (LDP-0005 §3.5). The analysis has a
+direct part and an interprocedural part.
+
+**Direct rules.** `SemanticAnalyzer` keeps a stack of active traversals
+(`ActiveTraversal { path, location }`) while analyzing a loop body. A mutation
+whose `StoragePath` resolves to the traversed lexicon or its containing storage
+is rejected with a diagnostic that names both the mutation site and the traversal
+header location, and proposes copying the lexicon, mutating the copy, and writing
+it back after `end loop`. `StoragePath` is a root variable plus a sequence of
+field names and array indices; an unknown runtime index matches any index, which
+makes the match conservative. Reads, writes to loop variables, and operations on
+a different lexicon are allowed.
+
+**Interprocedural effect summaries.** `src/semantic_analysis/lexicon_effects.rs`
+answers the two independent questions of LDP-0005 §3.5 for every call inside an
+active traversal:
+
+- **Q1 — explicit reference mutation.** Does the callee structurally mutate a
+  lexicon reached through a reference-typed parameter? A summary records which
+  reference parameter positions a function may mutate, following transitive
+  reference forwarding and recursive call chains. A by-value argument answers Q1
+  "no" for that argument, because the callee receives an independent copy. A
+  reference parameter is an ordinary by-value parameter whose type is
+  `ref of lexicon` or `readonly ref of lexicon` (LDP-0012); it is not a pass
+  mode.
+- **Q2 — global mutation.** Can the callee or any reachable function mutate the
+  traversed lexicon through a global variable? Q2 is independent of the
+  parameter-passing mode: a by-value call that reaches the traversed lexicon
+  through a global is rejected exactly like a call with a reference argument.
+  When the traversed lexicon is a global, a call to an imported or otherwise
+  opaque function carries an unknown-global effect and fails Q2; every reference
+  parameter of an imported function is also treated as possibly mutated.
+
+Summaries are the least fixed point over the statically resolved call graph: start
+with every function's own direct mutations, then repeatedly propagate callee
+effects to callers (including recursive and mutually recursive cycles) until a
+pass adds nothing. (A _fixed point_ is a stable assignment of summaries in which
+one more propagation changes nothing.) A recursive chain that never reaches a
+mutation is proven safe; a chain ending in a mutation propagates the mutation to
+its callers. (A _call graph_ is the graph whose nodes are functions and whose
+edges are call sites; the analysis reasons about call sites, not runtime control
+flow.) The scope is the whole program: functions and globals in `use`d dependency
+modules belong to the call graph and the global set (criterion 36). A call the
+analysis cannot prove safe is rejected at the call site, naming the reason
+(reference parameter name or global name) and the active traversal.
+
+**Receiver freeze.** The same summary machinery enforces the freeze rule for
+mutations (`key in lex = value`, `remove key from lex`; LDP-0005 §2.2.1,
+criteria 9 and 51). While the analyzer visits a mutation's operands it records
+the receiver storage path as frozen (`active_receiver_freezes`):
+
+- For a simple receiver variable, the path is frozen from receiver capture until
+  the operation completes; a call whose summary can replace that variable —
+  directly, through a transitive reference, or through a global — is rejected
+  at the call site with a freeze-violation diagnostic.
+- For a **reference receiver** (`ref of lexicon` or `readonly ref of lexicon`),
+  the receiver variable is frozen as above **and** the origin storage slot it
+  addresses is frozen from receiver evaluation through operation completion —
+  the operation-scoped **origin-slot freeze** (LDP-0005 §2.2.1, rev 38).
+  Replacing the value at that slot during key or value operand evaluation,
+  directly or through a call whose conservative summary can reach the
+  replacement, is a compile-time freeze violation. An unknown-origin reference
+  conservatively freezes any slot of the target type. The freeze is
+  operation-scoped and does not set the function-scoped `taken` mark; reads and
+  membership tests do not freeze the slot (criterion 10).
+- For a compound receiver `arr[i]`, the outer array path is frozen from the
+  beginning of receiver evaluation (before the index expression), and the
+  selected element path is frozen once the element is selected. Replacement
+  writes at a provably different constant slot are allowed; a replacement at an
+  unknown index, a resize, or a rebind is rejected. Content mutation of the
+  captured lexicon is a permitted operand side effect, so it is not a
+  replacement write in the summary.
+
+The freeze matching is the same conservative path-prefix rule as the traversal
+check (`StoragePath::overwrites`).
+
+**Definite initialization after traversal.** Because a traversal body may run
+zero times, the loop variables are definitely assigned after `end loop` only when
+the traversed lexicon is provably non-empty at the traversal point (criterion
+30). `FlowState::nonempty_lexicons` records local lexicon variables initialized
+from a non-empty literal; a direct mutation, resize, reassignment, or a call that
+could mutate the lexicon clears the fact, and branch joins intersect it (a proof
+that holds on only one branch does not survive). At the loop, the analyzer checks
+the receiver expression with `is_provably_nonempty_lexicon`: a non-empty literal
+or a variable carrying the fact proves the loop variables assigned; anything else
+(including an rvalue receiver and, in practice, a global lexicon because any
+reachable call clears Q2) puts them in `branch_only_vars`, so later reads get the
+ordinary uninitialized-variable diagnostic.
+
+**AOT and shared-analysis contract (IV-2).** All of these checks run in semantic
+analysis, shared by the interpreter and a future AOT front end; no runtime
+generation stamp or per-iteration check exists. A program that compiles therefore
+cannot exhibit traversal invalidation or a frozen-receiver violation on either
+execution path (criterion 39), and the diagnostics are the same by construction.
 
 ### 4.6 Module System
 
@@ -1775,12 +1948,24 @@ written explicitly as top-level code in the entry point. Tests use the dedicated
 **Global cleanup belongs to the entry point.** A non-root module's synthetic
 `main` — which carries its own global cleanup — is not merged into the root, so
 its epilogue never runs. The root module's epilogue is the single program-end
-cleanup: it destroys the dynamic-array payloads and frees the `text` / `binary`
-buffers of every global in the merged module, including globals merged from
-imported modules. `Import` placeholders are skipped and candidates are
-deduplicated by `GlobalId`. This is what lets an importing module resize or
-reassign an exported global without leaking the replacement payload (LDP-0003
-§2.1.6).
+cleanup: it destroys the dynamic-array payloads and lexicon descriptors (with
+their live entries and both buffers) and frees the `text` / `binary` buffers of
+every global in the merged module, including globals merged from imported
+modules. `Import` placeholders are skipped and candidates are deduplicated by
+`GlobalId`. This is what lets an importing module resize or reassign an exported
+global without leaking the replacement payload (LDP-0003 §2.1.6).
+
+**Module-level lexicons.** A lexicon global follows the compile-time-constant
+initializer rule of §5.29, but it is never folded into static data (LDP-0005 §2,
+criterion 27 / IV-1). Its normal runtime representation — the 56-byte descriptor
+plus its entry and index buffers — is built once at module load by load-time
+construction code, in dependency order, before top-level code runs. Non-root user
+modules are generated and merged in dependency order (`compilation_order` in
+`src/main.rs`, §4.6); the root module is generated last. A failed allocation
+during construction is fatal: the partial descriptor is destroyed and the
+generated fail-fast diagnostic aborts before top-level code runs, so no
+partially initialized global becomes observable and no error-stack continuation
+occurs. `unsafe decl` is rejected for a lexicon; `{}` declares an empty one.
 
 **Every module is generated against the merged prelude.** A non-root module's IR
 is built with the module merged so far as its base and with the standard-library
@@ -1918,13 +2103,18 @@ pub enum IrType {
     Ptr(Box<IrType>),                 // Typed pointer with target type
     Array { element: Box<IrType>, size: u64 },
     DynamicArray { element: Box<IrType>, rank: u64 },  // descriptor
+    Lexicon { key: Box<IrType>, value: Box<IrType> },  // 56-byte descriptor (LDP-0005)
     Struct { name: String },           // Struct name; field info stored in module
     Optional(Box<IrType>),
-    Reference { target: Box<IrType> }, // 8-byte pointer to a descriptor copy
+    Reference { target: Box<IrType> }, // 8-byte pointer: descriptor copy or origin slot
 }
 ```
 
 Pointers are **typed** in the IR (`Ptr(Box<IrType>)`, rendered `ptr<T>`), so backends and `unsafe bitcast` validation can inspect the pointee. When the pointee is unknown or irrelevant, `IrType::raw_ptr()` produces an opaque `Ptr(Void)` rendered as `ptr`. This keeps the language's raw-pointer surface while retaining IR-level type information for validation.
+
+**Lexicon types.** `IrType::Lexicon { key, value }` is the built-in lexicon descriptor (LDP-0005 §3.7). Its serialised spelling is `lexicon<key, value>` — for example `lexicon<%text, i64>`, `lexicon<%text, %text?>`, and nested `lexicon<%text, lexicon<%text, i64>>`. The key type is explicit in the type's identity and spelling even though 1.0.0 semantics restricts it to `text`, so admitting future key types does not change existing types or the serialised form. The value type travels with the IR type because copying, destruction, equality, and traversal need it. The descriptor is 56 bytes with 8-byte alignment on the 64-bit hosts of `doc/ABI_SPECIFICATION.md` §3.2; an optional lexicon is `1 + 56` bytes padded to the optional's alignment (64 bytes).
+
+**Reference types.** `IrType::Reference { target }` is rendered `ref<T>` and is always **8 bytes, 8-byte aligned** — one pointer-sized word. The target type determines what the pointer designates (LDP-0013 §3.1.4): for **count-carrying targets** (`DynamicArray`, `text`, `binary`) it points at a materialised copy of the target's descriptor, whose payload bytes stay shared with the origin; for **storage targets** (scalars, `pointer`, structs, enums, optionals, lexicons) it points at the origin's storage slot. This is the same single representation for writable and `readonly` references: `readonly` is a source-level capability checked in semantic analysis and has no runtime bit in the IR or value. This is a documentation of the existing representation; the IR serialisation format does not change (`IR_SPECIFICATION.md` §5).
 
 #### Values (SSA)
 
@@ -2031,8 +2221,9 @@ explicit conversion instructions where needed.
 - `StructFieldPtr` – pointer to a named field, resolved from the struct definition.
 - `PtrToInt`, `IntToPtr`
 - `ExtractArrayElement(dst, src, index, element_ty)` – load one element of an array value at a runtime index.
-- `Move(dst, src)` – transfer ownership of a value without copying.
+- `Move(dst, src)` – transfer ownership of a value **without copying the heap payload**: the fixed-size value representation (for example a descriptor) is copied to `dst`, `src` is left moved-from so later cleanup releases nothing, and owned heap buffers stay at their addresses.
 - `Destroy(value, ty)` – recursively release every heap-owned buffer the value reaches; static payloads are never released.
+- `CleanupRegister(value, ty)` – register an owned value (an operation-scoped capture or statement temporary) on the failure-path cleanup stack so an abort before its normal destruction releases it during unwinding; `CleanupRelease(value)` removes the registration on the path that takes ownership or destroys it (LDP-0005 §2.2.1, criterion 49).
 - `BoundsCheck(index, length)` – trap via the runtime-error path (stderr + abort) on violation.
 - `ZeroCheck(operand)` – trap via the runtime-error path on zero (div/mod guard).
 
@@ -2123,23 +2314,70 @@ an internal property of variant structs and survives IR serialisation.
 Two rules follow, and both matter:
 
 - **Write through the variant, read through the variant.** A variant value is
-  stored as its own struct type (its fields land at their own ABI offsets), and a
-  payload is read back by loading the storage _as the variant type_ and then
-  extracting a field by its **variant field index**. Reading the enum's flat `i64`
-  words instead would line up only when every preceding field is exactly one word:
-  a `text` payload spans three words, so the field after it would be read from the
-  wrong slot.
+  stored as its own struct type: its fields land at their own ABI offsets and
+  are laid out with their real types (a descriptor word by word, a struct
+  recursively, a scalar in its word), so a field address is a real address.
+  Loading an enum reads the discriminant and reconstructs the **active
+  variant** with those field types. Reading the enum's flat `i64` words instead
+  would line up only when every preceding field is exactly one word: a `text`
+  payload spans three words, so the field after it would be read from the wrong
+  slot.
 - **A slot is not a value.** Because the enum struct knows only `i64` words, its
   ownership is a property of the _variants_. `type_owns_heap_data` and
   `type_owns_dynamic_array` look through the variant structs, and the destructors
   (`emit_register_value_destroy`, `clear_enum_value`) dispatch on the discriminant
   before touching a payload.
 
-A `switch` arm's binding **borrows** the payload: the enum keeps ownership for
-the arm's whole life, so nothing is released when the arm ends. A consumer that
-would outlive the enum — a `return`, a variable binding, a constructor argument
-that names a place — copies at that site, the same rule an array element and a
-struct field follow (LDP-0003 §3.1.2).
+A `switch` arm's binding is a **write-through alias** of the active variant's
+field: it names the field's address in the enum's storage, so `grow`/`shrink`,
+lexicon insertion/removal, and reassignment of the binding update the enum
+itself. The enum keeps ownership for the arm's whole life, and the frame cleanup
+keeps off the alias (`borrowed_bindings`). An addressable scrutinee uses its own
+storage; any other scrutinee is evaluated once into an owning spill slot released
+with the statement. A consumer that would outlive the enum — a `return`, a
+variable binding, a constructor argument that names a place — copies at that
+site, the same rule an array element and a struct field follow (LDP-0003 §3.1.2).
+A binding name bound by every arm shares one pointer slot so a post-switch read
+sees the address selected by the executed arm.
+
+##### Lexicon operations
+
+The ten lexicon instructions follow LDP-0005 §4.3. Every operation except
+`LexiconInit` takes `%c`, a pointer to the lexicon descriptor slot, so the
+runtime reads and mutates the descriptor (and therefore its buffers) in place;
+this is what lets a `ref of lexicon` reference (a reference-typed parameter or
+any other reference value) alias the origin's single descriptor without a copy
+or write-back.
+
+| IR spelling                       | Instruction        | Result and behavior                                                                                                                                           |
+| --------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dst = lexinit`                   | `LexiconInit`      | Produces the empty descriptor value (null buffers, counters zero)                                                                                             |
+| `dst = lexget %c, %k, <T>`        | `LexiconGet`       | `T?`: the stored value copied into a present optional, or the empty optional; a missing key appends no error                                                  |
+| `dst = lexexists %c, %k, <T>`     | `LexiconExists`    | `bool` membership test; uses the same lookup path                                                                                                             |
+| `dst = lexset %c, %k, %v, <T>`    | `LexiconSet`       | Boolean success flag; inserts or overwrites. On allocation failure the lexicon is unchanged and the allocation-failure message is appended to the error stack |
+| `dst = lexremove %c, %k, <T>`     | `LexiconRemove`    | Boolean success flag; removes a present key. A missing key mutates nothing and appends the key-absent message to the error stack                              |
+| `dst = lexelements %c`            | `LexiconElements`  | Live entry count (`.elements`, `u64 in <elements>`)                                                                                                           |
+| `dst = lexslots %c`               | `LexiconSlotCount` | High-water slot count (`used`) for traversal lowering; not language-visible                                                                                   |
+| `dst = lexentryat %c, %slot, <T>` | `LexiconEntryAt`   | In-register struct `{ alive: bool, key: text, value: T }` for one slot; live key and value are deep-copied for fresh loop bindings                            |
+| `dst = lexcopy %c, <T>`           | `LexiconCopy`      | Deep copy of the descriptor and its buffers (LDP-0005 §3.7.3)                                                                                                 |
+| `dst = lexequal %lhs, %rhs, <T>`  | `LexiconEqual`     | Deep, insertion-order-insensitive content equality; `!=` lowers to `lexequal` followed by `not`                                                               |
+
+`LexiconSet` and `LexiconRemove` return both channels: the boolean flag is
+checked by literal construction (which branches on failure, destroys the partial
+lexicon, and stops through `FailUnless`) while ordinary statement lowering
+discards it and leaves the user-visible message on the error stack. The flag is
+false iff the lexicon was not mutated (allocation failure, or removing an absent
+key). `LexiconEntryAt` is consumed by the traversal lowering: scan slots
+`0 .. lexslots - 1`, skip entries with `alive == false`, and bind the two loop
+variables from the extracted `key` and `value` fields.
+
+`Destroy { value, ty }` with `IrType::Lexicon` recursively destroys the live
+entries (key and value according to `ty`) and frees both buffers; `Move`
+transfers ownership of the descriptor without copying the heap payload: the
+descriptor bytes are copied to the destination and the source is left
+moved-from. The ten instructions, the
+`lexicon<key, value>` type spelling, and nested/optional value types round-trip
+through the IR printer and parser (`tests/ir/lexicon_ir_tests.rs`).
 
 #### Stable Serialisation Format
 
@@ -2213,7 +2451,7 @@ Key points:
   whose runtime values carry the result's extents; the suffix is absent for every
   scalar-returning extern.
 - `ir_type` is the `IrType` `Display` form, e.g. `i64`, `ptr`, `ptr<i32>`,
-  `[10 x i32]`, `%Point`, `f64?`, `2D array<f64>`.
+  `[10 x i32]`, `%Point`, `f64?`, `2D array<f64>`, `lexicon<%text, i64>`.
 - SSA values are written `%N`; block references are written `%block-name`.
 - Block labels are unique within a function. Nested lowering can produce duplicate
   block names in memory; the printer appends a numeric suffix (`when.body.1`,
@@ -2311,6 +2549,32 @@ To guarantee that backend independence is real and not just syntactic, the IR de
   pivot classification and the sign of the result depend on it. Unlike the
   scalar float instructions, a non-finite intermediate is not trapped: §3.7
   defines the result as whatever IEEE 754 produces.
+- **Reference representation is part of the IR contract.** Every `IrType::Reference`
+  is one 8-byte pointer; a backend must load or store through it according to the
+  target type's representation — a materialised descriptor copy for a
+  count-carrying target (`DynamicArray`, `text`, `binary`), or the origin
+  storage slot for a storage target (scalars, `pointer`, structs, enums,
+  optionals, lexicons). `readonly` is compile-time only and carries no runtime
+  bit. The reference freeze and origin-slot freeze rules are checked in semantic
+  analysis, so backends execute the same loads and stores for either capability.
+- **Lexicon representation and algorithm are part of the IR contract.** The ten
+  lexicon instructions and the 56-byte descriptor of LDP-0005 §3.7 are fixed for
+  the built-in type, not an implementation choice: an AOT backend implements the
+  same descriptor, entry record, 4-byte `u32` index slots (`0` empty, `u32::MAX`
+  tombstone, otherwise slot + 1), SipHash-2-4 over exact UTF-8 key bytes with the
+  per-process 128-bit secret, small linear mode (`SMALL_LIMIT = 8`), linear
+  probing, tombstones, compaction, the capacity growth clamp, and the invariants
+  described in §4.8 / LDP-0005 §3.7. The hash value is not observable to a Lale
+  program: only probe counts and timing depend on the seed; insertion order,
+  lookup results, equality, `.elements`, and traversal order must not. Traversal
+  and receiver-freeze enforcement is static and shared (IV-2), with no runtime
+  generation stamp, so interpreter and AOT behaviour match by construction
+  (criterion 39). Allocation failure during an insert, replacement, or removal is
+  atomic and appends the same error-stack message on both backends; a failed
+  literal construction destroys its partial temporary and aborts through the
+  fail-fast diagnostic path. The layout is defined for the 64-bit hosts 1.0.0
+  supports (32-bit targets are implementation-defined) and is not a C ABI;
+  `lexicon` is rejected at the C FFI boundary (LDP-0005 §4, criterion 47).
 - **Future optimisation passes** must be proven correct against the IR’s own semantics, not LLVM’s. Any transformation that would be valid under LLVM’s UB rules but invalid under our deterministic rules must be rejected.
 
 **Pivot-log hook.** `lale run --dump-pivots` (hidden from `--help`) prints the
@@ -2345,21 +2609,268 @@ private **AAPCS64-based internal ABI**: little-endian, 8-byte pointers, 16-byte
 stack alignment, and AAPCS64 struct/optional packing. The FFI boundary uses the
 host platform C ABI.
 
-| Type                  | Layout                           |
-| --------------------- | -------------------------------- |
-| `bool`                | 1 byte (0 = false, 1 = true)     |
-| `i8` / `u8`           | 1 byte                           |
-| `i16` / `u16` / `f16` | 2 bytes, 2-byte aligned          |
-| `i32` / `u32` / `f32` | 4 bytes, 4-byte aligned          |
-| `i64` / `u64` / `f64` | 8 bytes, 8-byte aligned          |
-| `char`                | 4 bytes, 4-byte aligned          |
-| `pointer`             | 8 bytes, 8-byte aligned          |
-| `f128` (future)       | 16 bytes, 16-byte aligned        |
-| `T?` (optional)       | `{ is_present: bool, value: T }` |
-| Struct                | AAPCS64 field layout             |
-| `inline array of T`   | `n * sizeof(T)` contiguous bytes |
-| `array of T`          | 32-byte descriptor (rank 1)      |
-| `rD array of T`       | `8 * (2 + r)`-byte descriptor    |
+| Type                  | Layout                                  |
+| --------------------- | --------------------------------------- |
+| `bool`                | 1 byte (0 = false, 1 = true)            |
+| `i8` / `u8`           | 1 byte                                  |
+| `i16` / `u16` / `f16` | 2 bytes, 2-byte aligned                 |
+| `i32` / `u32` / `f32` | 4 bytes, 4-byte aligned                 |
+| `i64` / `u64` / `f64` | 8 bytes, 8-byte aligned                 |
+| `char`                | 4 bytes, 4-byte aligned                 |
+| `pointer`             | 8 bytes, 8-byte aligned                 |
+| `f128` (future)       | 16 bytes, 16-byte aligned               |
+| `T?` (optional)       | `{ is_present: bool, value: T }`        |
+| Struct                | AAPCS64 field layout                    |
+| `inline array of T`   | `n * sizeof(T)` contiguous bytes        |
+| `array of T`          | 32-byte descriptor (rank 1)             |
+| `rD array of T`       | `8 * (2 + r)`-byte descriptor           |
+| `lexicon of K to V`   | 56-byte descriptor (seven 8-byte words) |
+
+#### Lexicon Runtime: Descriptor, Algorithm, and Invariants
+
+A lexicon value is a fixed-size **descriptor** — a small record of counters and
+two buffer addresses — that owns two heap buffers: the **entry buffer**, which
+stores entries in insertion order, and, when the lexicon is large enough, an
+**index** that finds an entry from a hash of its key. (A _hash_ is a number
+computed from the key bytes; equal keys always give the same hash.) The
+descriptor is self-contained: moving it transfers its buffers; a deep copy
+creates a fresh descriptor and fresh buffers. Every lexicon, including a
+module-level one, uses this runtime representation; the static-representation and
+stack-lowering optimisations for arrays (LDP-0003 §2.1.6, §4.12) are never
+applied to a lexicon (LDP-0005 IV-1).
+
+##### Descriptor layout
+
+| Offset | Field              | Size | Meaning                                                   |
+| ------ | ------------------ | ---- | --------------------------------------------------------- |
+| 0      | `entries`          | 8    | Entry buffer, or null when `entries_capacity == 0`        |
+| 8      | `live`             | 8    | Number of live entries (the value of `.elements`)         |
+| 16     | `used`             | 8    | High-water slot count: `live <= used <= entries_capacity` |
+| 24     | `entries_capacity` | 8    | Allocated entry slots                                     |
+| 32     | `index`            | 8    | Index buffer, or null in small/linear mode and when empty |
+| 40     | `index_capacity`   | 8    | Power of two when `index != null`; otherwise 0            |
+| 48     | `index_used`       | 8    | Occupied index slots (live entries plus tombstones)       |
+
+An empty lexicon has every counter zero, both pointers null, and allocates
+nothing until the first insertion.
+
+**Entry record.** One slot of the entry buffer is:
+
+```text
+{ alive: bool, hash: u64, key: text, value: T }
+```
+
+with `alive` at offset 0 (1 byte, 7 bytes padding), `hash` at offset 8, `key` at
+offset 16 (24-byte `text` descriptor), and `value` at
+`align_up(40, align(T))`. The record size is
+`align_up(value offset + sizeof(T), max(8, align(T)))`; the entry buffer is
+aligned to `max(8, align(T))`, and the allocator must honour that alignment when
+`align(T) > 8`. The interpreter allocator requests that alignment explicitly; no
+1.0.0 IR type has natural alignment above 8, and a white-box allocator test
+covers the 16-byte case (IV-5). For a `text`-to-`text` lexicon the record is 64 bytes. A dead slot
+(`alive = false`) has already had its key and value destructed; live entries
+occupy slots in first-insertion order, and a new key is appended at slot `used`.
+Overwriting an existing key replaces `value` in its slot and never changes slot
+order. Padding bytes are unspecified.
+
+**Index table.** When present, the index is an array of `index_capacity` 4-byte
+`u32` slots: `0` is empty, `u32::MAX` is a tombstone (a deleted marker), and any
+other value `i + 1` names entry slot `i`. Probing is open-addressed with linear
+probing: for hash `h`, probing starts at `h & (index_capacity - 1)` and steps
+`+1` modulo the capacity, stopping at the first empty slot and skipping
+tombstones. An insertion remembers the first tombstone it sees and uses it in
+preference to an empty slot; reusing a tombstone leaves `index_used` unchanged,
+while using an empty slot increases it. The 32-bit slot width bounds
+`entries_capacity` (and thus `live` and `used`) at `u32::MAX - 1`; the index
+counters remain `u64` because an index over that many live entries needs
+`next_pow2(2 * live)` slots, which can reach `2^33`. Index growth and allocation
+failure are bounded by memory and the ordinary allocation-failure rule.
+
+**Small linear mode.** Let `SMALL_LIMIT = 8`. While `live <= SMALL_LIMIT`, `index`
+is null and lookup scans entry slots `0 .. used - 1`, skipping dead slots and
+comparing the cached hash before the key. An insertion that raises `live` above 8
+builds the index; a removal that lowers `live` to 8 or fewer compacts the live
+entries in place preserving insertion order (`used = live`), frees the index, and
+keeps `entries_capacity`. Capacity never shrinks while the lexicon is non-empty:
+it is reclaimed when the lexicon becomes empty, is destroyed, or is deep-copied.
+The retained memory therefore reflects the peak historical size.
+
+**Invariants.** After every mutating operation:
+
+- `live <= used <= entries_capacity <= u32::MAX - 1`, and
+  `used - live <= live + SMALL_LIMIT`;
+- if `live <= SMALL_LIMIT`: `used == live` (empty: `used == 0`) and `index == null`;
+- if `live > SMALL_LIMIT`: `index != null`, `index_capacity` is a power of two,
+  `index_capacity >= 2 * live`, and `live <= index_used <= index_capacity / 2`;
+- live entries occupy slots in first-insertion order, and entries with a later
+  insertion appear in a higher slot than earlier ones.
+
+**Lookup, overwrite, insertion, and removal.** Lookup computes the key hash and
+searches by the linear or indexed rule, comparing the cached hash first and the
+key bytes with `text` equality; a missing key yields the empty optional and no
+error. Overwrite prepares the new value in owned temporary storage first (a
+failure leaves the entry unchanged), then destroys the old value and installs the
+new value in the same slot; key, hash, position, and index are unchanged.
+Insertion of an absent key is a transaction (LDP-0005 §3.7.2):
+
+1. Prepare owned key/value copies and compute the key hash. Failure leaves the
+   lexicon unchanged.
+2. Plan the post-insertion layout and perform every fallible allocation:
+   append at `used` if room exists; otherwise compact the live entries first if
+   dead slots exist; otherwise grow the entry buffer to
+   `min(max(8, 2 * entries_capacity), u32::MAX - 1)` (capacity 0 grows to 8), with
+   the capacity bound making an insertion fail as an ordinary insertion failure.
+   If the post-insertion `live > SMALL_LIMIT`, an index is required: build it if
+   absent, rebuild it if entries are compacted or
+   `index_used + 1 > index_capacity / 2`, with capacity
+   `max(existing_capacity, next_pow2(2 * live))` (never shrinking an existing
+   index). If any allocation fails, release the newly allocated buffers and leave
+   the old descriptor, buffers, index, and contents observably intact.
+3. Commit the layout: compact in place if planned, move live entries into a new
+   entry buffer if allocated (without destructors), append the new entry at
+   `used`, and increment `used` and `live`. No allocation occurs here.
+4. Install the prepared index (fill in entry order with `index_used = live` and
+   no tombstones, or insert the new slot into the retained index). No allocation
+   occurs here.
+5. Free the obsolete entry and index buffers after the descriptor is committed.
+
+Removal looks up the key; a missing key appends the key-absent error and performs
+no mutation. A present key has its key and value destructed, its slot marked
+dead, `live` decremented, and its index slot (if any) turned into a tombstone with
+`index_used` unchanged. Then: if `live == 0`, free both buffers and leave the
+empty descriptor; otherwise if `live <= SMALL_LIMIT`, compact in place and free
+the index; otherwise if `used > 2 * live + SMALL_LIMIT`, compact in place and
+rebuild the index in the existing buffer; otherwise leave the dead slot and
+tombstone in place. Removal never allocates or shrinks the entry buffer.
+
+**Copy, destruction, equality, and traversal.** A deep copy creates a fresh
+descriptor and fresh buffers: an empty lexicon becomes the empty descriptor;
+otherwise `entries_capacity = max(8, live)`, live entries are copied in insertion
+order with key and value deep-copied, `used = live`, and, when
+`live > SMALL_LIMIT`, an index is built with `index_capacity = next_pow2(2 * live)`
+and `index_used = live` (null in linear mode). A move transfers the descriptor
+and buffers unchanged. Destruction destructs live entries and frees both buffers;
+dead entries are already destructed. Content equality (`==`) checks the same set
+of keys and each key's value under the value type's own equality,
+insertion-order-insensitively, recursing through nested lexicons and owning
+values (`!=` is its negation). Traversal scans slots `0 .. used - 1` in order,
+skipping dead slots; the invariant `used <= 2 * live + SMALL_LIMIT` bounds the scan
+to O(live) plus a constant. Literal construction starts from the empty descriptor
+and evaluates entries in source order (key then value per entry), applying
+insert-or-overwrite; a runtime computed-key collision overwrites the earlier entry
+in place.
+
+##### Hashing and seed source
+
+A key's hash is the 64-bit **SipHash-2-4** output over the key's exact UTF-8 bytes
+(no terminator, no Unicode normalisation; empty text is the empty byte sequence),
+keyed by a 128-bit per-process secret that is mixed into every key hash. The
+secret is not stored in the descriptor and is never exposed to a Lale program;
+`HashSecret`'s debug formatting is redacted. Only probe counts and timing depend
+on the secret — insertion order, lookup results, equality, `.elements`, and
+traversal order do not (LDP-0005 §3.8).
+
+The seed source is a single per-process `OnceLock<Result<HashSecret, String>>`
+(`PROCESS_SECRET` / `process_secret` in `src/lexicon.rs`) initialised before the
+first lexicon hash. On 1.0.0 hosts it reads operating-system entropy:
+
+| Target          | Source                                                                         |
+| --------------- | ------------------------------------------------------------------------------ |
+| Linux / Android | libc `getrandom(2)`, falling back to `/dev/urandom`                            |
+| Apple platforms | libc `getentropy`, falling back to `/dev/urandom`                              |
+| Other Unix      | `/dev/urandom`                                                                 |
+| Windows         | `BCryptGenRandom` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` through `windows-sys` |
+| WASI            | `random_get` through the `wasi` crate                                          |
+
+If the source is unavailable or returns an all-zero key, the runtime returns an
+error and fails closed; it never proceeds with a zero or default key. The secret
+is selected lazily, cached for the process lifetime, and never written into a
+descriptor.
+
+**Embedded targets.** A target without an operating system must satisfy
+LDP-0005 §3.2 as a porting obligation: use a hardware entropy source where the
+part has one (an on-chip RNG peripheral or entropy register, or other
+platform-provided entropy) and do not skip it in favour of a constant. A
+deterministic seed derived from build-time constants is permitted only after the
+port establishes that the target offers no such source; it must be documented as
+providing no meaningful protection against an attacker who knows the seed (no
+hash-DoS protection and no expected-over-random-seed complexity bound), with the
+constants documented per binary release (IV-3). `HashSecret::from_bytes` is the
+documented constructor for such a port constant; the hosted interpreter build
+always uses the OS source. No embedded target port is shipped in this
+implementation, so the deterministic-fallback documentation review applies to
+any future port and that port must state which case applies before using the
+fallback.
+
+##### Interpreter integration and ownership
+
+In the interpreter, a descriptor lives in a `MemoryRegion` slot or as an
+in-register `Value::Struct("lexicon", ...)` of seven 8-byte words; its entry and
+index buffers are real `AllocLog`-tracked heap buffers (`alloc_checked_raw` /
+`release_buffer`), so `--alloc-fail-at` injection and heap-leak reporting cover
+them. `LexiconState` mirrors the seven descriptor words, and the handlers for
+the ten instructions mirror the reference `LexiconTable<T>` in `src/lexicon.rs`
+(the reference table is also the white-box test implementation; the interpreter
+passes the same layout and invariants to its memory model).
+
+- **Mutation receives a descriptor-slot pointer.** Every mutating instruction
+  takes the address of the caller's descriptor slot and writes the updated words
+  back in place, so a `ref of lexicon` reference's origin-slot alias (the
+  origin's slot address) is mutated directly — there is no copied descriptor and
+  no write-back step.
+- **Typed destruction.** `Destroy` with `IrType::Lexicon` routes to
+  `lexicon_destroy_at_typed` / `lexicon_destroy_value_typed`, which recursively
+  destroys every live entry's key and value according to `value_ty`, frees both
+  buffers, and writes an empty descriptor back so a repeated destroy is a no-op.
+  The untyped `destroy_value` deliberately rejects a lexicon descriptor with an
+  `ice!`, which prevents a silent shallow free of an owning container.
+- **Deep copies and fresh bindings.** `LexiconCopy` creates a fresh descriptor
+  and recursively copied buffers; `LexiconGet` deep-copies the stored value into
+  the returned optional; `LexiconEntryAt` deep-copies the key and value for each
+  slot so each traversal iteration gets fresh loop bindings; `LexiconSet` copies
+  the key and value into the entry buffer, and `LexiconRemove` destroys the
+  removed key and value.
+- **IR-generation ownership integration.** `IrGenerator::type_owns_heap_data`
+  and `type_owns_dynamic_array` include `IrType::Lexicon`;
+  `emit_owned_value_destroy`, `emit_register_value_destroy`, `release_owned_temp`,
+  `prepare_owned_element_store`, `emit_element_destroy_range`,
+  `clear_register_value`, `emit_ownership_clear`, the array-literal copy paths,
+  and the global cleanup pass handle lexicons and nested lexicons. A moved-from
+  lexicon is cleared to the empty descriptor (`LexiconInit`) so frame cleanup
+  destroys nothing; returning a local moves it, while returning a stored
+  global/copy produces an owned copy; globals are destroyed at program exit by the
+  root epilogue (§4.6). Global construction uses `initialize_lexicon_literal`;
+  its failure block destroys the partial descriptor and a `FailUnless`
+  instruction stops with a fatal diagnostic.
+- **Failure injection and cleanup.** The allocation-failure sweeps in
+  `tests/runtime/lexicon_runtime_tests.rs` cover insertion, overwrite, and copy,
+  checking that a failed operation leaves lookup, `.elements`, and traversal
+  state unchanged and leaks no heap buffer. The literal fail block destroys the
+  partial descriptor before aborting. **Failure-path cleanup (LDP-0005 §2.2.1,
+  criterion 49).** IR generation registers every owning statement temporary
+  with `CleanupRegister` when it is created and emits `CleanupRelease` when the
+  statement destroys it or moves it into storage; the copy-on-capture snapshot
+  of a read/membership receiver (criterion 10) is registered after `LexiconCopy`
+  and released before its normal `Destroy`. The interpreter keeps the
+  registrations in `MemoryManager::cleanup_stack`, keyed by execution frame and
+  `ValueId`, and releases them in reverse order on both failure paths: a trap
+  (`write_error_and_abort`) and an instruction error returned from
+  `execute_block_with_return`. Because the stack lives with the shared memory
+  manager, an abort inside a key-call frame unwinds the caller's capture;
+  `CleanupRelease` prevents double destruction on the normal path. The typed
+  destructor reads an in-memory descriptor before releasing it, and
+  `LexiconEntryAt` releases a key copy when the value copy fails. Abandoned-frame
+  locals remain counted in the abort residual, the same convention the
+  allocation-failure tests use for live sources (LDP-0003 Z3.17);
+  `tests/runtime/lexicon_failure_cleanup_tests.rs` covers both read/membership
+  captures and compound-receiver/`ref`-parameter mutations with traps and
+  allocation-failure injection.
+
+The layout is specified for the 64-bit hosts Lale 1.0.0 supports; 32-bit targets
+are implementation-defined until specified. Like the array descriptor, it is not
+a C ABI and carries no cross-compiler-version compatibility promise (TODO T-057);
+`doc/ABI_SPECIFICATION.md` mirrors the layout and lists lexicon among the
+rejected C-ABI types after LDP-0005 acceptance.
 
 #### Allocation and Leak Detection
 
@@ -2669,7 +3180,21 @@ Once the interpreter is mature and the IR is stable, AOT backends will be added.
 | **LLVM**            | C API, low‑level           | Industry‑leading peak performance, broad platform support          | Higher              |
 | **Cranelift**       | Rust API, fast compilation | Memory‑safe, ~100× smaller than LLVM, no undefined behaviour in IR | Moderate            |
 
-The interpreter serves as the golden reference for testing: any program must produce identical output under the interpreter and any AOT backend. Because the IR is stable and self‑contained, each backend can be developed independently, even in a different language.
+The interpreter serves as the golden reference for testing: any program must produce identical output under the interpreter and any AOT backend. Because the IR is stable and self-contained, each backend can be developed independently, even in a different language.
+
+**Lexicon parity.** A future AOT backend must implement the same ten lexicon
+instructions against the same descriptor layout and algorithm contract (§4.8,
+LDP-0005 §3.7 / IV-5): SipHash-2-4 with the per-process secret and the same seed
+policy, `u32` index slots, small linear mode (`SMALL_LIMIT = 8`), linear probing,
+tombstones, compaction, the growth clamp, and allocation-failure atomicity with
+identical error-stack messages. It must share the same static traversal and
+receiver-freeze rules (IV-2) rather than reimplementing them; those checks are
+compile-time and produce the same diagnostics, so interpreter and backend
+behaviour agree by construction (criterion 39). The layout is specified for the
+64-bit hosts 1.0.0 supports (32-bit targets are implementation-defined) and is
+not a C ABI; `lexicon` is rejected at the C FFI boundary (criterion 47).
+`doc/ABI_SPECIFICATION.md` records the layout and the rejected-type list after
+LDP-0005 acceptance.
 
 ### 4.10 Validation Tool
 
@@ -2797,14 +3322,15 @@ The semantic analyzer records a per-variable `stack_lowerable` flag in the
 function-local dynamic-array declaration whose count is statically known and
 positive (a literal, a static fill, or a `.dimensions` binding). It is cleared
 whenever the variable is resized (`grow` / `shrink`), whole-variable reassigned,
-passed as a `ref` argument, referenced (`ref to`), addressed (`pointer to`), has
+passed as a reference argument, referenced (`ref to`), addressed (`pointer to`), has
 `.ptr` read, the array is stored into a field, element, global, or suite
 variable, or returned. An element write to the lowered array itself (`a[i] = v`,
 compound element writes) does **not** clear the flag: the count is unchanged,
 the slot stays, and owning elements are still destroyed exactly once at frame
 exit. Declarations inside a loop body, in a test case, or of an optional or
 reference type are not eligible, and a copy binding (`var b as array of T = a`)
-keeps the heap in this increment.
+keeps the heap in this increment. A lexicon is never eligible: LDP-0005 IV-1
+requires every lexicon to retain its runtime descriptor and heap buffers.
 
 IR generation (`IrGenerator::stack_lowering_plan`) requires the database flag
 **and** a positive constant count it can fold itself; if either check fails the
@@ -3377,7 +3903,7 @@ Other languages call non-owning access _borrowing_ — temporarily taking someth
 
 Picture the everyday case: a physical book. When a book is lent, it leaves the owner's hands — the owner cannot read it while it is out. But a _shared_ reference does no such thing: several readers — **including the owner** — keep reading, and only writing is excluded. And even an _exclusive_ reference does not transfer the book: the owner still owns it and gets it back.
 
-So the accurate picture is not "the book is gone" but "**my rights to it are temporarily reduced**": many readers and no writer, or one writer and no other reader. Lale therefore names the concept **reference** (`ref of T`, `ref to x`), and keeps _borrow_ — if it is used at all — for explaining the idea, never as the name of the thing. Where a holder is denied writes, Lale says **`readonly`**, naming the permission that is withheld rather than a property of the data.
+So the accurate picture is not "the book is gone" but "**my rights to it are temporarily reduced**": many readers and no writer, or one writer and no other reader. Lale therefore names the concept **reference** (`ref of T`, `ref to x`); _borrow_ is reserved for descriptions of other languages and is never used as the name of the thing in Lale documents. Where a holder is denied writes, Lale says **`readonly`**, naming the permission that is withheld rather than a property of the data.
 
 ### 5.14a The `text` Type
 
@@ -3401,12 +3927,12 @@ There is no Rust-side pre-registration of `text`. In the production pipeline, bu
 
 `text` is one of the compiler-managed types that own heap memory (`binary` and dynamic arrays, `array of T`, are the others). Primitives (`i32`, `f64`) and composites (`type Point … end type`) live in value storage — the stack, registers, or a global slot — and an `inline array` field lives inline in its struct. A dynamic array's descriptor lives in value storage while its element buffer is owned and managed by the compiler (heap by default, static for a global constant, frame-local under the best-effort stack lowering of §4.12; LDP-0003 §6.1.1). `text`, `binary`, and dynamic arrays allocate and free heap memory via `allocate`/`release`, and the compiler handles all of it silently:
 
-| Concern                 | How the compiler handles it                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Memory allocation**   | String embedding (`"x = {x}"`), type‑to‑string conversions (`u64_to_str`), and concatenation (`~`) all allocate heap memory via `allocate` behind the scenes. The user never writes `allocate` for a string.                                                                                                                                                                                                                                                                            |
-| **Memory deallocation** | Named variables (`var s as text = ...`) are auto‑freed at scope exit. Inline values (`write "{x}"`) are freed after the I/O completes. Concatenated intermediate strings are freed by the `Concat` handler. A temporary string passed straight to a function argument (`writeFile(fd, "{x}")`) is neither named nor an output statement, so it is not tracked and leaks — bind it to a variable first. See [§5.14b](#514b-text-compiler-managed-memory-a-deliberate-design-compromise). |
-| **Leak detection**      | The interpreter's `AllocLog` wrapper tracks every `allocate`/`release` call with source location (file + line). At program exit, debug builds report each unfreed allocation with its byte count and allocation site. A call‑stack resolver (`resolve_alloc_source()`) walks the interpreter's call frames to attribute the leak to the user's code, skipping stdlib/builtins frames. Every test run is a leak test.                                                                    |
-| **Null termination**    | Every `text` is null‑terminated: `ptr[bytes]` is always `\0`. The `ptr` field can be passed directly to C functions expecting `const char*`. A bare `char*` from C is not a `text`; use `__lale_construct_text_in_place(ptr, bytes)` to wrap it.                                                                                                                                                                                                                                        |
+| Concern                 | How the compiler handles it                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Memory allocation**   | String embedding (`"x = {x}"`), type‑to‑string conversions (`u64_to_str`), and concatenation (`~`) all allocate heap memory via `allocate` behind the scenes. The user never writes `allocate` for a string.                                                                                                                                                                                                                                                                      |
+| **Memory deallocation** | Named variables (`var s as text = ...`) are auto‑freed at scope exit. Inline values (`write "{x}"`) are freed after the I/O completes. Concatenated intermediate strings are freed by the `Concat` handler. A temporary string passed straight to a function argument (`consume("{x}")`) is neither named nor an output statement, so it is not tracked and leaks — bind it to a variable first. See [§5.14b](#514b-text-compiler-managed-memory-a-deliberate-design-compromise). |
+| **Leak detection**      | The interpreter's `AllocLog` wrapper tracks every `allocate`/`release` call with source location (file + line). At program exit, debug builds report each unfreed allocation with its byte count and allocation site. A call‑stack resolver (`resolve_alloc_source()`) walks the interpreter's call frames to attribute the leak to the user's code, skipping stdlib/builtins frames. Every test run is a leak test.                                                              |
+| **Null termination**    | Every `text` is null‑terminated: `ptr[bytes]` is always `\0`. The `ptr` field can be passed directly to C functions expecting `const char*`. A bare `char*` from C is not a `text`; use `__lale_construct_text_in_place(ptr, bytes)` to wrap it.                                                                                                                                                                                                                                  |
 
 **Why a fat pointer?** See [§5.14c](#514c-fat-text-ptr-bytes-fat-pointer-with-ffi-nulltermination) for the full rationale: safety (bounds checking via known length), UTF‑8 correctness (null bytes in multi‑byte sequences), O(1) length, and FFI compatibility without sacrificing safety.
 
@@ -3435,7 +3961,7 @@ The `text` type is foundational: string embedding, type-to-string conversions, a
 
 #### What the Compiler Does
 
-1. **Named local variables** (`var s as text = ...`): the frame-reclamation epilogue frees every stack slot at function exit. For `text`, the epilogue first frees the string data (via the `.ptr` field) before freeing the slot itself. By-value `text` parameters are deep-copied (`TextCopy`) on entry and freed like locals; only `ref` parameters' data and returned/transferred allocas are skipped (they are caller-owned or transfer ownership). See §4.8 Stack Frame Reclamation.
+1. **Named local variables** (`var s as text = ...`): the frame-reclamation epilogue frees every stack slot at function exit. For `text`, the epilogue first frees the string data (via the `.ptr` field) before freeing the slot itself. By-value `text` parameters are deep-copied (`TextCopy`) on entry and freed like locals; only reference-typed parameters' target data and returned/transferred allocas are skipped (they are caller-owned or transfer ownership). See §4.8 Stack Frame Reclamation.
 
 2. **Inline string values** (`write "{x}"`, `warn "..."`, `debug expr`): the IR generator emits `release` after the write completes. `free()` is idempotent, so double‑free (from auto‑free on named variables) is harmless.
 
@@ -3443,7 +3969,7 @@ The `text` type is foundational: string embedding, type-to-string conversions, a
 
 4. **Builtins type converters** (`u64_to_str`, `f64_to_str`, etc.): rewritten to allocate an exact-size buffer and return `text(buf, len)` directly — no double allocation, no intermediate leak. The caller's auto-free or inline-free handles cleanup.
 
-**Not tracked — a temporary string passed to a function argument.** A string built by embedding, concatenation, or a type converter is freed only when it reaches one of the paths above: a named variable (case 1) or an output statement (case 2). A temporary handed straight to an ordinary function argument — for example `writeFile(fd, "{x}")` — is tracked by neither path, and the callee does not take ownership, so it leaks one allocation per call. Bind it to a variable first (`var line as text = "{x}"` then `writeFile(fd, line)`), or emit it with an output statement, to get automatic cleanup.
+**Not tracked — a temporary string passed to a function argument.** A string built by embedding, concatenation, or a type converter is freed only when it reaches one of the paths above: a named variable (case 1) or an output statement (case 2). A temporary handed straight to an ordinary function argument — for example `consume("{x}")` — is tracked by neither path, and the callee does not take ownership, so it leaks one allocation per call. Bind it to a variable first (`var line as text = "{x}"` then `consume(line)`), or emit it with an output statement, to get automatic cleanup.
 
 #### Leak Detection
 
@@ -3489,66 +4015,87 @@ This is a one‑way bridge: `s.ptr` is C‑compatible, but a bare `char*` from C
 
 A `text` is 24 bytes on 64‑bit platforms (8 for `ptr`, 8 for `bytes`, 8 for `chars`) versus 8 bytes for a bare `char*`. Passing strings by value copies 24 bytes. This is a negligible cost for the safety and expressiveness gained, and remains compatible with register‑based calling conventions.
 
-### 5.14d Function Parameter Passing: Copy by Value, `copy`, and `ref`
+### 5.14d Function Parameter Passing: Copy by Value, `copy`, and Reference Values
 
 #### Decision
 
-Function arguments are **copied by value** unless the parameter is declared
-`ref`. `copy` is an explicit by-value acknowledgement that silences the
-aggregate-copy warning. The previous rule — _everything by reference unless you
-write `copy`_ — was replaced for Lale 1.0.0.
+Every function parameter is passed **by value** — there is no parameter pass
+mode (LDP-0012 §3.1). `copy` is an explicit by-value acknowledgement that
+silences the aggregate-copy warning. A parameter that needs non-owning access
+declares a reference type, `ref of T` or `readonly ref of T`, and the caller
+writes `ref to x` (or forwards an existing reference value directly).
 
-The change resolves the tension between string slicing (a **copy**) and
-parameter passing (previously a **reference**): both now have value semantics —
-a slice is a copy, and a parameter is a copy. `ref` is written once, at the
-parameter declaration, never at the call site.
+This replaces the earlier two-axis model — a by-value default with a separate
+`ref` pass mode — with one rule: the declaration's type says whether the
+parameter is an owning value or a reference value, just as it does for a
+variable. `ref` is no longer a parameter modifier; `copy` remains a
+definition-site annotation only.
 
-#### The modes
+#### Parameter forms
 
-| Form                                         | Meaning                                                        | Compiler warning         |
-| -------------------------------------------- | -------------------------------------------------------------- | ------------------------ |
-| _(none)_                                     | copy (by value)                                                | only for aggregate types |
-| `ref`                                        | mutable reference — the callee may change the caller's value   | none                     |
-| `copy`                                       | explicit copy — acknowledges the copy and silences the warning | none                     |
-| `readonly ref of T` (a type, not a modifier) | read-only reference — the callee cannot write through it       | none                     |
+| Form                        | Meaning                                                        | Compiler warning         |
+| --------------------------- | -------------------------------------------------------------- | ------------------------ |
+| _(none)_                    | copy by value                                                  | only for aggregate types |
+| `copy name as T`            | explicit copy — acknowledges the copy and silences the warning | none                     |
+| `name as ref of T`          | by-value parameter whose type is a writable reference          | none                     |
+| `name as readonly ref of T` | by-value parameter whose type is a read-only reference         | none                     |
 
 ```lale
-fn f(x as i32)                            // copy (primitive) — no warning
-fn g(data as Point)                       // copy (struct)  — warns
-fn g(copy data as Point)                  // copy (struct)  — no warning
-fn h(ref data as Point)                   // reference      — no warning
-fn k(xs as readonly ref of array of i32)  // read-only ref  — no warning; call k(ref to xs)
+fn f(x as i32)                                 // copy (primitive) — no warning
+fn g(data as Point)                            // copy (struct)  — warns
+fn g(copy data as Point)                       // copy (struct)  — no warning
+fn h(data as ref of Point)                     // reference value — no warning; call h(ref to point)
+fn k(xs as readonly ref of array of i32)       // read-only reference — no warning; call k(ref to xs)
+fn m(lex as ref of lexicon of text to i64)     // lexicon reference value — call m(ref to lex)
 ```
 
-`copy` still means "copy": its role changed from _opt into copying_ (the old
-by-reference default) to _explicitly acknowledge the copy_. Code that wrote
-`copy` keeps its meaning.
+`copy` still means "copy": it acknowledges the by-value copy. The grammar no
+longer accepts `ref` before a parameter name.
 
-`readonly ref of T` is written in the **type** position rather than the modifier
-position, because a reference's read-only capability cannot be inferred — it
-must be declared (see “Read-only references” below).
+`ref of T` and `readonly ref of T` are written in the **type** position because
+they are types, and a reference's capability is a property of the type. Every
+value type except another reference or a view may be a reference target;
+optional targets are allowed (`value at r` reads and writes the optional).
+`ref of ref of T` and `ref of view of T` are rejected.
 
-#### What may be passed to a `ref` parameter
+#### What may be passed to a reference-typed parameter
 
-A `ref` parameter aliases the caller's storage, so the argument must be an
-addressable storage place: a local or global variable, a field, an array
-element, a forwarded `ref` parameter, a string literal (whose bytes live in
-static storage), or an explicit `copy of x` scratch copy. A call result, an
-array literal, `value of …`, and any other temporary are rejected with a located
-diagnostic. The rule applies to every parameter type, not only arrays (LDP-0003
-§3.1.4, §8.2.1 D1).
+A reference-typed parameter receives an 8-byte reference value by value. The
+argument must be a compatible reference: created at the call site with
+`ref to x`, forwarded directly from another reference-typed parameter, or
+produced by an FFI `ref`/`readonly ref` return contract. A writable reference
+may be passed where a `readonly` reference is expected; the reverse is rejected.
+Owning values do not convert to references implicitly, except that a pure
+`text`/`binary` literal has static storage and may be passed directly where a
+`readonly ref` of that type is expected (LDP-0012 §3.2.4, §3.6 rule 2).
+
+`ref to x` requires an addressable storage place — a local or global variable,
+a field, an array element, a stored subobject, or a forwarded reference — or a
+pure `text`/`binary` literal whose bytes live in immutable static storage. A
+pure literal yields a `readonly ref of text` / `readonly ref of binary`;
+assigning it to a writable reference is rejected. A call result, an array
+literal, `value of …`, and any other temporary are rejected with a located
+diagnostic. `ref to r` where `r` is a reference is rejected (`ref of ref of T`).
+For a writable reference target, projections (`r.field = v`, `r[i] = v`, lexicon
+mutation) write through the reference; `value at r` reads the target and
+`value at r = v` writes a storage target. `value at r = v` is rejected for a
+count-carrying target or a lexicon (whole-origin replacement). `copy of x`
+materialises an owned copy from a reference or owning value when an owning
+parameter is expected.
 
 #### What "copy" means, by type
 
-| Type                                          | Copy semantics                                                                                   |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `i8…i64`, `u8…u64`, `f16…f64`, `bool`, `char` | bitwise copy of the value (O(1))                                                                 |
-| `pointer`                                     | shallow copy of the 8-byte address — see the pointer exception below                             |
-| `text`                                        | deep copy — allocate a fresh buffer, copy the UTF-8 bytes, new `{ptr, bytes, chars}`; auto-freed |
-| array                                         | deep copy — allocate and copy every element (recursively for nested arrays)                      |
-| struct                                        | deep copy — recursively copy every field                                                         |
-| enum                                          | copy the discriminant and payload (deep-copy aggregate payload)                                  |
-| `T?` (optional)                               | copy the inner `T` (deep if aggregate); `nothing` copies to `nothing`                            |
+| Type                                          | Copy semantics                                                                                    |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `i8…i64`, `u8…u64`, `f16…f64`, `bool`, `char` | bitwise copy of the value (O(1))                                                                  |
+| `pointer`                                     | shallow copy of the 8-byte address — see the pointer exception below                              |
+| `text`                                        | deep copy — allocate a fresh buffer, copy the UTF-8 bytes, new `{ptr, bytes, chars}`; auto-freed  |
+| array                                         | deep copy — allocate and copy every element (recursively for nested arrays)                       |
+| struct                                        | deep copy — recursively copy every field                                                          |
+| enum                                          | copy the discriminant and payload (deep-copy aggregate payload)                                   |
+| `lexicon`                                     | deep copy — a fresh descriptor and fresh internal buffers; every key and value copied recursively |
+| `T?` (optional)                               | copy the inner `T` (deep if aggregate); `nothing` copies to `nothing`                             |
+| `ref of T` / `readonly ref of T`              | copy the 8-byte reference value; the origin and its payload are not copied                        |
 
 #### The `pointer` exception
 
@@ -3589,15 +4136,18 @@ there is no deep copy to warn about. The remaining distinction, for completeness
 
 - `pointer` (copy) — the function can change the **contents at** the address, but
   not _which address_ the caller's variable holds.
-- `ref pointer` — the function can also reassign the caller's pointer variable to
-  a different address.
+- `ref of pointer` — a reference-typed parameter can also write a different
+  address through `value at r = new_address`; that updates the origin's pointer
+  storage, while reassigning the reference parameter itself changes only the
+  callee's reference value.
 
 #### Warning (definition-site)
 
-When an **aggregate** parameter (`text`, array, struct, or enum) is declared with
-no modifier, the compiler emits one warning **at the function definition** — not
-at every call site. The advice is matched to the parameter's type, so every
-form it prints is one the language accepts. For an array parameter:
+When an **aggregate** parameter (`text`, array, struct, enum, or lexicon) is
+declared with no modifier, the compiler emits one warning **at the function
+definition** — not at every call site. The advice is matched to the parameter's
+type, so every form it prints is one the language accepts. For an array
+parameter:
 
 ```text
 warning: parameter 'xs' of type 'array of i32' is copied by value at every call.
@@ -3609,13 +4159,13 @@ If the function only reads it, take a read-only reference — no copy, and
 writes through the parameter are rejected:
 fn total(xs as readonly ref of array of i32)      // call: total(ref to xs)
 
-`readonly ref` denies writes through the handle; it does not make the data
+`readonly ref` denies writes through the reference; it does not make the data
 immutable, because the owner can still change it.
 
-If the function writes through it, `ref` aliases the caller's binding — no
-copy, and the write is visible to the caller (the callee cannot replace the
+If the function writes through it, take a writable reference — no copy, and
+the write is visible to the caller (the callee cannot replace the origin
 binding):
-fn total(ref xs as array of i32)
+fn total(xs as ref of array of i32)      // call: total(ref to xs)
 
 To keep the copy deliberately (so the function cannot affect the caller's
 data), write `copy` to make the intent explicit and silence this warning:
@@ -3626,33 +4176,31 @@ A rectangular parameter keeps its rank spelling in the suggestion —
 `readonly ref of 2D array of i32` — and the advertised call form,
 `total(ref to xs)`, is the one the compiler accepts.
 
-Two type-dependent differences:
-
-- **A struct or enum** has no read-only handle: `readonly ref` is defined only
-  for count-carrying values (arrays, `text`, `binary`; LDP-0003 §3.1.4). The
-  warning says so instead of offering one, and `ref` is the only zero-copy form
-  it suggests — for `fn show(p as Point)` the suggestion is
-  `fn show(ref p as Point)`.
-- **A `text`** has no writable operations, and a `ref` parameter of an owning
-  type cannot be rebound, so the `ref` block is omitted entirely:
-  `readonly ref of text` is the only zero-copy form that buys anything.
+Both reference forms are valid for every value type except another reference or
+a view (arrays, `text`, `binary`, structs, enums, optionals, and lexicons). The
+warning prints the read-only suggestion, the writable suggestion, and the `copy`
+suggestion for each aggregate parameter.
 
 `pointer` is intentionally excluded (see the pointer exception above). There is
 no cheap fixed-size aggregate to exempt any more: every array copies its payload
 when passed by value, so the warning applies to every array parameter.
 
-#### Migration from the old rule
+#### Migration from the pass-mode model
 
-- The default flipped from **by-reference** to **by-value**.
-- `ref` is a new keyword.
-- Code that relied on the old implicit by-reference mutation must add `ref`;
-  code that already wrote `copy` is unaffected.
+- Every parameter is by value; the `ref` parameter modifier was removed.
+- A parameter that needs the caller's storage declares `x as ref of T` (or
+  `readonly ref of T`); the caller writes `f(ref to x)`.
+- A reference-typed parameter forwards its reference value directly: `g(x)`.
+- `ref of T` covers every value type except another reference or a view;
+  `ref of lexicon` and `readonly ref of lexicon` are valid 1.0.0 types.
+- `copy` is only a definition-site annotation; it is never written at a call
+  site. `copy of x` is the call-site expression that materialises an owned copy.
 
 #### Read-only references
 
 A read-only reference is **declared** with the `readonly` capability modifier
 (§5.2's “Declared capabilities”), because a reference's capability is a property
-of the handle and cannot be inferred: an FFI signature, a struct field, a stored
+of the reference variable and cannot be inferred: an FFI signature, a struct field, a stored
 reference, or a separately compiled function's parameter has no body to infer
 from. `readonly ref of T` is a **type**, so a parameter declares it as its type
 and the caller passes a reference — `fn f(xs as readonly ref of array of i32)`
@@ -3662,10 +4210,12 @@ is called as `f(ref to xs)`.
 guarantee: the owner, another writable reference, or the foreign side at a C
 boundary may still change the data, so the compiler does not optimise on the
 assumption that the buffer is stable. Only a deep copy gives that guarantee.
+There is no runtime bit in the reference value; `readonly` is checked at compile
+time.
 
-Independently, the compiler may still **infer** that a `ref` parameter is never
-written and treat it as read-only for optimization and possibly a lint — an
-optimization, not a language guarantee, and one that does not need the
+Independently, the compiler may still **infer** that a `ref of T` parameter is
+never written and treat it as read-only for optimization and possibly a lint —
+an optimization, not a language guarantee, and one that does not need the
 `readonly` spelling. Enforcement of the inferred form is a separate open
 question; adding it later is additive and non-breaking. See `doc/roadmap.md`
 §3.3 item 8.
@@ -3783,7 +4333,7 @@ end if
 - `value of expr` unwraps a present optional; unwrapping an absent optional is a runtime error (the interpreter writes a message to stderr and aborts). Like Rust's `unwrap()` on `None`, this is a programmer error — the contract is that the caller must check `has value` first.
 - No `some()` or `none` keywords appear in user code — producing and consuming optionals uses existing language constructs
 - **The `?` operator** (`expr?`) propagates `nothing` upward: if `expr` is absent, the enclosing function returns `nothing`. At the top level, it prints an error and exits. Only valid in functions returning `T?` or at the top level. In debug mode, propagation prints full diagnostics; in release mode, a brief message.
-- **Assignment wraps too** — initialisation and assignment follow the same rule: a non-optional value assigned to an optional target is stored as a present optional (`o = 5 as i32` makes `o` present with `5`); `nothing` clears, and an optional right-hand side is stored as it stands. This applies to a local or imported variable, a `ref` parameter, a struct field (including a nested field path), and an array element (LDP-0003 §2.1.2, §8.2.1 D9).
+- **Assignment wraps too** — initialisation and assignment follow the same rule: a non-optional value assigned to an optional target is stored as a present optional (`o = 5 as i32` makes `o` present with `5`); `nothing` clears, and an optional right-hand side is stored as it stands. This applies to a local or imported variable, a storage reference target written with `value at r = v`, a struct field (including a nested field path), and an array element (LDP-0003 §2.1.2, §8.2.1 D9).
 
 #### Implementation
 
@@ -4324,6 +4874,111 @@ deliberately surfaced rather than trapped (see §5.19). Making the whole-line
 
 Full record: `doc/proposals/LDP-0002-builtin-uptime.md`.
 
+### 5.31 The `lexicon` Container
+
+#### Decision
+
+Lale 1.0.0 includes a built-in **lexicon**: an insertion-ordered mapping from
+`text` keys to one declared value type (LDP-0005). A lexicon is written
+`lexicon of <key> to <value>`; in 1.0.0 the key type is restricted to `text` by a
+compiler diagnostic, while the grammar and the IR type keep the key position
+explicit so future key types do not change type identity. The surface is the
+key-first `in` family (`key in lex` reads an optional value, `key in lex exists`
+is membership, `key in lex = value` inserts or overwrites, `remove key from lex`
+removes), the read-only `.elements` count, deep order-independent equality, and
+the traversal `loop over lex with key and value`.
+
+#### Rationale
+
+Registries keyed by runtime data — abbreviation tables, signal names, error
+catalogs, frequency counts — have the same shape: the keys are an open set
+unknown at compile time, and each entry carries one value of one type. Dynamic
+arrays cannot express them without hand-built indexing, and `type` cannot key
+fields by runtime values. The built-in container gives them natural-English
+syntax, reproducible insertion order for deterministic logs and tests,
+compile-time unit and type checking, and compiler-managed ownership without
+depending on generics. `type` remains the right home for fixed keys with fields
+of differing types or units; `array of type` remains the right home for
+collections of multi-field records (`lale.md` § Lexicons).
+
+#### Ownership: LDP-0013 plus two lexicon-specific rules
+
+Lexicons adopt LDP-0013's copy/move ownership, freezing, and lifetime machinery:
+lvalue assignment and by-value arguments deep-copy; rvalue binding and passing
+move (the fixed-size descriptor is copied; the heap payload is not); returns
+transfer ownership or materialize an owned copy; destruction is automatic
+and recursive. Two lexicon-specific rules, both consistent with LDP-0013 (and
+differing from the array rules where noted), are explicit (LDP-0005 §2):
+
+- **Content mutation through a reference to a lexicon.** A writable
+  `ref of lexicon of K to V` reference (a reference parameter declared with that
+  type, or any other reference value of that type) addresses the origin's
+  single fixed-size descriptor and updates it in place, including reallocating
+  the entry and index buffers. The origin's binding is not replaced through the
+  reference, whole-lexicon replacement through `value at r = other` is rejected,
+  no reference to an individual entry exists, and a failed mutation leaves the
+  origin unchanged. Rebinding the reference variable itself changes only which
+  lexicon it designates. A `readonly ref of lexicon`
+  permits reads, membership, and traversal only and rejects every write through
+  the reference. `ref of lexicon` and `readonly ref of lexicon` are valid 1.0.0
+  types (LDP-0012/LDP-0013). This is the lexicon counterpart of LDP-0013's array
+  element-mutation rule.
+- **No static representation.** The compiler never folds a lexicon into static
+  data and never stack-lowers its buffers (IV-1); every lexicon, including
+  module-level ones, is built at load time in its normal runtime form.
+
+**Reference receivers and origin-slot freeze.** For a mutation whose receiver is
+a `ref of lexicon` reference variable (`key in r = v`, `remove key from r`), the
+receiver variable and the origin storage slot it addresses are frozen from
+receiver evaluation through operation completion (LDP-0005 §2.2.1, rev 38).
+Replacing the value at that slot during key or value operand evaluation —
+directly, through another reference, or through a call whose conservative
+summary can reach the replacement — is a compile-time freeze violation. The
+freeze is operation-scoped and does not set the function-scoped `taken` mark;
+reassigning the origin before or after the operation is allowed, and reads and
+membership tests do not freeze the slot. An unknown-origin reference receiver
+conservatively freezes any slot of the target type.
+
+#### Built-in representation and cost
+
+The representation and algorithm are specified (LDP-0005 §3.7, §4.8): a 56-byte
+descriptor, an insertion-ordered entry buffer with dead slots, small linear mode
+up to 8 live entries, a 4-byte-slot open-addressed linear-probing index with
+tombstones and compaction, and SipHash-2-4 keyed by a per-process 128-bit secret
+from OS entropy (a porting obligation on embedded targets; deterministic fallback
+only when no entropy source exists, with no hash-DoS protection). Lookup,
+insertion, overwrite, and removal are expected O(1); traversal is O(live) in
+insertion order; copying, destruction, and equality are proportional to the live
+entries and owned payloads. Buffer capacities are high-water marks and do not
+shrink while the lexicon is non-empty; copy-out is the reclaim idiom. The hash
+seed affects only probe counts and timing — insertion order, results, equality,
+`.elements`, and traversal order are independent of it.
+
+#### Errors, module-level lexicons, and the C boundary
+
+Lexicon operations use the language-wide error stack and introduce no
+lexicon-specific error mechanism: a missing-key read returns `nothing` silently,
+a missing-key removal appends the key-absent error, and a failed insertion or
+replacement appends the allocation-failure error and leaves the lexicon
+observably unchanged. Literal construction is atomic and aborts with a fatal
+diagnostic on failure. A module-level lexicon requires a compile-time-constant
+initializer, is constructed at module load in dependency order, and treats an
+allocation failure there as fatal before top-level code runs; `unsafe decl` is
+rejected. A lexicon has no C layout and no language-defined serialisation format,
+so the C FFI rejects it and programs convert explicitly in Lale (§4.5.11,
+§4.7.10).
+
+#### Future compatibility
+
+The language-facing surface — key-first `in`, insertion order, optional-valued
+reads, explicit `exists`, `remove … from …`, `.elements`, and the traversal
+header — is intended to be permanent. A future standard-library generic container
+that subsumes the surface is bound by the behavioural contract (LDP-0005
+§3.1–§3.6, §3.8), not by the built-in representation, while the built-in
+implementation keeps the specified representation and algorithm. Full record:
+`doc/proposals/LDP-0005-lexicon-container.md`; runtime: `src/lexicon.rs`,
+`src/interpreter.rs`, `tests/runtime/lexicon_runtime_tests.rs`.
+
 ---
 
 ## 6. Error Catalog
@@ -4362,19 +5017,26 @@ For `var` definitions and assignments, a numeric _literal_ or _introspection_ re
 
 ### 6.3 Scope and Reference Errors
 
-| Error                   | When                            | Example   |
-| ----------------------- | ------------------------------- | --------- |
-| Undefined variable      | Using a variable never defined  | `write x` |
-| Assignment to undefined | Assigning to undefined variable | `x = 5`   |
+| Error                                        | When                                                                                                | Example                   |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------- |
+| Undefined variable                           | Using a variable never defined                                                                      | `write x`                 |
+| Assignment to undefined                      | Assigning to undefined variable                                                                     | `x = 5`                   |
+| Reference to a temporary                     | `ref to` an rvalue (call result, array literal, runtime text)                                       | `ref to make_array()`     |
+| Nested reference or view                     | `ref of ref of T` or `ref of view of T` is declared                                                 | `ref of ref of i32`       |
+| Write through a `readonly` reference         | `value at r = v`, projection write, `grow`/`shrink`, or lexicon mutation through a read-only holder | `value at ro = 5`         |
+| Whole-origin replacement through a reference | `value at r = v` on a count-carrying target or a lexicon                                            | `value at lr = other_lex` |
 
 ### 6.4 Memory Safety Errors
 
-| Error                              | When                                                        | Example                          |
-| ---------------------------------- | ----------------------------------------------------------- | -------------------------------- |
-| Escaping pointer to local          | Returning pointer to local variable                         | `return pointer to x`            |
-| Global assignment of local pointer | Storing local pointer in global                             | `global_ptr = pointer to local`  |
-| Pointer variable escape            | Returning/storing a pointer variable set to a local pointer | `var p = pointer to x; return p` |
-| Private field cross-module access  | Accessing a `private` field from another module             | `s.key` (key is private)         |
+| Error                                           | When                                                                                               | Example                                                |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Escaping pointer to local                       | Returning pointer to local variable                                                                | `return pointer to x`                                  |
+| Global assignment of local pointer              | Storing local pointer in global                                                                    | `global_ptr = pointer to local`                        |
+| Pointer variable escape                         | Returning/storing a pointer variable set to a local pointer                                        | `var p = pointer to x; return p`                       |
+| Private field cross-module access               | Accessing a `private` field from another module                                                    | `s.key` (key is private)                               |
+| Reference escape                                | Returning a reference, storing it in a global/suite variable, or doing so through a carrying value | `return ref to local`                                  |
+| Ineligible count-carrying reference to a global | A count-carrying `ref to` targets an exported/imported, address-taken, or replaced global          | `var r as ref of array of i32 = ref to exported_array` |
+| Live count-carrying reference freeze            | Reassigning, growing, or shrinking a count-carrying reference's origin                             | `xs = [7, 8]` while `ref to xs` is live                |
 
 ### 6.5 Function Errors
 
@@ -4438,6 +5100,33 @@ dangling-`else` ambiguity):
 
 The AST retains `else_if_branches` solely so the analyzer can flag it. This mirrors
 the `when` + `else` handling documented in rule 29.
+
+### 6.11 Lexicon Errors
+
+| Error                                             | When                                                                                                                                                                | Example                                                      |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| Non-text lexicon key type                         | A declaration, literal key, or key expression uses a key type other than `text` (1.0.0 restriction)                                                                 | `var t as lexicon of u64 to text = {}`                       |
+| Reference or view as value type                   | The value type is or contains `ref` or `view`                                                                                                                       | `var t as lexicon of text to ref of text = {}`               |
+| Readonly lexicon reference mutation               | Insertion, overwrite, or removal through a `readonly ref of lexicon`                                                                                                | `"a" in ro = 1` (ro is `readonly ref of lexicon`)            |
+| Whole-lexicon replacement through a reference     | `value at r = other` where the reference target is a lexicon                                                                                                        | `value at lr = {"d": 4}`                                     |
+| Duplicate literal key                             | Two compiler-resolvable keys have the same text (including folded constant expressions)                                                                             | `{"a": 1, "a": 2}`                                           |
+| Empty literal without context                     | `{}` has no declaration or assignment target supplying key and value types                                                                                          | `var x = {}`                                                 |
+| Bare read in boolean context                      | `key in lex` used as an `if`/`when` guard or logical operand; membership needs `exists`                                                                             | `if "a" in t`                                                |
+| Mutation receiver is not an lvalue                | Assignment or removal targets a by-value call result or a literal                                                                                                   | `"a" in make() = 1`, `remove "a" from make()`                |
+| Invalid member or indexing                        | `.elements` is assigned, another member is named, or `[...]` is applied to a lexicon                                                                                | `t.elements = 5`, `t.capacity`, `t[1]`                       |
+| Operator not defined on a lexicon                 | Any operator other than `==`/`!=` is applied                                                                                                                        | `t + t2`, `t < t2`                                           |
+| Equality type mismatch or non-equality value type | `==` compares different lexicon types, or the value type has no `==` (for example `binary`)                                                                         | `t == u`, lexicon of `binary`                                |
+| Traversal structural mutation                     | Insert, remove, reassign, or a mutating reachable call on the traversed lexicon inside its own loop                                                                 | `loop over t with k and v / remove "a" from t / end loop`    |
+| Traversal container mutation                      | Replacing, resizing, or rebinding the containing storage of a non-variable traversal receiver                                                                       | `loop over arr[1] with k and v / grow arr by [x] / end loop` |
+| Freeze violation                                  | A call during receiver/operand evaluation can replace the frozen receiver variable, captured element, or origin storage slot of a reference receiver                | `"a" in lex = reassign_lex()`                                |
+| Nested lexicon mutation                           | Assignment targets `k in outer` (an optional temporary, not an lvalue)                                                                                              | `"x" in ("group" in outer) = 1`                              |
+| Non-constant module-level initializer             | A lexicon global is initialized by a runtime expression or call                                                                                                     | `var g as lexicon of text to i64 = make()`                   |
+| `unsafe decl` on a lexicon                        | A lexicon is declared without an initializer                                                                                                                        | `unsafe decl t as lexicon of text to i64`                    |
+| C FFI rejection                                   | A lexicon is a parameter or return type (or is nested in one) of `import fn` / `export C fn`                                                                        | `export C fn f(t as lexicon of text to i64) returns nothing` |
+| Missing-key removal (runtime)                     | `remove` names an absent key; appends the key-absent error and mutates nothing                                                                                      | `remove "missing" from t`                                    |
+| Allocation failure (runtime)                      | Insertion, replacement, or literal construction cannot allocate; the lexicon is unchanged and an error is appended; a failed literal aborts with a fatal diagnostic | `--alloc-fail-at N` over an insertion                        |
+| Seed source failure (runtime)                     | No OS entropy source is available or it returns an all-zero key; the runtime fails closed                                                                           | —                                                            |
+| Traversal variables used after the loop           | The loop variables are used after `end loop` without a proof that the traversed lexicon is non-empty                                                                | `loop over t with k and v / ... / end loop / write k`        |
 
 ---
 

@@ -50,13 +50,31 @@ pub enum IrType {
   /// `{ ptr, rank, count_1 … count_r }` with no capacity. The element payload
   /// lives in a separate buffer owned by the descriptor.
   DynamicArray { element: Box<IrType>, rank: u64 },
+  /// Built-in lexicon descriptor (LDP-0005 §3.7): the 56-byte insertion-ordered
+  /// map descriptor on 64-bit hosts. The key type is explicit for future
+  /// non-text keys; 1.0.0 semantic analysis restricts it to `text`. The value
+  /// type is any non-reference type.
+  Lexicon {
+    key: Box<IrType>,
+    value: Box<IrType>,
+  },
   /// User-defined struct (type)
   Struct { name: String },
   /// Optional type (T?)
   Optional(Box<IrType>),
-  /// Non-owning reference value (LDP-0003 §3.1.4): an 8-byte pointer to a
-  /// materialised copy of the target's descriptor. It owns nothing, so a
-  /// destructor is a no-op and a shallow copy is the whole copy.
+  /// Non-owning reference value (LDP-0003 §3.1.4, LDP-0013 §3.1.4): an 8-byte
+  /// pointer. The encoding is always 8 bytes, but the pointer designates one of
+  /// two things depending on the target:
+  ///
+  /// - A **count-carrying** target (`DynamicArray`, `text`, `binary`) points at
+  ///   a materialised descriptor copy: count/length words stay stable while the
+  ///   payload bytes are shared with the origin.
+  /// - A **storage** target (scalars, `pointer`, structs, enums, optionals,
+  ///   lexicons) points at the origin's storage slot, so reads and writes go
+  ///   through the origin.
+  ///
+  /// A reference owns nothing, so a destructor is a no-op and a shallow copy is
+  /// the whole copy.
   Reference { target: Box<IrType> },
 }
 
@@ -217,6 +235,7 @@ impl IrType {
       IrType::Void => Some(0),
       IrType::Array { .. }
       | IrType::DynamicArray { .. }
+      | IrType::Lexicon { .. }
       | IrType::Struct { .. }
       | IrType::Optional(_) => None,
     }
@@ -235,6 +254,7 @@ impl IrType {
       IrType::Reference { .. } => Some(8),
       IrType::Array { element, size } => element.size_bytes().map(|s| s * (*size as u32)),
       IrType::DynamicArray { rank, .. } => dynamic_array_descriptor_size(*rank),
+      IrType::Lexicon { .. } => Some(56),
       IrType::Struct { .. } => None, // requires struct layout from Module
       IrType::Optional(inner) => {
         // 1 byte discriminant + inner type size
@@ -270,6 +290,19 @@ impl IrType {
     }
   }
 
+  /// Create a built-in lexicon descriptor type (LDP-0005 §3.7).
+  pub fn lexicon(key: IrType, value: IrType) -> Self {
+    IrType::Lexicon {
+      key: Box::new(key),
+      value: Box::new(value),
+    }
+  }
+
+  /// A lexicon with the 1.0.0 `text` key type.
+  pub fn text_lexicon(value: IrType) -> Self {
+    Self::lexicon(IrType::struct_ref("text"), value)
+  }
+
   /// Create a struct type reference.
   pub fn struct_ref(name: impl Into<String>) -> Self {
     IrType::Struct { name: name.into() }
@@ -289,8 +322,9 @@ impl IrType {
 
   /// The dynamic-array element and rank a value of this type reads as.
   ///
-  /// A reference to a dynamic array reads through to its target, because the
-  /// reference value is a pointer to a descriptor copy (LDP-0003 §3.1.4).
+  /// A reference to a dynamic array reads through to its target: the reference
+  /// value is an 8-byte pointer to a descriptor copy whose payload is shared
+  /// with the origin (LDP-0003 §3.1.4).
   pub fn dynamic_array_element_and_rank(&self) -> Option<(&IrType, u64)> {
     match self {
       IrType::DynamicArray { element, rank } => Some((element, *rank)),
@@ -336,6 +370,7 @@ impl fmt::Display for IrType {
           write!(f, "{rank}D array<{}>", element)
         }
       }
+      IrType::Lexicon { key, value } => write!(f, "lexicon<{}, {}>", key, value),
       IrType::Struct { name } => write!(f, "%{}", name),
       IrType::Optional(inner) => write!(f, "{}?", inner),
       IrType::Reference { target } => write!(f, "ref<{}>", target),

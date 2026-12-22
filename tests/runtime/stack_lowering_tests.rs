@@ -367,13 +367,13 @@ write work()
     (
       "ref argument",
       r#"
-fn set_first(ref xs as array of i32) returns nothing
+fn set_first(xs as ref of array of i32) returns nothing
     xs[1] = 9 as i32
 end fn
 
 fn work() returns i32
     var a as array of i32 = [1, 2, 3]
-    set_first(a)
+    set_first(ref to a)
     return a[1]
 end fn
 

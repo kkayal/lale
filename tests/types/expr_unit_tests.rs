@@ -233,6 +233,27 @@ fn test_def_both_units_mismatch_error() {
 }
 
 #[test]
+fn test_def_degree_celsius_unit_accepted() {
+  let code = r#"var t as f64 in <°C> = 5<°C>"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "Degree Celsius unit annotation should be accepted"
+  );
+}
+
+#[test]
+fn test_def_degree_celsius_not_kelvin() {
+  let code = r#"var t as f64 in <°C> = 5<K>"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(
+    has_error_containing(&analyzer, "Unit mismatch"),
+    "Degree Celsius is a distinct unit from Kelvin in the dimension-only model"
+  );
+}
+
+#[test]
 fn test_def_both_unitless_accepted() {
   let code = r#"var x as i64 = 5"#;
   let analyzer = analyze_code(code);
@@ -1230,6 +1251,114 @@ end fn
   assert!(
     analyzer.is_valid(),
     "matching units must be accepted: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+// ==================== LEXICON UNITS (LDP-0005 §2, criterion 20) ====================
+
+#[test]
+fn test_lexicon_elements_carries_elements_unit() {
+  let code = r#"
+fn check() returns nothing
+    var t as lexicon of text to i64 = {"a": 1}
+    var n as u64 in <elements> = t.elements
+    write n
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "`.elements` carries the element-count unit: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_lexicon_elements_unit_mismatch_is_reported() {
+  let code = r#"
+fn check() returns nothing
+    var t as lexicon of text to i64 = {"a": 1}
+    var n as u64 in <m> = t.elements
+    write n
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(has_error_containing(&analyzer, "Unit mismatch"));
+}
+
+#[test]
+fn test_lexicon_read_carries_declared_value_unit() {
+  let code = r#"
+fn check() returns nothing
+    var t as lexicon of text to f64 in <m> = {"a": 5.0}
+    var v as f64? in <m> = "a" in t
+    write v
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "a read carries the lexicon's value unit: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_lexicon_read_unit_mismatch_is_reported() {
+  let code = r#"
+fn check() returns nothing
+    var t as lexicon of text to f64 in <m> = {"a": 5.0}
+    var v as f64? in <s> = "a" in t
+    write v
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(has_error_containing(&analyzer, "Unit mismatch"));
+}
+
+#[test]
+fn test_lexicon_traversal_value_carries_declared_unit() {
+  let code = r#"
+fn check() returns nothing
+    var t as lexicon of text to f64 in <m> = {"a": 5.0}
+    var total as f64 in <m> = 0.0
+    loop over t with key and value
+        total = total + value
+    end loop
+    write total
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "the traversal value variable carries the declared unit: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_lexicon_traversal_unit_mismatch_is_reported() {
+  let code = r#"
+fn check() returns nothing
+    var t as lexicon of text to f64 in <m> = {"a": 5.0}
+    var total as f64 in <s> = 0.0
+    loop over t with key and value
+        total = total + value
+    end loop
+    write total
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(
+    has_error_containing(
+      &analyzer,
+      "Cannot add/subtract quantities with different units"
+    ) || has_error_containing(&analyzer, "Unit mismatch"),
+    "expected a unit diagnostic, got: {:?}",
     analyzer.get_errors()
   );
 }

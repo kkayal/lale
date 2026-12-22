@@ -10,6 +10,8 @@
 
 Lale is an open-source programming language designed for people who build things. It aims to make software **easy to learn, easy to read, and easy to maintain** — without giving up the performance, safety, and control expected from a systems language.
 
+> **Terminology:** Terms in this guide follow the [Lale Terminology](terminology.md) guide, the project’s terminology standard for Lale documents. For an illustrated explanation of the lower-level terms used here and in the design records — variable, binding, storage slot, descriptor, reference, origin, receiver, copy, and move — read it. The terminology guide is non-normative for language rules; this guide and the LDPs remain authoritative.
+
 Lale is especially designed for **engineering, science, mathematics, and other software where the code itself should express the ideas behind the program.** It brings together features rarely found in one language:
 
 - **Physical units**: The compiler checks your units, so `inch + cm` is caught as an error — no more imperial/metric mix-ups
@@ -24,7 +26,7 @@ Lale takes a deliberate stance: features that make code safer or more readable b
 ```lale
 // Optional types — no import needed, no method calls
 fn show(input as text) returns nothing
-    var result as f64? = parse_float(input)
+    var result as f64? = parse_float(ref to input)
     if result has value          // reads like English
         var m as f64 = value of result
     else
@@ -237,7 +239,7 @@ lale run program.lale --show-exit-paths --release
 > are NOT detected:
 >
 > - Array index out-of-bounds at runtime
-> - Unsafe pointer dereferences (`value at`)
+> - Unsafe raw-pointer dereferences (`unsafe value at`)
 > - Null-pointer accesses through FFI
 > - Division by zero
 > - Stack overflow or out-of-memory conditions
@@ -569,19 +571,24 @@ rejected, because the destructor would follow uninitialised bytes. A fill clause
 cannot be combined with `unsafe decl` — `unsafe decl b as array of i32 of 1000
 elements filled with 0` is a compile error.
 
+A lexicon cannot be declared with `unsafe decl`: an uninitialised lexicon would
+be an owning container with uninitialised internals. Declare an empty one with
+`{}` instead — `var names as lexicon of text to i64 = {}`.
+
 ### Data Types
 
-| Type                      | Description                                              |
-| ------------------------- | -------------------------------------------------------- |
-| `u8`, `u16`, `u32`, `u64` | Unsigned integers                                        |
-| `i8`, `i16`, `i32`, `i64` | Signed integers                                          |
-| `f16`, `f32`, `f64`       | Floating point                                           |
-| `bool`                    | Boolean (`true` / `false`)                               |
-| `char`                    | Single character                                         |
-| `text`                    | String (UTF-8, null-terminated)                          |
-| `binary`                  | Owned byte buffer (`{ ptr, bytes }`, no null terminator) |
-| `byte`                    | Raw octet (not a number)                                 |
-| `pointer`                 | Raw pointer (untyped)                                    |
+| Type                      | Description                                                  |
+| ------------------------- | ------------------------------------------------------------ |
+| `u8`, `u16`, `u32`, `u64` | Unsigned integers                                            |
+| `i8`, `i16`, `i32`, `i64` | Signed integers                                              |
+| `f16`, `f32`, `f64`       | Floating point                                               |
+| `bool`                    | Boolean (`true` / `false`)                                   |
+| `char`                    | Single character                                             |
+| `text`                    | String (UTF-8, null-terminated)                              |
+| `binary`                  | Owned byte buffer (`{ ptr, bytes }`, no null terminator)     |
+| `byte`                    | Raw octet (not a number)                                     |
+| `pointer`                 | Raw pointer (untyped)                                        |
+| `lexicon of text to T`    | Insertion-ordered map from `text` keys to values of type `T` |
 
 #### Numeric Literal Form
 
@@ -635,7 +642,7 @@ use openFile, readBytes, writeBytes, closeFile from std.file_io
 
 fn write_and_read_bytes() returns nothing
     // Write four raw bytes to a file.
-    var fd as i32? = openFile("data.bin", "w")
+    var fd as i32? = openFile(ref to "data.bin", ref to "w")
     var f as i32 = value of fd
 
     var payload as binary = binary(__lale_malloc(4 as u64), 4 as u64)
@@ -647,11 +654,11 @@ fn write_and_read_bytes() returns nothing
     var p3 as pointer = payload.ptr + 3 as u64
     unsafe value at p3 = 0x44 as u8
 
-    var written as i64 = writeBytes(f, payload)   // writes 0x41 0x42 0x43 0x44
+    var written as i64 = writeBytes(f, ref to payload)   // writes 0x41 0x42 0x43 0x44
     var _ as i32 = closeFile(f)
 
     // Read the raw bytes back.
-    var fd2 as i32? = openFile("data.bin", "r")
+    var fd2 as i32? = openFile(ref to "data.bin", ref to "r")
     var g as i32 = value of fd2
     var data as binary = readBytes(g, 4 as i64)
     var _ as i32 = closeFile(g)
@@ -1078,9 +1085,11 @@ the number of allocations stays predictable.
   write a[1]                  // 1 — a is untouched
   ```
 
-- **Move — ownership transfers, with no copy.** Binding a _temporary_ (a call
-  result, or another expression with no name) **moves** it: the value is handed
-  over directly, one allocation, no duplicate.
+- **Move — ownership transfers without copying the heap payload.** Binding a
+  _temporary_ (a call result, or another expression with no name) **moves** it:
+  the array descriptor is copied to the destination, the source becomes
+  _moved-from_, and the element buffer (the heap payload) is not copied or
+  freed. One allocation, no duplicate.
 
   ```lale
   fn make() returns array of i32
@@ -1089,7 +1098,7 @@ the number of allocations stays predictable.
   end fn
 
   fn take_result() returns nothing
-    var c as array of i32 = make()   // move, no copy
+    var c as array of i32 = make()   // move: descriptor copied, elements not copied
     write c[3]                       // 3
   end fn
 
@@ -1211,16 +1220,29 @@ rebuilds its buffer. The plain `grow xs by <value>` form is for rank-1 arrays; a
 rectangular array needs `dimension d`, and a rank-1 array rejects it.
 
 A **reference cannot resize**. `grow` and `shrink` need an owning binding, so a
-`ref` parameter cannot resize the caller's array — resize at the call site
-instead. Likewise, while a reference to an array is live, the array is frozen:
-reassigning it whole, growing it, and shrinking it are all compile errors (see
-[References to Arrays](#references-to-arrays)). Element writes stay allowed.
+reference cannot resize the caller's array — resize at the call site or through
+the origin's owning binding instead. Likewise, while a count-carrying reference
+to an array is live, the array is frozen: reassigning it whole, growing it, and
+shrinking it are all compile errors (see [References](#references)). Element
+writes stay allowed.
 
-##### References to Arrays
+#### References
 
-Copying a large array just to read it is wasteful. A **reference** is a
-non-owning handle to an array that already exists: reading through it costs
-nothing, and nothing is duplicated.
+Copying a large value just to read it is wasteful. A **reference** is a
+non-owning typed value that points at a value someone else owns: reading or
+mutating through it costs nothing and copies no payload. A reference owns
+nothing; the origin's owner still releases the payload.
+
+A reference type is written `ref of T` (for example `ref of array of i32`,
+`ref of text`, `ref of i32`, `ref of Sample`, or
+`ref of lexicon of text to i64`). `T` may be any value type — scalars, `bool`,
+`byte`, `char`, `pointer`, `text`, `binary`, arrays, `type` values, enums,
+optionals, and lexicons. `void`, another reference (`ref of ref of T`), and a
+view (`ref of view of T`) are rejected. An **optional target** is allowed:
+`ref of i32?`, `ref of Sample?`, and `ref of array of T?` are storage
+references to the optional slot. Read or write the optional with `value at r`;
+projections through an optional target are not allowed. `readonly ref of T` is
+the read-only capability form.
 
 ```lale
 fn summarise(r as ref of array of i32) returns u64
@@ -1232,36 +1254,53 @@ var total as u64 = 0
 total = summarise(ref to xs)   // `xs` is not copied
 ```
 
-The type is written `ref of T`, where `T` is an array, `text`, or `binary`.
-`readonly ref of T` adds a promise not to write through it:
+**Two representations.** A reference value is always **8 bytes** in the
+implementation; what the pointer designates depends on the target type:
+
+| Target type                                                      | What the reference value points at                                                            |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| count-carrying: `array of T`, `text`, `binary`                   | a materialised copy of the target's descriptor; the payload bytes stay shared with the origin |
+| storage: scalars, `pointer`, `type`, `enum`, `T?`, and `lexicon` | the origin's storage slot                                                                     |
+
+A **count-carrying reference** works through its descriptor copy. Element writes
+and in-buffer `text`/`binary` writes change the shared payload; `grow`, `shrink`,
+and whole-origin replacement are rejected because the copied descriptor would go
+stale. A **storage reference** addresses the origin's single slot: reads and
+writes go through that slot, reassignment by the owner is visible through the
+reference, and member and index projections are writable lvalues. A writable
+`ref of lexicon` may insert, overwrite, and remove entries (including internal
+buffer reallocation) through the origin's descriptor; whole-lexicon replacement
+through `value at r = other` is rejected.
+
+`ref to x` creates a reference to an existing stored value:
 
 ```lale
 fn use_references() returns nothing
     var xs as array of i32 = [1, 2, 3]
-    var r as ref of array of i32 = ref to xs             // writable
+    var r as ref of array of i32 = ref to xs             // count-carrying
     write r.elements
-    var ro as readonly ref of array of i32 = ref to xs   // read-only
-    write ro.elements
+    var n as i32 = 7
+    var rn as ref of i32 = ref to n                       // storage
+    value at rn = 9                                       // writes n
+    write n                                               // 9
 end fn
 ```
 
-`ref to x` requires a **stored** value — a variable, an element, or a field. A
-literal or a call result has no stable address, so it cannot be referenced:
+`ref to x` requires an **addressable, stable storage location** — a variable, a
+field, an array element, or a stored subobject (`m[i]`) — or a pure `text` /
+`binary` literal. A temporary — a call result, an array literal, a
+runtime-composed string, or `value of …` — is rejected. A literal's bytes live
+in immutable static storage, so `ref to "literal"` yields a `readonly ref of
+text` (or `readonly ref of binary`); assigning it to a writable `ref of text`
+is a compile error. A pure `text` or `binary` literal may also be passed
+directly where a `readonly ref` of that type is expected. Take a mutable
+reference from a variable or another addressable stored value. Owning values
+and references never convert implicitly, apart from that literal exception.
 
-```lale
-fn bind_a_reference() returns nothing
-    var ys as array of i32 = [1, 2, 3]
-    // var bad as ref of array of i32 = ref to [1, 2, 3]   // ❌ a temporary
-    var good as ref of array of i32 = ref to ys            // ✅
-    write good.elements
-end fn
-```
-
-A reference reads exactly like the array it points at: indexing, `.elements`,
-`.dimensions`, `.rank`, `.ptr`, `.capacity` (rank 1), `size of`, and `write` all
-work. `write r` prints the origin's elements.
-
-Writing through a writable reference changes the origin:
+A reference reads exactly like the value it points at: indexing, `.elements`,
+`.dimensions`, `.rank`, `.ptr`, `.capacity` (rank 1), `size of`, `.bytes`,
+`.chars`, and `write` all work. Writing through a writable reference changes
+the origin:
 
 ```lale
 fn write_through_reference() returns nothing
@@ -1272,23 +1311,43 @@ fn write_through_reference() returns nothing
 end fn
 ```
 
-`readonly ref` rejects writes through it — `r[1] = 99` is a compile error — but
-the reference variable itself can still be rebound to another origin. A writable
-reference may be passed where a readonly one is expected; the reverse is
-rejected.
+**`value at` and `unsafe value at`.** Every reference supports `value at r`
+(read the target) and, unless it is `readonly`, `value at r = v` (write the
+target):
 
-An **optional array cannot be referenced**: `ref of array of T?` is rejected, and
-so is a parameter declared `ref xs as array of T?`. An absent optional has no
-descriptor to point at, and its presence can change under the reference. Unwrap
-first, or pass the optional by value.
+- For a **storage reference**, `value at r` reads the current value in the
+  origin slot and `value at r = v` writes it. An optional target follows the
+  ordinary assignment-wrap rule. Member and index projections are lvalues:
+  `r.field = v` writes the origin's field and `r[i] = v` writes the origin's
+  element.
+- For a **count-carrying reference**, `value at r` returns an owned snapshot
+  copy of the origin (`O(n)` for an array, `text`, or `binary`). `value at r = v`
+  is rejected because it would replace the whole origin.
+- For a **lexicon target**, the key operations (`key in r = v`, `remove key from
+r`, `key in r`, `key in r exists`, `r.elements`, and `loop over r with …`)
+  operate on the origin; whole-lexicon replacement through `value at r = other`
+  is rejected.
 
-The modifier is **`readonly`, not `const`**. It limits what the holder can do
-through _this reference_; it does not make the origin immutable, because the
-owner can still write to it. `const` would suggest the data itself never changes,
-which the language does not promise here.
+Safe `value at` requires a reference. Raw pointers use `unsafe value at p`,
+which requires a `pointer` (see [Pointers](#pointers)); the two forms are not
+interchangeable.
 
-`copy of` turns a reference back into an owned value with its own buffer, and it
-also accepts an owned array as an explicit deep copy:
+**`readonly`.** `readonly ref of T` denies every write through the holder:
+`value at r = v`, element and field writes, `grow`, `shrink`, and lexicon
+insertion or removal are compile errors. It denies writes through _this
+reference_, not changes made by the origin's owner or another writable
+reference. The reference variable itself can still be rebound to another
+origin. A writable reference may be passed or assigned where a `readonly` one
+is expected; the reverse is rejected, and a writable reference cannot be
+obtained through a `readonly` reference. The modifier is **`readonly`, not
+`const`**; there is no runtime flag in the reference value.
+
+**`copy of x`.** `copy of` is the mirror of `ref to`: it produces an owned copy
+from a reference, or an explicit deep copy from an owning value. It works for
+every value type: scalars and pointers copy by value, and owning values
+(`text`, `binary`, arrays, `type` values, enums, optionals, and lexicons) are
+deep-copied into independent storage. `copy of` is an expression operator, not
+a type; `copy of T` is not a type.
 
 ```lale
 fn copy_back_to_owned() returns nothing
@@ -1301,42 +1360,43 @@ fn copy_back_to_owned() returns nothing
 end fn
 ```
 
-That is the only way between the two: an owning array never converts from a
-reference implicitly.
+**Freeze and escape.** References are safe to use because the compiler
+prevents their origin from being replaced or resized while they are live:
 
-**Two consequences worth knowing.**
-
-1. _A reference holds a copy of the descriptor, not a shared one._ That is why
-   the origin is **frozen** while the reference is live: reassigning the whole
-   array, growing it, or shrinking it would strand the reference. Element writes
-   stay allowed, because they change the buffer both descriptors point at.
-
-   ```lale
-   fn frozen_while_borrowed() returns nothing
-       var xs as array of i32 = [1, 2, 3]
-       var rr as ref of array of i32 = ref to xs
-       // xs = [7, 8]       // ❌ cannot reassign 'xs' while a reference to it is live
-       // shrink xs by 1    // ❌ cannot resize 'xs' while a reference to it is live
-       xs[1] = 5            // ✅ element writes are fine
-       write rr.elements
-   end fn
-   ```
-
-   The same rule applies to a sub-object: `ref to rows[1]` freezes that row, so
+1. _Count-carrying references freeze their origin._ Binding a count-carrying
+   `ref of array` / `text` / `binary` to a variable, parameter, or field sets
+   the conservative `taken` mark: reassigning, growing, or shrinking the origin
+   is a compile error for the rest of the function, even if the reference is not
+   used again. Element writes stay allowed because they change the shared
+   buffer; replacing an element that owns its own buffer is frozen. The same
+   rule applies to a sub-object: `ref to rows[1]` freezes that row, so
    `rows[1] = other` is rejected while writes inside it (`rows[1][2] = 0`) are
-   allowed. A sibling is unaffected (`rows[2] = other` stays allowed), and
-   resizing the whole `rows` is rejected, because it moves the row the reference
-   points at.
+   allowed, a sibling `rows[2] = other` stays allowed, and resizing `rows` is
+   rejected, because it moves the row the reference points at. A **transient**
+   count-carrying reference — an ordinary call argument or the operand of
+   `copy of` — is consumed by the expression and does not set the mark. Storage
+   references do not set a `taken` mark and do not freeze their origin for the
+   rest of the function; the operation-scoped origin-slot freeze for a lexicon
+   mutation through a reference receiver is separate (see
+   [Evaluation Order and Freezing](#evaluation-order-and-freezing)).
 
-2. _References never escape their function._ A reference may not be a global, a
-   suite variable, a return type, or an array element type (directly or through a
-   struct field), because it would outlive the storage it points at. A reference to
-   a global is allowed only when that global is never replaced or resized anywhere
-   in the module, and never when it is exported or imported — no module can prove
-   such storage stable. The same “replaced” test applies to a sub-object: while
-   `ref to g[2]` is live, `g = …` and `g[2] = …` are rejected, but `g[1] = …` is
-   allowed, because an element write changes the buffer the reference already
-   points at.
+2. _References never escape their function._ A reference may not be returned
+   or stored in long-lived storage — a global or suite variable — and a value
+   that carries a reference inside a `type`, enum, optional, array, or lexicon
+   cannot be returned or stored there either. Collections cannot hold
+   references (`array of ref of T` and `lexicon of text to ref of T` are
+   rejected); a single `type` field may hold a reference, but a value of that
+   type cannot escape. Returning a reference received as a parameter, or one
+   returned by FFI, is rejected for the same reason. A **count-carrying**
+   reference to a global is allowed only when that global is module-private
+   (never exported or imported), never has its address taken, and is never
+   replaced or resized anywhere in the module — and the same replacement proof
+   applies to sub-objects: while `ref to g[2]` is live, `g = …` and `g[2] = …`
+   are rejected, but `g[1] = …` is allowed, because an element write changes the
+   buffer the reference already points at. A **storage** reference may point at
+   any global or imported variable of a storage-target type: its slot address is
+   stable for the whole run, reassignment updates the same slot, and writes are
+   visible through the reference.
 
 `text` and `binary` support the same model:
 
@@ -1349,6 +1409,595 @@ fn copy_text_through_reference() returns nothing
     write copied          // hello
 end fn
 ```
+
+#### Lexicons
+
+A **lexicon** is Lale's built-in key-value container. Each entry pairs a _key_ —
+a `text` value chosen when the program runs — with a _value_ of one declared
+type. A table of abbreviations, a signal name → pin number map, an error code →
+message catalog, or a word → count tally all have the same shape: the keys are
+runtime data, and every entry holds the same type of value.
+
+A lexicon sits between `type` and `array of type`:
+
+| Data shape                                                                            | Example                                                                    | Right home                                                                               |
+| ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Keys known when you write the program; fields of possibly different types and units   | heater settings (temperature `°C`, power `W`, duty cycle `%`, name `text`) | **`type`** — fixed fields, per-field types and units, checked at compile time            |
+| Keys are an open set of runtime data; each entry is one value of one type             | abbreviation table, signal name → pin, error code → message, word → count  | **`lexicon`**                                                                            |
+| Keys are open runtime data, but each entry is a multi-field record handled as a whole | an address book of contacts                                                | **`array of type`** (records; look up by scanning, or keep an auxiliary `lexicon` index) |
+
+Use `type` for a fixed set of names that are part of the program's design. Use
+`lexicon` when the names arrive at runtime and every entry is a single value of
+one type. Use `array of type` when each entry is a whole record and you usually
+process the collection as a sequence; looking one record up by a field is then a
+scan, or a separate `lexicon` index into the array.
+
+##### Declaring a Lexicon
+
+The type is `lexicon of <key-type> to <value-type>`. In Lale 1.0.0 the key type
+is restricted to `text` by a compiler check — `lexicon of u64 to text` is a
+compile error that cites the 1.0.0 restriction. The value type may be any Lale
+type except a reference (`ref of T`) or a view (`view of T`), directly or through
+a struct, enum, array, or nested lexicon.
+
+```lale
+var abbreviations as lexicon of text to text =
+{
+    "IETF": "Internet Engineering Task Force",
+    "QoS": "Quality of Service",
+    "RTFM": "Read the field manual",
+}
+```
+
+The value type may be optional, nested, or carry a physical unit:
+
+```lale
+var cached as lexicon of text to f64? = {}                     // optional values
+var groups as lexicon of text to lexicon of text to i64 = {}   // a lexicon of lexicons
+var zoneTemps as lexicon of text to f64 in <°C> =
+{
+    "zone 1": 21.5,
+    "zone 2": 22.9,
+}
+
+var byRoom as lexicon of text to array of text = {"lab": ["scope", "meter"]}
+var rooms as array of lexicon of text to i64 = [{"a": 1}, {"b": 2}]
+var groups2 as lexicon of text to lexicon of text to i64 = groups
+```
+
+- **Units apply to every value.** `in <unit>` after the value type annotates the
+  value type as a whole, exactly as `array of f64 in <K>` does. Keys carry no
+  unit (they are lookup identities, not quantities). Numeric literals in the
+  lexicon's context take the declared unit; a value expression of an incompatible
+  unit is a compile-time error; reads yield an optional of the unit-bearing type;
+  and the traversal's value variable is inferred with that unit.
+- **Optional values are not flattened.** `lexicon of text to text?` stores an
+  optional in each entry, so reading it produces a nested optional `text??` (see
+  [Optional Types](#optional-types)).
+- **Containers nest freely.** `lexicon of text to array of i64`, `array of
+lexicon of text to i64`, a struct or enum field of lexicon type, and a lexicon
+  inside an optional are all valid types.
+
+Keys compare with `text` equality: byte-exact, case-sensitive, with no Unicode
+normalisation. `"Color"` and `"color"` are two different keys, and the empty
+text `""` is a valid key like any other.
+
+##### Lexicon Literals
+
+A lexicon literal uses curly braces, one `key: value` pair per entry, and a
+trailing comma is allowed:
+
+```lale
+var priority as lexicon of text to i32 = {"low": 1, "normal": 5, "high": 9}
+var empty as lexicon of text to i32 = {}
+```
+
+Curly braces do not delimit statement blocks anywhere in Lale, so a brace group
+in expression position is always a lexicon literal; `[]` remains the array
+literal. The empty literal `{}` is typed **contextually** — its key and value
+types come from the declaration or assignment target. `var x = {}` has no
+context and is rejected; use `var x as lexicon of text to i32 = {}` or assign it
+to an existing lexicon variable (`x = {}`).
+
+- **Entries evaluate in source order.** Entry 1's key, then entry 1's value, then
+  entry 2's key, then entry 2's value, and so on, each exactly once. Side effects
+  performed by earlier entries are visible to later entries.
+- **Keys may be constant or computed.** A key is any `text` expression, such as
+  `prefix ~ "lor"`. A duplicate key that the compiler can resolve — a repeated
+  literal, or two folded constant expressions with the same value — is a
+  **compile-time error**. If two computed keys collide only at runtime, the later
+  entry overwrites the earlier, keeping the earlier entry's position.
+- **Insertion order is preserved.** Entries appear in the order they were first
+  inserted; overwriting an existing key keeps its position; removing a key and
+  inserting it again moves it to the end. The order is reproducible across runs
+  and independent of the hash seed.
+
+##### Reading and Membership
+
+Lexicon entries are addressed by the key-first `in` operator family. The same
+syntax works for a literal key, a variable, and a computed key:
+
+```lale
+var t as lexicon of text to i64 = {"one": 1, "two": 2}
+
+var a as i64? = "one" in t                  // read: present optional
+var b as i64? = "zero" in t                 // read: empty optional (`nothing`)
+var k as text = "two"
+var c as i64? = k in t                      // read: key from a variable
+var d as i64? = ("o" ~ "ne") in t           // read: computed key, parenthesised
+var present as bool = "one" in t exists     // membership: true
+var absent as bool = "zero" in t exists     // membership: false
+```
+
+- **A read yields an optional.** `key in lex` has type `T?`, where `T` is the
+  lexicon's declared value type (unit included). A present key produces the
+  contained value; an absent key produces `nothing`. A missing-key read appends
+  **no** error to the error stack. Consume the result with the ordinary optional
+  facilities (`has value`, `value of`, `?`) from
+  [Optional Types](#optional-types):
+
+  ```lale
+  var meaning as text? = "IETF" in abbreviations
+  when meaning has value
+      write value of meaning
+  end when
+  ```
+
+- **Membership is explicit.** `key in lex exists` is a `bool` expression: true
+  when the key is present. A bare `key in lex` is an optional, never a boolean;
+  using it directly as an `if`/`when` guard or logical operand is a compile-time
+  error. Use `exists` to ask about the key, and `has value` to consume a value
+  you have already read into a variable.
+- **Keys are ordinary expressions.** The key may be any expression of type
+  `text`, and it is evaluated when the operation runs — not captured when the
+  program is compiled. An undefined variable produces the ordinary
+  undefined-variable error; a non-`text` key produces the ordinary type error.
+- **Binding and spacing.** The key operator `in` binds at postfix level, tighter
+  than unary prefix operators. That is why `value of k in lex` parses as
+  `value of (k in lex)`. A computed key built with an infix operator must be
+  parenthesised: `(prefix ~ "lor") in lex` parses, while
+  `prefix ~ "lor" in lex` is a parse error. Like every word operator, `in`
+  needs spaces around it: `kin lex` and `k inlex` are identifiers, not the
+  operator.
+- **Nested optionals are preserved.** When the value type is itself optional
+  (`lexicon of text to text?`), a present key holding `nothing` reads as a
+  _present_ `text??` whose inner optional is absent, while an absent key reads
+  as an absent outer optional. `has value` and `value of` operate one layer at a
+  time; `== nothing` tests the outer layer. See
+  [Optional Types](#optional-types).
+
+**Contextual words.** `lexicon`, `in`, `exists`, `remove`, and `from` are
+contextual: they are recognised as constructs only in the positions described
+here and remain usable as ordinary identifiers elsewhere. Existing programs that
+use those words as variable, field, or function names keep compiling.
+
+##### Assignment and Removal
+
+`key in lex = value` inserts the key if absent and overwrites the value if
+present:
+
+```lale
+var t as lexicon of text to i64 = {"one": 1, "two": 2}
+
+"three" in t = 3        // new key: appended to the insertion order
+"one" in t = 11         // existing key: value replaced, position unchanged
+```
+
+The value must match the declared value type, including its unit. Overwriting
+preserves the entry's position; inserting a new key appends it to the end of the
+insertion order.
+
+`remove key from lex` removes an entry. It has no value result; removing a
+missing key appends an error to the error stack (meaning: key absent):
+
+```lale
+var t as lexicon of text to i64 = {"one": 1, "two": 2}
+
+remove "two" from t
+
+when "two" in t exists          // false after the removal
+    write "still here"
+end when
+
+// Guard a removal when the key may be missing:
+when "three" in t exists
+    remove "three" from t
+end when
+```
+
+**The receiver must be mutable storage for assignment and removal.** A read and
+a membership test accept any lexicon-valued expression, including a by-value
+call result (`"a" in getSettings()` and `getSettings().elements` work).
+Assignment and removal need an lvalue that designates writable storage: a
+lexicon variable, a writable `ref of lexicon` reference value (including a
+reference parameter), an indexed element of an array of lexicons (`rows[1]`),
+or a struct field (`cfg.settings`). A `readonly ref of lexicon` is read-only:
+reads, membership, and traversal work, but assignment and removal through it
+are compile-time errors. A temporary — a by-value call result
+(`"a" in getSettings() = 1`) or a literal (`"a" in {} = 1`) — is a compile-time
+error, because the mutation would have nowhere to persist.
+
+**A nested lexicon cannot be mutated in place.** `key in lex` yields an optional
+temporary, not a mutable lvalue, so `"x" in ("group" in outer) = 1` is a
+compile-time error. Read the inner lexicon into a local, mutate the local, and
+write it back:
+
+```lale
+var inner as lexicon of text to i64 = value of ("group" in outer)
+"x" in inner = 1
+"group" in outer = inner
+```
+
+If the entry was removed between the read and the write-back, the write-back
+re-inserts it at the end of `outer`'s insertion order.
+
+##### `.elements`, Members, and Operators
+
+`lex.elements` is a read-only property holding the number of live entries. Its
+type is `u64 in <elements>`, the same element-count type as `array.elements`:
+
+```lale
+var t as lexicon of text to i64 = {"a": 1, "b": 2}
+var n as u64 = t.elements       // 2
+```
+
+`.elements` is the **only** member a lexicon exposes. Assigning to `.elements`
+(`t.elements = 5`) is a compile error, and every other member name
+(`.dimensions`, `.rank`, `.ptr`, `.capacity`, or any user name) is rejected with
+a diagnostic. Brackets are positional: `t[1]` is rejected with a diagnostic
+that points to `key in t`. A quoted key after a dot (`t."a"`) is a parse error.
+
+A lexicon has no operators other than equality. Arithmetic, ordering, logical
+and bitwise operators, `~`, and unary `-`, `not`, and `invert` on a lexicon are
+rejected; there is no `count of` or `capacity of` operator.
+
+**Equality is deep content equality.** Two lexicons are equal (`==`) when they
+have the same set of keys and, for every key, equal values under the value
+type's own equality; `!=` is its negation. Insertion order is not part of a
+lexicon's identity, so `{"x": 1, "y": 2} == {"y": 2, "x": 1}` is `true`.
+Equality requires both sides to have the same lexicon type, and the value type
+must support `==`: scalars, optionals, arrays, structs and enums whose fields
+support equality, and nested lexicons qualify; `binary`, and any aggregate
+carrying a `binary`, does not, and comparing lexicons of that type is a
+compile-time error.
+
+##### Traversal
+
+`loop over` visits the entries of a lexicon in insertion order:
+
+```lale
+var abbreviations as lexicon of text to text =
+{
+    "IETF": "Internet Engineering Task Force",
+    "QoS": "Quality of Service",
+    "RTFM": "Read the field manual",
+}
+
+loop over abbreviations with key and meaning
+    write "{key}: {meaning}"
+end loop
+```
+
+- **The header is fixed in shape and order.** `over` introduces the lexicon,
+  `with` introduces the loop variables, and there are exactly two: key first,
+  value second. Their names are freely chosen identifiers. Their types are
+  inferred from the lexicon's type — the first is `text`, the second is the
+  declared value type including its unit — and no annotation is written or
+  allowed in the header. `over` and `with` are contextual loop words too; they
+  remain ordinary identifiers outside the traversal header.
+- **Order and contents.** Iteration visits entries in first-insertion order and
+  skips removed entries. The order is reproducible across runs and independent
+  of the hash seed. An empty lexicon runs the body zero times.
+- **Receivers.** The traversed lexicon may be any lexicon-valued expression: a
+  variable, a `ref of lexicon` reference value (including a reference
+  parameter), an array element (`loop over rows[i] with k and v`), or a by-value
+  call result (`loop over getLex() with k and v`). A `readonly ref of lexicon`
+  permits traversal. For a non-variable receiver, the containing storage is
+  frozen for the whole traversal: replacing the selected slot, resizing or
+  rebinding the containing array or reference, or otherwise moving or replacing
+  the traversed lexicon inside the loop is a compile-time error.
+- **Fresh variables each iteration.** Both loop variables are bound fresh on
+  each iteration under ordinary value semantics; assigning to them does not
+  write back to the lexicon, and overwriting an entry elsewhere does not
+  retroactively change a binding already made.
+- **Ordinary variables, no loop scope.** The loop variables are ordinary
+  variables, not scoped to the loop. A name already defined in the applicable
+  scope produces the ordinary already-defined-variable diagnostic; there is no
+  shadowing.
+
+**Post-loop availability.** Inside the body the loop variables are initialised
+in every executing iteration and can be used freely. After `end loop` the body
+may have run zero times, so the variables are _potentially uninitialised_ and
+any later use is rejected by the ordinary uninitialised-use rule, **unless the
+compiler can prove the traversed lexicon contains at least one entry at the
+traversal point**. The proof accounts for:
+
+- intervening direct mutations of the traversed lexicon;
+- reachable operations through reference values (calls) that could mutate it;
+- reachable global accesses (a called function could mutate a global lexicon
+  without receiving it as a parameter);
+- recursive reference-forwarding chains the compiler cannot prove safe.
+
+A non-empty literal initialiser with no intervening operation that could empty
+or replace the lexicon is accepted. A by-value call result is treated
+conservatively as potentially empty, and a traversal of a global lexicon is
+usually unprovable because any call in the loop body could reach it. Capture the
+last iteration's bindings inside the loop when you need them afterwards.
+
+**Structural mutation of the traversed lexicon is a compile-time error.** Inside
+the lexicon's own traversal, the following are rejected:
+
+- assigning to the traversed lexicon (`key in lex = value` — every assignment,
+  because whether the key exists is a runtime fact);
+- removing an entry (`remove key from lex`);
+- replacing the traversed lexicon itself (`lex = other`);
+- passing it to a function that could mutate it — directly, transitively
+  through reference parameters, or through a global variable in any reachable
+  function, even when the argument is passed by value;
+- for a non-variable receiver (`rows[i]`), replacing that slot, resizing or
+  rebinding the containing array or reference.
+
+The diagnostic names both the mutation site and the active traversal, and
+proposes making the change on a copy. **Reads remain allowed** (`key in lex`,
+`key in lex exists`, `lex.elements`), as does **any operation on a different
+lexicon**, including structural mutation through a `ref of lexicon` reference
+to it.
+
+The canonical way to update a lexicon while visiting it is **collect, then
+mutate**: gather the keys or values you need in the first pass, and apply the
+updates after `end loop`.
+
+```lale
+var scores as lexicon of text to i64 = {"alice": 5, "bob": -2}
+var negatives as array of text = []
+
+loop over scores with key and score
+    when score < 0
+        grow negatives by [key]
+    end when
+end loop
+
+loop var i as u64 from 1 to negatives.elements
+    remove negatives[i] from scores
+end loop
+```
+
+`exit loop` and `rewind` work in a traversal body as in any other loop.
+
+The traversal restriction is enforced entirely at compile time. No runtime check
+runs per iteration, and a program that compiles cannot invalidate its own
+traversal.
+
+##### Evaluation Order and Freezing
+
+Every lexicon operation evaluates its expressions **exactly once**, **receiver
+first**, and modifies the lexicon only after all required expressions have
+succeeded:
+
+| Operation                         | Evaluation order                                                          |
+| --------------------------------- | ------------------------------------------------------------------------- |
+| Read (`key in lex`)               | receiver, then key                                                        |
+| Membership (`key in lex exists`)  | receiver, then key                                                        |
+| `.elements`                       | receiver                                                                  |
+| Assignment (`key in lex = value`) | receiver, then key, then value                                            |
+| Removal (`remove key from lex`)   | receiver, then key                                                        |
+| Literal construction              | entry 1 key, entry 1 value, entry 2 key, entry 2 value, … in source order |
+
+The syntax writes the key first (`key in lex`), but the receiver is evaluated
+first so the container being operated on is established before the key and
+value expressions run. A read or membership test captures the receiver value
+when it is evaluated and uses that captured value for the lookup even if the key
+expression reassigns the receiver variable; reads do not freeze the receiver.
+
+**Mutations freeze the receiver.** For `key in lex = value` and
+`remove key from lex`, the receiver variable is **frozen** from the moment it is
+captured until the operation completes: reassigning it — directly, through a
+reference parameter at a callee, or through a global in any reachable function —
+while the key or value expression is being evaluated is a compile-time error (a
+_freeze violation_). The frozen receiver is still readable. This keeps the
+mutation target unambiguous: the operation mutates the receiver object captured
+before its operands ran.
+
+**Reference receivers have an origin-slot freeze.** When the receiver is a
+`ref of lexicon` reference variable, the receiver variable is frozen as above
+and the **origin storage slot** it addresses is frozen as well, from receiver
+evaluation through the operation's completion. Replacing the value at that
+slot during key or value operand evaluation — assigning the origin variable,
+writing through another reference, or calling code whose conservative summary
+can reach such a replacement — is a compile-time error (a freeze violation).
+The origin-slot freeze is **operation-scoped** and does not set the
+function-scoped `taken` mark: reassigning the origin before or after the
+operation is allowed, and a read or membership test through a reference
+receiver does not freeze the slot. Passing an unknown-origin reference (such as
+one received as a parameter) conservatively freezes any slot of the target
+type. The same rule applies when the receiver is a reference projection such as
+`r.field` or `rows[i]`.
+
+For a **compound receiver** such as `key in rows[i] = value`, freezing applies
+on two levels:
+
+1. the outer array variable `rows` is frozen from the start of receiver
+   evaluation — before `i` is evaluated — so it cannot be reassigned, grown, or
+   shrunk while the index, key, or value is evaluated;
+2. the selected element `rows[i]` is captured by reference and frozen at the
+   element level, so replacing that element (including through a call whose
+   target index the compiler cannot prove different) is a compile-time error
+   during key and value evaluation. Mutating the _contents_ of the captured
+   lexicon is allowed, and replacing a provably different constant slot is an
+   ordinary operand side effect.
+
+When a value expression would need to modify the receiver, the canonical
+spelling is **bind the result first, assign second**:
+
+```lale
+var v as i64 = compute_value()
+"key" in registry = v
+```
+
+**Atomicity.** The operation itself is atomic: a failed insertion, replacement,
+or removal leaves a new key absent, preserves an existing key's value as it was
+immediately before the operation, and never exposes a partially constructed
+lexicon. Side effects performed by evaluating the receiver, key, or value
+expressions — including side effects on the lexicon itself — are ordinary
+evaluation effects and are **not** rolled back.
+
+##### Value Semantics, Copy, and Move
+
+Lexicons follow the container ownership rules of LDP-0013 with **two
+lexicon-specific rules, both consistent with LDP-0013 (and differing from the
+array rules where noted)**:
+
+- **Copying is deep.** Assigning a lexicon from another variable, element, or
+  field makes an **independent copy**: a fresh descriptor and fresh internal
+  buffers, with every key and value copied recursively (nested `text`, arrays,
+  structs, enums, and lexicons included). Mutating the copy never affects the
+  source. Passing a lexicon lvalue to a by-value parameter copies it.
+- **Temporary values move.** Binding or passing a by-value call result or other
+  temporary **moves** the lexicon — ownership transfers without copying the heap
+  payload: the fixed-size descriptor is copied to the destination, the source
+  becomes _moved-from_, and the entry and index buffers (with the keys and
+  values inside them) are not copied. Returning a lexicon transfers ownership
+  (or produces an owned copy when the storage cannot outlive the call);
+  reassignment releases the old value before storing the new one.
+- **Automatic destruction.** The compiler destroys every lexicon and its owning
+  entries exactly once, recursively, at scope exit, on overwrite, on removal, and
+  at program exit for globals. You never free a lexicon manually.
+
+**Rule 1 — content mutation through a reference to a lexicon.** A writable
+`ref of lexicon of K to V` reference (a reference parameter declared with that
+type, or any other reference value of that type) receives the address of the
+origin's single lexicon descriptor and may mutate its contents — insert,
+overwrite, remove, including reallocating the internal entry and index buffers:
+
+```lale
+fn register(names as ref of lexicon of text to i64, key as text, value as i64) returns nothing
+    key in names = value
+end fn
+
+var pins as lexicon of text to i64 = {}
+register(ref to pins, "GPIO_PIN_A17", 17)
+write pins.elements      // 1
+```
+
+The reference addresses the origin's descriptor. The origin's own binding is not
+replaced through the reference (`value at names = other` is rejected), no
+reference or view to an individual entry exists, and a failed mutation leaves
+the origin's lexicon observably unchanged. Rebinding the reference variable
+itself (`names = ref to another`) changes which lexicon it designates; it does
+not replace the origin's binding. A `readonly ref of lexicon of text to V`
+permits reads, membership, and traversal only and rejects insertion, removal,
+and every other write through the reference. `ref of lexicon of text to V` and
+`readonly ref of lexicon of text to V` are valid 1.0.0 types (LDP-0012,
+LDP-0013). The value type of a lexicon also cannot be a reference or view,
+directly or inside another type.
+
+A reference to an array of lexicons mutates the captured element's contents the
+same way, and a mutation through a reference receiver has the operation-scoped
+**origin-slot freeze** described under
+[Evaluation Order and Freezing](#evaluation-order-and-freezing).
+
+**Rule 2 — no static representation.** Unlike arrays, a lexicon is never
+folded into static data or lowered to a stack slot: every lexicon — including a
+module-level one — always has its normal runtime representation (a descriptor
+plus heap buffers). The runtime is described under
+[Lexicon Performance and Memory](#lexicon-performance-and-memory).
+
+**Nested lexicons use copy-out / mutate / write-back.** Because a read yields an
+optional temporary, `"x" in ("group" in outer) = 1` is a compile-time error;
+read the inner lexicon into a local, mutate the local, and write it back.
+
+##### Module-Level Lexicons
+
+A module-level lexicon follows the compile-time-constant initialiser rule for
+globals: its initialiser must be a literal or an expression over constants, so
+no cross-module initialisation-order dependency can arise. A function-return
+initialiser is a compile error.
+
+Unlike other globals, a lexicon is not folded into static data. The compiler
+builds its normal runtime representation once at module load, in dependency
+order, before top-level code runs. If that construction involves an allocation
+that cannot be granted, the runtime emits a diagnostic and **aborts before
+top-level code runs**: no partially initialised global becomes observable, and
+the failure does not surface as an ordinary error-stack continuation (module
+load precedes the code that would consume the error stack).
+
+`unsafe decl` is not permitted for a lexicon — an uninitialised lexicon would be
+an owning container with uninitialised internals. Declare an empty one with
+`{}`. An exported lexicon is shared by reference when imported, like any other
+imported variable, and it may be passed as `ref to lex` to a reference-typed
+parameter on the same terms as a global array passed as a reference.
+
+##### Errors
+
+Lexicon operations use Lale's language-wide error stack; there is no
+lexicon-specific error mechanism. See [Error Stack](#error-stack) for how
+messages are collected and drained.
+
+- A **missing-key read** (`key in lex`) returns `nothing` and appends **no**
+  error.
+- `key in lex exists` returns `false` and appends **no** error.
+- A **missing-key removal** (`remove key from lex`) appends an error whose
+  meaning is "key absent" and performs no mutation.
+- A **failed insertion or replacement** (for example, allocation failure)
+  leaves the lexicon unchanged — a new key is not inserted and an existing key
+  keeps its value — and appends an error.
+- A **failed literal construction** destroys the temporary under construction,
+  so no partially initialised lexicon becomes observable, and stops with a fatal
+  diagnostic; side effects of entries already evaluated remain.
+
+**Three asymmetries to remember.**
+
+1. A bare `key in lex` is an optional, never a boolean. Membership is
+   `key in lex exists`.
+2. A missing-key **read** yields `nothing` silently, while a missing-key
+   **remove** appends an error. Guard a removal with
+   `when key in lex exists`.
+3. After `end loop`, traversal variables are possibly uninitialised unless the
+   compiler proved the lexicon non-empty at the traversal. Capture what you need
+   inside the loop.
+
+##### Lexicons and C FFI
+
+A lexicon has no C layout and Lale 1.0.0 defines no serialisation format for it.
+`lexicon of …` is rejected as a parameter or return type of `import fn` and
+`export C fn` — including when nested inside a struct, enum, optional, or array.
+To pass lexicon data to C, walk the lexicon in Lale with the insertion-order
+traversal, collect or build whatever representation the C interface uses (a
+binary record, a pointer plus count, or any encoding of your choosing), and
+pass that explicitly. The encoding is a library matter, not part of the built-in
+type's contract. See
+[C Foreign Function Interface (FFI)](#c-foreign-function-interface-ffi).
+
+##### Lexicon Performance and Memory
+
+- **Lookup, insertion, overwrite, and removal are expected O(1)** in the number
+  of live entries — a _hash table_ (a structure that turns each key into a
+  number used to find its entry quickly) averages constant time. Hashing and key
+  comparison cost is proportional to the key's UTF-8 byte length; copying,
+  destruction, and equality also include the recursively owned contents of the
+  values.
+- **Small lexicons use a linear scan.** Up to 8 live entries, lookup scans the
+  entry buffer directly and no index buffer exists. Crossing that size builds
+  the hash index; falling back to 8 or fewer compacts the entries and frees the
+  index.
+- **Capacity is a high-water mark.** The internal buffers do not shrink while
+  the lexicon is non-empty; the memory retained reflects the peak size it
+  reached, not its current entry count. A lexicon that grew large and then lost
+  most entries keeps its buffers until it becomes empty, is destroyed, or is
+  deep-copied. To reclaim peak memory, copy it into a fresh binding and release
+  the old one.
+- **Traversal is O(live).** It scans the entry buffer in insertion order and
+  skips removed slots; removed entries are compacted away as the lexicon shrinks.
+- **Hash seeding.** Each process chooses a random 128-bit hash seed from the
+  operating system's entropy source before the first lexicon is created, and
+  mixes it into every key hash. This mitigates _hash-flooding_ attacks (keys
+  chosen to collide and degrade lookups toward O(n)). Insertion order, lookup
+  results, equality, and `.elements` never depend on the seed — only probe
+  counts and timing do. On a platform without an operating system the port must
+  obtain entropy from a hardware source first (an on-chip RNG or entropy
+  register); a documented deterministic fallback is permitted only when the
+  target offers no entropy source, and that fallback provides no meaningful
+  protection against an attacker who knows the seed.
 
 #### Pointers
 
@@ -1374,7 +2023,7 @@ Unlike array access (`arr[i]`), which is automatically bounds-checked at runtime
 
 The `unsafe` keyword is required at every dereference site so that code reviewers can grep for these risks, and so that the programmer pauses before writing raw pointer operations.
 
-The `pointer to` operator creates a pointer to any variable. The `unsafe value at` operator dereferences a pointer, with the target type determined by the assignment context.
+The `pointer to` operator creates a pointer to any variable. The `unsafe value at` operator dereferences a raw pointer, with the target type determined by the assignment context. Safe `value at` and `copy of` operate on references, not raw pointers; see [References](#references).
 
 ##### Why Raw Pointers Instead of Typed Pointers?
 
@@ -1474,7 +2123,7 @@ buf = allocate(2048)
 > The compiler automatically frees `text` data at scope exit — you never write
 > `release` for a string. One case is not auto-freed: a temporary string built
 > by embedding, concatenation, or conversion and passed **straight** to a
-> function argument (`writeFile(fd, "{x}")`) is neither named nor an output
+> function argument (`consume("{x}")`) is neither named nor an output
 > statement, so it leaks one allocation per call. Bind it to a variable first
 > (`var line as text = "{x}"`), then pass `line`. This is an intentional,
 > documented compromise: simplicity of use wins over strict explicitness.
@@ -1718,7 +2367,7 @@ Values from I/O (e.g., `parse_float`) are unitless. To attach a unit, multiply b
 
 ```lale
 var input as f64 = 0
-input = value of parse_float(userInput)  // unitless
+input = value of parse_float(ref to userInput)  // unitless
 var m as f64 in <kg> = 0 <kg>
 m = input * (1.0 <kg>)                   // now has unit <kg>
 ```
@@ -1898,10 +2547,16 @@ Operands are scalars, or arrays for the operations listed in
 
 #### Other
 
-| Operator | Description                                                                        |
-| -------- | ---------------------------------------------------------------------------------- |
-| `~`      | String append — arrays use `grow` instead, and have no operator                    |
-| `?`      | Propagate optional (postfix) — returns `nothing` from enclosing function if absent |
+| Operator | Description                                                                                       |
+| -------- | ------------------------------------------------------------------------------------------------- |
+| `~`      | String append — arrays use `grow` instead, and have no operator                                   |
+| `?`      | Propagate optional (postfix) — returns `nothing` from enclosing function if absent                |
+| `in`     | Lexicon key lookup (`key in lex`) — the assignment and removal forms are in [Lexicons](#lexicons) |
+| `exists` | Lexicon membership suffix — `key in lex exists` returns `bool`                                    |
+
+The lexicon key family (`key in lex`, `key in lex exists`, `key in lex = value`,
+`remove key from lex`) is described in [Lexicons](#lexicons). In a type
+annotation, `in` introduces a physical unit instead.
 
 #### Member Access
 
@@ -1910,6 +2565,7 @@ The `.` operator is the single separator for every kind of member access:
 - **Struct fields** — `p.name`, `m.value`
 - **Enum variants** — `Shape.Rectangle`, `Color.red`
 - **Module paths** — `use openFile from std.file_io`
+- **Lexicon count** — `lex.elements` (read-only; the only member a lexicon exposes)
 
 #### Operator Precedence (lowest to highest)
 
@@ -1926,8 +2582,10 @@ The `.` operator is the single separator for every kind of member access:
 11. `unsigned left shift`, `unsigned right shift`, `signed left shift`, `signed right shift`
 12. `^` (right-associative), `²`, `³`, `⁻¹` (superscript powers)
 13. `~` (append)
-14. Unary operators (`-`, `not`, `invert`, `#type of`, `size of`, `#unit of`, `pointer to`, `unsafe value at`, `value of`)
-15. Postfix operators (`as T`, `has value`, `has no value`, `?`)
+14. Unary operators (`-`, `not`, `invert`, `#type of`, `size of`, `#unit of`, `pointer to`, `ref to`, `copy of`, `value at`, `unsafe value at`, `value of`)
+15. Postfix operators (`as T`, `has value`, `has no value`, `?`, and the lexicon key operator `in` — the tightest level, so `value of k in lex` groups as `value of (k in lex)` and a computed key needs its own parentheses: `(prefix ~ "lor") in lex`)
+
+The `exists` suffix attaches to a key-in expression (`k in lex exists`).
 
 ---
 
@@ -1960,10 +2618,11 @@ write add(1, 2,)                           // trailing comma in arguments
 
 #### Parameter Passing
 
-By default, parameters are passed **by value** — the argument is copied into the
-function's own storage. For `text`, arrays, structs, and enums this is a **deep
-copy** (an independent value), so the function cannot affect the caller's data.
-Primitive values and `pointer` are copied cheaply.
+Every parameter is passed **by value** — there is no parameter pass mode
+(LDP-0012). The argument is copied (or moved, for a temporary) into the
+function's own storage. For `text`, arrays, structs, enums, and lexicons the
+copy is a **deep copy** (an independent value), so the function cannot affect
+the caller's data. Primitive values and `pointer` are copied cheaply.
 
 ```lale
 fn process(x as u32) returns u32
@@ -1971,40 +2630,44 @@ fn process(x as u32) returns u32
 end fn
 ```
 
-Use `ref` before a parameter to pass a **mutable reference** to the caller's
-variable. Writing to a `ref` parameter — or to one of its fields or elements —
-changes the caller's value after the function returns:
+To let a function change the caller's storage, pass a **reference** instead:
+declare the parameter with the reference type `ref of T` (or `readonly ref of
+T` when the function only reads) and write `ref to x` at the call site. A pure
+`text` or `binary` literal may be passed directly to a `readonly ref`
+parameter.
 
 ```lale
-fn double(ref x as i32) returns nothing
-    x = x * 2        // changes the caller's variable
+fn bump(x as ref of i32) returns nothing
+    var current as i32 = value at x
+    value at x = current + 1 as i32    // changes the caller's variable
 end fn
 
 var n as i32 = 21
-double(n)            // n is now 42
+bump(ref to n)               // n is now 22
 ```
 
-Use `copy` to make an explicit by-value copy. It behaves exactly like the
-default, but it acknowledges the copy and silences the compiler warning that
-fires when a `text`, array, struct, or enum parameter is copied by value at every
-call. For a large value that the function only reads, prefer the read-only
-reference `readonly ref of T` (see
-[References as Parameters](#references-as-parameters)) — no copy, and writes
-through the parameter are rejected. A struct or enum has no read-only handle
-(`readonly ref` is defined only for arrays, `text`, and `binary`), so there the
-choice is between copying and the writable `ref`.
+`copy` is a definition-site annotation on an owning parameter. It behaves
+exactly like the default by-value parameter, but acknowledges the copy and
+silences the compiler warning that fires when a `text`, array, struct, enum, or
+lexicon parameter is copied by value at every call. For a large value that the
+function only reads, prefer `readonly ref of T` — no copy, and writes through
+the parameter are rejected. Every value type (except another reference or a
+view) has both `ref of T` and `readonly ref of T`; there is no longer a
+separate `ref` modifier. `copy` is never written at a call site.
 
 What "copy" means, by type:
 
-| Type                                          | Copy semantics                                                                                   |
-| --------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `i8…i64`, `u8…u64`, `f16…f64`, `bool`, `char` | bitwise copy of the value (O(1))                                                                 |
-| `pointer`                                     | shallow copy of the 8-byte address — see below                                                   |
-| `text`                                        | deep copy — allocate a fresh buffer, copy the UTF-8 bytes, new `{ptr, bytes, chars}`; auto-freed |
-| array                                         | deep copy — allocate and copy every element (recursively for nested arrays)                      |
-| struct                                        | deep copy — recursively copy every field                                                         |
-| enum                                          | copy the discriminant and payload (deep-copy aggregate payload)                                  |
-| `T?` (optional)                               | copy the inner `T` (deep if aggregate); `nothing` copies to `nothing`                            |
+| Type                                          | Copy semantics                                                                                    |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `i8…i64`, `u8…u64`, `f16…f64`, `bool`, `char` | bitwise copy of the value (O(1))                                                                  |
+| `pointer`                                     | shallow copy of the 8-byte address — see below                                                    |
+| `text`                                        | deep copy — allocate a fresh buffer, copy the UTF-8 bytes, new `{ptr, bytes, chars}`; auto-freed  |
+| array                                         | deep copy — allocate and copy every element (recursively for nested arrays)                       |
+| struct                                        | deep copy — recursively copy every field                                                          |
+| enum                                          | copy the discriminant and payload (deep-copy aggregate payload)                                   |
+| lexicon                                       | deep copy — a fresh descriptor and fresh internal buffers; every key and value copied recursively |
+| `T?` (optional)                               | copy the inner `T` (deep if aggregate); `nothing` copies to `nothing`                             |
+| `ref of T` / `readonly ref of T`              | copy the 8-byte reference value; the origin and its payload are not copied                        |
 
 The one exception to "deep": a `pointer` copies only the address, never the data
 it points to, because the compiler cannot know what a raw `pointer` points at. A
@@ -2012,57 +2675,78 @@ it points to, because the compiler cannot know what a raw `pointer` points at. A
 
 ##### References as Parameters
 
-An array — or `text` / `binary` — can also be passed without copying in two
-further ways, and they mean different things:
+A reference passed to a function is a **value**, like any other argument: the
+callee receives its own 8-byte copy of the reference value. The type is written
+`ref of T` (writable) or `readonly ref of T` (read-only). The caller creates a
+reference with `ref to x` or forwards an existing reference value directly. A
+reference parameter may be rebound inside the callee; that changes only the
+callee's copy, not the caller's reference variable or the origin's binding.
 
-| Declaration                          | The callee receives                | Write elements?         | Rebind? |
-| ------------------------------------ | ---------------------------------- | ----------------------- | ------- |
-| `ref xs as array of i32`             | an alias of the caller's array     | yes                     | no      |
-| `xs as ref of array of i32`          | its own copy of a reference handle | yes, through the handle | yes     |
-| `xs as readonly ref of array of i32` | a copy of the handle, read-only    | no                      | yes     |
+| Declaration                          | The callee receives                 | Write through it?          | Rebind its reference variable? |
+| ------------------------------------ | ----------------------------------- | -------------------------- | ------------------------------ |
+| `xs as ref of array of i32`          | its own copy of the reference value | yes, through the reference | yes — the callee's copy only   |
+| `xs as readonly ref of array of i32` | its own copy, read-only             | no                         | yes — the callee's copy only   |
 
-`ref xs as array of T` aliases the caller's array: the callee sees the caller's
-elements and can change them, but it cannot reassign or resize `xs`, because the
-caller owns the binding. The modifier is written once, at the parameter
-declaration — never at the call site:
+The type is the reference described under [References](#references): passing it
+copies nothing but the reference value. Callers write `ref to x`; a reference
+parameter forwards directly:
 
 ```lale
-fn bump(ref xs as array of i32) returns nothing
+fn bump(xs as ref of array of i32) returns nothing
     xs[1] = xs[1] + 1 as i32
 end fn
 
-bump(xs)            // xs[1] is now one larger
+fn bump_twice(xs as ref of array of i32) returns nothing
+    bump(xs)            // forwards the reference value directly; no `ref to`
+    bump(xs)
+end fn
+
+var xs as array of i32 = [1, 2, 3]
+bump(ref to xs)         // xs[1] is now 2
 ```
 
-`ref of array of T` as a _type_ is the reference described under
-[References to Arrays](#references-to-arrays): passing it copies nothing but the
-handle.
-
-Because the callee writes through a `ref` parameter, its argument must be
-storage the caller still owns after the call — a variable, a field, an element,
-a forwarded `ref` parameter, or a string literal (its bytes live in static
-storage). A temporary is rejected, because every write the callee made through
-the parameter would be silently discarded:
+`ref to x` requires an addressable storage place — a variable, a field, an
+array element, a stored subobject (`m[i]`), or a forwarded reference — or a pure
+`text` / `binary` literal (which yields a `readonly ref` of that type, because
+its bytes are immutable static data). A call result, an array literal,
+`value of …`, and any other temporary are rejected:
 
 ```lale
-fn zero_first(ref xs as array of i32) returns i32
+fn zero_first(xs as ref of array of i32) returns i32
     var first as i32 = xs[1]
     xs[1] = 0 as i32
     return first
 end fn
 
+fn make_array() returns array of i32
+    return [4, 5, 6]
+end fn
+
 var xs as array of i32 = [4, 5, 6]
-zero_first(xs)                       // ✅ xs[1] becomes 0
-zero_first(copy of xs)               // ✅ explicit scratch copy; the write is discarded on purpose
-// zero_first(make_array())          // ❌ the result is a temporary
+zero_first(ref to xs)              // ✅ xs[1] becomes 0
+var scratch as array of i32 = copy of xs
+zero_first(ref to scratch)         // ✅ explicit scratch copy; the write is discarded on purpose
+// zero_first(make_array())        // ❌ the result is a temporary; take a reference first
 ```
 
-`copy of` is the explicit exception: it asks for an independent value, and the
-call owns that copy, so writes the callee performs are meant to be discarded.
+A reference cannot point at another reference: `ref of ref of T` is rejected,
+and `ref to r` where `r` is a reference variable is rejected. A writable
+reference may be passed where a `readonly` reference is expected; the reverse
+is rejected. Owning values and references never convert implicitly: use
+`ref to x` to create a reference, or `copy of r` to obtain an owning copy from
+a reference when an owning parameter is expected.
 
-For a read-only view, prefer `readonly ref of T`: it documents the intent and
-rejects accidental writes. A compiler-inferred read-only reference — one the
-compiler deduces without being told — is deferred to 2.0.0 (see
+**Lexicons and references.** A lexicon uses the same reference model:
+`ref of lexicon of text to T` and `readonly ref of lexicon of text to T` are
+valid 1.0.0 types. A writable reference permits content mutation (insert,
+overwrite, remove, including internal buffer reallocation); a `readonly`
+reference permits reads, membership, and traversal only. Whole-lexicon
+replacement through `value at r = other` is rejected. See [Lexicons](#lexicons)
+for the full rule and for the two lexicon-specific ownership rules.
+
+For a read-only parameter, prefer `readonly ref of T`: it documents the intent
+and rejects accidental writes. A compiler-inferred read-only reference — one
+the compiler deduces without being told — is deferred to 2.0.0 (see
 `ARCHITECTURE.md` §5.14d).
 
 #### Return Units
@@ -2122,13 +2806,13 @@ if val has no value
 end if
 ```
 
-- `T?` is a type modifier: `f64?`, `i64?`, `u64?`, `text?`
+- `T?` is a type modifier: `f64?`, `i64?`, `u64?`, `text?` (repeat the marker for nested optionals such as `text??`)
 - `return nothing` in a `T?` function produces an absent optional
 - `return expr` in a `T?` function produces a present optional
 - `has value` / `has no value` test presence (return `bool`); `expr == nothing` and `expr != nothing` are the expression forms (either operand order)
 - `value of expr` unwraps — runtime abort if absent. Like Rust's `unwrap()` on `None`, skipping the `has value` check is a programmer error that aborts the program.
 - The compiler warns when `value of` is used on a variable that has no visible `has value` / `has no value` check in the same scope, catching unguarded unwraps at compile time.
-- **Assignment wraps, like initialisation.** A non-optional right-hand side assigned to a `T?` target makes it present: `o = 5` on an `i32?` sets both the presence flag and the payload, exactly as `var o as i32? = 5` does. Assigning an optional value (`o = p`, `o = nothing`) stores it as it stands. This holds for a local or imported variable, a `ref` parameter, a struct field (including a nested path such as `box.inner.value`), and an array element.
+- **Assignment wraps, like initialisation.** A non-optional right-hand side assigned to a `T?` target makes it present: `o = 5` on an `i32?` sets both the presence flag and the payload, exactly as `var o as i32? = 5` does. Assigning an optional value (`o = p`, `o = nothing`) stores it as it stands. This holds for a local or imported variable, a storage reference target written with `value at r = v` (including `ref of i32?`), a struct field (including a nested path such as `box.inner.value`), and an array element.
 - **The `?` operator**: Propagates `nothing` upward. If the expression is absent, the enclosing function returns `nothing` immediately. At the top level, it prints an error and exits with code 1. Only valid in functions returning `T?` or at the top level.
 
   ```lale
@@ -2182,6 +2866,29 @@ use is `grow`'s optional initialiser: a `grow` whose initialiser is `nothing` is
 skipped rather than failing (see
 [Resizing](#resizing-with-grow-and-shrink)).
 
+**Nested optionals.** The optional marker may be repeated, as in `text??`, and
+`has value` and `value of` work one layer at a time. This matters for a lexicon
+whose value type is itself optional: reading a present key yields a present
+outer optional whose payload may be `nothing`, while reading an absent key yields
+an absent outer optional.
+
+```lale
+var meta as lexicon of text to text? = {"empty": nothing, "note": "hello"}
+
+var x as text?? = "empty" in meta
+when x has value
+    var inner as text? = value of x    // nothing: one layer at a time
+    when inner has no value
+        write "stored nothing"
+    end when
+end when
+
+var y as text?? = "absent" in meta
+when y has no value
+    write "key absent"
+end when
+```
+
 ### Error Stack
 
 Lale provides a built-in error stack for collecting diagnostic messages without complicating function signatures.
@@ -2189,7 +2896,7 @@ Lale provides a built-in error stack for collecting diagnostic messages without 
 ```lale
 read input as text
 var val as f64? = nothing
-val = parse_float(input)
+val = parse_float(ref to input)
 if val has no value
     add error "Invalid input"              // push a message
 end if
@@ -2255,6 +2962,11 @@ different severity, drain manually with `last error` in a loop and print with
 - `errors has messages` — returns `bool`, true if the stack is non-empty
 - `last error` — pops and returns the most recent message as `text`. Returns the literal string `"Nothing"` if the stack is empty.
 - `alert error messages` — drains and prints all messages to stderr (LIFO: most recent first), each formatted like an `alert` line. Prints `"Nothing"` if the stack is empty.
+
+Lexicon operations use this same stack: a missing-key read yields `nothing`
+silently, a missing-key `remove` pushes the key-absent error, and an
+insertion/replacement that cannot complete pushes the allocation-failure error.
+See [Lexicons](#lexicons).
 
 Reading is consuming: `last error` removes the message from the stack; `alert error messages` drains everything. The word `"Nothing"` is the universal sentinel for absence — you see it whenever a slot that could hold a value is empty. Operations on the error stack never fail: an empty stack is not an error, just a state you can observe and react to.
 
@@ -2418,10 +3130,10 @@ end fn
 marshalling layer — so every parameter and the return must have a C layout on its
 own:
 
-| Allowed                                                                                                       | Rejected                                                                                                           |
-| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `i8`…`i64`, `u8`…`u64`, `f32`, `f64`, `byte`, `bool`, `pointer`                                               | `array of T` (pass `ptr` + count), `text` / `binary` (pass `ptr` + length), `T?`, enums, references, `f16`, `char` |
-| a `type` whose fields are all allowed and which is not recursive, including `inline array of T of n elements` | a `type` with an owning field (`array of T`, `text`, `binary`, …)                                                  |
+| Allowed                                                                                                       | Rejected                                                                                                                                                                 |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `i8`…`i64`, `u8`…`u64`, `f32`, `f64`, `byte`, `bool`, `pointer`                                               | `array of T` (pass `ptr` + count), `text` / `binary` (pass `ptr` + length), `lexicon of …` (no C layout or serialisation format), `T?`, enums, references, `f16`, `char` |
+| a `type` whose fields are all allowed and which is not recursive, including `inline array of T of n elements` | a `type` with an owning field (`array of T`, `text`, `binary`, `lexicon of …`, …)                                                                                        |
 
 A `type` with `inline` fields has a byte-for-byte C-compatible layout, but only
 when its field types and the C declaration agree — the compiler checks the Lale
@@ -2464,6 +3176,17 @@ A folded initializer performs **no allocation at module load**: the whole value
 data. Module load only makes it visible; it does not build it at run time. That
 is why the initializer must be a constant rather than a runtime expression.
 
+**Module-level lexicons are not folded into static data.** A lexicon global
+follows the same compile-time-constant initializer rule as other globals — a
+literal or an expression over constants — but the compiler always builds its
+normal runtime representation instead: a 56-byte descriptor plus its entry and
+index buffers. The construction runs once at module load, in dependency order,
+before top-level code runs. If an allocation during that build fails, the
+runtime emits a diagnostic and aborts before top-level code runs; no partially
+initialised global becomes observable, and the failure does not continue through
+the error stack (module load precedes the top-level code that would consume it).
+`unsafe decl` is not permitted for a lexicon; declare an empty one with `{}`.
+
 Bitwise operators, shifts, `invert`, floating-point power, and text
 concatenation with `~` fold like arithmetic. A declaration also supplies the
 operand type, so nested bare-literal arithmetic such as `(5 + 5) * 2` folds.
@@ -2475,7 +3198,7 @@ any other typed value's storage size — a struct, enum, or optional included),
 and `value of` over a _present_ optional whose payload is foldable — a scalar,
 `text`, `binary`, an array, or a struct/enum. The read folds only while the
 array is never reassigned, resized (`grow` / `shrink`), element-written, aliased
-(`ref to`, `pointer to`, passing it to a `ref` parameter, or reading `.ptr`), or
+(`ref to`, `pointer to`, or reading `.ptr`), or
 exported anywhere in the module — a write in a function declared later still
 counts, so the check is made at the end of the module. `value of` over an
 _absent_ optional is never folded: the program would abort at that point.
@@ -2533,6 +3256,10 @@ use retries from local.config
 retries = 5          // writes the shared storage; config.lale sees 5
 write retries        // prints 5
 ```
+
+The same is true of an exported lexicon: an imported lexicon is the same
+storage, so mutations through the import — including through a
+reference-typed parameter — are visible to the exporting module.
 
 #### Import Rules and Constraints
 
@@ -2632,6 +3359,23 @@ applies in the reverse direction for `export C fn` parameters and returns.
 `binary` is marshaled at the FFI boundary like `text`: pass `buf.ptr` (a `void*`)
 and `buf.bytes` (a `size_t`), or `buf.ptr` alone when a raw byte buffer is expected.
 A `binary` has no C representation of its own.
+
+`lexicon of …` has no C layout and Lale 1.0.0 defines no serialisation format for
+it. It is rejected as a parameter or return type of both `import fn signature`
+and `export C fn` — including when nested inside a struct, enum, optional, or
+array. To hand lexicon data to C, walk it in Lale with the insertion-order
+traversal (`loop over lex with key and value`), build whatever representation
+the C interface expects (a binary record, a pointer plus count, or another
+encoding), and pass that explicitly. The encoding is a library concern, not part
+of the built-in type's contract.
+
+A reference type (`ref of T` / `readonly ref of T`) likewise has no C
+representation and is rejected as an `import fn signature` or `export C fn`
+parameter (and inside a carrying aggregate). Pass a `pointer` plus the needed
+counts instead. The `import fn signature` return contracts `returns ref of …`
+and `returns readonly ref of …` are the exception: they construct a Lale
+reference value from a bare foreign pointer (see
+[Returning Arrays, Text, and Binary from C](#returning-arrays-text-and-binary-from-c)).
 
 **Important**: Lale `text` values are null‑terminated: the byte at `ptr[bytes]` is always `\0`. This means `s.ptr` can be passed directly to C functions expecting `const char*`. The `bytes` field carries the byte count — Lale code never scans for the terminator. A bare `char*` from C is not a Lale `text`. If you know its **byte** length, `__lale_construct_text_in_place(ptr, bytes)` wraps it (it checks the terminator and counts the code points). If you know the **code-point** count, use the `text(ptr, bytes, chars)` constructor, or declare an FFI return contract (below) and let the compiler build the value.
 
@@ -2816,7 +3560,11 @@ The same rule applies to `when`, `match`, `switch`, and `loop` bodies. A `when`
 (or loop) body may not run, so a `var` there is never definitely assigned after
 it; a `match`/`switch` must define the variable in every arm (and `else`/`default`).
 The loop **header** variable (e.g. `i` in `loop var i as i32 …`) stays accessible
-after the loop.
+after the loop. The two variables of a lexicon traversal
+(`loop over lex with key and value`) follow the same rule: they are initialised
+in every executing iteration, but after `end loop` they are usable only when the
+compiler can prove the traversed lexicon contains at least one entry at the
+traversal point (see [Lexicons](#lexicons) → Traversal).
 
 #### If / Else — Two-Sided Choice
 
@@ -3167,6 +3915,26 @@ end loop
 A loop body must contain at least one statement — an empty `loop` is a parser
 error. Use `move on` or `missing code` to write an explicit no-op.
 
+##### Traversing a Lexicon
+
+`loop over` visits a lexicon's entries in insertion order and binds both the key
+and the value:
+
+```lale
+var abbreviations as lexicon of text to text = {"IETF": "Internet Engineering Task Force", "QoS": "Quality of Service"}
+
+loop over abbreviations with key and meaning
+    write "{key}: {meaning}"
+end loop
+```
+
+The two loop variables are named freely, in fixed order: key first, value second.
+Their types (and the value's unit) are inferred from the lexicon; no annotation
+is written or allowed in the header. They are ordinary variables with fresh
+values each iteration, and after `end loop` they follow the definite-assignment
+rule described in [Lexicons](#lexicons) → Traversal. `exit loop` and `rewind`
+work as in any other loop.
+
 #### Loop Control
 
 ```lale
@@ -3192,7 +3960,7 @@ The `assert` statement checks a condition at runtime. If the condition is false,
 ```lale
 read divisor_input as text
 var divisor as i32 = 0
-divisor = value of parse_int(divisor_input)
+divisor = value of parse_int(ref to divisor_input)
 assert divisor != 0      // aborts if zero, ignored in release builds
 ```
 
@@ -3526,7 +4294,7 @@ The `read` statement auto-defines its target as `text` — no `var` is needed:
 read userInput as text
 // Type conversion with error handling via optional types:
 var val as f64? = nothing
-val = parse_float(userInput)
+val = parse_float(ref to userInput)
 if val has value
     write value of val
 else
@@ -3961,7 +4729,7 @@ var ok as u32 = x - y    // ✅ OK: x (100) ≥ y (50)
 ##### Detection Rules
 
 - If both operands are compile-time constants (literals **or** variables whose value is provably constant and cannot change): compare their values. `100 - 50` is safe; `5 - 10` is not.
-- If either operand's value is unknown (a function parameter, a runtime value, or a variable that was reassigned, address-taken, `ref`-passed, `export`ed, or `import`ed): reject conservatively and suggest signed integers.
+- If either operand's value is unknown (a function parameter, a runtime value, or a variable that was reassigned, address-taken, referenced (`ref to`), `export`ed, or `import`ed): reject conservatively and suggest signed integers.
 - Overflow in addition and multiplication (`u8..u64 + u8..u64`, `u8..u64 * u8..u64`) on **constant** operands is now detected at compile time (see "Constant Integer Overflow Detection" below); non-constant operands trap at runtime (`CheckedAdd`/`CheckedMul`).
 
 #### Constant Integer Overflow Detection
@@ -4007,7 +4775,7 @@ The warning is suppressed when either of the following holds:
 The constant proof covers non-zero literals (`7`, `4.0`, `0x4`) and products, quotients, and
 negations built from them and from variables the compiler can prove are constant. A variable
 counts as a constant only if it was initialized to a non-zero literal **and** can never change:
-it is never reassigned, never has its address taken with `pointer to`, never passed by `ref`, and
+it is never reassigned, never has its address taken with `pointer to`, never referenced (`ref to`), and
 is not `export`ed or `import`ed. So a divisor like `4 ⋅ π` — where `π = 3.141592653589793` is a
 never-mutated constant — is provably non-zero and does not warn.
 
@@ -4298,6 +5066,37 @@ end type
 var g as Grid = Grid([7, 8, 9])
 write g.values[1]             // 7 — the field reads as a reference
 ```
+
+### Fields Holding Lexicons
+
+A field may hold a lexicon. The type owns it, so construction, copying,
+whole-field assignment, and destruction follow the lexicon's value rules:
+
+```lale
+type Registry
+    settings as lexicon of text to f64
+    label as text
+end type
+
+var s as lexicon of text to f64 = {"gain": 2.0, "offset": 0.5}
+var r as Registry = Registry(s, "amp")
+"gain" in r.settings = 3.0
+
+var r2 as Registry = r        // deep copy: `r2.settings` has its own entries
+"gain" in r2.settings = 9.0
+var original as f64? = "gain" in r.settings
+when original has value
+    write value of original    // 3.0 — `r` is untouched
+end when
+```
+
+A lexicon field is mutated in place through the field receiver
+(`"gain" in r.settings = 3.0`). A whole-field assignment releases the old lexicon
+and stores the new one (`r.settings = other`). An enum variant may also carry a
+lexicon payload, and an array may have lexicon elements
+(`array of lexicon of text to i64`). A lexicon field can be referenced with `ref to r.settings` (a storage
+reference), and passing a lexicon by value or as a `ref of lexicon` reference
+works through the ordinary parameter rules (see [Lexicons](#lexicons)).
 
 ### Fields with Physical Units
 

@@ -32,7 +32,7 @@ import fn signature lseek(fd as i32, offset as i64, whence as i32) returns i64
 // High-Level Safe Wrappers (Using POSIX Syscalls)
 // ============================================================================
 
-export fn wasi_openFile(ref path as text, ref mode as text) returns i32?
+export fn wasi_openFile(path as readonly ref of text, mode as readonly ref of text) returns i32?
     var first_char as char = unsafe value at mode.ptr unsafe bitcast
 
     var flags as i32 = 0 as i32
@@ -82,7 +82,7 @@ export fn wasi_readFile(fd as i32, count as i64) returns text
     end if
 end fn
 
-export fn wasi_writeFile(fd as i32, ref data as text) returns i64
+export fn wasi_writeFile(fd as i32, data as readonly ref of text) returns i64
     // Extract the pointer and byte length from the text struct
     var ptr as pointer = data.ptr
     var bytes as u64 = data.bytes
@@ -107,7 +107,7 @@ export fn wasi_readBytes(fd as i32, count as i64) returns binary
     end if
 end fn
 
-export fn wasi_writeBytes(fd as i32, ref data as binary) returns i64
+export fn wasi_writeBytes(fd as i32, data as readonly ref of binary) returns i64
     // Extract the pointer and byte length from the binary struct
     var ptr as pointer = data.ptr
     var bytes as u64 = data.bytes

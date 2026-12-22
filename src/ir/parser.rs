@@ -472,6 +472,17 @@ fn parse_base_type(cursor: &mut Cursor) -> Result<IrType, String> {
       cursor.expect_punct('>')?;
       Ok(IrType::dynamic_array(inner, 1))
     }
+    "lexicon" => {
+      // Built-in lexicon descriptor (LDP-0005 §3.7): `lexicon<key, value>`.
+      // The key type is explicit so future non-text keys do not change the
+      // type's spelling; 1.0.0 uses `%text`.
+      cursor.expect_punct('<')?;
+      let key = parse_type(cursor)?;
+      cursor.expect_punct(',')?;
+      let value = parse_type(cursor)?;
+      cursor.expect_punct('>')?;
+      Ok(IrType::lexicon(key, value))
+    }
     "ref" => {
       // Non-owning reference value (LDP-0003 §3.1.4): `ref<T>` is an 8-byte
       // pointer to a descriptor copy.
@@ -1084,6 +1095,106 @@ fn parse_value_instruction(
       let src = parse_value_id(&cursor.expect_ident()?)?;
       Ok(Instruction::Move { dst, src })
     }
+    "lexinit" => Ok(Instruction::LexiconInit { dst }),
+    "lexget" => {
+      let container = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let key = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let value_ty = parse_type(cursor)?;
+      Ok(Instruction::LexiconGet {
+        dst,
+        container,
+        key,
+        value_ty,
+      })
+    }
+    "lexexists" => {
+      let container = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let key = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let value_ty = parse_type(cursor)?;
+      Ok(Instruction::LexiconExists {
+        dst,
+        container,
+        key,
+        value_ty,
+      })
+    }
+    "lexset" => {
+      let container = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let key = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let value = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let value_ty = parse_type(cursor)?;
+      Ok(Instruction::LexiconSet {
+        dst,
+        container,
+        key,
+        value,
+        value_ty,
+      })
+    }
+    "lexremove" => {
+      let container = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let key = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let value_ty = parse_type(cursor)?;
+      Ok(Instruction::LexiconRemove {
+        dst,
+        container,
+        key,
+        value_ty,
+      })
+    }
+    "lexelements" => {
+      let container = parse_value_id(&cursor.expect_ident()?)?;
+      Ok(Instruction::LexiconElements { dst, container })
+    }
+    "lexslots" => {
+      let container = parse_value_id(&cursor.expect_ident()?)?;
+      Ok(Instruction::LexiconSlotCount { dst, container })
+    }
+    "lexentryat" => {
+      let container = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let slot = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let value_ty = parse_type(cursor)?;
+      Ok(Instruction::LexiconEntryAt {
+        dst,
+        container,
+        slot,
+        value_ty,
+      })
+    }
+    "lexcopy" => {
+      let container = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let value_ty = parse_type(cursor)?;
+      Ok(Instruction::LexiconCopy {
+        dst,
+        container,
+        value_ty,
+      })
+    }
+    "lexequal" => {
+      let lhs = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let rhs = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let value_ty = parse_type(cursor)?;
+      Ok(Instruction::LexiconEqual {
+        dst,
+        lhs,
+        rhs,
+        value_ty,
+      })
+    }
     "buildstruct" => {
       let struct_name = cursor.expect_struct_name()?;
       cursor.expect_punct('{')?;
@@ -1311,6 +1422,16 @@ fn parse_effect_instruction(
       cursor.expect_punct(',')?;
       let ty = parse_type(cursor)?;
       Ok(Instruction::Destroy { value, ty })
+    }
+    "cleanupregister" => {
+      let value = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let ty = parse_type(cursor)?;
+      Ok(Instruction::CleanupRegister { value, ty })
+    }
+    "cleanuprelease" => {
+      let value = parse_value_id(&cursor.expect_ident()?)?;
+      Ok(Instruction::CleanupRelease { value })
     }
     "drainerrors" => {
       let target = cursor.expect_ident()?;
@@ -1653,6 +1774,27 @@ mod tests {
       IrType::dynamic_array(IrType::I32, 2),
       IrType::dynamic_array(IrType::F64, 3),
       IrType::dynamic_array(IrType::struct_ref("Point"), 1),
+    ] {
+      let text = format!("{}", ty);
+      let tokens = tokenize(&text).expect("tokenize");
+      let mut cursor = Cursor::new(&tokens);
+      let parsed = parse_type(&mut cursor).expect("parse type");
+      assert!(cursor.at_end(), "unconsumed tokens for `{text}`");
+      assert_eq!(parsed, ty, "round-trip mismatch for `{text}`");
+    }
+  }
+
+  #[test]
+  fn round_trip_reference_types() {
+    // A reference keeps its single 8-byte encoding for storage and
+    // count-carrying targets (LDP-0013 §3.1.4).
+    for ty in [
+      IrType::reference(IrType::I32),
+      IrType::reference(IrType::struct_ref("Point")),
+      IrType::reference(IrType::dynamic_array(IrType::I32, 1)),
+      IrType::reference(IrType::optional(IrType::I32)),
+      IrType::reference(IrType::text_lexicon(IrType::I64)),
+      IrType::reference(IrType::struct_ref("text")),
     ] {
       let text = format!("{}", ty);
       let tokens = tokenize(&text).expect("tokenize");

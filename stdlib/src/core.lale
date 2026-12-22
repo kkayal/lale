@@ -54,7 +54,7 @@ import fn signature strtoul(nptr as pointer, endptr as pointer, base as i32) ret
 
 /// Parse a string to a 64-bit floating-point number.
 /// Returns nothing if the string is empty or contains invalid input.
-export fn parse_float(ref input as text) returns f64?
+export fn parse_float(input as readonly ref of text) returns f64?
     when input.chars == 0 as u64
         return nothing
     end when
@@ -69,7 +69,7 @@ end fn
 
 /// Parse a string to a signed 64-bit integer (base 10).
 /// Returns nothing if the string is empty, invalid, or not a whole number.
-export fn parse_int(ref input as text) returns i64?
+export fn parse_int(input as readonly ref of text) returns i64?
     when input.chars == 0 as u64
         return nothing
     end when
@@ -84,7 +84,7 @@ end fn
 
 /// Parse a string to an unsigned 64-bit integer (base 10).
 /// Returns nothing if the string is empty, invalid, negative, or not a whole number.
-export fn parse_uint(ref input as text) returns u64?
+export fn parse_uint(input as readonly ref of text) returns u64?
     when input.chars == 0 as u64
         return nothing
     end when

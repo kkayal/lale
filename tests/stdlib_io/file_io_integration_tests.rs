@@ -399,8 +399,8 @@ fn test_file_io_seek_file() {
   let code = format!(
     r#"use openFile, seekFile, closeFile from std.file_io
 
-fn probe(path as text) returns i64
-    var fd_opt as i32? = openFile(path, "r")
+fn probe(path as readonly ref of text) returns i64
+    var fd_opt as i32? = openFile(path, ref to "r")
     when fd_opt has no value
         return -1 as i64
     end when
@@ -410,7 +410,7 @@ fn probe(path as text) returns i64
     return pos
 end fn
 
-write probe("{}")
+write probe(ref to "{}")
 "#,
     tmp.display()
   );

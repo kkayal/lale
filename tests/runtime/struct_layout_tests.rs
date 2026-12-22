@@ -506,8 +506,8 @@ probe()
   assert_eq!(stdout.trim(), "2\n42\n7\n3\n12", "stderr: {stderr}");
 }
 
-/// A `ref` parameter over an inline field aliases the bytes with no copy: the
-/// callee's element writes are visible in the struct (§3.2.3).
+/// A reference-typed parameter over an inline field aliases the bytes with no
+/// copy: the callee's element writes are visible in the struct (§3.2.3).
 #[test]
 fn a_ref_parameter_aliases_the_inline_bytes() {
   let code = r#"
@@ -515,13 +515,13 @@ type Sample
     values as inline array of i32 of 3 elements
 end type
 
-fn bump(ref xs as array of i32) returns nothing
+fn bump(xs as ref of array of i32) returns nothing
     xs[1] = xs[1] + 10 as i32
 end fn
 
 fn probe() returns nothing
     var s as Sample = Sample([1, 2, 3])
-    bump(s.values)
+    bump(ref to s.values)
     write s.values
 end fn
 
@@ -531,8 +531,9 @@ probe()
   assert_eq!(stdout.trim(), "[11, 2, 3]", "stderr: {stderr}");
 }
 
-/// `sum(s.values)` passes the descriptor over the bytes; `sum(copy of s.values)`
-/// passes an owned copy, so the callee's write does not reach the struct.
+/// `zero_first(copy of s.values)` passes an owned copy, so the callee's write
+/// does not reach the struct; `zero_first_ref(ref to s.values)` mutates the
+/// inline bytes through the reference.
 #[test]
 fn a_ref_parameter_mutates_and_a_copy_parameter_does_not() {
   let code = r#"
@@ -540,7 +541,13 @@ type Sample
     values as inline array of i32 of 3 elements
 end type
 
-fn zero_first(ref xs as array of i32) returns i32
+fn zero_first(copy xs as array of i32) returns i32
+    var first as i32 = xs[1]
+    xs[1] = 0 as i32
+    return first
+end fn
+
+fn zero_first_ref(xs as ref of array of i32) returns i32
     var first as i32 = xs[1]
     xs[1] = 0 as i32
     return first
@@ -550,7 +557,7 @@ fn probe() returns nothing
     var s as Sample = Sample([4, 5, 6])
     write zero_first(copy of s.values)
     write s.values[1]
-    write zero_first(s.values)
+    write zero_first_ref(ref to s.values)
     write s.values[1]
 end fn
 

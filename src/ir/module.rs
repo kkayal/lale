@@ -565,7 +565,9 @@ impl Module {
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
-      // A reference is an 8-byte pointer to a descriptor copy (LDP-0003 §3.1.4).
+      // A reference is an 8-byte pointer: it points at a descriptor copy for
+      // count-carrying targets or at the origin storage slot for storage targets
+      // (LDP-0003 §3.1.4, LDP-0013 §3.1.4).
       IrType::Reference { .. } => 8,
       // `{ is_present: bool, value: T }` with AAPCS64 packing (§2): `bool` is
       // 1 byte, `value` is aligned to `T`, and the whole optional is rounded
@@ -577,6 +579,7 @@ impl Module {
         align_up(payload_offset + inner_size, inner_align)
       }
       IrType::DynamicArray { rank, .. } => crate::ir::dynamic_array_descriptor_size(*rank)? as u64,
+      IrType::Lexicon { .. } => 56,
       IrType::Array { element, size } => self.type_size_inner(element, stack)? * *size,
       IrType::Struct { name } => self.struct_layout_inner(name, stack)?.size,
     })
@@ -591,6 +594,7 @@ impl Module {
       IrType::Reference { .. } => 8,
       IrType::Optional(inner) => self.type_align_inner(inner, stack)?,
       IrType::DynamicArray { .. } => 8,
+      IrType::Lexicon { .. } => 8,
       IrType::Array { element, .. } => self.type_align_inner(element, stack)?,
       IrType::Struct { name } => self.struct_layout_inner(name, stack)?.align,
     })

@@ -304,7 +304,7 @@ fn test_parse_float_valid() {
   let code = r#"
 use all from std.full
 var val as f64? = nothing
-val = parse_float("3.14")
+val = parse_float(ref to "3.14")
 if val has value
     write "ok"
 else
@@ -321,7 +321,7 @@ fn test_parse_float_invalid_abc() {
   let code = r#"
 use all from std.full
 var val as f64? = nothing
-val = parse_float("abc")
+val = parse_float(ref to "abc")
 if val has no value
     write "ok"
 else
@@ -342,7 +342,7 @@ fn test_parse_float_empty() {
   let code = r#"
 use all from std.full
 var val as f64? = nothing
-val = parse_float("")
+val = parse_float(ref to "")
 if val has no value
     write "ok"
 else
@@ -363,7 +363,7 @@ fn test_parse_float_trailing_garbage() {
   let code = r#"
 use all from std.full
 var val as f64? = nothing
-val = parse_float("123abc")
+val = parse_float(ref to "123abc")
 if val has no value
     write "ok"
 else
@@ -384,7 +384,7 @@ fn test_parse_int_valid() {
   let code = r#"
 use all from std.full
 var val as i64? = nothing
-val = parse_int("42")
+val = parse_int(ref to "42")
 if val has value
     write "ok"
 else
@@ -401,7 +401,7 @@ fn test_parse_int_rejects_float() {
   let code = r#"
 use all from std.full
 var val as i64? = nothing
-val = parse_int("3.14")
+val = parse_int(ref to "3.14")
 if val has no value
     write "ok"
 else
@@ -422,7 +422,7 @@ fn test_parse_int_rejects_abc() {
   let code = r#"
 use all from std.full
 var val as i64? = nothing
-val = parse_int("abc")
+val = parse_int(ref to "abc")
 if val has no value
     write "ok"
 else
@@ -443,7 +443,7 @@ fn test_parse_int_negative() {
   let code = r#"
 use all from std.full
 var val as i64? = nothing
-val = parse_int("-5")
+val = parse_int(ref to "-5")
 if val has value
     write "ok"
 else
@@ -460,7 +460,7 @@ fn test_parse_uint_valid() {
   let code = r#"
 use all from std.full
 var val as u64? = nothing
-val = parse_uint("99")
+val = parse_uint(ref to "99")
 if val has value
     write "ok"
 else
@@ -477,7 +477,7 @@ fn test_parse_uint_rejects_negative() {
   let code = r#"
 use all from std.full
 var val as u64? = nothing
-val = parse_uint("-1")
+val = parse_uint(ref to "-1")
 if val has no value
     write "ok"
 else
@@ -498,7 +498,7 @@ fn test_parse_uint_rejects_float() {
   let code = r#"
 use all from std.full
 var val as u64? = nothing
-val = parse_uint("1.5")
+val = parse_uint(ref to "1.5")
 if val has no value
     write "ok"
 else
@@ -519,7 +519,7 @@ fn test_parse_uint_rejects_abc() {
   let code = r#"
 use all from std.full
 var val as u64? = nothing
-val = parse_uint("abc")
+val = parse_uint(ref to "abc")
 if val has no value
     write "ok"
 else
@@ -547,7 +547,7 @@ fn test_parse_int_rejects_leading_whitespace() {
   let code = r#"
 use all from std.full
 var val as i64? = nothing
-val = parse_int(" 42")
+val = parse_int(ref to " 42")
 if val has no value
     write "ok"
 else
@@ -568,7 +568,7 @@ fn test_parse_int_rejects_trailing_whitespace() {
   let code = r#"
 use all from std.full
 var val as i64? = nothing
-val = parse_int("42 ")
+val = parse_int(ref to "42 ")
 if val has no value
     write "ok"
 else
@@ -589,7 +589,7 @@ fn test_parse_float_rejects_leading_whitespace() {
   let code = r#"
 use all from std.full
 var val as f64? = nothing
-val = parse_float(" 3.14")
+val = parse_float(ref to " 3.14")
 if val has no value
     write "ok"
 else
@@ -610,7 +610,7 @@ fn test_parse_uint_rejects_trailing_whitespace() {
   let code = r#"
 use all from std.full
 var val as u64? = nothing
-val = parse_uint("99 ")
+val = parse_uint(ref to "99 ")
 if val has no value
     write "ok"
 else
@@ -1300,13 +1300,13 @@ check()
 #[test]
 fn test_optional_scalar_ref_parameter_assignment_wraps() {
   let code = r#"
-fn set(ref x as i32?) returns nothing
-    x = 5 as i32
+fn set(x as ref of i32?) returns nothing
+    value at x = 5 as i32
 end fn
 
 fn check() returns nothing
     var o as i32? = 1 as i32
-    set(o)
+    set(ref to o)
     write o has value
     write value of o
 end fn
@@ -1362,4 +1362,29 @@ check()
   let (success, output) = run_lale(code);
   assert!(success, "program failed: {output}");
   assert!(output.contains("true\n5"), "got: {output}");
+}
+
+#[test]
+fn test_optional_value_requires_value_of_for_non_optional_target() {
+  let code = r#"
+fn maybe() returns i64?
+    return 7
+end fn
+
+fn f() returns nothing
+    var x as i64 = maybe()
+    write "{x}"
+end fn
+
+f()
+"#;
+  let (success, output) = run_lale(code);
+  assert!(
+    !success,
+    "assigning i64? to i64 must be rejected, got: {output}"
+  );
+  assert!(
+    output.contains("Type mismatch"),
+    "expected a type-mismatch diagnostic, got: {output}"
+  );
 }

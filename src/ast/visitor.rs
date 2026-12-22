@@ -135,6 +135,8 @@ pub trait AstVisitor<T> {
       Stmt::VarDef(var_def) => self.visit_var_def(var_def),
       Stmt::UnsafeDecl(decl) => self.visit_unsafe_decl(decl),
       Stmt::Assign(assign) => self.visit_assign(assign),
+      Stmt::LexiconAssign(assign) => self.visit_lexicon_assign(assign),
+      Stmt::LexiconRemove(remove) => self.visit_lexicon_remove(remove),
       Stmt::Grow(grow) => self.visit_grow(grow),
       Stmt::Shrink(shrink) => self.visit_shrink(shrink),
       Stmt::CompoundAssign(compound) => self.visit_compound_assign(compound),
@@ -188,13 +190,27 @@ pub trait AstVisitor<T> {
   fn visit_unsafe_decl(&mut self, decl: &UnsafeDeclStmt) -> T;
   /// Visit assignment statement.
   fn visit_assign(&mut self, assign: &AssignStmt) -> T;
+  /// Visit lexicon assignment statement: `key in lexicon = value`.
+  fn visit_lexicon_assign(&mut self, assign: &LexiconAssignStmt) -> T {
+    self.visit_expr(&assign.container);
+    self.visit_expr(&assign.key);
+    self.visit_expr(&assign.value);
+    unimplemented!("visit_lexicon_assign must be implemented by the visitor")
+  }
+  /// Visit lexicon removal statement: `remove key from lexicon`.
+  fn visit_lexicon_remove(&mut self, remove: &LexiconRemoveStmt) -> T {
+    self.visit_expr(&remove.container);
+    self.visit_expr(&remove.key);
+    unimplemented!("visit_lexicon_remove must be implemented by the visitor")
+  }
   /// Visit `grow` statement: append elements to an owning array.
   fn visit_grow(&mut self, grow: &GrowStmt) -> T;
   /// Visit `shrink` statement: drop the last elements of an owning array.
   fn visit_shrink(&mut self, shrink: &ShrinkStmt) -> T;
   /// Visit compound assignment statement.
   fn visit_compound_assign(&mut self, compound: &CompoundAssignStmt) -> T;
-  /// Visit value-at assignment statement.
+  /// Visit a value-at assignment statement: safe `value at r = v` or
+  /// `unsafe value at p = v`.
   fn visit_value_at_assign(&mut self, value_at: &ValueAtAssignStmt) -> T;
   /// Visit function definition.
   fn visit_fn_def(&mut self, fn_def: &FnDefStmt) -> T;
@@ -339,6 +355,9 @@ pub trait AstVisitor<T> {
       Expr::BoolLiteral(lit) => self.visit_bool_literal(lit),
       Expr::StringLiteral(lit) => self.visit_string_literal(lit),
       Expr::ArrayLiteral(lit) => self.visit_array_literal(lit),
+      Expr::LexiconLiteral(lit) => self.visit_lexicon_literal(lit),
+      Expr::KeyIn(key_in) => self.visit_key_in(key_in),
+      Expr::Exists(inner) => self.visit_exists(inner),
       Expr::FnCallExpr(fn_call) => self.visit_fn_call_expr(fn_call),
       Expr::MemberAccess(acc) => self.visit_member_access(acc),
       Expr::ArrayIndex(idx) => self.visit_array_index(idx),
@@ -379,6 +398,24 @@ pub trait AstVisitor<T> {
   fn visit_string_literal(&mut self, lit: &StringLiteral) -> T;
   /// Visit array literal.
   fn visit_array_literal(&mut self, lit: &ArrayLiteral) -> T;
+  /// Visit lexicon literal.
+  fn visit_lexicon_literal(&mut self, lit: &LexiconLiteral) -> T {
+    for entry in &lit.entries {
+      self.visit_expr(&entry.key);
+      self.visit_expr(&entry.value);
+    }
+    unimplemented!("visit_lexicon_literal must be implemented by the visitor")
+  }
+  /// Visit key-first lexicon lookup: `key in lexicon`.
+  fn visit_key_in(&mut self, key_in: &KeyInExpr) -> T {
+    self.visit_expr(&key_in.key);
+    self.visit_expr(&key_in.container);
+    unimplemented!("visit_key_in must be implemented by the visitor")
+  }
+  /// Visit membership suffix: `expr exists`.
+  fn visit_exists(&mut self, expr: &Expr) -> T {
+    self.visit_expr(expr)
+  }
   /// Visit function call expression.
   fn visit_fn_call_expr(&mut self, fn_call: &FnCall) -> T;
   /// Visit member access expression.

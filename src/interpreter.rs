@@ -69,6 +69,12 @@ thread_local! {
   /// execution aborts, and cleanup of a partial copy is exactly what Z3.17 must
   /// make observable.
   static ALLOC_FAILURE_TESTS: Cell<bool> = const { Cell::new(false) };
+  /// Identifier of the Lale function frame currently executing. `ValueId`s are
+  /// per-function, so failure-path cleanup registrations are keyed by
+  /// `(frame id, ValueId)` to keep equal ids in different frames apart
+  /// (LDP-0005 criterion 49).
+  static CURRENT_FRAME_ID: Cell<u64> = const { Cell::new(0) };
+  static NEXT_FRAME_ID: Cell<u64> = const { Cell::new(1) };
 }
 
 /// Represents a value during IR execution
@@ -112,6 +118,13 @@ impl Value {
   /// True when `name` denotes a dynamic-array descriptor value.
   fn is_descriptor_struct(name: &str) -> bool {
     name.ends_with('>') && (name.starts_with("array<") || name.contains("D array<"))
+  }
+
+  /// True when `name` denotes a lexicon descriptor value (either the generic
+  /// `lexicon` spelling used by `LexiconInit`/`LexiconCopy`, or the type-derived
+  /// `lexicon<key, value>` name). LDP-0005 §3.7.
+  fn is_lexicon_descriptor(name: &str) -> bool {
+    name == "lexicon" || (name.starts_with("lexicon<") && name.ends_with('>'))
   }
 }
 
@@ -158,6 +171,48 @@ struct MemoryManager {
   /// Bump allocator for static (global) memory — emulates .data/.rodata.
   /// Incremented by each global's type size + alignment padding.
   next_static_addr: i64,
+  /// Owned values registered for failure-path cleanup (LDP-0005 §2.2.1,
+  /// criterion 49). Registered values are released if execution aborts or
+  /// returns an error before their normal destruction; `CleanupRelease`
+  /// removes the registration on the path that takes ownership.
+  cleanup_stack: Vec<CleanupEntry>,
+}
+
+/// One owned value on the failure-path cleanup stack.
+#[derive(Debug)]
+struct CleanupEntry {
+  /// Execution frame that registered the value, so a release only removes an
+  /// entry from its own frame even when `ValueId`s coincide across frames.
+  frame: u64,
+  key: ValueId,
+  value: Value,
+  ty: IrType,
+}
+
+/// A new execution frame's id, restored when the frame exits.
+struct FrameIdGuard {
+  previous: u64,
+}
+
+impl Drop for FrameIdGuard {
+  fn drop(&mut self) {
+    CURRENT_FRAME_ID.with(|id| id.set(self.previous));
+  }
+}
+
+/// Assign a fresh frame id for the duration of a function execution.
+fn enter_frame() -> FrameIdGuard {
+  let id = NEXT_FRAME_ID.with(|next| {
+    let id = next.get();
+    next.set(id + 1);
+    id
+  });
+  let previous = CURRENT_FRAME_ID.with(|current| {
+    let previous = current.get();
+    current.set(id);
+    previous
+  });
+  FrameIdGuard { previous }
 }
 
 // ── V3 AllocLog: real-heap allocation tracking ──────────────────
@@ -174,6 +229,9 @@ struct AllocLog {
 struct AllocEntry {
   ptr: *mut u8,
   size: usize,
+  /// Allocation alignment used for the real-heap layout; deallocation must use
+  /// the same value (LDP-0005 §3.7, IV-5).
+  align: usize,
   /// Where the buffer lives. A frame slot is tracked so frame reclamation can
   /// release it through the same path, but it is not a *program* allocation: an
   /// abort keeps its frame alive, so only heap entries are leftovers Z3.17 can
@@ -202,14 +260,34 @@ impl AllocLog {
     file: Option<&str>,
     line: Option<i64>,
   ) -> *mut u8 {
-    // Alignment 8 is a valid power of two, but `Layout` also rejects a size
-    // whose rounded value exceeds `isize::MAX`. A byte-size overflow must fail
+    self.alloc_log_aligned(size, 8, storage, file, line)
+  }
+
+  /// Allocate memory with an explicit power-of-two alignment and log it.
+  ///
+  /// The lexicon entry buffer uses `max(8, align(T))` and must honour
+  /// over-alignment when `align(T) > 8` (LDP-0005 §3.7, IV-5).
+  fn alloc_log_aligned(
+    &mut self,
+    size: usize,
+    align: usize,
+    storage: Storage,
+    file: Option<&str>,
+    line: Option<i64>,
+  ) -> *mut u8 {
+    debug_assert!(
+      align.is_power_of_two() && align >= 8,
+      "allocation alignment must be a power of two >= 8"
+    );
+    // A valid power-of-two alignment still lets `Layout` reject a size whose
+    // rounded value exceeds `isize::MAX`. A byte-size overflow must fail
     // cleanly, never reach `unreachable!` (LDP-0003 Z4.03).
-    let layout = match Layout::from_size_align(size, 8) {
+    let layout = match Layout::from_size_align(size, align) {
       Ok(layout) => layout,
-      Err(_) => write_error_and_abort(&format!(
-        "ERROR: an allocation of {size} bytes exceeds the addressable size\n"
-      )),
+      Err(_) => write_error_and_abort(
+        &format!("ERROR: an allocation of {size} bytes exceeds the addressable size\n"),
+        None,
+      ),
     };
     let ptr = unsafe { alloc(layout) };
     if ptr.is_null() {
@@ -218,6 +296,7 @@ impl AllocLog {
     self.entries.push(AllocEntry {
       ptr,
       size,
+      align,
       storage,
       source_file: file.map(|s| s.to_string()),
       source_line: line,
@@ -229,14 +308,17 @@ impl AllocLog {
   fn dealloc_log(&mut self, ptr: *mut u8) {
     self.entries.retain(|e| {
       if std::ptr::eq(e.ptr, ptr) {
-        // Alignment 8 is valid, but a recorded size whose rounded value
-        // exceeds `isize::MAX` is corrupt bookkeeping (LDP-0003 Z4.03).
-        let layout = match Layout::from_size_align(e.size, 8) {
+        // The recorded alignment is valid, but a recorded size whose rounded
+        // value exceeds `isize::MAX` is corrupt bookkeeping (LDP-0003 Z4.03).
+        let layout = match Layout::from_size_align(e.size, e.align) {
           Ok(layout) => layout,
-          Err(_) => write_error_and_abort(&format!(
-            "ERROR: allocator bookkeeping is corrupt (allocated size {})\n",
-            e.size
-          )),
+          Err(_) => write_error_and_abort(
+            &format!(
+              "ERROR: allocator bookkeeping is corrupt (allocated size {})\n",
+              e.size
+            ),
+            None,
+          ),
         };
         unsafe { dealloc(e.ptr, layout) };
         false
@@ -303,6 +385,7 @@ impl MemoryManager {
       regions: HashMap::new(),
       global_addresses: HashMap::new(),
       next_static_addr: STATIC_ADDR_BASE,
+      cleanup_stack: Vec::new(),
     }
   }
 
@@ -388,6 +471,11 @@ impl MemoryManager {
         // A reference value is an 8-byte pointer to a descriptor copy
         // (LDP-0003 §3.1.4); it owns no buffer.
         8
+      }
+      IrType::Lexicon { .. } => {
+        // The value is the fixed-size 56-byte descriptor; the entry and index
+        // buffers are heap-allocated and owned by it (LDP-0005 §3.7).
+        crate::lexicon::DESCRIPTOR_SIZE as i64
       }
     }
   }
@@ -680,9 +768,9 @@ impl MemoryManager {
     ir_module: &Module,
   ) -> Result<(), Box<dyn Error>> {
     // A descriptor value is a sequence of 8-byte words regardless of how its
-    // slot's type is spelled (LDP-0003 §4.2.4).
+    // slot's type is spelled (LDP-0003 §4.2.4, LDP-0005 §3.7).
     if let Value::Struct(name, fields) = value
-      && Value::is_descriptor_struct(name)
+      && (Value::is_descriptor_struct(name) || Value::is_lexicon_descriptor(name))
     {
       for (index, field) in fields.iter().enumerate() {
         self.store(address + 8 * index as i64, field.clone())?;
@@ -786,7 +874,20 @@ impl MemoryManager {
         for (index, (field, field_offset)) in fields.iter().zip(offsets).enumerate() {
           let at = address + field_offset as i64;
           if whole_fields {
-            self.store(at, field.clone())?;
+            // A variant payload field is laid out with its own type, exactly
+            // like an ordinary struct field: the enum slot is word-sized for
+            // the widest variant, and field offsets from the variant layout
+            // keep every field addressable (T-044). A descriptor or lexicon
+            // field lands word by word, a struct payload recursively, and a
+            // scalar occupies a single word.
+            match field_types
+              .as_ref()
+              .and_then(|types| types.get(index))
+              .cloned()
+            {
+              Some(field_ty) => self.store_value(at, field, &field_ty, ir_module)?,
+              None => self.store(at, field.clone())?,
+            }
             continue;
           }
           // A `text` / `binary` value's first word holds its bytes; a String is
@@ -951,12 +1052,19 @@ impl MemoryManager {
   /// Allocate a heap region with no byte image, for values the memory model stores
   /// as typed entries (a dynamic-array payload copy, for instance).
   fn alloc_raw(&mut self, size: usize) -> i64 {
+    self.alloc_raw_aligned(size, 8)
+  }
+
+  /// [`Self::alloc_raw`] with an explicit power-of-two alignment. The lexicon
+  /// entry buffer uses this for its `max(8, align(T))` obligation
+  /// (LDP-0005 §3.7, IV-5).
+  fn alloc_raw_aligned(&mut self, size: usize, align: usize) -> i64 {
     let ptr = ALLOC_LOG.with(|log| {
       #[allow(clippy::unwrap_used, clippy::expect_used)]
       log
         .lock()
         .expect("mutex poisoned")
-        .alloc_log(size, Storage::Heap, None, None)
+        .alloc_log_aligned(size, align, Storage::Heap, None, None)
     });
     let base = ptr as i64;
     self.regions.insert(
@@ -978,6 +1086,16 @@ impl MemoryManager {
       None
     } else {
       Some(self.alloc_raw(size))
+    }
+  }
+
+  /// [`Self::alloc_raw_aligned`] for a copy: returns `None` when the allocation
+  /// cap is exhausted.
+  fn alloc_checked_raw_aligned(&mut self, size: usize, align: usize) -> Option<i64> {
+    if allocation_capped() {
+      None
+    } else {
+      Some(self.alloc_raw_aligned(size, align))
     }
   }
 
@@ -1279,6 +1397,15 @@ fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dy
     Value::Struct(name, fields) if Value::is_descriptor_struct(name) => {
       deep_copy_descriptor(name, fields, mem)
     }
+    // A lexicon descriptor needs its value type to lay out and recursively
+    // deep-copy entries; the dedicated `LexiconCopy` instruction supplies it.
+    Value::Struct(name, _) if Value::is_lexicon_descriptor(name) => Err(
+      format!(
+        "DeepCopy: a lexicon descriptor ('{name}') must be copied with LexiconCopy, which \
+         carries the value type (LDP-0005 §3.7.3)"
+      )
+      .into(),
+    ),
     Value::Struct(name, fields) if name == "text" => {
       let s = extract_value_string(val, mem);
       // A copy allocates: it counts against the `--alloc-fail-at` cap, and an
@@ -1297,7 +1424,15 @@ fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dy
     Value::Struct(name, fields) => {
       let mut copied = Vec::with_capacity(fields.len());
       for field in fields {
-        copied.push(deep_copy_value(field, mem)?);
+        match deep_copy_value(field, mem) {
+          Ok(copied_field) => copied.push(copied_field),
+          Err(err) => {
+            for done in &copied {
+              destroy_value(done, mem);
+            }
+            return Err(err);
+          }
+        }
       }
       Ok(Value::Struct(name.clone(), copied))
     }
@@ -1315,7 +1450,15 @@ fn deep_copy_value(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<dy
     Value::Array(elements) => {
       let mut copied = Vec::with_capacity(elements.len());
       for element in elements {
-        copied.push(deep_copy_value(element, mem)?);
+        match deep_copy_value(element, mem) {
+          Ok(copied_element) => copied.push(copied_element),
+          Err(err) => {
+            for done in &copied {
+              destroy_value(done, mem);
+            }
+            return Err(err);
+          }
+        }
       }
       Ok(Value::Array(copied))
     }
@@ -1741,34 +1884,63 @@ fn deep_copy_binary(val: &Value, mem: &mut MemoryManager) -> Result<Value, Box<d
 /// than returning an error) matches the trap instructions: an FFI contract
 /// violation is a fatal runtime error, not a value the program can continue
 /// from.
-fn ffi_text_scan_bytes(mem: &MemoryManager, base: i64, offset: i64, chars: u64) -> u64 {
-  let fail = |message: String| -> ! {
-    write_error_and_abort(&colorize_error(&format!("ERROR: {message}")));
-  };
+fn ffi_text_scan_fail(
+  message: String,
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+) -> ! {
+  write_error_and_abort(
+    &colorize_error(&format!("ERROR: {message}")),
+    unwind_cleanup(mem, ir_module, struct_field_counts),
+  );
+}
+
+fn ffi_text_scan_bytes(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  base: i64,
+  offset: i64,
+  chars: u64,
+) -> u64 {
   if chars == 0 {
     return 0;
   }
   if base == 0 {
-    fail(
+    ffi_text_scan_fail(
       "FFI text return: the foreign function returned a null pointer for a non-empty result \
        (LDP-0003 §3.3.2)"
         .to_string(),
+      mem,
+      ir_module,
+      struct_field_counts,
     );
   }
   let mut bytes: u64 = 0;
   let mut seen: u64 = 0;
   while seen < chars {
     let Some(byte) = mem.read_byte(base, offset + bytes as i64) else {
-      fail(format!(
-        "FFI text return: the buffer ended after {bytes} byte(s), before the declared {chars} \
-         code point(s) (LDP-0003 §3.3.2)"
-      ));
+      ffi_text_scan_fail(
+        format!(
+          "FFI text return: the buffer ended after {bytes} byte(s), before the declared {chars} \
+           code point(s) (LDP-0003 §3.3.2)"
+        ),
+        mem,
+        ir_module,
+        struct_field_counts,
+      );
     };
     if byte == 0 {
-      fail(format!(
-        "FFI text return: the buffer holds {seen} code point(s), fewer than the declared {chars} \
-         (LDP-0003 §3.3.2)"
-      ));
+      ffi_text_scan_fail(
+        format!(
+          "FFI text return: the buffer holds {seen} code point(s), fewer than the declared {chars} \
+           (LDP-0003 §3.3.2)"
+        ),
+        mem,
+        ir_module,
+        struct_field_counts,
+      );
     }
     if byte & 0xC0 != 0x80 {
       seen += 1;
@@ -1776,16 +1948,26 @@ fn ffi_text_scan_bytes(mem: &MemoryManager, base: i64, offset: i64, chars: u64) 
     bytes += 1;
   }
   let Some(terminator) = mem.read_byte(base, offset + bytes as i64) else {
-    fail(format!(
-      "FFI text return: no NUL terminator at byte {bytes}, past the declared {chars} code \
-       point(s) (LDP-0003 §3.3.2)"
-    ));
+    ffi_text_scan_fail(
+      format!(
+        "FFI text return: no NUL terminator at byte {bytes}, past the declared {chars} code \
+         point(s) (LDP-0003 §3.3.2)"
+      ),
+      mem,
+      ir_module,
+      struct_field_counts,
+    );
   };
   if terminator != 0 {
-    fail(format!(
-      "FFI text return: expected a NUL terminator at byte {bytes}, found {terminator:#04x} \
-       (LDP-0003 §3.3.2)"
-    ));
+    ffi_text_scan_fail(
+      format!(
+        "FFI text return: expected a NUL terminator at byte {bytes}, found {terminator:#04x} \
+         (LDP-0003 §3.3.2)"
+      ),
+      mem,
+      ir_module,
+      struct_field_counts,
+    );
   }
   bytes
 }
@@ -2415,7 +2597,14 @@ fn call_extern(
       // non-finite policy (see `reject_non_finite`). The whole string must be a
       // valid number — leading or trailing whitespace is not tolerated.
       let (result, consumed) = match s.parse::<f64>() {
-        Ok(val) => (Value::Float(reject_non_finite(val, "strtod")), s.len()),
+        Ok(val) => (
+          Value::Float(reject_non_finite(
+            val,
+            "strtod",
+            unwind_cleanup(mem, ir_module, struct_field_counts),
+          )),
+          s.len(),
+        ),
         Err(_) => (Value::Float(0.0), 0),
       };
       mem.store(
@@ -2552,7 +2741,7 @@ fn call_extern(
     "__lale_text_scan_bytes" => {
       let (base, offset, owned) = get_ptr_arg(args, 0, values, mem)?;
       let chars = get_int_arg(args, 1, values, 0).max(0) as u64;
-      let bytes = ffi_text_scan_bytes(mem, base, offset, chars);
+      let bytes = ffi_text_scan_bytes(mem, ir_module, struct_field_counts, base, offset, chars);
       if let Some(addr) = owned
         && mem.release_owned(addr)
       {
@@ -2735,13 +2924,90 @@ fn colorize_error(line: &str) -> String {
   }
 }
 
+/// Context needed to release registered cleanup values on an unwinding path.
+struct UnwindCleanup<'a> {
+  mem: &'a mut MemoryManager,
+  ir_module: &'a Module,
+  struct_field_counts: &'a HashMap<String, usize>,
+}
+
+/// Build the unwind context for a trap site that has the interpreter state.
+fn unwind_cleanup<'a>(
+  mem: &'a mut MemoryManager,
+  ir_module: &'a Module,
+  struct_field_counts: &'a HashMap<String, usize>,
+) -> Option<UnwindCleanup<'a>> {
+  Some(UnwindCleanup {
+    mem,
+    ir_module,
+    struct_field_counts,
+  })
+}
+
+impl UnwindCleanup<'_> {
+  fn run(self) {
+    let UnwindCleanup {
+      mem,
+      ir_module,
+      struct_field_counts,
+    } = self;
+    run_unwind_cleanup(mem, ir_module, struct_field_counts);
+  }
+}
+
+/// Release every value still registered on the failure-path cleanup stack
+/// (LDP-0005 §2.2.1, criterion 49).
+///
+/// Registered values are released in reverse registration order. Destruction is
+/// best-effort because the program is already aborting: a destructor error must
+/// not mask the original failure. An in-memory descriptor (a pointer value) is
+/// materialised first so the typed destructor sees its words, exactly as a
+/// normal `Destroy` would.
+fn run_unwind_cleanup(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+) {
+  let entries: Vec<CleanupEntry> = mem.cleanup_stack.drain(..).collect();
+  for entry in entries.into_iter().rev() {
+    let value = match (&entry.ty, &entry.value) {
+      (IrType::DynamicArray { .. } | IrType::Lexicon { .. }, Value::Pointer(address)) => {
+        match load_value_at(
+          *address as i64,
+          &entry.ty,
+          mem,
+          struct_field_counts,
+          ir_module,
+        ) {
+          Ok(loaded) => loaded,
+          Err(_) => entry.value.clone(),
+        }
+      }
+      _ => entry.value.clone(),
+    };
+    if let Err(err) =
+      lexicon_destroy_value_typed(mem, ir_module, struct_field_counts, &value, &entry.ty)
+    {
+      // Unwinding is already fatal; report the destructor failure and keep
+      // releasing the remaining entries so one bad value does not mask them.
+      let _report = write_to_fd(
+        2,
+        format!("WARNING: failure-path cleanup failed: {err}\n").as_bytes(),
+      );
+    }
+  }
+}
+
 /// Write an already-formatted error message through the `write` hook (fd=2),
-/// print the call stack, and abort. Shared by `render_parts_and_abort` (IR
-/// trap instructions, with source location) and `reject_non_finite` (no source
-/// location).
-fn write_error_and_abort(msg: &str) -> ! {
+/// print the call stack, release any registered cleanup captures, and abort.
+/// Shared by `render_parts_and_abort` (IR trap instructions, with source
+/// location) and `reject_non_finite` (no source location).
+fn write_error_and_abort(msg: &str, cleanup: Option<UnwindCleanup<'_>>) -> ! {
   let _ = write_to_fd(2, msg.as_bytes());
   print_call_stack();
+  if let Some(cleanup) = cleanup {
+    cleanup.run();
+  }
   // Under allocation-failure injection the abandoned heap buffers are exactly
   // what the test is about: the compiled cleanup should have released every
   // partial copy before reaching this point (LDP-0003 Z3.17). Frame slots are
@@ -2787,9 +3053,13 @@ fn render_error_message(parts: &[RenderPart], values: &HashMap<ValueId, Value>) 
 /// print the call stack, and abort. The render spec itself is color-free; this
 /// function owns the presentation so the `--color` flag lives entirely at the
 /// output boundary.
-fn render_parts_and_abort(parts: &[RenderPart], values: &HashMap<ValueId, Value>) -> ! {
+fn render_parts_and_abort(
+  parts: &[RenderPart],
+  values: &HashMap<ValueId, Value>,
+  cleanup: Option<UnwindCleanup<'_>>,
+) -> ! {
   let error_msg = colorize_error(&render_error_message(parts, values));
-  write_error_and_abort(&error_msg);
+  write_error_and_abort(&error_msg, cleanup);
 }
 
 /// Reject a non-finite floating-point value (`NaN` or `±Inf`).
@@ -2801,20 +3071,27 @@ fn render_parts_and_abort(parts: &[RenderPart], values: &HashMap<ValueId, Value>
 /// abort execution — the float counterpart of the checked-integer overflow trap
 /// (§5.25).
 ///
-/// Returns `value` unchanged when it is finite.
-fn reject_non_finite(value: f64, op: &str) -> f64 {
-  if value.is_nan() {
-    let msg = colorize_error(&format!(
+/// Abort when `value` is `NaN` or `±Inf`; a finite value is a no-op.
+fn check_finite(value: f64, op: &str, cleanup: Option<UnwindCleanup<'_>>) {
+  let message = if value.is_nan() {
+    Some(format!(
       "ERROR: float {op} produced NaN — Lale treats NaN as an error"
-    ));
-    write_error_and_abort(&msg);
-  }
-  if value.is_infinite() {
-    let msg = colorize_error(&format!(
+    ))
+  } else if value.is_infinite() {
+    Some(format!(
       "ERROR: float {op} produced infinity — Lale treats infinity as an error"
-    ));
-    write_error_and_abort(&msg);
+    ))
+  } else {
+    None
+  };
+  if let Some(message) = message {
+    write_error_and_abort(&colorize_error(&message), cleanup);
   }
+}
+
+/// Returns `value` unchanged when it is finite.
+fn reject_non_finite(value: f64, op: &str, cleanup: Option<UnwindCleanup<'_>>) -> f64 {
+  check_finite(value, op, cleanup);
   value
 }
 
@@ -2942,6 +3219,14 @@ fn destroy_value(val: &Value, mm: &mut MemoryManager) {
         release_buffer(mm, *base as i64);
       }
     }
+    // A lexicon owns two buffers and every live entry's key and value, so its
+    // destruction needs the value type. `Destroy` intercepts `IrType::Lexicon`
+    // before reaching this untyped walk.
+    Value::Struct(name, _) if Value::is_lexicon_descriptor(name) => {
+      ice!(
+        "destroy_value: lexicon descriptor '{name}' needs the typed Destroy path (LDP-0005 §3.7.3)"
+      );
+    }
     Value::Struct(_, fields) => {
       for field in fields {
         destroy_value(field, mm);
@@ -2956,6 +3241,1781 @@ fn destroy_value(val: &Value, mm: &mut MemoryManager) {
       destroy_value(value, mm);
     }
     _ => {}
+  }
+}
+
+// ── Lexicon runtime (LDP-0005 §3.7) ──────────────────────────────
+//
+// A lexicon descriptor is the 56-byte seven-word record of §3.7. In the
+// interpreter it lives in a `MemoryRegion` (a slot or an in-register
+// `Value::Struct("lexicon", ...)`), and its entry and index buffers are real
+// tracked heap regions addressed by the first and fifth words. The algorithm
+// mirror the reference table in `src/lexicon.rs`.
+
+/// Read one descriptor word as an unsigned integer.
+fn lexicon_word_u64(value: &Value) -> u64 {
+  match value {
+    Value::Uint(value) => *value,
+    Value::Int(value) => *value as u64,
+    Value::Pointer(value) => *value,
+    Value::Bool(value) => u64::from(*value),
+    Value::Null => 0,
+    other => ice!(
+      "lexicon descriptor word is not an integer/pointer: {:?}",
+      other
+    ),
+  }
+}
+
+/// The seven descriptor fields (LDP-0005 §3.7).
+#[derive(Debug, Clone, Copy)]
+struct LexiconState {
+  entries: i64,
+  live: u64,
+  used: u64,
+  entries_capacity: u64,
+  index: i64,
+  index_capacity: u64,
+  index_used: u64,
+}
+
+impl LexiconState {
+  fn empty() -> Self {
+    LexiconState {
+      entries: 0,
+      live: 0,
+      used: 0,
+      entries_capacity: 0,
+      index: 0,
+      index_capacity: 0,
+      index_used: 0,
+    }
+  }
+
+  fn from_memory(mem: &MemoryManager, address: i64) -> Self {
+    LexiconState {
+      entries: lexicon_word_u64(&mem.load(address)) as i64,
+      live: lexicon_word_u64(&mem.load(address + 8)),
+      used: lexicon_word_u64(&mem.load(address + 16)),
+      entries_capacity: lexicon_word_u64(&mem.load(address + 24)),
+      index: lexicon_word_u64(&mem.load(address + 32)) as i64,
+      index_capacity: lexicon_word_u64(&mem.load(address + 40)),
+      index_used: lexicon_word_u64(&mem.load(address + 48)),
+    }
+  }
+
+  /// Read the descriptor from an in-register descriptor value. Used when a
+  /// lexicon is stored as a value (a nested lexicon entry, an array element, or
+  /// a by-value parameter), where the buffers are still real heap addresses.
+  fn from_value(value: &Value) -> Option<Self> {
+    let Value::Struct(name, fields) = value else {
+      return None;
+    };
+    if !Value::is_lexicon_descriptor(name) || fields.len() != 7 {
+      return None;
+    }
+    Some(LexiconState {
+      entries: lexicon_word_u64(&fields[0]) as i64,
+      live: lexicon_word_u64(&fields[1]),
+      used: lexicon_word_u64(&fields[2]),
+      entries_capacity: lexicon_word_u64(&fields[3]),
+      index: lexicon_word_u64(&fields[4]) as i64,
+      index_capacity: lexicon_word_u64(&fields[5]),
+      index_used: lexicon_word_u64(&fields[6]),
+    })
+  }
+
+  fn words(&self) -> Vec<Value> {
+    vec![
+      Value::Pointer(self.entries as u64),
+      Value::Uint(self.live),
+      Value::Uint(self.used),
+      Value::Uint(self.entries_capacity),
+      Value::Pointer(self.index as u64),
+      Value::Uint(self.index_capacity),
+      Value::Uint(self.index_used),
+    ]
+  }
+
+  fn to_value(self) -> Value {
+    Value::Struct("lexicon".to_string(), self.words())
+  }
+
+  fn write_to(&self, mem: &mut MemoryManager, address: i64) -> Result<(), Box<dyn Error>> {
+    for (index, word) in self.words().into_iter().enumerate() {
+      mem.store(address + 8 * index as i64, word)?;
+    }
+    Ok(())
+  }
+}
+
+/// Entry-record value offset and stride for a value type (LDP-0005 §3.7).
+fn lexicon_entry_geometry(ir_module: &Module, value_ty: &IrType) -> (i64, i64, usize) {
+  let align = match ir_module.type_align(value_ty) {
+    Some(align) if align > 0 => align as usize,
+    _ => ice!("lexicon: value type '{}' has no layout alignment", value_ty),
+  };
+  let value_size = match ir_module.type_size(value_ty) {
+    Some(size) => size as usize,
+    None => ice!("lexicon: value type '{}' has no layout size", value_ty),
+  };
+  let value_offset = crate::lexicon::entry_value_offset(align) as i64;
+  let record_size = crate::lexicon::entry_record_size(value_size, align) as i64;
+  (
+    value_offset,
+    record_size,
+    crate::lexicon::entry_alignment(align),
+  )
+}
+
+fn lexicon_entry_layout(ir_module: &Module, value_ty: &IrType) -> (i64, i64) {
+  let (value_offset, record_size, _) = lexicon_entry_geometry(ir_module, value_ty);
+  (value_offset, record_size)
+}
+
+fn lexicon_entry_address(state: &LexiconState, record_size: i64, slot: u64) -> i64 {
+  state.entries + (slot as i64) * record_size
+}
+
+fn lexicon_entry_alive(mem: &MemoryManager, address: i64) -> bool {
+  lexicon_word_u64(&mem.load(address)) != 0
+}
+
+fn lexicon_entry_hash(mem: &MemoryManager, address: i64) -> u64 {
+  lexicon_word_u64(&mem.load(address + 8))
+}
+
+fn lexicon_key_bytes(value: &Value, mem: &MemoryManager) -> Result<Vec<u8>, Box<dyn Error>> {
+  match value {
+    Value::String(text) => Ok(text.as_bytes().to_vec()),
+    Value::Struct(name, fields) if name == "text" => {
+      let bytes = fields.get(1).map_or(0, lexicon_word_u64) as usize;
+      match fields.first() {
+        Some(Value::Pointer(pointer)) => {
+          let base = *pointer as i64;
+          let mut out = Vec::with_capacity(bytes);
+          for offset in 0..bytes {
+            match mem.read_byte(base + offset as i64, 0) {
+              Some(byte) => out.push(byte),
+              None => {
+                return Err(format!("lexicon key: unreadable key byte at offset {offset}").into());
+              }
+            }
+          }
+          Ok(out)
+        }
+        Some(Value::String(text)) => Ok(text.as_bytes().to_vec()),
+        other => Err(format!("lexicon key text has no byte source, got {:?}", other).into()),
+      }
+    }
+    other => Err(format!("lexicon key must be `text`, got {:?}", other).into()),
+  }
+}
+
+fn lexicon_hash_bytes(bytes: &[u8]) -> Result<u64, Box<dyn Error>> {
+  let secret =
+    crate::lexicon::process_secret().map_err(|message| -> Box<dyn Error> { message.into() })?;
+  Ok(secret.hash(bytes))
+}
+
+fn lexicon_load_key(
+  mem: &MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  entry_address: i64,
+) -> Result<Value, Box<dyn Error>> {
+  load_value_at(
+    entry_address + 16,
+    &IrType::struct_ref("text"),
+    mem,
+    struct_field_counts,
+    ir_module,
+  )
+}
+
+fn lexicon_index_get(mem: &MemoryManager, base: i64, slot: usize) -> u32 {
+  lexicon_word_u64(&mem.load(base + (slot as i64) * 4)) as u32
+}
+
+fn lexicon_index_set(
+  mem: &mut MemoryManager,
+  base: i64,
+  slot: usize,
+  value: u32,
+) -> Result<(), Box<dyn Error>> {
+  mem.store(base + (slot as i64) * 4, Value::Uint(u64::from(value)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lexicon_find_slot(
+  mem: &MemoryManager,
+  state: &LexiconState,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  _value_offset: i64,
+  record_size: i64,
+  key: &[u8],
+  hash: u64,
+) -> Result<Option<u64>, Box<dyn Error>> {
+  if state.index != 0 && state.index_capacity > 0 {
+    let capacity = state.index_capacity as usize;
+    let mask = capacity - 1;
+    let mut pos = (hash as usize) & mask;
+    for _ in 0..=capacity {
+      let pointer = lexicon_index_get(mem, state.index, pos);
+      match pointer {
+        0 => return Ok(None),
+        u32::MAX => {}
+        pointer => {
+          let slot = u64::from(pointer - 1);
+          let address = lexicon_entry_address(state, record_size, slot);
+          if lexicon_entry_alive(mem, address) && lexicon_entry_hash(mem, address) == hash {
+            let key_value = lexicon_load_key(mem, ir_module, struct_field_counts, address)?;
+            if lexicon_key_bytes(&key_value, mem)? == key {
+              return Ok(Some(slot));
+            }
+          }
+        }
+      }
+      pos = (pos + 1) & mask;
+    }
+    return Ok(None);
+  }
+
+  for slot in 0..state.used {
+    let address = lexicon_entry_address(state, record_size, slot);
+    if lexicon_entry_alive(mem, address) && lexicon_entry_hash(mem, address) == hash {
+      let key_value = lexicon_load_key(mem, ir_module, struct_field_counts, address)?;
+      if lexicon_key_bytes(&key_value, mem)? == key {
+        return Ok(Some(slot));
+      }
+    }
+  }
+  Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lexicon_write_entry(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  address: i64,
+  value_offset: i64,
+  value_ty: &IrType,
+  alive: bool,
+  hash: u64,
+  key: &Value,
+  value: &Value,
+) -> Result<(), Box<dyn Error>> {
+  mem.store(address, Value::Uint(u64::from(alive)))?;
+  mem.store(address + 8, Value::Uint(hash))?;
+  mem.store_value(address + 16, key, &IrType::struct_ref("text"), ir_module)?;
+  mem.store_value(address + value_offset, value, value_ty, ir_module)?;
+  Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lexicon_copy_entry(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  value_ty: &IrType,
+  value_offset: i64,
+  from: i64,
+  to: i64,
+) -> Result<(), Box<dyn Error>> {
+  let hash = lexicon_entry_hash(mem, from);
+  let key = lexicon_load_key(mem, ir_module, struct_field_counts, from)?;
+  let value = load_value_at(
+    from + value_offset,
+    value_ty,
+    mem,
+    struct_field_counts,
+    ir_module,
+  )?;
+  lexicon_write_entry(
+    mem,
+    ir_module,
+    to,
+    value_offset,
+    value_ty,
+    true,
+    hash,
+    &key,
+    &value,
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lexicon_compact_entries(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  value_ty: &IrType,
+  state: &mut LexiconState,
+  value_offset: i64,
+  record_size: i64,
+) -> Result<(), Box<dyn Error>> {
+  let mut write = 0u64;
+  for read in 0..state.used {
+    let from = lexicon_entry_address(state, record_size, read);
+    if !lexicon_entry_alive(mem, from) {
+      continue;
+    }
+    let to = lexicon_entry_address(state, record_size, write);
+    if write != read {
+      lexicon_copy_entry(
+        mem,
+        ir_module,
+        struct_field_counts,
+        value_ty,
+        value_offset,
+        from,
+        to,
+      )?;
+    }
+    write += 1;
+  }
+  state.used = write;
+  Ok(())
+}
+
+fn lexicon_fill_index(
+  mem: &mut MemoryManager,
+  state: &LexiconState,
+  index_base: i64,
+  index_capacity: u64,
+  record_size: i64,
+) -> Result<(), Box<dyn Error>> {
+  let capacity = index_capacity as usize;
+  if capacity == 0 {
+    return Ok(());
+  }
+  let mask = capacity - 1;
+  for slot in 0..state.used {
+    let address = lexicon_entry_address(state, record_size, slot);
+    if !lexicon_entry_alive(mem, address) {
+      continue;
+    }
+    let hash = lexicon_entry_hash(mem, address);
+    let mut pos = (hash as usize) & mask;
+    loop {
+      let current = lexicon_index_get(mem, index_base, pos);
+      if current == 0 || current == u32::MAX {
+        let pointer = match u32::try_from(slot + 1) {
+          Ok(pointer) => pointer,
+          Err(_) => ice!("lexicon slot index exceeds the u32 slot encoding"),
+        };
+        lexicon_index_set(mem, index_base, pos, pointer)?;
+        break;
+      }
+      pos = (pos + 1) & mask;
+    }
+  }
+  Ok(())
+}
+
+fn lexicon_index_insert(
+  mem: &mut MemoryManager,
+  index_base: i64,
+  index_capacity: u64,
+  hash: u64,
+  slot: u64,
+) -> Result<bool, Box<dyn Error>> {
+  let capacity = index_capacity as usize;
+  if capacity == 0 {
+    return Err("lexicon index insert with zero capacity".into());
+  }
+  let mask = capacity - 1;
+  let mut pos = (hash as usize) & mask;
+  let mut first_tombstone: Option<usize> = None;
+  loop {
+    let current = lexicon_index_get(mem, index_base, pos);
+    match current {
+      0 => {
+        let target = match first_tombstone {
+          Some(tombstone) => tombstone,
+          None => pos,
+        };
+        let pointer = match u32::try_from(slot + 1) {
+          Ok(pointer) => pointer,
+          Err(_) => ice!("lexicon slot index exceeds the u32 slot encoding"),
+        };
+        lexicon_index_set(mem, index_base, target, pointer)?;
+        return Ok(first_tombstone.is_none());
+      }
+      u32::MAX => {
+        first_tombstone = first_tombstone.or(Some(pos));
+      }
+      _ => {}
+    }
+    pos = (pos + 1) & mask;
+  }
+}
+
+fn lexicon_index_tombstone(
+  mem: &mut MemoryManager,
+  index_base: i64,
+  index_capacity: u64,
+  hash: u64,
+  slot: u64,
+) -> Result<(), Box<dyn Error>> {
+  let capacity = index_capacity as usize;
+  if capacity == 0 {
+    return Ok(());
+  }
+  let mask = capacity - 1;
+  let mut pos = (hash as usize) & mask;
+  let pointer = match u32::try_from(slot + 1) {
+    Ok(pointer) => pointer,
+    Err(_) => ice!("lexicon slot index exceeds the u32 slot encoding"),
+  };
+  for _ in 0..=capacity {
+    let current = lexicon_index_get(mem, index_base, pos);
+    match current {
+      0 => return Ok(()),
+      u32::MAX => {}
+      value if value == pointer => {
+        lexicon_index_set(mem, index_base, pos, u32::MAX)?;
+        return Ok(());
+      }
+      _ => {}
+    }
+    pos = (pos + 1) & mask;
+  }
+  Ok(())
+}
+
+/// The payload address and total live element count of a dynamic-array
+/// descriptor value. A zero-product descriptor yields `(0, 0)`, and a
+/// malformed representation returns `None`.
+fn dynamic_array_descriptor_view(value: &Value, rank: u64) -> Option<(i64, u64)> {
+  let Value::Struct(name, fields) = value else {
+    return None;
+  };
+  if !Value::is_descriptor_struct(name) || fields.len() < rank as usize + 2 {
+    return None;
+  }
+  let base = match fields.first()? {
+    Value::Pointer(addr) => *addr as i64,
+    Value::Int(0) | Value::Uint(0) | Value::Null => 0,
+    _ => return None,
+  };
+  let mut count = 1u64;
+  for word in fields.iter().skip(2).take(rank as usize) {
+    let extent = match word {
+      Value::Uint(extent) => *extent,
+      Value::Int(extent) if *extent >= 0 => *extent as u64,
+      _ => return None,
+    };
+    count = count.checked_mul(extent)?;
+  }
+  Some(if count == 0 { (0, 0) } else { (base, count) })
+}
+
+/// Destroy the first `copied` elements built in a partial dynamic-array copy
+/// and release its new payload buffer.
+fn lexicon_release_partial_dynamic(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  base: i64,
+  copied: u64,
+  element: &IrType,
+  stride: i64,
+) -> Result<(), Box<dyn Error>> {
+  for index in 0..copied {
+    lexicon_destroy_at_typed(
+      mem,
+      ir_module,
+      struct_field_counts,
+      base + (index as i64) * stride,
+      element,
+    )?;
+  }
+  release_buffer(mem, base);
+  Ok(())
+}
+
+/// Deep-copy a value of `value_ty` for storage in a lexicon entry. Nested
+/// lexicon values are copied recursively with `LexiconCopy` semantics,
+/// including through structs, optionals, and fixed arrays (criterion 50);
+/// anything else uses the general `deep_copy_value`.
+fn lexicon_copy_value_typed(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  value: &Value,
+  value_ty: &IrType,
+) -> Result<Value, Box<dyn Error>> {
+  match value_ty {
+    IrType::Lexicon { value: inner, .. } => {
+      let source = match value {
+        Value::Pointer(address) => LexiconState::from_memory(mem, *address as i64),
+        Value::Struct(name, _) if Value::is_lexicon_descriptor(name) => {
+          LexiconState::from_value(value)
+            .ok_or("lexicon: malformed descriptor value while copying")?
+        }
+        other => {
+          return Err(
+            format!("lexicon: expected a lexicon descriptor value, got {other:?}").into(),
+          );
+        }
+      };
+      lexicon_copy_from_state(mem, ir_module, struct_field_counts, source, inner)
+    }
+    IrType::Optional(inner) => match value {
+      Value::Optional {
+        is_some,
+        value: payload,
+      } => {
+        if !*is_some {
+          return Ok(Value::Optional {
+            is_some: false,
+            value: Box::new(Value::Int(0)),
+          });
+        }
+        let copied = lexicon_copy_value_typed(mem, ir_module, struct_field_counts, payload, inner)?;
+        Ok(Value::Optional {
+          is_some: true,
+          value: Box::new(copied),
+        })
+      }
+      Value::Struct(name, fields) if fields.len() == 2 => {
+        let present = matches!(fields.first(), Some(Value::Bool(true)));
+        let payload = if present {
+          lexicon_copy_value_typed(mem, ir_module, struct_field_counts, &fields[1], inner)?
+        } else {
+          Value::Int(0)
+        };
+        Ok(Value::Struct(
+          name.clone(),
+          vec![Value::Bool(present), payload],
+        ))
+      }
+      other => deep_copy_value(other, mem),
+    },
+    IrType::Struct { name } if name != "text" && name != "binary" => {
+      let Value::Struct(struct_name, fields) = value else {
+        return deep_copy_value(value, mem);
+      };
+      // An enum value is represented by its active variant struct (T-044), so
+      // the value's own struct definition supplies the payload field types.
+      let def = ir_module
+        .struct_def(struct_name)
+        .filter(|def| def.fields.len() == fields.len())
+        .or_else(|| {
+          ir_module
+            .struct_def(name)
+            .filter(|def| def.fields.len() == fields.len())
+        });
+      let Some(def) = def else {
+        return deep_copy_value(value, mem);
+      };
+      let mut copied = Vec::with_capacity(fields.len());
+      for (field, (_, field_ty)) in fields.iter().zip(def.fields.iter()) {
+        match lexicon_copy_value_typed(mem, ir_module, struct_field_counts, field, field_ty) {
+          Ok(copied_field) => copied.push(copied_field),
+          Err(err) => {
+            for (done, (_, done_ty)) in copied.iter().zip(def.fields.iter()) {
+              lexicon_destroy_value_typed(mem, ir_module, struct_field_counts, done, done_ty)?;
+            }
+            return Err(err);
+          }
+        }
+      }
+      Ok(Value::Struct(struct_name.clone(), copied))
+    }
+    IrType::Array { element, size } => {
+      let Value::Array(elements) = value else {
+        return deep_copy_value(value, mem);
+      };
+      if *size != elements.len() as u64 {
+        return deep_copy_value(value, mem);
+      }
+      let mut copied = Vec::with_capacity(elements.len());
+      for element_value in elements {
+        match lexicon_copy_value_typed(mem, ir_module, struct_field_counts, element_value, element)
+        {
+          Ok(copied_element) => copied.push(copied_element),
+          Err(err) => {
+            for done in &copied {
+              lexicon_destroy_value_typed(mem, ir_module, struct_field_counts, done, element)?;
+            }
+            return Err(err);
+          }
+        }
+      }
+      Ok(Value::Array(copied))
+    }
+    IrType::DynamicArray { element, rank } => {
+      let Some((base, count)) = dynamic_array_descriptor_view(value, *rank) else {
+        return deep_copy_value(value, mem);
+      };
+      let Value::Struct(name, fields) = value else {
+        return deep_copy_value(value, mem);
+      };
+      let Some(element_size) = ir_module.type_size(element) else {
+        return deep_copy_value(value, mem);
+      };
+      let stride = element_size as i64;
+      if count == 0 || base == 0 || stride <= 0 {
+        return Ok(value.clone());
+      }
+      let Some(bytes) = (count as usize).checked_mul(stride as usize) else {
+        return Err("dynamic-array copy: payload size overflows usize".into());
+      };
+      let Some(new_base) = mem.alloc_checked_raw(bytes) else {
+        return Err("allocation failed while copying an array".into());
+      };
+      for (copied, index) in (0..count).enumerate() {
+        let copied = copied as u64;
+        let source_address = base + (index as i64) * stride;
+        let destination_address = new_base + (index as i64) * stride;
+        let element_value =
+          match load_value_at(source_address, element, mem, struct_field_counts, ir_module) {
+            Ok(value) => value,
+            Err(err) => {
+              lexicon_release_partial_dynamic(
+                mem,
+                ir_module,
+                struct_field_counts,
+                new_base,
+                copied,
+                element,
+                stride,
+              )?;
+              return Err(err);
+            }
+          };
+        let copied_value = match lexicon_copy_value_typed(
+          mem,
+          ir_module,
+          struct_field_counts,
+          &element_value,
+          element,
+        ) {
+          Ok(value) => value,
+          Err(err) => {
+            lexicon_release_partial_dynamic(
+              mem,
+              ir_module,
+              struct_field_counts,
+              new_base,
+              copied,
+              element,
+              stride,
+            )?;
+            return Err(err);
+          }
+        };
+        if let Err(err) = mem.store_value(destination_address, &copied_value, element, ir_module) {
+          lexicon_destroy_value_typed(mem, ir_module, struct_field_counts, &copied_value, element)?;
+          lexicon_release_partial_dynamic(
+            mem,
+            ir_module,
+            struct_field_counts,
+            new_base,
+            copied,
+            element,
+            stride,
+          )?;
+          return Err(err);
+        }
+      }
+      let mut new_fields = fields.clone();
+      new_fields[0] = Value::Pointer(new_base as u64);
+      Ok(Value::Struct(name.clone(), new_fields))
+    }
+    _ => deep_copy_value(value, mem),
+  }
+}
+
+/// Destroy an owning value in memory according to `value_ty`, including
+/// nested lexicon descriptors and composites that contain them.
+fn lexicon_destroy_at_typed(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  address: i64,
+  value_ty: &IrType,
+) -> Result<(), Box<dyn Error>> {
+  match value_ty {
+    IrType::Lexicon { value: inner, .. } => {
+      let state = LexiconState::from_memory(mem, address);
+      lexicon_destroy_state(mem, ir_module, struct_field_counts, state, inner)?;
+      LexiconState::empty().write_to(mem, address)?;
+      Ok(())
+    }
+    IrType::Struct { name } if name != "text" && name != "binary" => {
+      if let Some(def) = ir_module.struct_def(name)
+        && !is_enum_type(ir_module, name)
+        && !def.word_aligned
+        && let Some(layout) = ir_module.struct_layout(name)
+      {
+        for (offset, (_, field_ty)) in layout.offsets.iter().zip(def.fields.iter()) {
+          lexicon_destroy_at_typed(
+            mem,
+            ir_module,
+            struct_field_counts,
+            address + *offset as i64,
+            field_ty,
+          )?;
+        }
+        return Ok(());
+      }
+      let value = load_value_at(address, value_ty, mem, struct_field_counts, ir_module)?;
+      lexicon_destroy_value_typed(mem, ir_module, struct_field_counts, &value, value_ty)
+    }
+    IrType::Optional(inner) => {
+      if matches!(mem.load(address), Value::Bool(true)) {
+        let payload_offset = optional_payload_offset(ir_module, inner);
+        lexicon_destroy_at_typed(
+          mem,
+          ir_module,
+          struct_field_counts,
+          address + payload_offset,
+          inner,
+        )?;
+      }
+      Ok(())
+    }
+    IrType::Array { element, size } => {
+      let Some(element_size) = ir_module.type_size(element) else {
+        let value = load_value_at(address, value_ty, mem, struct_field_counts, ir_module)?;
+        destroy_value(&value, mem);
+        return Ok(());
+      };
+      for index in 0..*size {
+        lexicon_destroy_at_typed(
+          mem,
+          ir_module,
+          struct_field_counts,
+          address + (index as i64) * (element_size as i64),
+          element,
+        )?;
+      }
+      Ok(())
+    }
+    IrType::DynamicArray { element, rank } => {
+      let descriptor = load_value_at(address, value_ty, mem, struct_field_counts, ir_module)?;
+      if let Some((base, count)) = dynamic_array_descriptor_view(&descriptor, *rank)
+        && count > 0
+        && base != 0
+        && let Some(element_size) = ir_module.type_size(element)
+      {
+        let stride = element_size as i64;
+        for index in 0..count {
+          lexicon_destroy_at_typed(
+            mem,
+            ir_module,
+            struct_field_counts,
+            base + (index as i64) * stride,
+            element,
+          )?;
+        }
+      }
+      destroy_value(&descriptor, mem);
+      Ok(())
+    }
+    _ => {
+      let value = load_value_at(address, value_ty, mem, struct_field_counts, ir_module)?;
+      destroy_value(&value, mem);
+      Ok(())
+    }
+  }
+}
+
+/// Destroy a value already loaded into the register representation.
+fn lexicon_destroy_value_typed(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  value: &Value,
+  value_ty: &IrType,
+) -> Result<(), Box<dyn Error>> {
+  match (value, value_ty) {
+    (Value::Struct(name, _), IrType::Lexicon { value: inner, .. })
+      if Value::is_lexicon_descriptor(name) =>
+    {
+      let Some(state) = LexiconState::from_value(value) else {
+        return Ok(());
+      };
+      lexicon_destroy_state(mem, ir_module, struct_field_counts, state, inner)
+    }
+    (Value::Struct(struct_name, fields), IrType::Struct { name: ty_name })
+      if ty_name != "text" && ty_name != "binary" =>
+    {
+      // The value's own struct name is the layout authority: an enum value is
+      // represented by its active variant struct (T-044), whose fields carry
+      // the real payload types.
+      let def = ir_module
+        .struct_def(struct_name)
+        .filter(|def| def.fields.len() == fields.len())
+        .or_else(|| {
+          ir_module
+            .struct_def(ty_name)
+            .filter(|def| def.fields.len() == fields.len())
+        });
+      if let Some(def) = def {
+        for (field, (_, field_ty)) in fields.iter().zip(def.fields.iter()) {
+          lexicon_destroy_value_typed(mem, ir_module, struct_field_counts, field, field_ty)?;
+        }
+        return Ok(());
+      }
+      destroy_value(value, mem);
+      Ok(())
+    }
+    (
+      Value::Optional {
+        is_some,
+        value: payload,
+      },
+      IrType::Optional(inner),
+    ) => {
+      if *is_some {
+        lexicon_destroy_value_typed(mem, ir_module, struct_field_counts, payload, inner)?;
+      }
+      Ok(())
+    }
+    (Value::Struct(_, fields), IrType::Optional(inner)) if fields.len() == 2 => {
+      if matches!(fields.first(), Some(Value::Bool(true))) {
+        lexicon_destroy_value_typed(mem, ir_module, struct_field_counts, &fields[1], inner)?;
+      }
+      Ok(())
+    }
+    (Value::Array(elements), IrType::Array { element, .. }) => {
+      for element_value in elements {
+        lexicon_destroy_value_typed(mem, ir_module, struct_field_counts, element_value, element)?;
+      }
+      Ok(())
+    }
+    (Value::Struct(name, _), IrType::DynamicArray { element, rank })
+      if Value::is_descriptor_struct(name) =>
+    {
+      if let Some((base, count)) = dynamic_array_descriptor_view(value, *rank)
+        && count > 0
+        && base != 0
+        && let Some(element_size) = ir_module.type_size(element)
+      {
+        let stride = element_size as i64;
+        for index in 0..count {
+          lexicon_destroy_at_typed(
+            mem,
+            ir_module,
+            struct_field_counts,
+            base + (index as i64) * stride,
+            element,
+          )?;
+        }
+      }
+      destroy_value(value, mem);
+      Ok(())
+    }
+    _ => {
+      destroy_value(value, mem);
+      Ok(())
+    }
+  }
+}
+
+/// Insert or overwrite `key` with `value` on the lexicon descriptor at
+/// `descriptor_address`. Returns `false` when an allocation fails (the
+/// descriptor and buffers are left observably intact; LDP-0005 §3.7.2).
+#[allow(clippy::too_many_arguments)]
+fn lexicon_insert_or_assign(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  descriptor_address: i64,
+  value_ty: &IrType,
+  key_bytes: &[u8],
+  key_value: &Value,
+  value: &Value,
+) -> Result<bool, Box<dyn Error>> {
+  let mut state = LexiconState::from_memory(mem, descriptor_address);
+  let hash = lexicon_hash_bytes(key_bytes)?;
+  let (value_offset, record_size, buffer_alignment) = lexicon_entry_geometry(ir_module, value_ty);
+
+  // Overwrite: copy the new value first, then replace the stored value in
+  // place. Key, hash, slot position, and the index stay unchanged.
+  if let Some(slot) = lexicon_find_slot(
+    mem,
+    &state,
+    ir_module,
+    struct_field_counts,
+    value_offset,
+    record_size,
+    key_bytes,
+    hash,
+  )? {
+    let address = lexicon_entry_address(&state, record_size, slot);
+    let value_copy =
+      match lexicon_copy_value_typed(mem, ir_module, struct_field_counts, value, value_ty) {
+        Ok(copied) => copied,
+        // A failed allocation is an ordinary insertion failure: the stored value
+        // (and every key) is unchanged (LDP-0005 §2.2, criterion 21).
+        Err(_) => return Ok(false),
+      };
+    lexicon_destroy_at_typed(
+      mem,
+      ir_module,
+      struct_field_counts,
+      address + value_offset,
+      value_ty,
+    )?;
+    mem.store_value(address + value_offset, &value_copy, value_ty, ir_module)?;
+    return Ok(true);
+  }
+
+  // Insertion: plan the layout, perform every allocation, then commit.
+  let live = state.live;
+  let used = state.used;
+  let full = used == state.entries_capacity;
+  let has_dead = live < used;
+  let compact_before_append = full && has_dead;
+  let grow_buffer = full && !has_dead;
+  let post_live = live + 1;
+  if post_live > crate::lexicon::MAX_ENTRIES {
+    return Ok(false);
+  }
+  let new_entries_capacity = if grow_buffer {
+    match crate::lexicon::planned_entries_capacity(state.entries_capacity) {
+      Ok(capacity) => capacity,
+      Err(_) => return Ok(false),
+    }
+  } else {
+    state.entries_capacity
+  };
+  let index_needed = post_live > crate::lexicon::SMALL_LIMIT;
+  let existing_index_capacity = state.index_capacity;
+  let rebuild_index = index_needed
+    && (state.index == 0
+      || compact_before_append
+      || state.index_used + 1 > existing_index_capacity / 2);
+  let new_index_capacity = if rebuild_index {
+    let requested = crate::lexicon::next_pow2(post_live.saturating_mul(2));
+    let capacity = requested.max(existing_index_capacity);
+    if capacity > usize::MAX as u64 {
+      return Ok(false);
+    }
+    capacity
+  } else {
+    0
+  };
+
+  // Prepare owned copies before touching the table. A copy that cannot be
+  // allocated is an ordinary insertion failure: release what was prepared and
+  // leave the table as it was (LDP-0005 §2.2, criterion 21).
+  let key_copy = match deep_copy_value(key_value, mem) {
+    Ok(copied) => copied,
+    Err(_) => return Ok(false),
+  };
+  let value_copy =
+    match lexicon_copy_value_typed(mem, ir_module, struct_field_counts, value, value_ty) {
+      Ok(copied) => copied,
+      Err(_) => {
+        destroy_value(&key_copy, mem);
+        return Ok(false);
+      }
+    };
+  let prepared_failed = |mem: &mut MemoryManager,
+                         key_copy: &Value,
+                         value_copy: &Value,
+                         new_entries_base: Option<i64>| {
+    destroy_value(value_copy, mem);
+    destroy_value(key_copy, mem);
+    if let Some(base) = new_entries_base {
+      release_buffer(mem, base);
+    }
+  };
+
+  let mut new_entries_base: Option<i64> = None;
+  if grow_buffer {
+    let bytes = match (new_entries_capacity as usize).checked_mul(record_size as usize) {
+      Some(bytes) => bytes,
+      None => {
+        prepared_failed(mem, &key_copy, &value_copy, None);
+        return Ok(false);
+      }
+    };
+    match mem.alloc_checked_raw_aligned(bytes, buffer_alignment) {
+      Some(base) => new_entries_base = Some(base),
+      None => {
+        prepared_failed(mem, &key_copy, &value_copy, None);
+        return Ok(false);
+      }
+    }
+  }
+
+  let mut new_index_base: Option<i64> = None;
+  if rebuild_index {
+    let bytes = match (new_index_capacity as usize).checked_mul(4) {
+      Some(bytes) => bytes,
+      None => {
+        prepared_failed(mem, &key_copy, &value_copy, new_entries_base);
+        return Ok(false);
+      }
+    };
+    match mem.alloc_checked_raw(bytes) {
+      Some(base) => new_index_base = Some(base),
+      None => {
+        prepared_failed(mem, &key_copy, &value_copy, new_entries_base);
+        return Ok(false);
+      }
+    }
+  }
+
+  let old_entries = state.entries;
+  let old_index = state.index;
+  if compact_before_append {
+    lexicon_compact_entries(
+      mem,
+      ir_module,
+      struct_field_counts,
+      value_ty,
+      &mut state,
+      value_offset,
+      record_size,
+    )?;
+  }
+  if let Some(new_base) = new_entries_base {
+    for slot in 0..state.used {
+      let from = lexicon_entry_address(&state, record_size, slot);
+      let to = new_base + (slot as i64) * record_size;
+      if lexicon_entry_alive(mem, from) {
+        lexicon_copy_entry(
+          mem,
+          ir_module,
+          struct_field_counts,
+          value_ty,
+          value_offset,
+          from,
+          to,
+        )?;
+      }
+    }
+    state.entries = new_base;
+    state.entries_capacity = new_entries_capacity;
+  }
+
+  let new_slot = state.used;
+  let new_entry_address = lexicon_entry_address(&state, record_size, new_slot);
+  lexicon_write_entry(
+    mem,
+    ir_module,
+    new_entry_address,
+    value_offset,
+    value_ty,
+    true,
+    hash,
+    &key_copy,
+    &value_copy,
+  )?;
+  state.used += 1;
+  state.live += 1;
+
+  if index_needed {
+    if let Some(new_base) = new_index_base {
+      state.index = new_base;
+      state.index_capacity = new_index_capacity;
+      state.index_used = state.live;
+      lexicon_fill_index(mem, &state, new_base, new_index_capacity, record_size)?;
+    } else {
+      let used_empty =
+        lexicon_index_insert(mem, state.index, state.index_capacity, hash, new_slot)?;
+      if used_empty {
+        state.index_used += 1;
+      }
+    }
+  } else {
+    state.index_used = 0;
+  }
+
+  state.write_to(mem, descriptor_address)?;
+
+  // Free obsolete buffers only after the descriptor has been committed.
+  if let Some(new_base) = new_entries_base
+    && old_entries != 0
+    && old_entries != new_base
+  {
+    release_buffer(mem, old_entries);
+  }
+  if rebuild_index
+    && let Some(new_base) = new_index_base
+    && old_index != 0
+    && old_index != new_base
+  {
+    release_buffer(mem, old_index);
+  }
+  Ok(true)
+}
+
+/// Remove `key` from the lexicon descriptor at `descriptor_address`. Returns
+/// `false` for a missing key without mutating the lexicon.
+#[allow(clippy::too_many_arguments)]
+fn lexicon_remove_entry(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  descriptor_address: i64,
+  value_ty: &IrType,
+  key_bytes: &[u8],
+) -> Result<bool, Box<dyn Error>> {
+  let mut state = LexiconState::from_memory(mem, descriptor_address);
+  let hash = lexicon_hash_bytes(key_bytes)?;
+  let (value_offset, record_size) = lexicon_entry_layout(ir_module, value_ty);
+  let Some(slot) = lexicon_find_slot(
+    mem,
+    &state,
+    ir_module,
+    struct_field_counts,
+    value_offset,
+    record_size,
+    key_bytes,
+    hash,
+  )?
+  else {
+    return Ok(false);
+  };
+
+  let address = lexicon_entry_address(&state, record_size, slot);
+  let key_value = lexicon_load_key(mem, ir_module, struct_field_counts, address)?;
+  destroy_value(&key_value, mem);
+  lexicon_destroy_at_typed(
+    mem,
+    ir_module,
+    struct_field_counts,
+    address + value_offset,
+    value_ty,
+  )?;
+  mem.store(address, Value::Uint(0))?;
+  if state.index != 0 {
+    lexicon_index_tombstone(mem, state.index, state.index_capacity, hash, slot)?;
+  }
+  state.live -= 1;
+
+  if state.live == 0 {
+    if state.entries != 0 {
+      release_buffer(mem, state.entries);
+    }
+    if state.index != 0 {
+      release_buffer(mem, state.index);
+    }
+    state = LexiconState::empty();
+    state.write_to(mem, descriptor_address)?;
+    return Ok(true);
+  }
+  if state.live <= crate::lexicon::SMALL_LIMIT {
+    lexicon_compact_entries(
+      mem,
+      ir_module,
+      struct_field_counts,
+      value_ty,
+      &mut state,
+      value_offset,
+      record_size,
+    )?;
+    if state.index != 0 {
+      release_buffer(mem, state.index);
+      state.index = 0;
+    }
+    state.index_capacity = 0;
+    state.index_used = 0;
+  } else if state.used > 2 * state.live + crate::lexicon::SMALL_LIMIT {
+    lexicon_compact_entries(
+      mem,
+      ir_module,
+      struct_field_counts,
+      value_ty,
+      &mut state,
+      value_offset,
+      record_size,
+    )?;
+    if state.index == 0 {
+      ice!("lexicon with live > SMALL_LIMIT has no index during removal compaction");
+    }
+    let capacity = state.index_capacity as usize;
+    for pos in 0..capacity {
+      lexicon_index_set(mem, state.index, pos, 0)?;
+    }
+    state.index_used = state.live;
+    lexicon_fill_index(mem, &state, state.index, state.index_capacity, record_size)?;
+  }
+
+  state.write_to(mem, descriptor_address)?;
+  Ok(true)
+}
+
+/// Destroy a lexicon descriptor: destruct every live entry, free both buffers,
+/// and leave the empty descriptor (LDP-0005 §3.7.3).
+fn lexicon_destroy(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  descriptor_address: i64,
+  value_ty: &IrType,
+) -> Result<(), Box<dyn Error>> {
+  let state = LexiconState::from_memory(mem, descriptor_address);
+  lexicon_destroy_state(mem, ir_module, struct_field_counts, state, value_ty)?;
+  LexiconState::empty().write_to(mem, descriptor_address)?;
+  Ok(())
+}
+
+/// Destruct every live entry and both buffers of a descriptor state. The
+/// descriptor itself is not rewritten (used by nested descriptor values).
+fn lexicon_destroy_state(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  state: LexiconState,
+  value_ty: &IrType,
+) -> Result<(), Box<dyn Error>> {
+  let (value_offset, record_size) = lexicon_entry_layout(ir_module, value_ty);
+  for slot in 0..state.used {
+    let address = lexicon_entry_address(&state, record_size, slot);
+    if !lexicon_entry_alive(mem, address) {
+      continue;
+    }
+    let key = lexicon_load_key(mem, ir_module, struct_field_counts, address)?;
+    destroy_value(&key, mem);
+    lexicon_destroy_at_typed(
+      mem,
+      ir_module,
+      struct_field_counts,
+      address + value_offset,
+      value_ty,
+    )?;
+  }
+  if state.entries != 0 {
+    release_buffer(mem, state.entries);
+  }
+  if state.index != 0 {
+    release_buffer(mem, state.index);
+  }
+  Ok(())
+}
+
+/// Release the entries written so far in a partially built lexicon copy and
+/// the entry buffer itself, so a failed allocation leaves no key, value, or
+/// buffer behind.
+#[allow(clippy::too_many_arguments)]
+fn lexicon_release_partial(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  entries_base: i64,
+  slots_written: u64,
+  value_offset: i64,
+  record_size: i64,
+  value_ty: &IrType,
+) -> Result<(), Box<dyn Error>> {
+  for slot in 0..slots_written {
+    let address = entries_base + (slot as i64) * record_size;
+    if let Ok(key) = lexicon_load_key(mem, ir_module, struct_field_counts, address) {
+      destroy_value(&key, mem);
+    }
+    lexicon_destroy_at_typed(
+      mem,
+      ir_module,
+      struct_field_counts,
+      address + value_offset,
+      value_ty,
+    )?;
+  }
+  release_buffer(mem, entries_base);
+  Ok(())
+}
+
+/// Deep-copy a lexicon descriptor with fresh buffers (LDP-0005 §3.7.3).
+fn lexicon_copy_descriptor(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  source_address: i64,
+  value_ty: &IrType,
+) -> Result<Value, Box<dyn Error>> {
+  let source = LexiconState::from_memory(mem, source_address);
+  lexicon_copy_from_state(mem, ir_module, struct_field_counts, source, value_ty)
+}
+
+/// Deep-copy a lexicon from an already-read descriptor state. The buffers the
+/// state addresses are the copy source.
+fn lexicon_copy_from_state(
+  mem: &mut MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  source: LexiconState,
+  value_ty: &IrType,
+) -> Result<Value, Box<dyn Error>> {
+  if source.live == 0 {
+    return Ok(LexiconState::empty().to_value());
+  }
+  let (value_offset, record_size, buffer_alignment) = lexicon_entry_geometry(ir_module, value_ty);
+  let entries_capacity = source.live.max(crate::lexicon::SMALL_LIMIT);
+  if entries_capacity > crate::lexicon::MAX_ENTRIES {
+    return Err("lexicon copy exceeds the entry capacity bound".into());
+  }
+  let entries_bytes = match (entries_capacity as usize).checked_mul(record_size as usize) {
+    Some(bytes) => bytes,
+    None => return Err("lexicon copy entry buffer size overflow".into()),
+  };
+  let entries_base = match mem.alloc_checked_raw_aligned(entries_bytes, buffer_alignment) {
+    Some(base) => base,
+    None => return Err("allocation failed while copying a lexicon".into()),
+  };
+  let mut copy = LexiconState {
+    entries: entries_base,
+    live: source.live,
+    used: 0,
+    entries_capacity,
+    index: 0,
+    index_capacity: 0,
+    index_used: 0,
+  };
+  let mut destination_slot = 0u64;
+  for slot in 0..source.used {
+    let source_address = lexicon_entry_address(&source, record_size, slot);
+    if !lexicon_entry_alive(mem, source_address) {
+      continue;
+    }
+    let key = match lexicon_load_key(mem, ir_module, struct_field_counts, source_address) {
+      Ok(key) => key,
+      Err(err) => {
+        lexicon_release_partial(
+          mem,
+          ir_module,
+          struct_field_counts,
+          entries_base,
+          destination_slot,
+          value_offset,
+          record_size,
+          value_ty,
+        )?;
+        return Err(err);
+      }
+    };
+    let key_copy = match deep_copy_value(&key, mem) {
+      Ok(copied) => copied,
+      Err(err) => {
+        lexicon_release_partial(
+          mem,
+          ir_module,
+          struct_field_counts,
+          entries_base,
+          destination_slot,
+          value_offset,
+          record_size,
+          value_ty,
+        )?;
+        return Err(err);
+      }
+    };
+    let value_copy = {
+      let value = match load_value_at(
+        source_address + value_offset,
+        value_ty,
+        mem,
+        struct_field_counts,
+        ir_module,
+      ) {
+        Ok(value) => value,
+        Err(err) => {
+          destroy_value(&key_copy, mem);
+          lexicon_release_partial(
+            mem,
+            ir_module,
+            struct_field_counts,
+            entries_base,
+            destination_slot,
+            value_offset,
+            record_size,
+            value_ty,
+          )?;
+          return Err(err);
+        }
+      };
+      match lexicon_copy_value_typed(mem, ir_module, struct_field_counts, &value, value_ty) {
+        Ok(copied) => copied,
+        Err(err) => {
+          destroy_value(&key_copy, mem);
+          lexicon_release_partial(
+            mem,
+            ir_module,
+            struct_field_counts,
+            entries_base,
+            destination_slot,
+            value_offset,
+            record_size,
+            value_ty,
+          )?;
+          return Err(err);
+        }
+      }
+    };
+    let hash = lexicon_entry_hash(mem, source_address);
+    let destination = lexicon_entry_address(&copy, record_size, destination_slot);
+    if let Err(err) = lexicon_write_entry(
+      mem,
+      ir_module,
+      destination,
+      value_offset,
+      value_ty,
+      true,
+      hash,
+      &key_copy,
+      &value_copy,
+    ) {
+      destroy_value(&value_copy, mem);
+      destroy_value(&key_copy, mem);
+      lexicon_release_partial(
+        mem,
+        ir_module,
+        struct_field_counts,
+        entries_base,
+        destination_slot,
+        value_offset,
+        record_size,
+        value_ty,
+      )?;
+      return Err(err);
+    }
+    destination_slot += 1;
+  }
+  copy.used = destination_slot;
+
+  if copy.live > crate::lexicon::SMALL_LIMIT {
+    let index_capacity = crate::lexicon::next_pow2(copy.live.saturating_mul(2));
+    let index_bytes = match (index_capacity as usize).checked_mul(4) {
+      Some(bytes) => bytes,
+      None => {
+        lexicon_release_partial(
+          mem,
+          ir_module,
+          struct_field_counts,
+          entries_base,
+          destination_slot,
+          value_offset,
+          record_size,
+          value_ty,
+        )?;
+        return Err("lexicon copy index buffer size overflow".into());
+      }
+    };
+    let index_base = match mem.alloc_checked_raw(index_bytes) {
+      Some(base) => base,
+      None => {
+        lexicon_release_partial(
+          mem,
+          ir_module,
+          struct_field_counts,
+          entries_base,
+          destination_slot,
+          value_offset,
+          record_size,
+          value_ty,
+        )?;
+        return Err("allocation failed while copying a lexicon index".into());
+      }
+    };
+    copy.index = index_base;
+    copy.index_capacity = index_capacity;
+    copy.index_used = copy.live;
+    if let Err(err) = lexicon_fill_index(mem, &copy, index_base, index_capacity, record_size) {
+      release_buffer(mem, index_base);
+      lexicon_release_partial(
+        mem,
+        ir_module,
+        struct_field_counts,
+        entries_base,
+        destination_slot,
+        value_offset,
+        record_size,
+        value_ty,
+      )?;
+      return Err(err);
+    }
+  }
+  Ok(copy.to_value())
+}
+
+fn lexicon_text_bytes_opt(
+  value: &Value,
+  mem: &MemoryManager,
+) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+  match value {
+    Value::String(text) => Ok(Some(text.as_bytes().to_vec())),
+    Value::Struct(name, _) if name == "text" => Ok(Some(lexicon_key_bytes(value, mem)?)),
+    _ => Ok(None),
+  }
+}
+
+/// Deep content equality for two loaded values (insertion-order-independence is
+/// handled by the caller).
+fn lexicon_values_equal(
+  left: &Value,
+  right: &Value,
+  mem: &MemoryManager,
+) -> Result<bool, Box<dyn Error>> {
+  if let (Some(left_bytes), Some(right_bytes)) = (
+    lexicon_text_bytes_opt(left, mem)?,
+    lexicon_text_bytes_opt(right, mem)?,
+  ) {
+    return Ok(left_bytes == right_bytes);
+  }
+  match (left, right) {
+    (Value::Int(a), Value::Int(b)) => Ok(a == b),
+    (Value::Uint(a), Value::Uint(b)) => Ok(a == b),
+    (Value::Int(a), Value::Uint(b)) => Ok(*a >= 0 && *a as u64 == *b),
+    (Value::Uint(a), Value::Int(b)) => Ok(*b >= 0 && *a == *b as u64),
+    (Value::Float(a), Value::Float(b)) => Ok(a == b),
+    (Value::Bool(a), Value::Bool(b)) => Ok(a == b),
+    (Value::Pointer(a), Value::Pointer(b)) => Ok(a == b),
+    (Value::Null, Value::Null) => Ok(true),
+    (Value::Struct(a_name, a_fields), Value::Struct(b_name, b_fields)) => {
+      if a_name != b_name || a_fields.len() != b_fields.len() {
+        return Ok(false);
+      }
+      for (a, b) in a_fields.iter().zip(b_fields) {
+        if !lexicon_values_equal(a, b, mem)? {
+          return Ok(false);
+        }
+      }
+      Ok(true)
+    }
+    (Value::Array(a), Value::Array(b)) => {
+      if a.len() != b.len() {
+        return Ok(false);
+      }
+      for (a, b) in a.iter().zip(b) {
+        if !lexicon_values_equal(a, b, mem)? {
+          return Ok(false);
+        }
+      }
+      Ok(true)
+    }
+    (
+      Value::Optional {
+        is_some: a_some,
+        value: a_value,
+      },
+      Value::Optional {
+        is_some: b_some,
+        value: b_value,
+      },
+    ) => {
+      if a_some != b_some {
+        return Ok(false);
+      }
+      if !*a_some {
+        return Ok(true);
+      }
+      lexicon_values_equal(a_value, b_value, mem)
+    }
+    _ => Ok(false),
+  }
+}
+
+fn lexicon_content_equal(
+  mem: &MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  left_address: i64,
+  right_address: i64,
+  value_ty: &IrType,
+) -> Result<bool, Box<dyn Error>> {
+  let left = LexiconState::from_memory(mem, left_address);
+  let right = LexiconState::from_memory(mem, right_address);
+  lexicon_content_equal_states(mem, ir_module, struct_field_counts, left, right, value_ty)
+}
+
+fn lexicon_content_equal_states(
+  mem: &MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  left: LexiconState,
+  right: LexiconState,
+  value_ty: &IrType,
+) -> Result<bool, Box<dyn Error>> {
+  if left.live != right.live {
+    return Ok(false);
+  }
+  let (value_offset, record_size) = lexicon_entry_layout(ir_module, value_ty);
+  for slot in 0..left.used {
+    let left_entry = lexicon_entry_address(&left, record_size, slot);
+    if !lexicon_entry_alive(mem, left_entry) {
+      continue;
+    }
+    let key_value = lexicon_load_key(mem, ir_module, struct_field_counts, left_entry)?;
+    let key_bytes = lexicon_key_bytes(&key_value, mem)?;
+    let hash = lexicon_hash_bytes(&key_bytes)?;
+    let Some(right_slot) = lexicon_find_slot(
+      mem,
+      &right,
+      ir_module,
+      struct_field_counts,
+      value_offset,
+      record_size,
+      &key_bytes,
+      hash,
+    )?
+    else {
+      return Ok(false);
+    };
+    let right_entry = lexicon_entry_address(&right, record_size, right_slot);
+    if !lexicon_values_equal_at(
+      mem,
+      ir_module,
+      struct_field_counts,
+      left_entry + value_offset,
+      right_entry + value_offset,
+      value_ty,
+    )? {
+      return Ok(false);
+    }
+  }
+  Ok(true)
+}
+
+/// Compare two stored values according to `value_ty`, recursing through nested
+/// lexicons and composites that contain them (criterion 50).
+fn lexicon_values_equal_at(
+  mem: &MemoryManager,
+  ir_module: &Module,
+  struct_field_counts: &HashMap<String, usize>,
+  left_address: i64,
+  right_address: i64,
+  value_ty: &IrType,
+) -> Result<bool, Box<dyn Error>> {
+  match value_ty {
+    IrType::Lexicon { value: inner, .. } => {
+      let left = LexiconState::from_memory(mem, left_address);
+      let right = LexiconState::from_memory(mem, right_address);
+      lexicon_content_equal_states(mem, ir_module, struct_field_counts, left, right, inner)
+    }
+    IrType::Struct { name } if name != "text" && name != "binary" => {
+      if let Some(def) = ir_module.struct_def(name)
+        && !def.word_aligned
+        && let Some(layout) = ir_module.struct_layout(name)
+      {
+        for (offset, (_, field_ty)) in layout.offsets.iter().zip(def.fields.iter()) {
+          if !lexicon_values_equal_at(
+            mem,
+            ir_module,
+            struct_field_counts,
+            left_address + *offset as i64,
+            right_address + *offset as i64,
+            field_ty,
+          )? {
+            return Ok(false);
+          }
+        }
+        return Ok(true);
+      }
+      let left = load_value_at(left_address, value_ty, mem, struct_field_counts, ir_module)?;
+      let right = load_value_at(right_address, value_ty, mem, struct_field_counts, ir_module)?;
+      lexicon_values_equal(&left, &right, mem)
+    }
+    IrType::Optional(inner) => {
+      let left_present = matches!(mem.load(left_address), Value::Bool(true));
+      let right_present = matches!(mem.load(right_address), Value::Bool(true));
+      if left_present != right_present {
+        return Ok(false);
+      }
+      if !left_present {
+        return Ok(true);
+      }
+      let offset = optional_payload_offset(ir_module, inner);
+      lexicon_values_equal_at(
+        mem,
+        ir_module,
+        struct_field_counts,
+        left_address + offset,
+        right_address + offset,
+        inner,
+      )
+    }
+    IrType::Array { element, size } => {
+      if let Some(element_size) = ir_module.type_size(element) {
+        let stride = element_size as i64;
+        if stride > 0 {
+          for index in 0..*size {
+            if !lexicon_values_equal_at(
+              mem,
+              ir_module,
+              struct_field_counts,
+              left_address + (index as i64) * stride,
+              right_address + (index as i64) * stride,
+              element,
+            )? {
+              return Ok(false);
+            }
+          }
+          return Ok(true);
+        }
+      }
+      let left = load_value_at(left_address, value_ty, mem, struct_field_counts, ir_module)?;
+      let right = load_value_at(right_address, value_ty, mem, struct_field_counts, ir_module)?;
+      lexicon_values_equal(&left, &right, mem)
+    }
+    IrType::DynamicArray { element, rank } => {
+      let left = load_value_at(left_address, value_ty, mem, struct_field_counts, ir_module)?;
+      let right = load_value_at(right_address, value_ty, mem, struct_field_counts, ir_module)?;
+      let (Some((left_base, left_count)), Some((right_base, right_count))) = (
+        dynamic_array_descriptor_view(&left, *rank),
+        dynamic_array_descriptor_view(&right, *rank),
+      ) else {
+        return lexicon_values_equal(&left, &right, mem);
+      };
+      if left_count != right_count {
+        return Ok(false);
+      }
+      if left_count == 0 {
+        return Ok(true);
+      }
+      let Some(element_size) = ir_module.type_size(element) else {
+        return lexicon_values_equal(&left, &right, mem);
+      };
+      let stride = element_size as i64;
+      if left_base == 0 || right_base == 0 || stride <= 0 {
+        return Ok(false);
+      }
+      for index in 0..left_count {
+        if !lexicon_values_equal_at(
+          mem,
+          ir_module,
+          struct_field_counts,
+          left_base + (index as i64) * stride,
+          right_base + (index as i64) * stride,
+          element,
+        )? {
+          return Ok(false);
+        }
+      }
+      Ok(true)
+    }
+    _ => {
+      let left = load_value_at(left_address, value_ty, mem, struct_field_counts, ir_module)?;
+      let right = load_value_at(right_address, value_ty, mem, struct_field_counts, ir_module)?;
+      lexicon_values_equal(&left, &right, mem)
+    }
+  }
+}
+
+fn lexicon_operand_pointer(
+  values: &HashMap<ValueId, Value>,
+  operand: ValueId,
+  op: &str,
+) -> Result<i64, Box<dyn Error>> {
+  match values.get(&operand) {
+    Some(Value::Pointer(address)) => Ok(*address as i64),
+    Some(Value::Int(address)) => Ok(*address),
+    other => Err(
+      format!(
+        "{op}: lexicon descriptor operand is not a pointer, got {:?}",
+        other
+      )
+      .into(),
+    ),
   }
 }
 
@@ -3170,6 +5230,7 @@ fn execute_function(ir_module: &Module, func: &Function) -> Result<i32, Box<dyn 
   if func.blocks.is_empty() {
     return Err("Function has no basic blocks".into());
   }
+  let _frame = enter_frame();
 
   let mut values: HashMap<ValueId, Value> = HashMap::new();
   let mut mem_manager = MemoryManager::new();
@@ -3315,15 +5376,20 @@ fn execute_block_with_return(
       _ => {
         // Every other instruction, calls included, propagates its error. A
         // runtime failure must abort the run: continuing would hide a missing
-        // or wrong value (silent-errors audit, HIGH).
-        execute_instruction_with_memory(
+        // or wrong value (silent-errors audit, HIGH). Registered cleanup
+        // captures and temporaries are released during this unwinding path
+        // (LDP-0005 criterion 49).
+        if let Err(err) = execute_instruction_with_memory(
           ir_module,
           instr,
           values,
           mem_manager,
           struct_field_counts,
           error_stack,
-        )?;
+        ) {
+          run_unwind_cleanup(mem_manager, ir_module, struct_field_counts);
+          return Err(err);
+        }
       }
     }
   }
@@ -3382,6 +5448,7 @@ fn execute_function_with_args_inner(
   if func.blocks.is_empty() {
     return Ok(Value::Float(0.0));
   }
+  let _frame = enter_frame();
 
   let mut values: HashMap<ValueId, Value> = HashMap::new();
 
@@ -3685,6 +5752,36 @@ fn is_enum_type(ir_module: &Module, name: &str) -> bool {
     .any(|def| def.word_aligned && def.name.starts_with(&prefix) && def.name.len() > prefix.len())
 }
 
+/// The variant structs of an enum in discriminant order.
+///
+/// Variant structs are added to the module in declaration order, which is the
+/// same order that assigns discriminants, and only a variant struct is
+/// word-aligned (T-044), so filtering by the enum prefix and preserving module
+/// order recovers the discriminant mapping.
+fn enum_variant_struct_names(ir_module: &Module, enum_name: &str) -> Vec<String> {
+  let prefix = format!("{enum_name}__");
+  ir_module
+    .structs
+    .iter()
+    .filter(|def| {
+      def.word_aligned && def.name.starts_with(&prefix) && def.name.len() > prefix.len()
+    })
+    .map(|def| def.name.clone())
+    .collect()
+}
+
+/// Read a scalar word as a signed integer (a discriminant is stored one word).
+fn integer_word(value: &Value) -> Option<i64> {
+  match value {
+    Value::Int(value) => Some(*value),
+    Value::Uint(value) => Some(*value as i64),
+    Value::Pointer(value) => Some(*value as i64),
+    Value::Bool(value) => Some(i64::from(*value)),
+    Value::Null => Some(0),
+    _ => None,
+  }
+}
+
 /// Materialise a dynamic array's descriptor at `address` as an aggregate value:
 /// one 8-byte word per ABI field (LDP-0003 §4.2.4).
 ///
@@ -3763,6 +5860,22 @@ fn load_value_at(
     return load_descriptor_value(mem_manager, address, ty);
   }
 
+  // A lexicon's value is its 56-byte descriptor: seven 8-byte words
+  // (`entries, live, used, entries_capacity, index, index_capacity,
+  // index_used`; LDP-0005 §3.7).
+  if matches!(ty, IrType::Lexicon { .. }) {
+    let raw = mem_manager.load(address);
+    if let Value::Struct(name, _) = &raw
+      && Value::is_lexicon_descriptor(name)
+    {
+      return Ok(raw);
+    }
+    let words: Vec<Value> = (0..7)
+      .map(|index| mem_manager.load(address + 8 * index as i64))
+      .collect();
+    return Ok(Value::Struct(Value::descriptor_name(ty), words));
+  }
+
   // A fixed `[N x T]` value loads element-wise from its own bytes, mirroring
   // the way an `inline` field is placed inside its struct (LDP-0003 §3.2.1).
   if matches!(ty, IrType::Array { .. }) {
@@ -3773,6 +5886,50 @@ fn load_value_at(
     let value = mem_manager.load(address);
     return Ok(coerce_load_value(value, ty));
   };
+
+  // An enum's stored image is the discriminant at offset 0 followed by the
+  // active variant's fields at that variant's own offsets (T-044). Loading the
+  // enum as its active variant reconstructs every payload field with its real
+  // type, so descriptors, lexicons, text, and nested aggregates come back as
+  // values and their memory stays addressable through a field pointer.
+  if is_enum_type(ir_module, name) {
+    let raw = mem_manager.load(address);
+    let disc = match &raw {
+      Value::Struct(variant_name, fields) if variant_name.starts_with(&format!("{name}__")) => {
+        match fields.first() {
+          Some(disc) => integer_word(disc),
+          None => None,
+        }
+      }
+      other => integer_word(other),
+    };
+    let variants = enum_variant_struct_names(ir_module, name);
+    let variant_name = match disc {
+      Some(disc) => match usize::try_from(disc) {
+        Ok(index) => variants.get(index).cloned(),
+        Err(_) => None,
+      },
+      None => None,
+    };
+    if let Some(variant_name) = variant_name {
+      if let Value::Struct(stored_name, fields) = &raw
+        && stored_name == &variant_name
+        && let Some(def) = ir_module.struct_def(&variant_name)
+        && fields.len() == def.fields.len()
+      {
+        return Ok(raw);
+      }
+      return load_value_at(
+        address,
+        &IrType::struct_ref(&variant_name),
+        mem_manager,
+        struct_field_counts,
+        ir_module,
+      );
+    }
+    // A malformed or zeroed slot keeps the word-slot view rather than failing a
+    // destructor that is expected to treat it as empty.
+  }
 
   // A raw aggregate entry (an in-register struct materialised in an array slot,
   // or a `text` kept as a `String`) is already the value.
@@ -3812,26 +5969,16 @@ fn load_value_at(
     );
   }
   let field_types = struct_field_types(ir_module, name);
-  // An enum's slot is an in-register word representation: a variant's payload
-  // field is one whole value at its word offset, and an enum value's fields are
-  // those words, so reading them through the field's IR type would look for
-  // sub-words that are not there (T-044).
-  let whole_fields = ir_module
-    .struct_def(name)
-    .is_some_and(|def| def.word_aligned)
-    || is_enum_type(ir_module, name);
+  // A word-aligned variant's payload field is loaded with its own type, so a
+  // descriptor stored word by word, a nested aggregate, and a scalar each read
+  // back in their register shape. A field without a declared type has no
+  // layout to follow; its raw entry is the only representation available.
   let mut fields = Vec::with_capacity(offsets.len());
   for (index, offset) in offsets.iter().enumerate() {
     let at = address + *offset as i64;
-    let value = if whole_fields {
-      mem_manager.load(at)
-    } else {
-      match field_types.as_ref().and_then(|types| types.get(index)) {
-        Some(field_ty) => load_value_at(at, field_ty, mem_manager, struct_field_counts, ir_module)?,
-        // A field without a declared type has no layout to follow; its raw
-        // entry is the only representation available.
-        None => mem_manager.load(at),
-      }
+    let value = match field_types.as_ref().and_then(|types| types.get(index)) {
+      Some(field_ty) => load_value_at(at, field_ty, mem_manager, struct_field_counts, ir_module)?,
+      None => mem_manager.load(at),
     };
     fields.push(value);
   }
@@ -4179,9 +6326,324 @@ fn execute_instruction_with_memory(
           // what makes a second destroy a no-op.
           return Ok(());
         }
-        _ => destroy_value(&val, mem_manager),
+        IrType::Lexicon {
+          value: value_ty, ..
+        } => {
+          let descriptor = match &val {
+            Value::Pointer(addr) => *addr as i64,
+            other => ice!(
+              "Destroy: lexicon value must be a descriptor pointer, got {:?}",
+              other
+            ),
+          };
+          lexicon_destroy(
+            mem_manager,
+            ir_module,
+            struct_field_counts,
+            descriptor,
+            value_ty,
+          )?;
+          return Ok(());
+        }
+        // Register aggregates may contain nested lexicon descriptors; the
+        // type-directed walk destroys nested lexicons and falls back to the
+        // generic destructor for every other value.
+        _ => lexicon_destroy_value_typed(mem_manager, ir_module, struct_field_counts, &val, ty)?,
       }
       values.insert(*value, Value::Null);
+      Ok(())
+    }
+    Instruction::CleanupRegister { value, ty } => {
+      let val = values
+        .get(value)
+        .cloned()
+        .ok_or("CleanupRegister: value not found")?;
+      let frame = CURRENT_FRAME_ID.with(|id| id.get());
+      mem_manager.cleanup_stack.push(CleanupEntry {
+        frame,
+        key: *value,
+        value: val,
+        ty: ty.clone(),
+      });
+      Ok(())
+    }
+    Instruction::CleanupRelease { value } => {
+      let frame = CURRENT_FRAME_ID.with(|id| id.get());
+      if let Some(position) = mem_manager
+        .cleanup_stack
+        .iter()
+        .rposition(|entry| entry.frame == frame && entry.key == *value)
+      {
+        mem_manager.cleanup_stack.remove(position);
+      }
+      Ok(())
+    }
+
+    // Lexicon operations (LDP-0005 §3.7). Mutating instructions take a pointer
+    // to the caller's descriptor slot so their updates persist in place.
+    Instruction::LexiconInit { dst } => {
+      values.insert(*dst, LexiconState::empty().to_value());
+      Ok(())
+    }
+    Instruction::LexiconGet {
+      dst,
+      container,
+      key,
+      value_ty,
+    } => {
+      let descriptor = lexicon_operand_pointer(values, *container, "LexiconGet")?;
+      let state = LexiconState::from_memory(mem_manager, descriptor);
+      let key_value = values
+        .get(key)
+        .cloned()
+        .ok_or("LexiconGet: key value not found")?;
+      let key_bytes = lexicon_key_bytes(&key_value, mem_manager)?;
+      let hash = lexicon_hash_bytes(&key_bytes)?;
+      let (value_offset, record_size) = lexicon_entry_layout(ir_module, value_ty);
+      let slot = lexicon_find_slot(
+        mem_manager,
+        &state,
+        ir_module,
+        struct_field_counts,
+        value_offset,
+        record_size,
+        &key_bytes,
+        hash,
+      )?;
+      let result = match slot {
+        Some(slot) => {
+          let address = lexicon_entry_address(&state, record_size, slot);
+          let stored = load_value_at(
+            address + value_offset,
+            value_ty,
+            mem_manager,
+            struct_field_counts,
+            ir_module,
+          )?;
+          let copied = lexicon_copy_value_typed(
+            mem_manager,
+            ir_module,
+            struct_field_counts,
+            &stored,
+            value_ty,
+          )?;
+          Value::Optional {
+            is_some: true,
+            value: Box::new(copied),
+          }
+        }
+        None => Value::Optional {
+          is_some: false,
+          value: Box::new(Value::Int(0)),
+        },
+      };
+      values.insert(*dst, result);
+      Ok(())
+    }
+    Instruction::LexiconExists {
+      dst,
+      container,
+      key,
+      value_ty,
+    } => {
+      let descriptor = lexicon_operand_pointer(values, *container, "LexiconExists")?;
+      let state = LexiconState::from_memory(mem_manager, descriptor);
+      let key_value = values
+        .get(key)
+        .cloned()
+        .ok_or("LexiconExists: key value not found")?;
+      let key_bytes = lexicon_key_bytes(&key_value, mem_manager)?;
+      let hash = lexicon_hash_bytes(&key_bytes)?;
+      let (value_offset, record_size) = lexicon_entry_layout(ir_module, value_ty);
+      let found = lexicon_find_slot(
+        mem_manager,
+        &state,
+        ir_module,
+        struct_field_counts,
+        value_offset,
+        record_size,
+        &key_bytes,
+        hash,
+      )?;
+      values.insert(*dst, Value::Bool(found.is_some()));
+      Ok(())
+    }
+    Instruction::LexiconSet {
+      dst,
+      container,
+      key,
+      value,
+      value_ty,
+    } => {
+      let descriptor = lexicon_operand_pointer(values, *container, "LexiconSet")?;
+      let key_value = values
+        .get(key)
+        .cloned()
+        .ok_or("LexiconSet: key value not found")?;
+      let key_bytes = lexicon_key_bytes(&key_value, mem_manager)?;
+      let value_value = values
+        .get(value)
+        .cloned()
+        .ok_or("LexiconSet: value not found")?;
+      let ok = lexicon_insert_or_assign(
+        mem_manager,
+        ir_module,
+        struct_field_counts,
+        descriptor,
+        value_ty,
+        &key_bytes,
+        &key_value,
+        &value_value,
+      )?;
+      if !ok {
+        error_stack.push("lexicon insertion failed: allocation failed".to_string());
+      }
+      values.insert(*dst, Value::Bool(ok));
+      Ok(())
+    }
+    Instruction::LexiconRemove {
+      dst,
+      container,
+      key,
+      value_ty,
+    } => {
+      let descriptor = lexicon_operand_pointer(values, *container, "LexiconRemove")?;
+      let key_value = values
+        .get(key)
+        .cloned()
+        .ok_or("LexiconRemove: key value not found")?;
+      let key_bytes = lexicon_key_bytes(&key_value, mem_manager)?;
+      let ok = lexicon_remove_entry(
+        mem_manager,
+        ir_module,
+        struct_field_counts,
+        descriptor,
+        value_ty,
+        &key_bytes,
+      )?;
+      if !ok {
+        error_stack.push("lexicon removal failed: key absent".to_string());
+      }
+      values.insert(*dst, Value::Bool(ok));
+      Ok(())
+    }
+    Instruction::LexiconElements { dst, container } => {
+      let descriptor = lexicon_operand_pointer(values, *container, "LexiconElements")?;
+      let state = LexiconState::from_memory(mem_manager, descriptor);
+      values.insert(*dst, Value::Uint(state.live));
+      Ok(())
+    }
+    Instruction::LexiconSlotCount { dst, container } => {
+      let descriptor = lexicon_operand_pointer(values, *container, "LexiconSlotCount")?;
+      let state = LexiconState::from_memory(mem_manager, descriptor);
+      values.insert(*dst, Value::Uint(state.used));
+      Ok(())
+    }
+    Instruction::LexiconEntryAt {
+      dst,
+      container,
+      slot,
+      value_ty,
+    } => {
+      let descriptor = lexicon_operand_pointer(values, *container, "LexiconEntryAt")?;
+      let state = LexiconState::from_memory(mem_manager, descriptor);
+      let slot = match values.get(slot) {
+        Some(Value::Int(slot)) if *slot >= 0 => *slot as u64,
+        Some(Value::Uint(slot)) => *slot,
+        other => {
+          return Err(format!("LexiconEntryAt: slot is not an integer, got {:?}", other).into());
+        }
+      };
+      if slot >= state.used {
+        return Err(
+          format!(
+            "LexiconEntryAt: slot {slot} is beyond the used slot count {}",
+            state.used
+          )
+          .into(),
+        );
+      }
+      let (value_offset, record_size) = lexicon_entry_layout(ir_module, value_ty);
+      let address = lexicon_entry_address(&state, record_size, slot);
+      let entry = if lexicon_entry_alive(mem_manager, address) {
+        let key = lexicon_load_key(mem_manager, ir_module, struct_field_counts, address)?;
+        let key_copy = deep_copy_value(&key, mem_manager)?;
+        let value = match load_value_at(
+          address + value_offset,
+          value_ty,
+          mem_manager,
+          struct_field_counts,
+          ir_module,
+        ) {
+          Ok(value) => value,
+          Err(err) => {
+            destroy_value(&key_copy, mem_manager);
+            return Err(err);
+          }
+        };
+        let value_copy = match lexicon_copy_value_typed(
+          mem_manager,
+          ir_module,
+          struct_field_counts,
+          &value,
+          value_ty,
+        ) {
+          Ok(value) => value,
+          Err(err) => {
+            destroy_value(&key_copy, mem_manager);
+            return Err(err);
+          }
+        };
+        Value::Struct(
+          "lexicon_entry".to_string(),
+          vec![Value::Bool(true), key_copy, value_copy],
+        )
+      } else {
+        Value::Struct(
+          "lexicon_entry".to_string(),
+          vec![
+            Value::Bool(false),
+            Value::String(String::new()),
+            Value::Int(0),
+          ],
+        )
+      };
+      values.insert(*dst, entry);
+      Ok(())
+    }
+    Instruction::LexiconCopy {
+      dst,
+      container,
+      value_ty,
+    } => {
+      let descriptor = lexicon_operand_pointer(values, *container, "LexiconCopy")?;
+      let copied = lexicon_copy_descriptor(
+        mem_manager,
+        ir_module,
+        struct_field_counts,
+        descriptor,
+        value_ty,
+      )?;
+      values.insert(*dst, copied);
+      Ok(())
+    }
+    Instruction::LexiconEqual {
+      dst,
+      lhs,
+      rhs,
+      value_ty,
+    } => {
+      let left = lexicon_operand_pointer(values, *lhs, "LexiconEqual")?;
+      let right = lexicon_operand_pointer(values, *rhs, "LexiconEqual")?;
+      let equal = lexicon_content_equal(
+        mem_manager,
+        ir_module,
+        struct_field_counts,
+        left,
+        right,
+        value_ty,
+      )?;
+      values.insert(*dst, Value::Bool(equal));
       Ok(())
     }
 
@@ -4251,7 +6713,11 @@ fn execute_instruction_with_memory(
       // Lale uses 1-based indexing; valid indices are 1..length (inclusive)
       // So check: index >= 1 && index <= length
       if !(index_val >= 1 && index_val <= length_val) {
-        render_parts_and_abort(parts, values);
+        render_parts_and_abort(
+          parts,
+          values,
+          unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+        );
       }
       Ok(())
     }
@@ -4264,7 +6730,11 @@ fn execute_instruction_with_memory(
         _ => false,
       };
       if is_zero {
-        render_parts_and_abort(parts, values);
+        render_parts_and_abort(
+          parts,
+          values,
+          unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+        );
       }
       Ok(())
     }
@@ -4286,7 +6756,11 @@ fn execute_instruction_with_memory(
         }
       };
       if !holds {
-        render_parts_and_abort(parts, values);
+        render_parts_and_abort(
+          parts,
+          values,
+          unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+        );
       }
       Ok(())
     }
@@ -4550,7 +7024,12 @@ fn execute_instruction_with_memory(
           values.insert(*dst, Value::Uint(l.wrapping_add(*r)));
         }
         (Some(Value::Float(l)), Some(Value::Float(r))) => {
-          values.insert(*dst, Value::Float(reject_non_finite(l + r, "addition")));
+          let result = reject_non_finite(
+            l + r,
+            "addition",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          values.insert(*dst, Value::Float(result));
         }
         // Coerce mixed int/uint to i64
         (Some(Value::Int(l)), Some(Value::Uint(r))) => {
@@ -4582,7 +7061,12 @@ fn execute_instruction_with_memory(
           values.insert(*dst, Value::Uint(l.wrapping_sub(*r)));
         }
         (Some(Value::Float(l)), Some(Value::Float(r))) => {
-          values.insert(*dst, Value::Float(reject_non_finite(l - r, "subtraction")));
+          let result = reject_non_finite(
+            l - r,
+            "subtraction",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          values.insert(*dst, Value::Float(result));
         }
         // Coerce mixed int/uint to i64
         (Some(Value::Int(l)), Some(Value::Uint(r))) => {
@@ -4642,10 +7126,12 @@ fn execute_instruction_with_memory(
           values.insert(*dst, Value::Uint(l.wrapping_mul(*r)));
         }
         (Some(Value::Float(l)), Some(Value::Float(r))) => {
-          values.insert(
-            *dst,
-            Value::Float(reject_non_finite(l * r, "multiplication")),
+          let result = reject_non_finite(
+            l * r,
+            "multiplication",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
           );
+          values.insert(*dst, Value::Float(result));
         }
         // Coerce mixed int/uint to i64
         (Some(Value::Int(l)), Some(Value::Uint(r))) => {
@@ -4682,7 +7168,12 @@ fn execute_instruction_with_memory(
           values.insert(*dst, Value::Uint(l.wrapping_mul(r)));
         }
         (Some(Value::Float(l)), Some(Value::Float(r))) => {
-          values.insert(*dst, Value::Float(reject_non_finite(l * r, "dot product")));
+          let result = reject_non_finite(
+            l * r,
+            "dot product",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          values.insert(*dst, Value::Float(result));
         }
         _ => {
           return Err(
@@ -4758,7 +7249,12 @@ fn execute_instruction_with_memory(
           values.insert(*dst, Value::Uint(l / r));
         }
         (Some(Value::Float(l)), Some(Value::Float(r))) => {
-          values.insert(*dst, Value::Float(reject_non_finite(l / r, "division")));
+          let result = reject_non_finite(
+            l / r,
+            "division",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          values.insert(*dst, Value::Float(result));
         }
         // Coerce mixed int/uint to i64
         (Some(Value::Int(l)), Some(Value::Uint(r))) => {
@@ -4794,7 +7290,12 @@ fn execute_instruction_with_memory(
         _ => 0.0,
       };
       let result = base_val.powf(exp_val);
-      values.insert(*dst, Value::Float(reject_non_finite(result, "power")));
+      let result = reject_non_finite(
+        result,
+        "power",
+        unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+      );
+      values.insert(*dst, Value::Float(result));
       Ok(())
     }
     Instruction::Rem { dst, lhs, rhs } => {
@@ -4808,7 +7309,12 @@ fn execute_instruction_with_memory(
           values.insert(*dst, Value::Uint(l % r));
         }
         (Some(Value::Float(l)), Some(Value::Float(r))) => {
-          values.insert(*dst, Value::Float(reject_non_finite(l % r, "remainder")));
+          let result = reject_non_finite(
+            l % r,
+            "remainder",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          values.insert(*dst, Value::Float(result));
         }
         // Coerce mixed int/uint to i64
         (Some(Value::Int(l)), Some(Value::Uint(r))) => {
@@ -4836,7 +7342,12 @@ fn execute_instruction_with_memory(
           values.insert(*dst, Value::Int(i.wrapping_neg()));
         }
         Some(Value::Float(f)) => {
-          values.insert(*dst, Value::Float(reject_non_finite(-f, "negation")));
+          let result = reject_non_finite(
+            -f,
+            "negation",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          values.insert(*dst, Value::Float(result));
         }
         _ => {
           return Err(
@@ -4863,7 +7374,11 @@ fn execute_instruction_with_memory(
       };
       match result {
         Ok(v) => values.insert(*dst, v),
-        Err(_) => render_parts_and_abort(parts, values),
+        Err(_) => render_parts_and_abort(
+          parts,
+          values,
+          unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+        ),
       };
       Ok(())
     }
@@ -4880,7 +7395,11 @@ fn execute_instruction_with_memory(
       };
       match result {
         Ok(v) => values.insert(*dst, v),
-        Err(_) => render_parts_and_abort(parts, values),
+        Err(_) => render_parts_and_abort(
+          parts,
+          values,
+          unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+        ),
       };
       Ok(())
     }
@@ -4897,7 +7416,11 @@ fn execute_instruction_with_memory(
       };
       match result {
         Ok(v) => values.insert(*dst, v),
-        Err(_) => render_parts_and_abort(parts, values),
+        Err(_) => render_parts_and_abort(
+          parts,
+          values,
+          unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+        ),
       };
       Ok(())
     }
@@ -4913,7 +7436,11 @@ fn execute_instruction_with_memory(
       };
       match result {
         Ok(v) => values.insert(*dst, v),
-        Err(_) => render_parts_and_abort(parts, values),
+        Err(_) => render_parts_and_abort(
+          parts,
+          values,
+          unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+        ),
       };
       Ok(())
     }
@@ -5108,8 +7635,16 @@ fn execute_instruction_with_memory(
         (Some(Value::Int(a)), Some(Value::Int(b))) => a == b,
         (Some(Value::Uint(a)), Some(Value::Uint(b))) => a == b,
         (Some(Value::Float(a)), Some(Value::Float(b))) => {
-          reject_non_finite(*a, "comparison");
-          reject_non_finite(*b, "comparison");
+          check_finite(
+            *a,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          check_finite(
+            *b,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
           (a - b).abs() < 1e-10
         }
         (Some(Value::String(a)), Some(Value::String(b))) => a == b,
@@ -5214,8 +7749,16 @@ fn execute_instruction_with_memory(
         (Some(Value::Int(a)), Some(Value::Int(b))) => a != b,
         (Some(Value::Uint(a)), Some(Value::Uint(b))) => a != b,
         (Some(Value::Float(a)), Some(Value::Float(b))) => {
-          reject_non_finite(*a, "comparison");
-          reject_non_finite(*b, "comparison");
+          check_finite(
+            *a,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          check_finite(
+            *b,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
           (a - b).abs() >= 1e-10
         }
         (Some(Value::String(a)), Some(Value::String(b))) => a != b,
@@ -5319,8 +7862,16 @@ fn execute_instruction_with_memory(
         (Some(Value::Int(a)), Some(Value::Int(b))) => a < b,
         (Some(Value::Uint(a)), Some(Value::Uint(b))) => a < b,
         (Some(Value::Float(a)), Some(Value::Float(b))) => {
-          reject_non_finite(*a, "comparison");
-          reject_non_finite(*b, "comparison");
+          check_finite(
+            *a,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          check_finite(
+            *b,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
           a < b
         }
         (Some(Value::Bool(a)), Some(Value::Bool(b))) => a < b,
@@ -5348,8 +7899,16 @@ fn execute_instruction_with_memory(
         (Some(Value::Int(a)), Some(Value::Int(b))) => a <= b,
         (Some(Value::Uint(a)), Some(Value::Uint(b))) => a <= b,
         (Some(Value::Float(a)), Some(Value::Float(b))) => {
-          reject_non_finite(*a, "comparison");
-          reject_non_finite(*b, "comparison");
+          check_finite(
+            *a,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          check_finite(
+            *b,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
           a <= b
         }
         (Some(Value::Bool(a)), Some(Value::Bool(b))) => a <= b,
@@ -5377,8 +7936,16 @@ fn execute_instruction_with_memory(
         (Some(Value::Int(a)), Some(Value::Int(b))) => a > b,
         (Some(Value::Uint(a)), Some(Value::Uint(b))) => a > b,
         (Some(Value::Float(a)), Some(Value::Float(b))) => {
-          reject_non_finite(*a, "comparison");
-          reject_non_finite(*b, "comparison");
+          check_finite(
+            *a,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          check_finite(
+            *b,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
           a > b
         }
         (Some(Value::Bool(a)), Some(Value::Bool(b))) => a > b,
@@ -5406,8 +7973,16 @@ fn execute_instruction_with_memory(
         (Some(Value::Int(a)), Some(Value::Int(b))) => a >= b,
         (Some(Value::Uint(a)), Some(Value::Uint(b))) => a >= b,
         (Some(Value::Float(a)), Some(Value::Float(b))) => {
-          reject_non_finite(*a, "comparison");
-          reject_non_finite(*b, "comparison");
+          check_finite(
+            *a,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          check_finite(
+            *b,
+            "comparison",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
           a >= b
         }
         (Some(Value::Bool(a)), Some(Value::Bool(b))) => a >= b,
@@ -6052,7 +8627,11 @@ fn execute_instruction_with_memory(
       match struct_val {
         Value::Optional { is_some, value } => {
           if !is_some {
-            render_parts_and_abort(parts, values);
+            render_parts_and_abort(
+              parts,
+              values,
+              unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+            );
           }
           values.insert(*dst, value.as_ref().clone());
           Ok(())
@@ -6065,7 +8644,11 @@ fn execute_instruction_with_memory(
             }
           };
           if !is_present {
-            render_parts_and_abort(parts, values);
+            render_parts_and_abort(
+              parts,
+              values,
+              unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+            );
           }
           // Extract the value (field 1)
           let value = fields.get(1).cloned().unwrap_or_else(|| {
@@ -6157,17 +8740,11 @@ fn execute_instruction_with_memory(
       } else {
         "Nothing".to_string()
       };
-      // Return as a text struct
+      // Return as a text struct. Allocate through the memory manager so the
+      // buffer has a region `__lale_free_pointer` can release (a raw allocation
+      // log entry alone leaks: freeing checks `release_owned`).
       let byte_len = msg.len() as u64;
-      let ptr = ALLOC_LOG.with(|log| {
-        #[allow(clippy::unwrap_used, clippy::expect_used)]
-        log.lock().expect("mutex poisoned").alloc_log(
-          (byte_len + 1) as usize,
-          Storage::Heap,
-          None,
-          None,
-        )
-      }) as i64;
+      let ptr = mem_manager.alloc_raw((byte_len + 1) as usize);
       for (i, byte) in msg.as_bytes().iter().enumerate() {
         mem_manager.store(ptr + i as i64, Value::Int(*byte as i64))?;
       }
@@ -6583,18 +9160,26 @@ mod tests {
   #[test]
   fn ffi_text_scan_counts_leading_bytes() {
     let mut mem = MemoryManager::new();
+    let module = Module::new("test");
     let base = mem
       .alloc_bytes_copy(b"h\xC3\xA9llo\0")
       .expect("allocate a terminated UTF-8 buffer");
-    assert_eq!(ffi_text_scan_bytes(&mem, base, 0, 5), 6);
+    assert_eq!(
+      ffi_text_scan_bytes(&mut mem, &module, &HashMap::new(), base, 0, 5),
+      6
+    );
   }
 
   /// A zero-count text return reads no byte, so a null pointer is acceptable
   /// (the `n == 0` rule of LDP-0003 §3.3.2).
   #[test]
   fn ffi_text_scan_zero_count_dereferences_nothing() {
-    let mem = MemoryManager::new();
-    assert_eq!(ffi_text_scan_bytes(&mem, 0, 0, 0), 0);
+    let mut mem = MemoryManager::new();
+    let module = Module::new("test");
+    assert_eq!(
+      ffi_text_scan_bytes(&mut mem, &module, &HashMap::new(), 0, 0, 0),
+      0
+    );
   }
 
   /// A missing `Ret` operand is an internal error, not a silent `None` that the
@@ -6681,5 +9266,432 @@ mod tests {
       result.is_err(),
       "an Add type mismatch must propagate instead of being printed and ignored"
     );
+  }
+}
+
+#[cfg(test)]
+mod lexicon_runtime_tests {
+  use super::*;
+  use crate::ir::{Instruction, IrType, Module, ValueId};
+
+  fn fresh_slot(mem: &mut MemoryManager) -> i64 {
+    let slot = mem.alloc_raw(crate::lexicon::DESCRIPTOR_SIZE);
+    LexiconState::empty()
+      .write_to(mem, slot)
+      .expect("empty descriptor");
+    slot
+  }
+
+  fn run(
+    module: &Module,
+    instr: &Instruction,
+    values: &mut HashMap<ValueId, Value>,
+    mem: &mut MemoryManager,
+    errors: &mut Vec<String>,
+  ) {
+    execute_instruction_with_memory(module, instr, values, mem, &HashMap::new(), errors)
+      .expect("lexicon instruction must succeed");
+  }
+
+  fn assert_invariants(state: &LexiconState) {
+    assert!(state.live <= state.used);
+    assert!(state.used <= state.entries_capacity);
+    assert!(state.used - state.live <= state.live + crate::lexicon::SMALL_LIMIT);
+    if state.live <= crate::lexicon::SMALL_LIMIT {
+      assert_eq!(state.used, state.live);
+      assert_eq!(state.index, 0);
+      assert_eq!(state.index_used, 0);
+    } else {
+      assert_ne!(state.index, 0);
+      assert!(state.index_capacity.is_power_of_two());
+      assert!(state.index_capacity >= 2 * state.live);
+      assert!(state.index_used >= state.live);
+      assert!(state.index_used <= state.index_capacity / 2);
+    }
+  }
+
+  /// LDP-0005 IV-5: an entry buffer for a value type with `align(T) = 16`
+  /// must be allocated on a 16-byte boundary. No 1.0.0 IR type has natural
+  /// alignment 16, so this exercises the allocator contract directly at the
+  /// alignment the lexicon entry buffer requests.
+  #[test]
+  fn entry_buffer_allocation_honours_16_byte_alignment() {
+    let mut mem = MemoryManager::new();
+    let alignment = crate::lexicon::entry_alignment(16);
+    assert_eq!(alignment, 16);
+    let base = mem.alloc_raw_aligned(64, alignment);
+    assert_eq!(
+      (base as usize) % alignment,
+      0,
+      "an over-aligned lexicon entry buffer must honour align(T) = 16"
+    );
+    release_buffer(&mut mem, base);
+  }
+
+  #[test]
+  fn instruction_family_round_trips_through_interpreter() {
+    let module = Module::new_empty("lexicon_runtime");
+    let mut mem = MemoryManager::new();
+    let mut errors = Vec::new();
+    let slot = fresh_slot(&mut mem);
+    let slot2 = fresh_slot(&mut mem);
+    let container = ValueId::new(1);
+    let key_id = ValueId::new(2);
+    let value_id = ValueId::new(3);
+    let mut values = HashMap::new();
+    values.insert(container, Value::Pointer(slot as u64));
+    values.insert(key_id, Value::String("alpha".to_string()));
+    values.insert(value_id, Value::Int(42));
+
+    run(
+      &module,
+      &Instruction::LexiconSet {
+        dst: ValueId::new(0),
+        container,
+        key: key_id,
+        value: value_id,
+        value_ty: IrType::I64,
+      },
+      &mut values,
+      &mut mem,
+      &mut errors,
+    );
+    assert!(matches!(
+      values.get(&ValueId::new(0)),
+      Some(Value::Bool(true))
+    ));
+
+    run(
+      &module,
+      &Instruction::LexiconExists {
+        dst: ValueId::new(4),
+        container,
+        key: key_id,
+        value_ty: IrType::I64,
+      },
+      &mut values,
+      &mut mem,
+      &mut errors,
+    );
+    assert!(matches!(
+      values.get(&ValueId::new(4)),
+      Some(Value::Bool(true))
+    ));
+
+    run(
+      &module,
+      &Instruction::LexiconGet {
+        dst: ValueId::new(5),
+        container,
+        key: key_id,
+        value_ty: IrType::I64,
+      },
+      &mut values,
+      &mut mem,
+      &mut errors,
+    );
+    match values.get(&ValueId::new(5)) {
+      Some(Value::Optional {
+        is_some: true,
+        value,
+      }) => assert!(matches!(value.as_ref(), Value::Int(42))),
+      other => panic!("expected a present optional 42, got {other:?}"),
+    }
+
+    for (dst, expected) in [(6u32, 1u64), (7, 1)] {
+      let instr = if dst == 6 {
+        Instruction::LexiconElements {
+          dst: ValueId::new(dst),
+          container,
+        }
+      } else {
+        Instruction::LexiconSlotCount {
+          dst: ValueId::new(dst),
+          container,
+        }
+      };
+      run(&module, &instr, &mut values, &mut mem, &mut errors);
+      assert!(matches!(
+        values.get(&ValueId::new(dst)),
+        Some(Value::Uint(value)) if *value == expected
+      ));
+    }
+
+    values.insert(ValueId::new(20), Value::Int(0));
+    run(
+      &module,
+      &Instruction::LexiconEntryAt {
+        dst: ValueId::new(8),
+        container,
+        slot: ValueId::new(20),
+        value_ty: IrType::I64,
+      },
+      &mut values,
+      &mut mem,
+      &mut errors,
+    );
+    match values.get(&ValueId::new(8)) {
+      Some(Value::Struct(name, fields)) => {
+        assert_eq!(name, "lexicon_entry");
+        assert!(matches!(fields[0], Value::Bool(true)));
+        assert!(matches!(fields[2], Value::Int(42)));
+      }
+      other => panic!("expected an entry struct, got {other:?}"),
+    }
+
+    // Deep copy -> fresh descriptor with the same content.
+    run(
+      &module,
+      &Instruction::LexiconCopy {
+        dst: ValueId::new(9),
+        container,
+        value_ty: IrType::I64,
+      },
+      &mut values,
+      &mut mem,
+      &mut errors,
+    );
+    let copied = values
+      .get(&ValueId::new(9))
+      .cloned()
+      .expect("copied descriptor");
+    mem
+      .store_value(slot2, &copied, &IrType::text_lexicon(IrType::I64), &module)
+      .expect("store copied descriptor");
+    values.insert(ValueId::new(10), Value::Pointer(slot2 as u64));
+    run(
+      &module,
+      &Instruction::LexiconEqual {
+        dst: ValueId::new(11),
+        lhs: container,
+        rhs: ValueId::new(10),
+        value_ty: IrType::I64,
+      },
+      &mut values,
+      &mut mem,
+      &mut errors,
+    );
+    assert!(matches!(
+      values.get(&ValueId::new(11)),
+      Some(Value::Bool(true))
+    ));
+
+    run(
+      &module,
+      &Instruction::LexiconRemove {
+        dst: ValueId::new(12),
+        container,
+        key: key_id,
+        value_ty: IrType::I64,
+      },
+      &mut values,
+      &mut mem,
+      &mut errors,
+    );
+    assert!(matches!(
+      values.get(&ValueId::new(12)),
+      Some(Value::Bool(true))
+    ));
+    assert!(errors.is_empty());
+    let state = LexiconState::from_memory(&mem, slot);
+    assert_eq!(state.live, 0);
+    assert_invariants(&state);
+
+    // Removing a missing key is reported through the error stack, not a panic.
+    run(
+      &module,
+      &Instruction::LexiconRemove {
+        dst: ValueId::new(13),
+        container,
+        key: key_id,
+        value_ty: IrType::I64,
+      },
+      &mut values,
+      &mut mem,
+      &mut errors,
+    );
+    assert!(matches!(
+      values.get(&ValueId::new(13)),
+      Some(Value::Bool(false))
+    ));
+    assert!(errors.iter().any(|message| message.contains("key absent")));
+
+    // Typed Destroy releases both buffers and leaves the empty descriptor.
+    values.insert(ValueId::new(14), Value::Pointer(slot2 as u64));
+    run(
+      &module,
+      &Instruction::Destroy {
+        value: ValueId::new(14),
+        ty: IrType::text_lexicon(IrType::I64),
+      },
+      &mut values,
+      &mut mem,
+      &mut errors,
+    );
+    let destroyed = LexiconState::from_memory(&mem, slot2);
+    assert_eq!(destroyed.live, 0);
+    assert_eq!(destroyed.entries, 0);
+    assert_eq!(destroyed.index, 0);
+
+    release_buffer(&mut mem, slot);
+    release_buffer(&mut mem, slot2);
+  }
+
+  #[test]
+  fn index_growth_and_removal_compaction_through_helpers() {
+    let module = Module::new_empty("lexicon_grow");
+    let mut mem = MemoryManager::new();
+    let slot = fresh_slot(&mut mem);
+    let counts = HashMap::new();
+    for i in 0..20u32 {
+      let key_text = format!("k{i}");
+      let key = Value::String(key_text.clone());
+      let value = Value::Int(i as i64);
+      let ok = lexicon_insert_or_assign(
+        &mut mem,
+        &module,
+        &counts,
+        slot,
+        &IrType::I64,
+        key_text.as_bytes(),
+        &key,
+        &value,
+      )
+      .expect("insert");
+      assert!(ok);
+      let state = LexiconState::from_memory(&mem, slot);
+      assert_invariants(&state);
+    }
+    let state = LexiconState::from_memory(&mem, slot);
+    assert_eq!(state.live, 20);
+    assert_eq!(state.index_capacity, 64);
+    assert_eq!(state.index_used, 20);
+
+    // Removing 12 entries drops live to 8: small mode compacts and frees the
+    // index while keeping entries_capacity.
+    for i in 0..12u32 {
+      let key_text = format!("k{i}");
+      let ok = lexicon_remove_entry(
+        &mut mem,
+        &module,
+        &counts,
+        slot,
+        &IrType::I64,
+        key_text.as_bytes(),
+      )
+      .expect("remove");
+      assert!(ok);
+    }
+    let state = LexiconState::from_memory(&mem, slot);
+    assert_eq!(state.live, 8);
+    assert_eq!(state.used, 8);
+    assert_eq!(state.entries_capacity, 32);
+    assert_eq!(state.index, 0);
+    assert_invariants(&state);
+
+    for i in 0..20u32 {
+      let key_text = format!("k{i}");
+      let hash = lexicon_hash_bytes(key_text.as_bytes()).expect("hash");
+      let (value_offset, record_size) = lexicon_entry_layout(&module, &IrType::I64);
+      let slot_found = lexicon_find_slot(
+        &mem,
+        &state,
+        &module,
+        &counts,
+        value_offset,
+        record_size,
+        key_text.as_bytes(),
+        hash,
+      )
+      .expect("lookup");
+      if i < 12 {
+        assert!(slot_found.is_none(), "k{i} must be removed");
+      } else {
+        let slot_index = slot_found.expect("remaining key must be found");
+        let address = lexicon_entry_address(&state, record_size, slot_index);
+        let stored = load_value_at(address + value_offset, &IrType::I64, &mem, &counts, &module)
+          .expect("load value");
+        assert!(matches!(stored, Value::Int(value) if value == i as i64));
+      }
+    }
+
+    lexicon_destroy(&mut mem, &module, &counts, slot, &IrType::I64).expect("destroy");
+    release_buffer(&mut mem, slot);
+  }
+
+  #[test]
+  fn insertion_allocation_failure_is_atomic_through_interpreter() {
+    let module = Module::new_empty("lexicon_alloc");
+    let mut mem = MemoryManager::new();
+    let slot = fresh_slot(&mut mem);
+    let counts = HashMap::new();
+    for i in 0..8u32 {
+      let key_text = format!("k{i}");
+      let key = Value::String(key_text.clone());
+      let value = Value::Int(i as i64);
+      assert!(
+        lexicon_insert_or_assign(
+          &mut mem,
+          &module,
+          &counts,
+          slot,
+          &IrType::I64,
+          key_text.as_bytes(),
+          &key,
+          &value,
+        )
+        .expect("insert")
+      );
+    }
+    let before = LexiconState::from_memory(&mem, slot);
+    let regions_before = mem.regions.len();
+
+    // The 8 -> 9 transition needs two allocations: the entry buffer and the
+    // index. Failing the second must release the first and leave the table
+    // observably unchanged.
+    arm_alloc_failure(2);
+    let key_text = "k8";
+    let key = Value::String(key_text.to_string());
+    let value = Value::Int(8);
+    let ok = lexicon_insert_or_assign(
+      &mut mem,
+      &module,
+      &counts,
+      slot,
+      &IrType::I64,
+      key_text.as_bytes(),
+      &key,
+      &value,
+    )
+    .expect("insert attempt");
+    assert!(!ok, "the second allocation must fail");
+    let after = LexiconState::from_memory(&mem, slot);
+    assert_eq!(after.live, before.live);
+    assert_eq!(after.used, before.used);
+    assert_eq!(after.entries, before.entries);
+    assert_eq!(after.entries_capacity, before.entries_capacity);
+    assert_eq!(after.index, before.index);
+    assert_eq!(after.index_capacity, before.index_capacity);
+    assert_eq!(mem.regions.len(), regions_before, "no buffer may leak");
+
+    // Without the cap the same insertion succeeds.
+    let ok = lexicon_insert_or_assign(
+      &mut mem,
+      &module,
+      &counts,
+      slot,
+      &IrType::I64,
+      key_text.as_bytes(),
+      &key,
+      &value,
+    )
+    .expect("insert");
+    assert!(ok);
+    let state = LexiconState::from_memory(&mem, slot);
+    assert_eq!(state.live, 9);
+    assert_invariants(&state);
+
+    lexicon_destroy(&mut mem, &module, &counts, slot, &IrType::I64).expect("destroy");
+    release_buffer(&mut mem, slot);
   }
 }

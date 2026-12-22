@@ -18,8 +18,9 @@ end enum
 // forgotten one. This function answers "which light comes next?" for a simple
 // cycle: Red → Green → Yellow → Red → …
 //
-// `copy` means "pass by value": the function gets its own copy of `light` and
-// cannot change the caller's value.
+// Every parameter is passed by value: the function gets its own copy of
+// `light` and cannot change the caller's value. The `copy` annotation
+// acknowledges the copy and silences the definition-site aggregate-copy warning.
 fn next(copy light as TrafficLight) returns TrafficLight
     switch light
         case Red: return Green

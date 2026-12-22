@@ -72,3 +72,36 @@ fn parity_captures_child_exit_code() {
 
   std::fs::remove_file(&path).ok();
 }
+
+/// A lexicon program runs through the parity harness and reports zero diffs
+/// (criterion 39, IV-2).
+#[test]
+fn parity_lexicon_program_reports_zero_diffs() {
+  let path = write_temp_source(
+    r#"
+var t as lexicon of text to i64 = {"a": 1, "b": 2}
+"c" in t = 3
+remove "a" from t
+var total as i64 = 0
+loop over t with k and v
+    total = total + v
+end loop
+var eq as bool = false
+eq = t == t
+write "{t.elements}:{total}:{eq}"
+"#,
+  );
+  let (stdout, stderr, status) = run_parity(&path);
+
+  assert!(status.success(), "parity failed with stderr: {stderr}");
+  assert!(
+    stdout.contains("backend interpreter (lale run): exit code 0"),
+    "stdout: {stdout}"
+  );
+  assert!(
+    stdout.contains("Parity: 1 backend registered — 0 diffs."),
+    "stdout: {stdout}"
+  );
+
+  std::fs::remove_file(&path).ok();
+}

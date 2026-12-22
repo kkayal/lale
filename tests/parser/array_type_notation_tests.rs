@@ -562,13 +562,54 @@ fn test_type_string_renders_ownership_wrapper() {
 }
 
 #[test]
-fn test_reference_type_source_must_be_count_carrying() {
-  // LDP-0003: `ref of array of T` is implemented; a non-count-carrying
-  // source is rejected by the reference rule.
-  let analyzer = analyze("var r as ref of i32 = 0\n");
+fn test_general_reference_types_are_accepted() {
+  // LDP-0013 §3.1.4: `ref of T` accepts every value type, not only the
+  // count-carrying ones.
+  let analyzer = analyze(
+    r#"type Sample
+  x as i32
+end type
+
+enum Color
+  Red
+  Green
+end enum
+
+fn f() returns nothing
+  var n as i32 = 1
+  var rn as ref of i32 = ref to n
+  var flag as bool = true
+  var rf as ref of bool = ref to flag
+  var b as byte = 0x01
+  var rb as ref of byte = ref to b
+  var c as char = 'a'
+  var rc as ref of char = ref to c
+  var p as pointer = 0 as pointer
+  var rp as ref of pointer = ref to p
+  var s as text = "abc"
+  var rs as ref of text = ref to s
+  var bin as binary = binary(0 as pointer, 0 as u64)
+  var rbin as ref of binary = ref to bin
+  var xs as array of i32 = [1, 2]
+  var rx as ref of array of i32 = ref to xs
+  var sample as Sample = Sample(1)
+  var rsample as ref of Sample = ref to sample
+  var color as Color = Color.Red
+  var rcolor as ref of Color = ref to color
+  var o as i32? = nothing
+  var ro as ref of i32? = ref to o
+  var lex as lexicon of text to i64 = {}
+  var rlex as ref of lexicon of text to i64 = ref to lex
+  write value at rn
+  write rs
+  write rx[1]
+  write rlex.elements
+end fn
+"#,
+  );
   assert!(
-    has_error(analyzer.get_errors(), "count-carrying type"),
-    "errors: {:?}",
+    analyzer.get_errors().is_empty(),
+    "all value-type references must be accepted; errors: {:?}",
     analyzer.get_errors()
   );
 }
@@ -683,11 +724,11 @@ fn test_array_in_enum_variant_field_is_accepted() {
 }
 
 #[test]
-fn test_reference_to_non_count_carrying_variant_field_is_rejected() {
+fn test_reference_variant_field_is_accepted() {
   let analyzer = analyze("enum E\n  A(ref of i32)\nend enum\n");
   assert!(
-    has_error(analyzer.get_errors(), "count-carrying type"),
-    "a reference variant field needs a count-carrying source; errors: {:?}",
+    analyzer.get_errors().is_empty(),
+    "a reference variant field is accepted for any value target; errors: {:?}",
     analyzer.get_errors()
   );
 }
@@ -743,17 +784,17 @@ fn test_by_value_dynamic_array_parameter_is_accepted() {
 }
 
 #[test]
-fn test_ref_and_copy_dynamic_array_parameters_are_accepted() {
-  // LDP-0003: a `ref` parameter aliases the caller's array and `copy` is
-  // an explicit by-value acknowledgement.
+fn test_reference_type_and_copy_dynamic_array_parameters_are_accepted() {
+  // LDP-0012: every parameter is by value; a reference-typed parameter is
+  // spelled `ref of T` and `copy` is only an annotation.
   for decl in [
-    "fn f(ref xs as array of i32) returns nothing\n  move on\nend fn\n",
+    "fn f(xs as ref of array of i32) returns nothing\n  move on\nend fn\n",
     "fn f(copy xs as array of i32) returns nothing\n  move on\nend fn\n",
   ] {
     let analyzer = analyze(decl);
     assert!(
-      !has_error(analyzer.get_errors(), "not implemented yet"),
-      "ref/copy array parameters are implemented; errors: {:?}",
+      analyzer.get_errors().is_empty(),
+      "reference-type/copy array parameters are accepted; errors: {:?}",
       analyzer.get_errors()
     );
   }

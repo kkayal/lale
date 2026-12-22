@@ -1845,17 +1845,18 @@ end fn
   );
 }
 
-// ==================== REFERENCES (LDP-0003) ====================
+// ==================== REFERENCES (LDP-0013 §3.1.4) ====================
 
 #[test]
-fn test_reference_source_must_be_count_carrying() {
+fn test_reference_binding_requires_ref_to_origin() {
+  // An owning value never converts implicitly to a reference.
   assert_error(
     r#"
 fn f() returns nothing
   var r as ref of i32 = 0 as i32
 end fn
 "#,
-    "a reference's source type must be a count-carrying type",
+    "References do not convert implicitly: use `ref to`",
   );
 }
 
@@ -1939,14 +1940,31 @@ end fn
 }
 
 #[test]
-fn test_ref_to_a_text_literal_is_rejected() {
+fn test_ref_to_a_text_literal_is_readonly() {
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var ro as readonly ref of text = ref to "literal"
+  write value at ro
+end fn
+"#,
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "`ref to` a text literal yields a readonly reference; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_writable_ref_rejects_a_text_literal() {
   assert_error(
     r#"
 fn f() returns nothing
   var r as ref of text = ref to "literal"
 end fn
 "#,
-    "`ref to` requires an addressable stored value",
+    "declared type is 'ref of text' but initializer has type 'readonly ref of text'",
   );
 }
 
@@ -1967,14 +1985,22 @@ end fn
 }
 
 #[test]
-fn test_ref_of_a_scalar_is_rejected() {
-  assert_error(
+fn test_ref_of_scalar_and_optional_are_accepted() {
+  let analyzer = analyze_code(
     r#"
 fn f() returns nothing
-  var r as ref of i32 = 0 as i32
+  var n as i32 = 0 as i32
+  var r as ref of i32 = ref to n
+  var o as i32? = nothing
+  var ro as ref of i32? = ref to o
+  write value at r
 end fn
 "#,
-    "a reference's source type must be a count-carrying type",
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "scalar and optional reference types are accepted; errors: {:?}",
+    analyzer.get_errors()
   );
 }
 
@@ -2425,16 +2451,41 @@ a = nothing
 }
 
 #[test]
-fn test_reference_to_an_optional_array_is_rejected() {
-  // An optional array may hold no descriptor, so a reference has no stable
-  // count-carrying source (LDP-0003 §3.1.4).
+fn test_reference_to_an_optional_array_is_accepted() {
+  // An optional array is a storage-slot target (LDP-0013 §3.1.4).
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+  var xs as array of i32? = [1, 2]
+  var r as ref of array of i32? = ref to xs
+  value at r = [3, 4]
+  var seen as array of i32? = value at r
+  when seen has value
+    var ys as array of i32 = value of seen
+    write ys[1]
+  end when
+  value at r = nothing
+end fn
+"#,
+  );
+  assert!(
+    analyzer.get_errors().is_empty(),
+    "an optional array reference is a storage reference; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_optional_array_reference_origin_type_must_match() {
+  // The origin is an owning array, not an optional array, so the reference
+  // types do not match.
   assert_error(
     r#"
 fn f(xs as array of i32) returns nothing
   var r as ref of array of i32? = ref to xs
 end fn
 "#,
-    "a reference's source type must be a count-carrying type, not an optional",
+    "declared type is 'ref of array of i32?' but initializer has type 'ref of array of i32'",
   );
 }
 
@@ -2611,14 +2662,14 @@ end fn
 }
 
 #[test]
-fn test_ref_on_a_reference_parameter_is_rejected() {
+fn test_ref_of_ref_parameter_type_is_rejected() {
   assert_error(
     r#"
-fn f(ref r as ref of array of i32) returns nothing
+fn f(r as ref of ref of array of i32) returns nothing
   move on
 end fn
 "#,
-    "`ref` on a reference value is not meaningful",
+    "`ref of ref of T` is not allowed",
   );
 }
 
@@ -2671,74 +2722,119 @@ end fn
 }
 
 #[test]
-fn test_ref_array_parameter_cannot_be_rebound() {
+fn test_reference_parameter_rejects_owning_array_assignment() {
   assert_error(
     r#"
-fn f(ref xs as array of i32) returns nothing
+fn f(xs as ref of array of i32) returns nothing
   xs = [1, 2]
 end fn
 "#,
-    "a `ref` parameter of an owning type cannot be rebound",
+    "Type mismatch in assignment to 'xs'",
   );
 }
 
-/// Rebinding a `ref` `text` parameter would replace the caller's descriptor and
-/// invalidate any `ref to` the caller holds (LDP-0003 §8.1.2).
+/// A count-carrying reference cannot replace the whole origin through
+/// `value at r = v` (LDP-0013 §3.1.4).
 #[test]
-fn test_ref_text_parameter_cannot_be_rebound() {
+fn test_value_at_cannot_replace_a_count_carrying_origin() {
   assert_error(
     r#"
-fn f(ref s as text) returns nothing
+fn f(xs as ref of array of i32) returns nothing
+  value at xs = [1, 2]
+end fn
+"#,
+    "cannot replace the whole origin 'array of i32' through a count-carrying reference",
+  );
+}
+
+/// A reference value can be rebound to another compatible reference; only the
+/// local reference variable changes, not the origin (LDP-0013 §3.1.5).
+#[test]
+fn test_reference_parameter_can_be_rebound_to_another_reference() {
+  let analyzer = analyze_code(
+    r#"
+fn f(xs as ref of array of i32, ys as ref of array of i32) returns nothing
+  xs = ys
+  write xs[1]
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "rebinding a reference parameter to another reference is allowed; errors: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+/// A `text` reference rejects an owning text assignment and whole-origin
+/// replacement.
+#[test]
+fn test_ref_text_parameter_rejects_owning_value_assignment() {
+  assert_error(
+    r#"
+fn f(s as ref of text) returns nothing
   s = "new"
 end fn
 "#,
-    "a `ref` parameter of an owning type cannot be rebound",
+    "Type mismatch in assignment to 's'",
   );
 }
 
 /// The same rule applies to a struct that owns a buffer through a field.
 #[test]
-fn test_ref_struct_parameter_cannot_be_rebound() {
+fn test_ref_struct_parameter_rejects_owning_value_assignment() {
   assert_error(
     r#"
 type Person
     name as text
 end type
 
-fn f(ref p as Person) returns nothing
+fn f(p as ref of Person) returns nothing
   p = Person("bob")
 end fn
 "#,
-    "a `ref` parameter of an owning type cannot be rebound",
+    "Type mismatch in assignment to 'p'",
   );
 }
 
-/// A scalar `ref` parameter is an inout parameter; rebinding it is its purpose.
+/// A scalar reference parameter writes its origin through `value at`.
 #[test]
-fn test_ref_scalar_parameter_can_be_rebound() {
+fn test_ref_scalar_parameter_writes_through_value_at() {
   let analyzer = analyze_code(
     r#"
-fn bump(ref x as i32) returns nothing
-  x = 7 as i32
+fn bump(x as ref of i32) returns nothing
+  value at x = 7 as i32
 end fn
 "#,
   );
   assert!(
     analyzer.is_valid(),
-    "a scalar `ref` parameter is an inout parameter; errors: {:?}",
+    "a scalar reference parameter writes through `value at`; errors: {:?}",
     analyzer.get_errors()
   );
 }
 
 #[test]
-fn test_ref_array_parameter_cannot_be_returned() {
+fn test_ref_scalar_parameter_rejects_direct_owning_assignment() {
   assert_error(
     r#"
-fn f(ref xs as array of i32) returns array of i32
+fn bump(x as ref of i32) returns nothing
+  x = 7 as i32
+end fn
+"#,
+    "Type mismatch in assignment to 'x'",
+  );
+}
+
+#[test]
+fn test_reference_array_parameter_cannot_be_returned() {
+  assert_error(
+    r#"
+fn f(xs as ref of array of i32) returns array of i32
   return xs
 end fn
 "#,
-    "a `ref` array parameter cannot be returned",
+    "a reference cannot be returned; references never escape their function",
   );
 }
 
@@ -2848,8 +2944,8 @@ end fn
   );
 }
 
-/// Passing the view to a `ref` parameter aliases the inline bytes with no copy
-/// (§3.2.3); an owning parameter needs the explicit `copy of`.
+/// Passing the view to a reference-typed parameter aliases the inline bytes
+/// with no copy (§3.2.3); an owning parameter needs the explicit `copy of`.
 #[test]
 fn test_inline_field_view_passes_to_a_ref_parameter() {
   let analyzer = analyze_code(
@@ -2858,19 +2954,20 @@ type Sample
     values as inline array of i32 of 3 elements
 end type
 
-fn sum(ref xs as array of i32) returns i32
+fn sum(xs as ref of array of i32) returns i32
   return xs[1]
 end fn
 
 fn probe() returns nothing
   var s as Sample = Sample([1, 2, 3])
   write sum(s.values)
+  write sum(ref to s.values)
 end fn
 "#,
   );
   assert!(
     analyzer.is_valid(),
-    "an inline field must be passable to a `ref` parameter; errors: {:?}",
+    "an inline field must be passable to a reference-typed parameter; errors: {:?}",
     analyzer.get_errors()
   );
 }
@@ -2941,8 +3038,8 @@ end fn
   );
 }
 
-/// A `ref` parameter aliases the caller's descriptor, so the view's rank must
-/// match the parameter's exactly (§3.1.4).
+/// A reference-typed parameter aliases the caller's descriptor, so the view's
+/// rank must match the parameter's exactly (§3.1.4).
 #[test]
 fn test_inline_rectangular_view_rejects_a_rank_mismatched_ref_parameter() {
   assert_error(
@@ -2951,7 +3048,7 @@ type Grid
     cells as inline 2D array of i32 of 2 by 3 elements
 end type
 
-fn sum(ref xs as array of i32) returns i32
+fn sum(xs as ref of array of i32) returns i32
   return xs[1]
 end fn
 
@@ -2960,7 +3057,7 @@ fn probe() returns nothing
   write sum(g.cells)
 end fn
 "#,
-    "a `ref` parameter aliases the caller's storage, so the array rank and element type must match exactly",
+    "Argument 1 type mismatch for parameter 'xs': expected 'ref of array of i32' but got 'ref of 2D array of i32'",
   );
 }
 
@@ -3230,13 +3327,13 @@ end fn
   );
 }
 
-/// A `ref` array parameter may not replace an owned-buffer element either: the
+/// A count-carrying reference may not replace an owned-buffer element: the
 /// callee cannot release the caller's buffer (§3.1.1, §8.1.2).
 #[test]
 fn test_ref_parameter_cannot_replace_a_text_element() {
   assert_error(
     r#"
-fn f(ref xs as array of text) returns nothing
+fn f(xs as ref of array of text) returns nothing
   xs[1] = "new"
 end fn
 "#,
@@ -3244,44 +3341,48 @@ end fn
   );
 }
 
-/// A `ref` parameter over scalars may still mutate elements.
+/// A reference parameter over scalars may still mutate elements.
 #[test]
 fn test_ref_parameter_can_write_a_scalar_element() {
   let analyzer = analyze_code(
     r#"
-fn f(ref xs as array of i32) returns nothing
+fn f(xs as ref of array of i32) returns nothing
   xs[1] = 9 as i32
 end fn
 "#,
   );
   assert!(
     analyzer.is_valid(),
-    "a scalar element write through a `ref` parameter is allowed; errors: {:?}",
+    "a scalar element write through a reference parameter is allowed; errors: {:?}",
     analyzer.get_errors()
   );
 }
 
-/// A `ref` struct parameter grants field mutation only: replacing an owning
-/// field (`text` / `binary` / nested array) would free a buffer the caller may
-/// still reference (LDP-0003 §3.1.1, §3.1.5).
+/// A storage reference to a struct projects field writes through the
+/// reference (`p.field = v` writes the origin struct's field, LDP-0013
+/// §3.1.4); the origin still owns the field buffer.
 #[test]
-fn test_ref_struct_parameter_cannot_replace_an_owned_field() {
-  assert_error(
+fn test_ref_struct_parameter_can_mutate_a_field_through_projection() {
+  let analyzer = analyze_code(
     r#"
 type Person
     name as text
     age as i32
 end type
 
-fn mutate(ref p as Person) returns nothing
+fn mutate(p as ref of Person) returns nothing
     p.name = "bob"
 end fn
 "#,
-    "cannot replace an owned-buffer field through a `ref` parameter",
+  );
+  assert!(
+    analyzer.is_valid(),
+    "a struct field write projects through a storage reference; errors: {:?}",
+    analyzer.get_errors()
   );
 }
 
-/// Scalar fields of a `ref` struct parameter stay writable.
+/// Scalar fields of a reference struct parameter stay writable.
 #[test]
 fn test_ref_struct_parameter_can_mutate_a_scalar_field() {
   let analyzer = analyze_code(
@@ -3291,14 +3392,14 @@ type Person
     age as i32
 end type
 
-fn mutate(ref p as Person) returns nothing
+fn mutate(p as ref of Person) returns nothing
     p.age = 31 as i32
 end fn
 "#,
   );
   assert!(
     analyzer.is_valid(),
-    "a scalar field write through a `ref` parameter is allowed; errors: {:?}",
+    "a scalar field write through a reference parameter is allowed; errors: {:?}",
     analyzer.get_errors()
   );
 }
@@ -3386,11 +3487,11 @@ end fn
 fn test_grow_through_ref_parameter_is_rejected() {
   assert_error(
     r#"
-fn f(ref xs as array of i32) returns nothing
+fn f(xs as ref of array of i32) returns nothing
   grow xs by [9]
 end fn
 "#,
-    "a `ref` parameter cannot resize the caller's array",
+    "a `ref of` value cannot be resized",
   );
 }
 
@@ -3631,9 +3732,8 @@ end fn
   );
 }
 
-/// §3.1.1/§3.1.4: a `ref` parameter aliases the caller's storage, so its
-/// argument must be an lvalue. A temporary would silently discard the callee's
-/// writes (§8.2.1 D1).
+/// §3.1.1/§3.1.4: `ref to` requires addressable stored storage. A temporary
+/// would leave the reference dangling.
 #[test]
 fn test_ref_parameter_requires_an_addressable_argument() {
   assert_error(
@@ -3641,26 +3741,36 @@ fn test_ref_parameter_requires_an_addressable_argument() {
 fn get() returns array of i32
     return [1, 2]
 end fn
-fn bump(ref xs as array of i32) returns nothing
-    xs[1] = 9
+fn bump(xs as ref of array of i32) returns nothing
+    xs[1] = 9 as i32
 end fn
-bump(get())
+bump(ref to get())
 "#,
-    "must be a variable, field, element, or string literal",
+    "`ref to` requires an addressable stored value",
   );
   assert_error(
     r#"
-fn bump(ref x as i32) returns nothing
-    x = 9
+fn bump(x as ref of i32) returns nothing
+    value at x = 9 as i32
 end fn
-bump(5 as i32)
+bump(ref to 5 as i32)
 "#,
-    "must be a variable, field, element, or string literal",
+    "`ref to` requires an addressable stored value",
+  );
+  assert_error(
+    r#"
+fn bump(xs as ref of array of i32) returns nothing
+    xs[1] = 9 as i32
+end fn
+bump(ref to [1, 2])
+"#,
+    "`ref to` requires an addressable stored value",
   );
 }
 
-/// §3.1.4: a variable, a field, an element, and a forwarded `ref` parameter are
-/// all addressable (§8.2.1 D1).
+/// §3.1.4: a variable, a field, an element, and a forwarded reference
+/// parameter are all addressable origins; an existing reference value forwards
+/// directly.
 #[test]
 fn test_ref_parameter_accepts_variable_field_element_and_forwarded_ref() {
   let analyzer = analyze_code(
@@ -3670,11 +3780,11 @@ type Pair
     b as i32
 end type
 
-fn bump(ref x as i32) returns nothing
-    x = x + 1
+fn bump(x as ref of i32) returns nothing
+    value at x = (value at x) + 1 as i32
 end fn
 
-fn forward(ref x as i32) returns nothing
+fn forward(x as ref of i32) returns nothing
     bump(x)
 end fn
 
@@ -3682,53 +3792,80 @@ fn check() returns nothing
     var n as i32 = 1
     var xs as array of i32 = [1, 2]
     var p as Pair = Pair(1, 2)
-    bump(n)
-    bump(xs[1])
-    bump(p.a)
-    forward(n)
+    bump(ref to n)
+    bump(ref to xs[1])
+    bump(ref to p.a)
+    forward(ref to n)
 end fn
 "#,
   );
   assert!(
     analyzer.is_valid(),
-    "addressable `ref` arguments are accepted: {:?}",
+    "addressable reference arguments are accepted: {:?}",
     analyzer.get_errors()
   );
 }
 
-/// A string literal is static storage, so a `ref of text` parameter may alias
-/// it even though a call result or an arithmetic value may not (§8.2.1 D1).
+/// A string literal is static storage and `ref to "literal"` yields a readonly
+/// reference, so a read-only `ref of text` parameter accepts it.
 #[test]
 fn test_ref_text_parameter_accepts_a_string_literal() {
   let analyzer = analyze_code(
     r#"
-fn normalize(ref s as text) returns nothing
+fn normalize(s as readonly ref of text) returns nothing
     write s.chars
 end fn
 
 fn check() returns nothing
-    normalize("12")
+    normalize(ref to "12")
 end fn
 "#,
   );
   assert!(
     analyzer.is_valid(),
-    "a string literal is static storage: {:?}",
+    "a readonly reference can take `ref to` a string literal: {:?}",
     analyzer.get_errors()
   );
 }
 
-/// §2.1.2/§3.1.4: an optional array has no descriptor when absent, so a `ref`
-/// parameter cannot alias it (§8.2.1 D4).
+/// A writable `ref of text` cannot bind `ref to "literal"`.
 #[test]
-fn test_ref_optional_array_parameter_is_rejected() {
+fn test_writable_ref_text_parameter_rejects_a_string_literal() {
   assert_error(
     r#"
-fn f(ref xs as array of i32?) returns nothing
-    write 1 as i32
+fn normalize(s as ref of text) returns nothing
+    write s.chars
+end fn
+
+fn check() returns nothing
+    normalize(ref to "12")
 end fn
 "#,
-    "a `ref` parameter cannot take an optional array",
+    "Argument 1 type mismatch for parameter 's': expected 'ref of text' but got 'readonly ref of text'",
+  );
+}
+
+/// §3.1.4: an optional array is a storage-slot target, so a reference
+/// parameter may alias it and write it with `value at`.
+#[test]
+fn test_ref_optional_array_parameter_is_accepted() {
+  let analyzer = analyze_code(
+    r#"
+fn f(xs as ref of array of i32?) returns nothing
+    value at xs = [1, 2, 3]
+    value at xs = nothing
+end fn
+
+fn g() returns nothing
+    var o as array of i32? = nothing
+    f(ref to o)
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "an optional array is a storage reference target: {:?}",
+    analyzer.get_errors()
   );
 }
 

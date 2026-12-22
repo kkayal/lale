@@ -79,8 +79,8 @@ impl<'a> MemorySafetyChecker<'a> {
   /// Validate `value at ptr unsafe bitcast` for bit-width compatibility and unitless source.
   ///
   /// Due to Pratt parser precedence, the AST structure is:
-  ///   ValueAt -> UnsafeBitcast -> Identifier
-  /// (i.e., `value at` is outer, `unsafe bitcast` is inner, applied to the pointer identifier)
+  ///   UnsafeValueAt -> UnsafeBitcast -> Identifier
+  /// (i.e., `unsafe value at` is outer, `unsafe bitcast` is inner, applied to the pointer identifier)
   ///
   /// Checks that:
   /// 1. The pointer source has no physical unit (bit reinterpretation is meaningless for dimensional values)
@@ -91,10 +91,10 @@ impl<'a> MemorySafetyChecker<'a> {
     value_at_expr: &Expr,
     location: &SourceLocation,
   ) {
-    // AST structure: ValueAt(UnsafeBitcast(Identifier))
-    // We receive the ValueAt expression
+    // AST structure: UnsafeValueAt(UnsafeBitcast(Identifier))
+    // We receive the UnsafeValueAt expression
     if let Expr::Unary(value_at) = value_at_expr
-      && matches!(value_at.operator, UnaryOp::ValueAt)
+      && matches!(value_at.operator, UnaryOp::UnsafeValueAt)
       && let Expr::Unary(unsafe_bitcast) = &*value_at.operand
       && matches!(unsafe_bitcast.operator, UnaryOp::UnsafeBitcast)
     {

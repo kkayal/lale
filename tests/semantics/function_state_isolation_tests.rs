@@ -1,10 +1,10 @@
 //! Per-function analyzer state must not leak into module scope.
 //!
-//! `visit_fn_def` analyses each body with its own `ref` parameters, frozen
+//! `visit_fn_def` analyses each body with its own reference parameters, frozen
 //! origins, owning locals, optional bindings, and control-flow state. Leaving
 //! that state in place made later module-level statements check against the
 //! last function's scope: a false "cannot resize while a reference is live",
-//! a false "a `ref` parameter cannot resize the caller's array", and a lost
+//! a false "a `ref of` value cannot be resized", and a lost
 //! unchecked-optional warning. `array_var_extents` already used the correct
 //! save/restore pattern; these tests pin the same behaviour for the other
 //! per-function fields.
@@ -29,13 +29,13 @@ fn assert_accepted(code: &str, why: &str) {
   );
 }
 
-/// A `ref` parameter named like a module array must not freeze that array after
-/// the function has been analysed (R2.1).
+/// A reference-typed parameter named like a module array must not freeze that
+/// array after the function has been analysed (R2.1).
 #[test]
 fn a_ref_parameter_name_does_not_freeze_a_module_array() {
   assert_accepted(
     r#"
-fn read_first(ref xs as array of i32) returns i32
+fn read_first(xs as readonly ref of array of i32) returns i32
     return xs[1]
 end fn
 
@@ -43,11 +43,11 @@ var xs as array of i32 = [1, 2]
 grow xs by [3]
 write xs.elements
 "#,
-    "a `ref` parameter's freeze must not leak into module scope",
+    "a reference parameter's freeze must not leak into module scope",
   );
   assert_accepted(
     r#"
-fn read_first(ref xs as array of i32) returns i32
+fn read_first(xs as readonly ref of array of i32) returns i32
     return xs[1]
 end fn
 
@@ -55,7 +55,7 @@ var xs as array of i32 = [1, 2]
 shrink xs by 1
 write xs.elements
 "#,
-    "a `ref` parameter's freeze must not block a module-level shrink",
+    "a reference parameter's freeze must not block a module-level shrink",
   );
 }
 

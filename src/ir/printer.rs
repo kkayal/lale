@@ -700,6 +700,82 @@ impl IrPrinter {
       Instruction::Destroy { value, ty } => {
         format!("destroy {}, {}", value, ty)
       }
+      Instruction::CleanupRegister { value, ty } => {
+        format!("cleanupregister {}, {}", value, ty)
+      }
+      Instruction::CleanupRelease { value } => {
+        format!("cleanuprelease {}", value)
+      }
+
+      // Lexicon ops (LDP-0005 §3.7, §4.3)
+      Instruction::LexiconInit { dst } => {
+        format!("{} = lexinit", dst)
+      }
+      Instruction::LexiconGet {
+        dst,
+        container,
+        key,
+        value_ty,
+      } => {
+        format!("{} = lexget {}, {}, {}", dst, container, key, value_ty)
+      }
+      Instruction::LexiconExists {
+        dst,
+        container,
+        key,
+        value_ty,
+      } => {
+        format!("{} = lexexists {}, {}, {}", dst, container, key, value_ty)
+      }
+      Instruction::LexiconSet {
+        dst,
+        container,
+        key,
+        value,
+        value_ty,
+      } => {
+        format!(
+          "{} = lexset {}, {}, {}, {}",
+          dst, container, key, value, value_ty
+        )
+      }
+      Instruction::LexiconRemove {
+        dst,
+        container,
+        key,
+        value_ty,
+      } => {
+        format!("{} = lexremove {}, {}, {}", dst, container, key, value_ty)
+      }
+      Instruction::LexiconElements { dst, container } => {
+        format!("{} = lexelements {}", dst, container)
+      }
+      Instruction::LexiconSlotCount { dst, container } => {
+        format!("{} = lexslots {}", dst, container)
+      }
+      Instruction::LexiconEntryAt {
+        dst,
+        container,
+        slot,
+        value_ty,
+      } => {
+        format!("{} = lexentryat {}, {}, {}", dst, container, slot, value_ty)
+      }
+      Instruction::LexiconCopy {
+        dst,
+        container,
+        value_ty,
+      } => {
+        format!("{} = lexcopy {}, {}", dst, container, value_ty)
+      }
+      Instruction::LexiconEqual {
+        dst,
+        lhs,
+        rhs,
+        value_ty,
+      } => {
+        format!("{} = lexequal {}, {}, {}", dst, lhs, rhs, value_ty)
+      }
 
       // Struct ops
       Instruction::BuildStruct {

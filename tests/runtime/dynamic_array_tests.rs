@@ -618,8 +618,8 @@ check()
     "the array advice must offer a read-only reference and its call form, got: {stderr}"
   );
   assert!(
-    stderr.contains("fn total(ref xs as array of i32)"),
-    "the array advice must also offer the writable alias, got: {stderr}"
+    stderr.contains("fn total(xs as ref of array of i32)"),
+    "the array advice must also offer the writable reference, got: {stderr}"
   );
 }
 
@@ -3197,9 +3197,9 @@ check()
   );
 }
 
-/// Interpolation, concatenation, `debug`, and equality all read through the
-/// reference, and the origin's bytes survive (concatenation consumes a copy,
-/// not the origin).
+/// Interpolation, `value at` snapshots, `debug`, and equality all read through
+/// the reference, and the origin's bytes survive (concatenation consumes the
+/// snapshot copy, not the origin).
 #[test]
 fn text_reference_renders_concatenates_and_compares() {
   let code = r#"
@@ -3207,7 +3207,7 @@ fn check() returns nothing
     var s as text = "abc"
     var r as ref of text = ref to s
     write "embedded={r}"
-    write r ~ "!"
+    write (value at r) ~ "!"
     write copy of r == "abc"
     debug r
     write s

@@ -24,6 +24,11 @@ fn build_broad_module() -> Module {
   ));
 
   m.add_global("answer", IrType::I64, Linkage::Internal);
+  m.add_global(
+    "lexicon_table",
+    IrType::text_lexicon(IrType::I64),
+    Linkage::Internal,
+  );
 
   let fid = m.add_function("main", IrType::Void, Linkage::Export);
   let func = m.function_mut(fid).expect("function exists");
@@ -424,6 +429,79 @@ fn build_broad_module() -> Module {
       parts: vec![RenderPart::Text(
         "ERROR at main.lale:71:3: division by zero".to_string(),
       )],
+    },
+    Instruction::Alloca {
+      dst: ValueId::new(71),
+      ty: IrType::text_lexicon(IrType::I64),
+    },
+    Instruction::Alloca {
+      dst: ValueId::new(81),
+      ty: IrType::lexicon(IrType::U8, IrType::I64),
+    },
+    Instruction::LexiconInit {
+      dst: ValueId::new(72),
+    },
+    Instruction::Store {
+      val: ValueId::new(72),
+      ptr: ValueId::new(71),
+      ty: IrType::text_lexicon(IrType::I64),
+    },
+    Instruction::LexiconGet {
+      dst: ValueId::new(73),
+      container: ValueId::new(71),
+      key: ValueId::new(17),
+      value_ty: IrType::I64,
+    },
+    Instruction::LexiconExists {
+      dst: ValueId::new(74),
+      container: ValueId::new(71),
+      key: ValueId::new(17),
+      value_ty: IrType::I64,
+    },
+    Instruction::LexiconSet {
+      dst: ValueId::new(75),
+      container: ValueId::new(71),
+      key: ValueId::new(17),
+      value: ValueId::new(0),
+      value_ty: IrType::I64,
+    },
+    Instruction::LexiconRemove {
+      dst: ValueId::new(76),
+      container: ValueId::new(71),
+      key: ValueId::new(17),
+      value_ty: IrType::I64,
+    },
+    Instruction::LexiconElements {
+      dst: ValueId::new(77),
+      container: ValueId::new(71),
+    },
+    Instruction::LexiconSlotCount {
+      dst: ValueId::new(78),
+      container: ValueId::new(71),
+    },
+    Instruction::LexiconEntryAt {
+      dst: ValueId::new(79),
+      container: ValueId::new(71),
+      slot: ValueId::new(59),
+      value_ty: IrType::I64,
+    },
+    Instruction::LexiconCopy {
+      dst: ValueId::new(80),
+      container: ValueId::new(71),
+      value_ty: IrType::I64,
+    },
+    Instruction::CleanupRegister {
+      value: ValueId::new(80),
+      ty: IrType::text_lexicon(IrType::I64),
+    },
+    Instruction::CleanupRelease {
+      value: ValueId::new(80),
+    },
+    Instruction::LexiconEqual {
+      dst: ValueId::new(82),
+      lhs: ValueId::new(71),
+      rhs: ValueId::new(71),
+      value_ty: IrType::I64,
     },
     Instruction::CondBr {
       cond: ValueId::new(11),

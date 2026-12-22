@@ -344,6 +344,25 @@ end when
   );
 }
 
+/// The popped text is an owning allocation; freeing it at scope exit must not
+/// leave a heap-leak report.
+#[test]
+fn test_last_error_text_is_freed() {
+  let code = r#"
+add error "hello"
+var msg as text = ""
+msg = last error
+write msg
+"#;
+  let (stdout, stderr, ok) = run_lale(code, &[], &["--no-color"]);
+  assert!(ok, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "hello");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "last error leaked memory: {stderr}"
+  );
+}
+
 // ==================== REMOVED FEATURES ARE PARSE ERRORS ====================
 
 #[test]

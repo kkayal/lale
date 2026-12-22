@@ -67,6 +67,7 @@ doc/
     LDP-0001-design-record-process.md
     LDP-0002-builtin-uptime.md
   lale.md                 # language specification
+  terminology.md          # terminology standard (non-normative for language rules)
   ARCHITECTURE.md         # compiler architecture
   ABI_SPECIFICATION.md    # ABI specification
   roadmap.md              # roadmap
@@ -146,7 +147,9 @@ docs-touched: [doc/ABI_SPECIFICATION.md, doc/lale.md]
 - `created`, `decided`, and `implemented` are dates. Leave a date `null` until it
   happens, or while it is unknown.
 - `supersedes` names the record this one replaces; the older record gets
-  `superseded-by` once the replacement is accepted.
+  `superseded-by` once the replacement is accepted. A superseding proposal restates the
+  complete amended decision (§4.3): a reader of the successor must never need the
+  superseded record to know the current rule.
 - `docs-touched` lists the specification and other documentation that must be updated to
   reflect the accepted decision. Source-code changes stay visible in their ordinary Git
   commits.
@@ -190,7 +193,8 @@ decisions from slipping through.
 ### 4.1 Accepted and implemented records are frozen
 
 An accepted or implemented record may be edited only for spelling, grammar, formatting, or
-a broken link. Everything else requires a new proposal with `supersedes:`.
+a broken link. Everything else requires a new proposal with `supersedes:`, which restates
+the complete amended decision (§4.3).
 
 Metadata changes that record delivery or supersession are also allowed. When an accepted
 proposal becomes `implemented`, its `status` and `implemented` fields may be updated. When
@@ -231,20 +235,25 @@ Before a proposal is accepted, every open point must be in exactly one state:
   status to `withdrawn`; the Git commit records who and when, and a dated **Status notes**
   entry records the reason. A withdrawn proposal is not reopened; a renewed effort is
   submitted as a new proposal referencing the withdrawn record.
-- **Supersession is a chain.** A new proposal names the old one in `supersedes`; the old
-  record gets `superseded-by` and changes its status to `superseded` only after the new
-  one is accepted.
+- **Supersession is a chain, and every link is complete.** A new proposal names the old
+  one in `supersedes`; the old record gets `superseded-by` and changes its status to
+  `superseded` only after the new one is accepted. A superseding proposal carries the
+  entire amended decision in its own body: the complete restated text of everything that
+  remains in force, not a delta. There is deliberately no `amends` relation and no partial
+  form — a reader must be able to learn the current rule from the newest record alone,
+  without replaying the chain.
 
 ## 5. Alternatives considered
 
-| Alternative                              | Rejected because                                                                                                                                                                                           |
-| ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Architecture decision records (ADRs)** | A suitable lightweight pattern. LDP adopts the same basic approach, but adds an explicit `accepted` vs `implemented` distinction and a consistent structure for language, compiler, and process decisions. |
-| **Status-named subdirectories**          | They duplicate the status metadata, require file moves during the lifecycle, and can break links or add unnecessary Git history noise.                                                                     |
-| **An issue tracker**                     | Not the canonical, repository-versioned record: it is vendor-owned and not part of the clone.                                                                                                              |
-| **A wiki**                               | Not the canonical, repository-versioned record: it is not reviewed or cloned with the code.                                                                                                                |
-| **Editable accepted records**            | The rationale rewrites itself to agree with the present.                                                                                                                                                   |
-| **A single growing decision log**        | No stable citation per decision and no independent status.                                                                                                                                                 |
+| Alternative                                   | Rejected because                                                                                                                                                                                                                                         |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Architecture decision records (ADRs)**      | A suitable lightweight pattern. LDP adopts the same basic approach, but adds an explicit `accepted` vs `implemented` distinction and a consistent structure for language, compiler, and process decisions.                                               |
+| **Partial amendments (an `amends` relation)** | A delta is cheap to write but moves the cost onto every future reader and tool: the current rule would have to be reconstructed by replaying chains, and a second relation enlarges the metadata vocabulary and the discipline needed to keep it honest. |
+| **Status-named subdirectories**               | They duplicate the status metadata, require file moves during the lifecycle, and can break links or add unnecessary Git history noise.                                                                                                                   |
+| **An issue tracker**                          | Not the canonical, repository-versioned record: it is vendor-owned and not part of the clone.                                                                                                                                                            |
+| **A wiki**                                    | Not the canonical, repository-versioned record: it is not reviewed or cloned with the code.                                                                                                                                                              |
+| **Editable accepted records**                 | The rationale rewrites itself to agree with the present.                                                                                                                                                                                                 |
+| **A single growing decision log**             | No stable citation per decision and no independent status.                                                                                                                                                                                               |
 
 ## 6. Consequences
 
@@ -256,6 +265,10 @@ The costs are equally direct:
 - **Front matter must be maintained.** The metadata is small, but it must be correct.
 - **Immutability is friction.** Changing a decision means writing a new record, not
   editing a paragraph.
+- **Successors restate whole documents.** Amending an accepted decision means rewriting
+  the full text, so a small correction carries the weight of a complete record. This is
+  the deliberate price of self-contained citations: each newest record is the whole truth
+  for its subject.
 - **Discipline is required.** The process has no validator; it works only if the
   maintainers follow it.
 
@@ -273,6 +286,7 @@ does not introduce a generated index or a validation tool.
 | LDP-0002 is present as `doc/proposals/LDP-0002-builtin-uptime.md`                                             | file inspection                                                  |
 | A submitted proposal can be revised during review, and Git retains its revisions                              | Inspect the history of a proposal with multiple review revisions |
 | An accepted proposal's decision content remains unchanged; supersession only updates its status and reference | Inspect a superseded proposal and its Git history                |
+| A superseding proposal restates the full amended decision and is readable without its predecessor             | document review                                                  |
 
 ## 8. Open points
 

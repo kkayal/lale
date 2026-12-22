@@ -43,7 +43,7 @@ export var STDERR_FILENO as i32 = 2
 
 use posix_openFile, posix_readFile, posix_writeFile, posix_readBytes, posix_writeBytes, posix_closeFile, posix_seekFile from std.file_io_posix
 
-export fn openFile(ref path as text, ref mode as text) returns i32?
+export fn openFile(path as readonly ref of text, mode as readonly ref of text) returns i32?
     return posix_openFile(path, mode)
 end fn
 
@@ -51,7 +51,7 @@ export fn readFile(fd as i32, count as i64) returns text
     return posix_readFile(fd, count)
 end fn
 
-export fn writeFile(fd as i32, ref data as text) returns i64
+export fn writeFile(fd as i32, data as readonly ref of text) returns i64
     return posix_writeFile(fd, data)
 end fn
 
@@ -59,7 +59,7 @@ export fn readBytes(fd as i32, count as i64) returns binary
     return posix_readBytes(fd, count)
 end fn
 
-export fn writeBytes(fd as i32, ref data as binary) returns i64
+export fn writeBytes(fd as i32, data as readonly ref of binary) returns i64
     return posix_writeBytes(fd, data)
 end fn
 
@@ -81,7 +81,7 @@ end fn
 
 use wasi_openFile, wasi_readFile, wasi_writeFile, wasi_readBytes, wasi_writeBytes, wasi_closeFile, wasi_seekFile from std.file_io_wasi
 
-export fn openFile(ref path as text, ref mode as text) returns i32?
+export fn openFile(path as readonly ref of text, mode as readonly ref of text) returns i32?
     return wasi_openFile(path, mode)
 end fn
 
@@ -89,7 +89,7 @@ export fn readFile(fd as i32, count as i64) returns text
     return wasi_readFile(fd, count)
 end fn
 
-export fn writeFile(fd as i32, ref data as text) returns i64
+export fn writeFile(fd as i32, data as readonly ref of text) returns i64
     return wasi_writeFile(fd, data)
 end fn
 
@@ -97,7 +97,7 @@ export fn readBytes(fd as i32, count as i64) returns binary
     return wasi_readBytes(fd, count)
 end fn
 
-export fn writeBytes(fd as i32, ref data as binary) returns i64
+export fn writeBytes(fd as i32, data as readonly ref of binary) returns i64
     return wasi_writeBytes(fd, data)
 end fn
 
@@ -119,7 +119,7 @@ end fn
 
 use win_openFile, win_readFile, win_writeFile, win_readBytes, win_writeBytes, win_closeFile, win_seekFile from std.file_io_windows
 
-export fn openFile(ref path as text, ref mode as text) returns i32?
+export fn openFile(path as readonly ref of text, mode as readonly ref of text) returns i32?
     return win_openFile(path, mode)
 end fn
 
@@ -127,7 +127,7 @@ export fn readFile(fd as i32, count as i64) returns text
     return win_readFile(fd, count)
 end fn
 
-export fn writeFile(fd as i32, ref data as text) returns i64
+export fn writeFile(fd as i32, data as readonly ref of text) returns i64
     return win_writeFile(fd, data)
 end fn
 
@@ -135,7 +135,7 @@ export fn readBytes(fd as i32, count as i64) returns binary
     return win_readBytes(fd, count)
 end fn
 
-export fn writeBytes(fd as i32, ref data as binary) returns i64
+export fn writeBytes(fd as i32, data as readonly ref of binary) returns i64
     return win_writeBytes(fd, data)
 end fn
 

@@ -2,9 +2,9 @@
 //!
 //! A `ref to` a module global or a suite variable is legal only when the origin
 //! has internal linkage, has never been exposed to code the compiler cannot see
-//! through (address taken, passed as a `ref` argument, exported/imported), and
-//! is never replaced or resized at or above the borrowed path anywhere in the
-//! module (LDP-0003 §3.1.4, §8.1.2).
+//! through (address taken, passed as a reference argument, exported/imported),
+//! and is never replaced or resized at or above the borrowed path anywhere in
+//! the module (LDP-0013 §3.1.4).
 //!
 //! The per-function freeze is tested in `semantic_error_coverage_tests`; this
 //! file covers the cross-function, cross-case, and cross-module cases that only
@@ -212,24 +212,26 @@ end fn
 }
 
 #[test]
-fn test_global_passed_by_reference_is_not_borrowable() {
-  // The callee's body is not analysed inter-procedurally, so a `ref` argument
-  // marks the storage shared (`is_shared`).
-  assert_rejected(
+fn test_global_passed_as_reference_to_element_writer_is_borrowable() {
+  // LDP-0013 §3.1.4: a count-carrying reference grants element mutation only;
+  // the callee cannot resize or replace the origin through the reference. A
+  // transient `ref to g` argument is therefore not an exposure to code the
+  // compiler cannot see through, and the borrow stays eligible.
+  assert_accepted(
     r#"
 var g as array of i32 = [1, 2, 3]
 
-fn mutate(ref xs as array of i32) returns nothing
-  xs[1] = 9
+fn mutate(xs as ref of array of i32) returns nothing
+  xs[1] = 9 as i32
 end fn
 
 fn peek() returns i32
   var r as ref of array of i32 = ref to g
-  mutate(g)
+  mutate(ref to g)
   return r[2]
 end fn
 "#,
-    "its address is taken or it is passed by reference",
+    "passing a transient reference for element mutation does not disqualify the borrow",
   );
 }
 

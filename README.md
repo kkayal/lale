@@ -297,6 +297,8 @@ For more details, see the **[Technical Architecture](doc/ARCHITECTURE.md)**.
 
 - **[Lale User Guide](doc/lale.md)** — The comprehensive guide to the language, syntax, units, and language features. **Start here.**
 
+- **[Lale Terminology](doc/terminology.md)** — An example-driven guide to the lower-level terminology (binding, descriptor, reference, origin, receiver, copy, move) used in the guides, architecture, and LDPs. Its terminology is the standard for Lale documents; it is non-normative for language rules.
+
 - **[Advanced Lale Programming](doc/advanced.md)** — Advanced techniques and idioms.
 
 - **[Standard Library Reference](doc/stdlib.md)** — Documentation for built-in functions and system modules.

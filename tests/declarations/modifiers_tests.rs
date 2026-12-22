@@ -4,11 +4,11 @@ use pest::Parser;
 /// Tests for language modifier rules in the Lale grammar.
 ///
 /// This test suite covers:
-/// - copy: Copy modifier for function parameters
+/// - copy: Copy annotation for function parameters (LDP-0012 §3.1)
 /// - export: Export modifier for public declarations
 /// - import: Import modifier for imported declarations
 
-// ==================== COPY MODIFIER TESTS ====================
+// ==================== COPY ANNOTATION TESTS ====================
 
 #[test]
 fn test_copy_keyword() {
@@ -140,13 +140,13 @@ fn test_multiple_copy_parameters() {
 #[test]
 fn test_mixed_copy_and_reference() {
   let result = LaleParser::parse(Rule::parameters, "a as u32, copy b as f64");
-  assert!(result.is_ok(), "Mix of copy and reference parameters");
+  assert!(result.is_ok(), "Mix of copy and unannotated parameters");
 }
 
 #[test]
 fn test_copy_reference_copy_order() {
   let result = LaleParser::parse(Rule::parameters, "a as u32, copy b as f64, c as text");
-  assert!(result.is_ok(), "Order of copy and reference parameters");
+  assert!(result.is_ok(), "Order of copy and unannotated parameters");
 }
 
 // ==================== EDGE CASES ====================

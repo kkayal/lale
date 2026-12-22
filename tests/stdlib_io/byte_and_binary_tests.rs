@@ -175,7 +175,7 @@ fn test_binary_read_bytes_write_bytes_roundtrip() {
   let write_code = format!(
     "use openFile, writeBytes, closeFile from std.file_io\n\
      fn check() returns nothing\n\
-     var fd as i32? = openFile(\"{path_str}\", \"w\")\n\
+     var fd as i32? = openFile(ref to \"{path_str}\", ref to \"w\")\n\
      var f as i32 = value of fd\n\
      var payload as binary = binary(__lale_malloc(4 as u64), 4 as u64)\n\
      unsafe value at payload.ptr = 65 as u8\n\
@@ -185,7 +185,7 @@ fn test_binary_read_bytes_write_bytes_roundtrip() {
      unsafe value at p2 = 67 as u8\n\
      var p3 as pointer = payload.ptr + 3 as u64\n\
      unsafe value at p3 = 68 as u8\n\
-     var written as i64 = writeBytes(f, payload)\n\
+     var written as i64 = writeBytes(f, ref to payload)\n\
      var c as i32 = closeFile(f)\n\
      write written\n\
      end fn\n\
@@ -198,7 +198,7 @@ fn test_binary_read_bytes_write_bytes_roundtrip() {
   let read_code = format!(
     "use openFile, readBytes, closeFile from std.file_io\n\
      fn check() returns nothing\n\
-     var fd as i32? = openFile(\"{path_str}\", \"r\")\n\
+     var fd as i32? = openFile(ref to \"{path_str}\", ref to \"r\")\n\
      var f as i32 = value of fd\n\
      var data as binary = readBytes(f, 4 as i64)\n\
      var p0 as pointer = data.ptr\n\

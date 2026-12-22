@@ -38,7 +38,7 @@ fn run_source(source: &str) -> (bool, String, String) {
 #[test]
 fn test_parse_functions_require_import() {
   // Without an import, `parse_float` is not in scope and compilation fails.
-  let source = "var val as f64? = parse_float(\"42.5\")\nwrite \"ok\"\n";
+  let source = "var val as f64? = parse_float(ref to \"42.5\")\nwrite \"ok\"\n";
   let (success, _stdout, stderr) = run_source(source);
 
   assert!(
@@ -57,11 +57,11 @@ fn test_parse_functions_available_via_core_import() {
   // `use all from std.core` brings all three parse functions into scope.
   let source = r#"use all from std.core
 var a as f64? = nothing
-a = parse_float("42.5")
+a = parse_float(ref to "42.5")
 var b as i64? = nothing
-b = parse_int("-17")
+b = parse_int(ref to "-17")
 var c as u64? = nothing
-c = parse_uint("99")
+c = parse_uint(ref to "99")
 when a has value
     write value of a
 end when
@@ -88,7 +88,7 @@ fn test_parse_functions_available_via_full_import() {
   // `std.full` re-exports `std.core`, so `use all from std.full` also works.
   let source = r#"use all from std.full
 var a as f64? = nothing
-a = parse_float("3.25")
+a = parse_float(ref to "3.25")
 when a has value
     write value of a
 end when

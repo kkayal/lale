@@ -50,6 +50,7 @@ convenience only and may change.
 38. ✅ ~~Assigning a non-optional value to an optional scalar silently clears it~~ — Small (~0.5–1 d) — [T-056] — **1.0.0 gate**
 39. ✅ ~~ABI descriptor stability across compiler versions is not stated~~ — Small (~0.5 d) — [T-057]
 40. ✅ ~~A write through a reference or field is reported “unused”~~ — Small (~0.5 d) — [T-058]
+41. Composite output formatting consistency (units in `write` vs `debug`, bare unit text, struct braces, binary placeholders) — Small–Medium (~1–2 d) — [T-059] — **1.0.0 gate**
 
 Notes on the non-obvious placements:
 
@@ -68,6 +69,8 @@ Notes on the non-obvious placements:
   gate and should be scheduled with #11/#12 despite its position; the three
   entries are appended rather than inserted so the existing cross-references in
   these notes stay valid.
+- **#41 is a 1.0.0 gate** — deferred until the current LDP-0007 implementation
+  work lands, then scheduled before the 1.0.0 freeze.
 
 ## Next Priority Features (ranked by impact)
 
@@ -1069,7 +1072,7 @@ Not registered — basic indentation and spacing rules
     whole variable. A `text` held by a struct **field** was the follow-up
     [T-055] — ✅ fixed (2026-11-27): the field fallback copies a stored owning RHS
     and releases the overwritten field. A dynamic-array element's `text` is still
-    copied before the release when the value borrows the array. Regression test:
+    copied before the release when the value aliases the array. Regression test:
     `text_reassignment_releases_the_previous_buffer`
     (`tests/runtime/dynamic_array_tests.rs`). The leak detector reports no
     `HEAP LEAK`.
@@ -1141,16 +1144,16 @@ Not registered — basic indentation and spacing rules
 
     #### Problem
 
-    Reading a `text` field can release the field's buffer instead of borrowing
-    it. `var p as P = P("hello"); write p.name; write p.name` prints `hello` and
+    Reading a `text` field can release the field's buffer instead of leaving it
+    owned by the field. `var p as P = P("hello"); write p.name; write p.name` prints `hello` and
     then NUL bytes; the first read freed the field. The same aliasing shows up
     when a `text` parameter is passed to a struct constructor: the callee's frame
     cleanup frees the parameter, so the returned struct's field is empty. Both
     reproduce with plain structs and do not involve arrays.
 
     #### Fix
-    - Make a field read borrow the field's buffer (no release), matching the
-      array element-read rule.
+    - Make a field read use the field's buffer without taking ownership (no
+      release), matching the array element-read rule.
     - Ensure a constructor copies or moves its parameter instead of aliasing a
       frame temporary.
     - Add regression tests for repeated field reads and for a `text` parameter
@@ -1233,13 +1236,23 @@ Not registered — basic indentation and spacing rules
     (24 bytes) or a descriptor fits. A variant value converts to its enum type by
     being written at the start of an enum-sized slot and read back. Variant payload
     fields are **word-aligned** (`StructDef::word_aligned`, an internal ABI detail),
-    so a sub-word field keeps its value. Everything that reads a payload goes
-    through the **active variant's** layout:
+    so a sub-word field keeps its value, and each payload field is stored with its
+    own type: a descriptor or lexicon lands word by word, a struct field is laid
+    out recursively, and a scalar occupies its word. Everything that reads a
+    payload goes through the **active variant's** layout:
 
-    - `switch` spills the scrutinee into an enum-sized frame slot and loads it
-      back as the variant type, so a field is read at its own ABI offset. Indexing
-      the enum's flat i64 words would shift every field after a multi-word payload
-      (`Named(text)` then `i64` read the `i64` as 0).
+    - Loading an enum value reads the discriminant and reconstructs the active
+      variant struct from those fields, so every payload field comes back in its
+      register shape. Indexing the enum's flat i64 words would shift every field
+      after a multi-word payload (`Named(text)` then `i64` read the `i64` as 0).
+    - `switch` binds each payload field as the **address** of that field in the
+      enum's storage. Mutations through the binding — `grow`/`shrink`, lexicon
+      insertion/removal, reassignment — write through to the enum, and a
+      reassignment releases the old payload first. An addressable scrutinee is
+      used in place; any other scrutinee is evaluated once into an owning spill
+      slot released with the statement. `borrowed_bindings` keeps the frame cleanup
+      off the alias, a return copies, and a name bound by every arm shares one
+      pointer slot so a post-switch read sees the executed arm.
     - `collect_text_allocas` spills the enum value into its slot, loads the slot
       as the active variant struct, and walks the variant-relative field path to
       each text leaf, so a **direct** or struct-typed `text` payload is released
@@ -1249,8 +1262,6 @@ Not registered — basic indentation and spacing rules
       other owning aggregate.
     - `emit_register_value_destroy` and `clear_enum_value` dispatch on the
       discriminant to destroy or hand over the active variant's owned fields.
-    - A `switch` payload binding **borrows** the payload (the enum keeps it);
-      `borrowed_bindings` keeps the frame cleanup off it, and a return copies.
     - A variant constructor **copies** a `text`/owning argument that names a place
       (a variable, field, or element) instead of moving it, so the source stays
       valid and the constructed value owns its own buffer.
@@ -1259,8 +1270,8 @@ Not registered — basic indentation and spacing rules
     - The enum-variant gate for `array of T` fields is lifted.
 
     Tests: `tests/declarations/enum_tests.rs` (text and array payload ownership,
-    array-payload round trip, returning an enum local) and the switch payload
-    tests in `tests/control_flow/switch_tests.rs`.
+    array-payload round trip, returning an enum local, write-through round trip)
+    and the switch payload tests in `tests/control_flow/switch_tests.rs`.
 
     #### Follow-up and notes
 
@@ -1270,6 +1281,15 @@ Not registered — basic indentation and spacing rules
     because a variant struct is word-aligned (ABI_SPECIFICATION.md §2), and a fill
     clause accepts a variant value directly: a variant constructor returns a value
     of the enum type, so `filled with Nothing` needs no `as` conversion.
+
+    Follow-up (2026-12-21): `switch` payload bindings are now true write-through
+    aliases of the enum's field storage (previously a copied descriptor, so
+    `grow`/`shrink` or lexicon insertion updated only the binding and leaked the
+    old buffer). Reassigning a binding releases the old payload; an rvalue
+    scrutinee is evaluated once into an owning spill slot released with the
+    statement. `tests/control_flow/switch_tests.rs` and
+    `tests/runtime/lexicon_runtime_tests.rs` pin the array, lexicon, text, struct
+    payload, rvalue-scrutinee, reassignment, and shared post-switch binding cases.
 
     #### Original problem
 
@@ -1544,7 +1564,7 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     - **Array seed copies**: `var copy as array of T = seed` folds by copying the
       seed's static initialiser. The analyzer admits it only when `seed` is a
       constant array global that is never reassigned, grown, shrunk, aliased
-      (`ref to` / `pointer to` / a `ref` argument / reading `.ptr`),
+      (`ref to` / `pointer to` / passing a reference to it / reading `.ptr`),
       element-written, or exported anywhere in the module. The check is deferred
       to the end of the module, so a write in a later function still counts.
     - **Enum arrays**: `[Nothing as Thing, Named("x") as Thing]` folds through a
@@ -1874,7 +1894,7 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Problem
 
-    The field-assignment path copies a value only when it **borrows an array
+    The field-assignment path copies a value only when it **references an array
     element**. A value read from ordinary storage is stored as-is, although the
     field then shares a buffer the source still owns (LDP-0003 §3.1.1), and the
     field being overwritten is never released.
@@ -1910,7 +1930,7 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     In the non-array field/element assignment path:
     - Copy an owning RHS that reads stored storage
       (`expr_reads_stored_owning_value`) with the compiled
-      `emit_owned_value_copy`, not only an array-element borrow.
+      `emit_owned_value_copy`, not only an array-element reference.
     - Release the overwritten field before the store, with the same two-step
       split as scope exit: `emit_owned_text_destroy` unless the field type owns
       a dynamic array, then `emit_owned_value_destroy` / the register
@@ -1940,7 +1960,8 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     ✅ Done (2026-11-27), decision (a) **wrap** — `coerce_optional_assignment`
     wraps a non-optional RHS into a present optional at every assignment site:
     a local or imported variable, an array element, the two-segment field
-    path, a nested field path, and a `ref` parameter. `nothing` still clears
+    path, a nested field path, and a storage reference target written with
+    `value at r = v`. `nothing` still clears
     and an optional RHS still copies. Verified by
     `test_optional_scalar_assignment_wraps`,
     `test_optional_scalar_ref_parameter_assignment_wraps`,
@@ -1985,14 +2006,15 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     #### Fix (for (a))
 
     Wrap the RHS before the store for a direct optional scalar target, a struct
-    field, an array element, and a `ref` parameter. `nothing` still clears, an
-    optional RHS still copies, and a wrong-typed RHS is still rejected.
+    field, an array element, and a storage reference target written with
+    `value at r = v`. `nothing` still clears, an optional RHS still copies, and a
+    wrong-typed RHS is still rejected.
 
     #### Tests
     - `o = 5 as i32`, `o = x` (variable), `o = f()` (return) → present with the
       new value.
-    - `fn set(ref x as i32?)` called on an optional scalar → present after the
-      call.
+    - `fn set(x as ref of i32?)` called as `set(ref to o)` with
+      `value at x = 5 as i32` → present after the call.
     - `o = nothing` → absent; `o = q` (`i32?`) → copy.
     - Optional-array assignment and the C3-2 equality tests unchanged.
 
@@ -2082,7 +2104,7 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     ```
 
     reports `Unused variable 'r'`, although the indexed write is a genuine use
-    of the handle. A struct variable mutated only through a field write is
+    of the reference. A struct variable mutated only through a field write is
     reported the same way.
 
     #### Fix
@@ -2093,7 +2115,7 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     current warning.
 
     #### Tests
-    - Reference used only as a write handle → no warning.
+    - Reference used only for a write through it → no warning.
     - Struct field write only → no warning.
     - A truly unused binding → warning unchanged.
     - The plain scalar assignment case → warning unchanged.
@@ -2113,6 +2135,142 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     #### Depends on
 
     Nothing.
+
+30. **[T-059] Composite output formatting: units in `write` vs `debug`, bare unit text, struct braces, and binary placeholders**
+
+    #### Status
+
+    🔴 Not started — **1.0.0 gate**; deferred until the current LDP-0007 implementation work is finished.
+
+    #### Source
+
+    `src/ir_gen.rs` (`generate_struct_json`, `generate_debug`, `format_dynamic_array_json`, `value_to_text_ptr`, enum formatting), `src/ast/builder.rs` (`build_unit` stores `<...>`), `doc/lale.md` (§ Composite Type Formatting, Formatting Rules, units), `examples/complex.lale`, and the affected tests (`tests/stdlib_io/composite_json_tests.rs`, `tests/runtime/unit_query_tests.rs`, `tests/runtime/struct_layout_tests.rs`).
+
+    #### Problem
+
+    `write`/embedded output and `debug` output are not coherent across scalars, arrays, and user-defined types:
+
+    - `write Δt` prints `0.05` and `write p⃗` prints `[20, 0, 15]` (no unit), but `write samples[1]` includes `"unit": "<s>"` for a unit-bearing field.
+    - Struct fields print units as `"<s>"` while array debug prints `"m/s"`, and scalar debug prints `in <s>`; the same unit has incompatible spellings.
+    - Struct output has doubled braces: `{"Sample": {{"t": ...}, {"x": ...}}}` instead of the documented `{"Sample": {"t": ..., "x": ...}}`.
+    - Debug arrays always emit `"unit": ""` when unitless, while debug structs omit the key.
+    - `write` struct fields still wrap each value as `{"field": {"value": ...}}`, although `write` carries neither type nor unit metadata; the wrapper is only useful in `debug`.
+    - A user-defined `type` may contain a `binary` field (and arrays/enums may contain binary values), but printing it dumps the internal descriptor shape: `{"binary": {{"ptr": {"value": }}, {"bytes": {"value": 4, "unit": "bytes"}}}}`, including an empty pointer value; there is no display placeholder for binary values.
+
+    #### Decision
+    - `write`/embedded values print **values only** (no type, no unit), for scalars, arrays, and user-defined types alike. `debug` carries the `value`, `type`, and `unit` information.
+    - Omit `"unit"` when there is no unit, for all composites (structs, arrays, future lexicons).
+    - Use **bare unit text in all output**: `"unit": "s"`, `in s`, and `#unit of` returns `s` (Option A). Angle brackets remain only in source syntax (`f64 in <s>`, `0.05 <s>`).
+    - Fix `generate_struct_json` to emit single-brace field objects as documented: `{"Sample": {"t": {"value": 0.05}, ...}}`.
+    - In `write`/embedded output, struct fields print their bare value (`"field": value`), not a `{"value": ...}` wrapper; the wrapper remains in `debug`, where it carries `type`/`unit`.
+    - Binary values anywhere in formatted output (struct fields, enum payloads, arrays, future lexicon keys/values) print as a typed placeholder `binary object 1 (4 bytes)` — never the internal `ptr`/`bytes` descriptor and never raw bytes. Numbering is per printed value in first-encounter order (deterministic for insertion order); equal binary contents share a label under content-based dedup, and the label is unquoted so a text value `"binary object 1"` remains distinguishable.
+
+    #### Work
+    - Normalize unit text to the bare form for output paths; keep/display `<...>` only when rendering source-syntax units.
+    - `generate_struct_json`: include `"unit"` only in debug (`include_types`), use bare unit text, fix the doubled field braces, and omit the per-field `{"value": ...}` wrapper in `write` mode.
+    - `generate_debug`: render scalar unit suffix without angle brackets (`... as f64 in s`).
+    - `format_dynamic_array_json`: omit `"unit"` when the array is unitless; use bare unit text (already bare).
+    - `#unit of`: return the bare unit (`s`, `m/s`, `K³`) rather than `<s>`.
+    - Replace the internal-descriptor fallback for `binary` (`value_to_text_ptr` and every composite printer path: struct fields, enum payloads, arrays, future lexicons) with the `binary object N (M bytes)` placeholder and a per-print visitor counter/dedup table; keep `write` values-only and `debug` `type`/`unit` metadata for binary fields.
+    - Update `doc/lale.md` (Composite Type Formatting table and examples, unit-query examples, binary display format) and `examples/complex.lale` expectations/comments as needed.
+    - This shared formatter is the basis for the future lexicon pretty printer; it is not part of the LDP-0005 1.0.0 contract.
+
+    #### Tests
+    - `write samples[1]` contains no `"type"` or `"unit"` keys, prints bare field values (`"x": 1`), and is valid single-brace JSON-shaped output.
+    - `debug samples[1]` contains `"type"` and `"unit": "s"` where applicable; unitless fields omit `"unit"`.
+    - `debug p⃗` has `"unit": "m/s"` and `debug Δt` renders `... as f64 in s`.
+    - Unitless array debug omits `"unit"`.
+    - `type Attachment` with a `binary` field prints `binary object 1 (4 bytes)` (and the same in enum payloads/arrays/lexicon values); output contains no `"ptr"`, no nested `"binary"` descriptor, and no raw bytes.
+    - Equal binary contents share a label within one print, and the counter resets across prints.
+    - `#unit of` expectations updated to bare units (`m`, `m/s`, `K`, `K³`, ...).
+    - Existing struct/composite JSON tests pass with corrected braces and unit placement.
+
+    #### Effort
+
+    Small–Medium (~1–2 d).
+
+    #### Depends on
+
+    None. Must land before the Lale 1.0.0 release; do not start while LDP-0007 implementation is in progress.
+
+31. **[T-060] `text` payload of an enum nested inside another enum leaks at scope exit**
+
+    #### Status
+
+    🔴 Not started — discovered while implementing T-044 write-through bindings
+    (2026-12-21); pre-existing in the T-054 text cleanup pass.
+
+    #### Source
+
+    `src/ir_gen.rs` (`collect_text_allocas`, `collect_text_field_paths`, the enum
+    arm that emits per-variant leaf paths) and the text auto-free pass
+    (`emit_text_data_auto_free`, `emit_owned_text_destroy`).
+
+    #### Problem
+
+    `collect_text_field_paths` walks struct fields and optional payloads with a
+    static field path. When it meets an enum type it looks up the enum's own
+    struct definition, which contains only `i64` word slots, so it reports no
+    leaves and never enters the nested enum's variants. A `text` payload of an
+    enum nested inside an outer enum variant therefore is never collected by
+    the scope-exit text pass and leaks:
+
+    ```lale
+    enum Inner
+        Empty
+        Tag(text)
+    end enum
+
+    enum Outer
+        None
+        Wrap(Inner)
+    end enum
+
+    fn check() returns nothing
+        var o as Outer = Wrap(Inner.Tag("hello"))
+        write "done"
+    end fn
+
+    check()
+    ```
+
+    The run prints `done` and reports `HEAP LEAK: 1 allocation(s) not freed`
+    (the 6-byte `hello` buffer). The leak is in destruction, not construction:
+    `o` constructs, copies, and switches correctly, and an array or lexicon
+    payload nested the same way is destroyed through the typed enum destructor;
+    only the separate `text` pass misses the leaf. The same applies when the
+    nested enum sits behind a struct field of an outer variant.
+
+    #### Fix
+
+    Let the enum text collection model a nested enum at runtime instead of
+    flattening it into a static field path. Recursively compute the maximum
+    leaf count for each variant field (an ordinary struct/optional contributes
+    its leaves, a nested enum contributes the maximum over its own variants),
+    allocate that many null-initialized slots, and have each outer variant
+    branch emit the nested enum dispatch — loading the nested variant value and
+    storing its leaf pointers into the reserved slot range — before falling
+    through to the shared done block. Keep the existing null slot for a variant
+    with no text and keep `emit_owned_text_destroy` using the same traversal so
+    reassignment and scope exit stay symmetric.
+
+    #### Tests
+    - The example above reports no `HEAP LEAK` and prints `done`.
+    - Two nested variants carrying different numbers of `text` fields release
+      every buffer exactly once.
+    - A nested enum with no text variant keeps the null-slot path a no-op.
+    - Reassigning a `text` inside a nested enum through a switch binding
+      releases both the old and the new buffer at exit.
+    - `--roundtrip` variant.
+
+    #### Effort
+
+    Small–Medium (~1–2 d), including the recursion and regression tests.
+
+    #### Depends on
+
+    Nothing. Extends [T-044]'s enum payload work and [T-054]'s text-leaf
+    collection.
 
 ---
 
@@ -2493,7 +2651,7 @@ unique name in the database for a `fn` definition that lacks a `fn signature` (e
    `atexit`), whose callback types have no Lale function definition to synthesize a name from;
    the type must be written structurally regardless.
 3. **The name adds no safety, and a timestamp breaks determinism.** What makes `call` safe is
-   the signature — already in the database for every function — not a unique handle. A
+   the signature — already in the database for every function — not a unique identifier. A
    timestamp is non-deterministic (breaking reproducible and incremental builds); a _stable_
    name would have to be derived from the signature, which is just the structural type again.
 
@@ -3408,14 +3566,16 @@ register.
 stack (thread-local `CALL_STACK` in `src/interpreter.rs`). The remaining work is source-level:
 breakpoints, single-stepping, and watch expressions, consistent between interpreter and AOT.
 
-**Read-only reference (item 8).** Lale's by-value default leaves a gap: `ref`
-parameters are mutable, with no way to promise read-only access. Rather than a `const ref`
-keyword (rejected — Lale infers constness from SSA), a read-only reference is
-**compiler-inferred**: a `ref` parameter that is never written (directly or through a
-field/element) is treated as read-only, for optimization and possibly a lint. Open questions:
+**Read-only reference (item 8).** Lale has a declared read-only capability
+(`readonly ref of T`), but its by-value default leaves a gap for optimization:
+a `ref of T` parameter is treated as writable even when the function never
+writes through it. Rather than a `const ref` keyword (rejected — Lale infers
+constness from SSA), a read-only reference would be **compiler-inferred**: a
+`ref of T` parameter that is never written (directly or through a field/element)
+is treated as read-only, for optimization and possibly a lint. Open questions:
 detection (given nested writes and aliasing), enforcement (reject writes vs. only use the
-fact), and surfacing (how the inferred property is shown, and how it composes with `copy` and
-`ref`).
+fact), and surfacing (how the inferred property is shown, and how it composes with `copy`
+and the declared `readonly ref of T`).
 
 **Package hub (item 9).** The `hub` origin and the `version` clause land in
 2.0.0, not 1.0.0: 1.0.0 ships `std` and `local` only, both versionless and file-based (a dotted
@@ -3593,7 +3753,7 @@ work stretches this proportionally. The two largest risks are literal context-ty
 (`3 + 4i` under a `c64` context) and the lvalue analysis for `real of`/`imaginary of`; the
 AOT figure depends on the maturity of the still-future 1.0.0 AOT backend.
 
-### [T-038] Dynamic arrays and whole-range references — implementation tracking
+### [T-038] Dynamic arrays and general references — implementation tracking
 
 This entry tracks the implementation of the approved dynamic-array design. The design
 record is `doc/proposals/LDP-0003-dynamic-arrays-and-views.md`; its §7 is the
@@ -3620,12 +3780,14 @@ LDP-0003 §3.3).
 
 #### Scope
 
-1.0.0 ships owned dynamic arrays (`array of T`) and whole-range references (`ref of T`,
-`ref to x`, `readonly`, `copy of x`), plus `inline` fields and the FFI ownership modes
-(`ref`/`copy`/`readonly ref`). Ranged views (`view of T`, `xs[a to b]`) are
-deferred to 2.0.0; `may fail` and reference-liveness (`drop r`) to 1.1. The
-best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
-(implemented).
+1.0.0 ships owned dynamic arrays (`array of T`) and general references (`ref of T`
+over every value type except another reference or a view; `ref to x`, `readonly`,
+`copy of x`, `value at`), with no parameter pass modes (every parameter by value;
+`copy` is a definition-site annotation only and callers write `ref to x`), plus
+`inline` fields and the FFI ownership modes (`ref`/`copy`/`readonly ref`). Ranged
+views (`view of T`, `xs[a to b]`) are deferred to 2.0.0; `may fail` and
+reference-liveness (`drop r`) to 1.1. The best-effort §6.1.3 stack lowering is an
+optimisation, never a semantic promise (implemented).
 
 #### Progress
 
@@ -3633,6 +3795,12 @@ best-effort §6.1.3 stack lowering is an optimisation, never a semantic promise
   semantic analysis, descriptor IR type, interpreter memory model.
 - ✅ References and resizing: `ref of T` / `ref to x` / `readonly` / `copy of`, the escape
   rule, `inline` fields, `grow` / `shrink`, optional initialisers.
+- ✅ General references and no pass modes (LDP-0012, LDP-0013): `ref of T` covers every
+  value type except another reference or a view; optional targets; `ref to` literals are
+  `readonly`; `value at` / `unsafe value at`; `copy of` for all value types; `ref of lexicon`
+  and `readonly ref of lexicon` reference receivers with the operation-scoped origin-slot
+  freeze (LDP-0005 rev 38); every parameter is passed by value, `copy` is a definition-site
+  annotation only, and callers write `ref to x`.
 - ✅ FFI import side: `ref` / `copy` / `readonly ref` parameters and returns,
   two-layer boundary, module globals and arrays across modules.
 - ✅ Array operators: element-wise arithmetic, scalar × array, deep equality,

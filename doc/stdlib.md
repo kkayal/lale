@@ -6,6 +6,8 @@
 
 This document is a comprehensive guide to the Lale standard library for users. It starts with tutorial examples and progresses to detailed API reference.
 
+> **Terminology:** Terms in this reference follow the [Lale Terminology](terminology.md) guide, the project’s terminology standard for Lale documents. For an illustrated explanation of the lower-level Lale terms used here — variable, binding, storage slot, descriptor, reference, origin, copy, and move — read it. The terminology guide is non-normative for language rules; the normative specifications and this reference remain authoritative.
+
 ---
 
 ## Table of Contents
@@ -90,13 +92,14 @@ File operations are in the file_io module (POSIX systems only):
 use openFile, readFile, writeFile, closeFile from std.file_io
 
 // Write to a file
-var fd as i32 = openFile("output.txt", "w")
-if fd < 0 as i32
+var fd_opt as i32? = openFile(ref to "output.txt", ref to "w")
+when fd_opt has no value
   write "Error: could not create file"
-  return
-end if
+  exit program 1
+end when
+var fd as i32 = value of fd_opt
 
-var written as i64 = writeFile(fd, "Hello, file!")
+var written as i64 = writeFile(fd, ref to "Hello, file!")
 var close_result as i32 = closeFile(fd)
 
 write "File written successfully"
@@ -192,11 +195,12 @@ Deviation magnitude: 3.14
   use openFile, readFile, closeFile from std.file_io
 
   // Open file for reading
-  var fd as i32 = openFile("data.txt", "r")
-  if fd < 0 as i32
+  var fd_opt as i32? = openFile(ref to "data.txt", ref to "r")
+  when fd_opt has no value
     write "Error: file not found"
-    return
-  end if
+    exit program 1
+  end when
+  var fd as i32 = value of fd_opt
 
   // Read up to 1024 bytes
   var content as text = readFile(fd, 1024 as i64)
@@ -214,15 +218,16 @@ Deviation magnitude: 3.14
   use openFile, writeFile, closeFile from std.file_io
 
   // Create/truncate file for writing
-  var fd as i32 = openFile("output.txt", "w")
-  if fd < 0 as i32
+  var fd_opt as i32? = openFile(ref to "output.txt", ref to "w")
+  when fd_opt has no value
     write "Error: could not create file"
-    return
-  end if
+    exit program 1
+  end when
+  var fd as i32 = value of fd_opt
 
   // Write data
-  var written as i64 = writeFile(fd, "Line 1\n")
-  var written2 as i64 = writeFile(fd, "Line 2\n")
+  var written as i64 = writeFile(fd, ref to "Line 1\n")
+  var written2 as i64 = writeFile(fd, ref to "Line 2\n")
   var close_result as i32 = closeFile(fd)
 
   write "File written successfully"
@@ -236,14 +241,15 @@ Deviation magnitude: 3.14
   use openFile, writeFile, closeFile from std.file_io
 
   // Open file in append mode
-  var fd as i32 = openFile("log.txt", "a")
-  if fd < 0 as i32
+  var fd_opt as i32? = openFile(ref to "log.txt", ref to "a")
+  when fd_opt has no value
     write "Error: could not open file"
-    return
-  end if
+    exit program 1
+  end when
+  var fd as i32 = value of fd_opt
 
   // Append a line
-  var written as i64 = writeFile(fd, "[INFO] Application started\n")
+  var written as i64 = writeFile(fd, ref to "[INFO] Application started\n")
   var close_result as i32 = closeFile(fd)
 
   write "Log entry written"
@@ -301,17 +307,21 @@ These functions are in the **core** module (`stdlib/src/core.lale`). Import them
 
 ##### Functions
 
-- `parse_float(input: text) -> f64?` — Parse a string to a 64-bit float. Returns nothing on empty input.
-- `parse_int(input: text) -> i64?` — Parse a string to a signed 64-bit integer (base 10). Returns nothing on empty input.
-- `parse_uint(input: text) -> u64?` — Parse a string to an unsigned 64-bit integer (base 10). Returns nothing on empty input.
+- `parse_float(input: readonly ref of text) -> f64?` — Parse a string to a 64-bit float. Returns nothing on empty input.
+- `parse_int(input: readonly ref of text) -> i64?` — Parse a string to a signed 64-bit integer (base 10). Returns nothing on empty input.
+- `parse_uint(input: readonly ref of text) -> u64?` — Parse a string to an unsigned 64-bit integer (base 10). Returns nothing on empty input.
 
 ##### Signature
 
 ```lale
-export fn parse_float(input as text) returns f64?
-export fn parse_int(input as text) returns i64?
-export fn parse_uint(input as text) returns u64?
+export fn parse_float(input as readonly ref of text) returns f64?
+export fn parse_int(input as readonly ref of text) returns i64?
+export fn parse_uint(input as readonly ref of text) returns u64?
 ```
+
+The input is a `readonly ref of text`; call with `ref to x` for a variable or
+`ref to "literal"` for a string literal. The parser only reads the string, so a
+string is never copied.
 
 ##### Behavior
 
@@ -328,7 +338,7 @@ export fn parse_uint(input as text) returns u64?
 use parse_float from std.core
 
 read userInput as text                    // read line from stdin
-var val as f64? = parse_float(userInput)
+var val as f64? = parse_float(ref to userInput)
 if val has value
     var num as f64 = value of val         // safe unwrap
     write "Parsed: {num}"
@@ -340,7 +350,7 @@ end if
 For attaching physical units to parsed values, multiply by a unit literal:
 
 ```lale
-var raw as f64 = value of parse_float(userInput)
+var raw as f64 = value of parse_float(ref to userInput)
 var m as f64 in <kg> = raw * (1.0 <kg>)       // unitless → <kg>
 ```
 
@@ -368,35 +378,36 @@ File operations follow the pattern: open → read/write → seek → close
 
 ##### Available Functions
 
-- `openFile(path: text, mode: text) -> i32` — Open a file
+- `openFile(path: readonly ref of text, mode: readonly ref of text) -> i32?` — Open a file
 - `readFile(fd: i32, count: i64) -> text` — Read bytes from file
-- `writeFile(fd: i32, data: text) -> i64` — Write string to file
+- `writeFile(fd: i32, data: readonly ref of text) -> i64` — Write string to file
+- `writeBytes(fd: i32, data: readonly ref of binary) -> i64` — Write binary data to file
 - `closeFile(fd: i32) -> i32` — Close file descriptor
 - `seekFile(fd: i32, offset: i64, whence: i32) -> i64` — Seek to position
 
 #### Opening Files
 
-##### Function `openFile(path: text, mode: text) -> i32`
+##### Function `openFile(path: readonly ref of text, mode: readonly ref of text) -> i32?`
 
 ##### Parameters
 
-- `path` — File path (string)
-- `mode` — One of: `"r"` (read), `"w"` (write, truncate), `"a"` (append), `"rw"` (read+write)
+- `path` — File path (a `readonly ref of text`; call with `ref to`)
+- `mode` — One of: `"r"` (read), `"w"` (write, truncate), `"a"` (append), `"rw"` (read+write); a `readonly ref of text`
 
 ##### Returns
 
-- `>= 0` — File descriptor (success)
-- `-1` — Error (file not found, permission denied, etc.)
+- present optional with `>= 0` — File descriptor (success)
+- absent optional (`nothing`) — Error (file not found, permission denied, etc.)
 
 ##### Signature
 
 ```lale
-export fn openFile(path as text, mode as text) returns i32
+export fn openFile(path as readonly ref of text, mode as readonly ref of text) returns i32?
 ```
 
 ##### Behavior
 
-- `"r"` — Open existing file for reading. Returns -1 if file doesn't exist.
+- `"r"` — Open existing file for reading. Returns nothing if file doesn't exist.
 - `"w"` — Create new file or truncate existing. Always succeeds (creates if needed).
 - `"a"` — Open for appending. Creates file if doesn't exist.
 - `"rw"` — Open for both reading and writing. Creates if doesn't exist.
@@ -407,11 +418,12 @@ export fn openFile(path as text, mode as text) returns i32
 ```lale
 use openFile, closeFile from std.file_io
 
-var fd as i32 = openFile("config.txt", "r")
-if fd < 0 as i32
+var fd_opt as i32? = openFile(ref to "config.txt", ref to "r")
+when fd_opt has no value
   write "Error: cannot open config.txt"
-  return
-end if
+  exit program 1
+end when
+var fd as i32 = value of fd_opt
 
 // File is now open, use fd for read/write operations
 
@@ -462,11 +474,12 @@ export fn readFile(fd as i32, count as i64) returns text
 ```lale
 use openFile, readFile, closeFile from std.file_io
 
-  var fd as i32 = openFile("data.txt", "r")
-  if fd < 0 as i32
+  var fd_opt as i32? = openFile(ref to "data.txt", ref to "r")
+  when fd_opt has no value
     write "Cannot open file"
-    return
-  end if
+    exit program 1
+  end when
+  var fd as i32 = value of fd_opt
 
   // Read up to 512 bytes
   var content as text = readFile(fd, 512 as i64)
@@ -484,12 +497,12 @@ use openFile, readFile, closeFile from std.file_io
 
 #### Writing Files
 
-##### Function `writeFile(fd: i32, data: text) -> i64`
+##### Function `writeFile(fd: i32, data: readonly ref of text) -> i64`
 
 ##### Parameters
 
 - `fd` — File descriptor from `openFile()`
-- `data` — String data to write
+- `data` — String data to write (a `readonly ref of text`; call with `ref to`)
 
 ##### Returns
 
@@ -499,7 +512,7 @@ use openFile, readFile, closeFile from std.file_io
 ##### Signature
 
 ```lale
-export fn writeFile(fd as i32, data as text) returns i64
+export fn writeFile(fd as i32, data as readonly ref of text) returns i64
 ```
 
 ##### Behavior
@@ -514,17 +527,18 @@ export fn writeFile(fd as i32, data as text) returns i64
 ```lale
 use openFile, writeFile, closeFile from std.file_io
 
-var fd as i32 = openFile("output.txt", "w")
-if fd < 0 as i32
+var fd_opt as i32? = openFile(ref to "output.txt", ref to "w")
+when fd_opt has no value
   write "Cannot create file"
-  return
-end if
+  exit program 1
+end when
+var fd as i32 = value of fd_opt
 
 var line1 as text = "First line\n"
 var line2 as text = "Second line\n"
 
-var written1 as i64 = writeFile(fd, line1)
-var written2 as i64 = writeFile(fd, line2)
+var written1 as i64 = writeFile(fd, ref to line1)
+var written2 as i64 = writeFile(fd, ref to line2)
 
 if written1 > 0 as i64 and written2 > 0 as i64
   write "Success: wrote {written1} and {written2} bytes"
@@ -572,12 +586,13 @@ Always close files to ensure data is written and resources are freed.
 ```lale
 use openFile, writeFile, closeFile from std.file_io
 
-var fd as i32 = openFile("data.txt", "w")
-if fd < 0 as i32
-  return
-end if
+var fd_opt as i32? = openFile(ref to "data.txt", ref to "w")
+when fd_opt has no value
+  exit program 1
+end when
+var fd as i32 = value of fd_opt
 
-var written as i64 = writeFile(fd, "Important data\n")
+var written as i64 = writeFile(fd, ref to "Important data\n")
 
 // Always close the file
 var close_result as i32 = closeFile(fd)
@@ -630,10 +645,11 @@ export fn seekFile(fd as i32, offset as i64, whence as i32) returns i64
 ```lale
 use openFile, readFile, seekFile, closeFile, SEEK_SET, SEEK_END from std.file_io
 
-  var fd as i32 = openFile("file.txt", "r")
-  if fd < 0 as i32
-   return
-  end if
+  var fd_opt as i32? = openFile(ref to "file.txt", ref to "r")
+  when fd_opt has no value
+    exit program 1
+  end when
+  var fd as i32 = value of fd_opt
 
   // Read first 10 bytes
   var header as text = readFile(fd, 10 as i64)
@@ -650,6 +666,50 @@ use openFile, readFile, seekFile, closeFile, SEEK_SET, SEEK_END from std.file_io
   write "File size: {eof_pos}"
 
   var close_result as i32 = closeFile(fd)
+```
+
+---
+
+#### Writing Binary Files
+
+##### Function `writeBytes(fd: i32, data: readonly ref of binary) -> i64`
+
+##### Parameters
+
+- `fd` — File descriptor from `openFile()`
+- `data` — Binary data to write (a `readonly ref of binary`; call with `ref to`)
+
+##### Returns
+
+- `>= 0` — Number of bytes written
+- `-1` — Error
+
+##### Signature
+
+```lale
+export fn writeBytes(fd as i32, data as readonly ref of binary) returns i64
+```
+
+##### Behavior
+
+- Writes the entire binary payload at the current position
+- Advances the file position by the bytes written
+- Returns -1 if the descriptor is invalid or an I/O error occurs
+
+##### Example
+
+```lale
+use openFile, writeBytes, closeFile from std.file_io
+
+var payload as binary = binary(__lale_malloc(4 as u64), 4 as u64)
+unsafe value at payload.ptr = 0x41 as u8
+var fd_opt as i32? = openFile(ref to "data.bin", ref to "w")
+when fd_opt has no value
+  exit program 1
+end when
+var fd as i32 = value of fd_opt
+var written as i64 = writeBytes(fd, ref to payload)
+var close_result as i32 = closeFile(fd)
 ```
 
 ---
@@ -697,13 +757,14 @@ The Lale standard library uses **return-based error handling** (no exceptions).
 
 All stdlib functions that can fail return explicit error indicators:
 
-| Function      | Success                            | Failure               |
-| ------------- | ---------------------------------- | --------------------- |
-| `openFile()`  | fd >= 0                            | fd == -1              |
-| `readFile()`  | non-empty string (or empty at EOF) | empty string on error |
-| `writeFile()` | bytes written > 0                  | returns -1            |
-| `closeFile()` | returns 0                          | returns -1            |
-| `seekFile()`  | position >= 0                      | returns -1            |
+| Function       | Success                            | Failure               |
+| -------------- | ---------------------------------- | --------------------- |
+| `openFile()`   | present optional with fd >= 0      | absent optional       |
+| `readFile()`   | non-empty string (or empty at EOF) | empty string on error |
+| `writeFile()`  | bytes written > 0                  | returns -1            |
+| `writeBytes()` | bytes written > 0                  | returns -1            |
+| `closeFile()`  | returns 0                          | returns -1            |
+| `seekFile()`   | position >= 0                      | returns -1            |
 
 ### Error Checking Pattern
 
@@ -712,11 +773,12 @@ Always check return values before proceeding:
 ```lale
 use openFile, closeFile from std.file_io
 
-var fd as i32 = openFile("data.txt", "r")
-if fd < 0 as i32
+var fd_opt as i32? = openFile(ref to "data.txt", ref to "r")
+when fd_opt has no value
   write "Error: could not open file"
-  return
-end if
+  exit program 1
+end when
+var fd as i32 = value of fd_opt
 
 // File is open, safe to use
 
@@ -730,7 +792,7 @@ end if
 
 #### File I/O Errors
 
-- `openFile()` returns -1 if:
+- `openFile()` returns `nothing` if:
   - File doesn't exist (mode "r")
   - Permission denied
   - Path is invalid
@@ -763,13 +825,14 @@ When operations fail, decide whether to:
 use openFile, writeFile, closeFile from std.file_io
 
 fn saveData(filename as text, data as text) returns bool
-    var fd as i32 = openFile(filename, "w")
-    if fd < 0 as i32
+    var fd_opt as i32? = openFile(ref to filename, ref to "w")
+    when fd_opt has no value
         // Abort: return failure indicator
         return false
-    end if
+    end when
+    var fd as i32 = value of fd_opt
 
-    var written as i64 = writeFile(fd, data)
+    var written as i64 = writeFile(fd, ref to data)
     var close_result as i32 = closeFile(fd)
 
     if written < 0 as i64 or close_result != 0 as i32
@@ -817,10 +880,11 @@ use all from std.full
   use openFile, readFile, writeFile, closeFile from std.file_io
 
   fn read_config() returns text
-    var fd as i32 = openFile("config.txt", "r")
-    if fd < 0 as i32
+    var fd_opt as i32? = openFile(ref to "config.txt", ref to "r")
+    when fd_opt has no value
         return ""
-    end if
+    end when
+    var fd as i32 = value of fd_opt
     var content as text = readFile(fd, 1024 as i64)
     var _ as i32 = closeFile(fd)
     return content
@@ -996,21 +1060,22 @@ write "2^8 = {p}"
 
 #### Core Library Functions (core.lale — always loaded)
 
-| Function        | Signature                  | Returns | Notes                             |
-| --------------- | -------------------------- | ------- | --------------------------------- |
-| `parse_float()` | `parse_float(input: text)` | `f64?`  | Nothing on empty/invalid input    |
-| `parse_int()`   | `parse_int(input: text)`   | `i64?`  | Nothing on empty/invalid/non-int  |
-| `parse_uint()`  | `parse_uint(input: text)`  | `u64?`  | Nothing on empty/invalid/negative |
+| Function        | Signature                                  | Returns | Notes                             |
+| --------------- | ------------------------------------------ | ------- | --------------------------------- |
+| `parse_float()` | `parse_float(input: readonly ref of text)` | `f64?`  | Nothing on empty/invalid input    |
+| `parse_int()`   | `parse_int(input: readonly ref of text)`   | `i64?`  | Nothing on empty/invalid/non-int  |
+| `parse_uint()`  | `parse_uint(input: readonly ref of text)`  | `u64?`  | Nothing on empty/invalid/negative |
 
 #### File I/O Functions (POSIX only)
 
-| Function      | Signature                                     | Returns | Error |
-| ------------- | --------------------------------------------- | ------- | ----- |
-| `openFile()`  | `openFile(path: text, mode: text)`            | `i32`   | -1    |
-| `readFile()`  | `readFile(fd: i32, count: i64)`               | `text`  | ""    |
-| `writeFile()` | `writeFile(fd: i32, data: text)`              | `i64`   | -1    |
-| `closeFile()` | `closeFile(fd: i32)`                          | `i32`   | -1    |
-| `seekFile()`  | `seekFile(fd: i32, offset: i64, whence: i32)` | `i64`   | -1    |
+| Function       | Signature                                                          | Returns | Error     |
+| -------------- | ------------------------------------------------------------------ | ------- | --------- |
+| `openFile()`   | `openFile(path: readonly ref of text, mode: readonly ref of text)` | `i32?`  | `nothing` |
+| `readFile()`   | `readFile(fd: i32, count: i64)`                                    | `text`  | ""        |
+| `writeFile()`  | `writeFile(fd: i32, data: readonly ref of text)`                   | `i64`   | -1        |
+| `writeBytes()` | `writeBytes(fd: i32, data: readonly ref of binary)`                | `i64`   | -1        |
+| `closeFile()`  | `closeFile(fd: i32)`                                               | `i32`   | -1        |
+| `seekFile()`   | `seekFile(fd: i32, offset: i64, whence: i32)`                      | `i64`   | -1        |
 
 #### File I/O Constants
 
@@ -1057,18 +1122,20 @@ write "Sum of absolute values: {sum}"
   use openFile, readFile, writeFile, closeFile from std.file_io
 
   fn copyFile(source as text, dest as text) returns bool
-    var in_fd as i32 = openFile(source, "r")
-    if in_fd < 0 as i32
+    var in_opt as i32? = openFile(ref to source, ref to "r")
+    when in_opt has no value
         return false
-    end if
+    end when
+    var in_fd as i32 = value of in_opt
 
-    var out_fd as i32 = openFile(dest, "w")
-    if out_fd < 0 as i32
+    var out_opt as i32? = openFile(ref to dest, ref to "w")
+    when out_opt has no value
         return false
-    end if
+    end when
+    var out_fd as i32 = value of out_opt
 
     var content as text = readFile(in_fd, 1024 as i64)
-    var written as i64 = writeFile(out_fd, content)
+    var written as i64 = writeFile(out_fd, ref to content)
 
     var close1 as i32 = closeFile(in_fd)
     var close2 as i32 = closeFile(out_fd)

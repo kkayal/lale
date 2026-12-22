@@ -112,12 +112,19 @@ use super::const_eval::{
 use super::const_value::ConstValue;
 use super::error_types::SemanticError;
 use super::expression_analysis::ExpressionAnalyzer;
+use super::lexicon_effects::{PathStep, StoragePath};
 use super::memory_safety::MemorySafetyChecker;
 use super::module_resolver::{ModuleId, ModuleResolver};
 use super::sqlite_symbol_management::{
   FnInfo, FnScopeKey, SharedStorage, SharedStorageId, SqliteSymbolManager, TypeFieldInfo, VarScope,
 };
-use super::type_compatibility::{TypeChecker, TypeInference, is_array_type_str};
+use super::type_compatibility::{
+  ReferenceTargetKind, ReferenceWrapperKind, TypeChecker, TypeInference, is_array_type_str,
+  is_lexicon_type_str, is_lexicon_type_str_through_reference, is_optional_owning_type,
+  lexicon_type_parts, parse_reference_wrapper, reference_lexicon_type_parts,
+  reference_target_is_lexicon, reference_target_is_optional, reference_target_kind,
+  reference_target_type,
+};
 use super::type_conversion::{TypeCategory, TypeValidator};
 use super::unit_computer::UnitComputer;
 use crate::unit_analysis::UnitAnalyzer;
@@ -169,29 +176,6 @@ fn numeric_literal_value(expr: &Expr) -> Option<f64> {
   }
 }
 
-/// True when `expr` names storage a `ref` parameter can alias: a variable, a
-/// field or element path, or a parenthesised form of one. A call result,
-/// literal, or conversion is a temporary and has no storage (review D1).
-fn is_addressable_storage_expr(expr: &Expr) -> bool {
-  match expr {
-    Expr::Identifier(_) => true,
-    Expr::Grouped(inner) => is_addressable_storage_expr(inner),
-    Expr::MemberAccess(member) => is_addressable_storage_expr(&member.object),
-    Expr::ArrayIndex(index) => is_addressable_storage_expr(&index.array),
-    // A string literal's bytes live in static storage for the whole program, so
-    // it is an origin a `ref` can alias — unlike a call result or an arithmetic
-    // value, whose storage dies at the end of the statement (LDP-0003 §2.1.6,
-    // §3.1.4). The call site materialises a descriptor copy, so a callee that
-    // writes through the parameter cannot corrupt the literal.
-    Expr::StringLiteral(_) => true,
-    // `copy of x` explicitly asks for an independent value, and the call owns
-    // the materialised copy. Passing it to a `ref` parameter is the documented
-    // scratch-buffer idiom: the callee's writes are meant to be discarded.
-    Expr::Unary(un) if matches!(un.operator, UnaryOp::CopyOf) => true,
-    _ => false,
-  }
-}
-
 /// Return the name of the root variable of an lvalue expression, if any.
 ///
 /// `pointer to arr[i]` / `pointer to p.field` make the whole array/struct
@@ -201,9 +185,38 @@ fn lvalue_root_name(expr: &Expr) -> Option<String> {
     Expr::Identifier(id) => Some(id.name().to_string()),
     Expr::Grouped(inner) => lvalue_root_name(inner),
     Expr::Conversion(conv) => lvalue_root_name(&conv.operand),
+    Expr::Unary(un) if matches!(un.operator, UnaryOp::RefTo) => lvalue_root_name(&un.operand),
     Expr::ArrayIndex(ai) => lvalue_root_name(&ai.array),
     Expr::MemberAccess(ma) => lvalue_root_name(&ma.object),
     _ => None,
+  }
+}
+
+/// Split a lexicon receiver type, looking through a `ref of lexicon` wrapper.
+fn lexicon_parts_with_reference(type_str: &str) -> Option<(&str, &str)> {
+  reference_lexicon_type_parts(type_str).or_else(|| lexicon_type_parts(type_str))
+}
+
+/// Diagnostic for a lexicon mutation whose receiver is not a mutable lvalue
+/// (LDP-0005 criterion 7). A by-value call result is named explicitly; a
+/// literal or other temporary expression gets the general lvalue wording.
+fn invalid_lexicon_receiver_message(container: &Expr, action: &str) -> String {
+  let mut inner = container;
+  while let Expr::Grouped(grouped) = inner {
+    inner = grouped;
+  }
+  match inner {
+    Expr::FnCallExpr(_) => format!(
+      "a by-value function-call temporary is not a valid lexicon mutation receiver; \
+       bind the result to a variable before {action}"
+    ),
+    Expr::LexiconLiteral(_) => {
+      format!("a lexicon literal is not a mutable receiver; bind it to a variable before {action}")
+    }
+    _ => format!(
+      "a lexicon mutation requires a mutable lvalue receiver (a variable, field, or array \
+       element), not a temporary; bind the value to a variable before {action}"
+    ),
   }
 }
 
@@ -375,10 +388,17 @@ fn is_float_scalar_type(ty: &str) -> bool {
 /// not own. `private` is the wrong tool here, because it would also block reads
 /// from other modules (LDP-0003 §4.2.16).
 fn is_readonly_descriptor_field(type_name: &str, field_name: &str) -> bool {
-  let type_name = type_name.trim_start_matches('%');
+  // Look through any reference/view wrapper: the descriptor belongs to the
+  // target, and writing through a reference must not fabricate it either.
+  let mut type_name = type_name.trim().trim_start_matches('%');
+  while let Some(wrapper) = parse_reference_wrapper(type_name) {
+    type_name = wrapper.target.trim().trim_start_matches('%');
+  }
   match type_name {
     "text" => matches!(field_name, "ptr" | "bytes" | "chars"),
     "binary" => matches!(field_name, "ptr" | "bytes"),
+    // A lexicon exposes only the read-only `.elements` count (LDP-0005 §2.2).
+    _ if is_lexicon_type_str(type_name) => field_name == "elements",
     // An array's address, element count, rank, shape, and spare capacity are
     // facts about the buffer it owns; assigning them would fabricate a
     // descriptor (LDP-0003 §2.1.3, §4.2.16).
@@ -445,8 +465,22 @@ fn switch_case_key(expr: &Expr, scrutinee_type: &str) -> Option<String> {
 
 /// Structurally compare two TypeName values for equality (ignoring locations).
 fn type_name_equal(a: &TypeName, b: &TypeName) -> bool {
-  if a.base_type != b.base_type || a.is_optional != b.is_optional {
+  if a.base_type != b.base_type || a.optional_depth != b.optional_depth {
     return false;
+  }
+  match (
+    &a.lexicon_key,
+    &b.lexicon_key,
+    &a.lexicon_value,
+    &b.lexicon_value,
+  ) {
+    (Some(ak), Some(bk), Some(av), Some(bv))
+      if !(type_name_equal(ak, bk) && type_name_equal(av, bv)) =>
+    {
+      return false;
+    }
+    (None, None, None, None) => {}
+    _ => return false,
   }
   if a.array_dimensions.len() != b.array_dimensions.len() {
     return false;
@@ -743,6 +777,11 @@ pub struct SemanticAnalyzer<'a> {
   platform: Platform,
   /// Current type context for assignment checking (used for literal type inference)
   current_assignment_type: Option<String>,
+  /// Declared unit context for the expression being checked (a declaration
+  /// annotation). Lexicon literal entry units are checked against it so every
+  /// entry carries the declared unit, not only the first (LDP-0005 §2,
+  /// criterion 20).
+  current_assignment_unit: Option<ExprUnit>,
   /// T? variables defined in the current function scope (name → definition location).
   /// Used to detect unchecked optional values — variables of type T? that are never
   /// tested with `has value` / `has no value` before leaving scope.
@@ -812,7 +851,16 @@ pub struct SemanticAnalyzer<'a> {
   /// the current function. Overwriting such a sub-object would leave the
   /// reference dangling, so it is an element-level freeze (LDP-0003 §3.1.4,
   /// §8.1.2). The whole-variable case lives in `frozen_roots`.
-  frozen_paths: Vec<FrozenPath>,
+  frozen_paths: Vec<StoragePath>,
+  /// Lexicon traversals currently being analyzed (LDP-0005 §3.5). Each records
+  /// the traversed variable's root name and the traversal header location, so a
+  /// direct structural mutation inside the body can name both sites.
+  active_traversals: Vec<ActiveTraversal>,
+  /// Lexicon mutations whose receiver is frozen while their operands are
+  /// evaluated (LDP-0005 §2.2.1, criteria 9 and 51). A call visited while a
+  /// context is active is rejected when its summary could replace a frozen
+  /// path.
+  active_receiver_freezes: Vec<ActiveReceiverFreeze>,
   /// Writes into long-lived storage (module globals and suite variables) seen so
   /// far in this module. They are checked after the module is fully visited,
   /// because a write may sit in a function visited after the borrow
@@ -822,10 +870,6 @@ pub struct SemanticAnalyzer<'a> {
   /// module's mutation set is complete; a borrow of a mutable global is a
   /// compile error.
   shared_borrows: Vec<SharedBorrow>,
-  /// Names of `ref` (alias) parameters in the current function. A `ref`
-  /// parameter aliases the caller's storage: it may mutate elements but may not
-  /// be rebound or returned (LDP-0003 §8.1.2).
-  ref_params: std::collections::HashSet<String>,
   /// Function-local variables currently eligible for the count-never-changes
   /// stack lowering (LDP-0003 §6.1.3). Cleared for a variable as soon as a
   /// resize, whole-variable write, or escaping use is seen. Mirrors the
@@ -884,10 +928,58 @@ pub struct SemanticAnalyzer<'a> {
 /// `terminated` records that the path has already left the function, which is
 /// what lets conditional moves join correctly: a branch that returns does not
 /// constrain the state after the construct.
+///
+/// `nonempty_lexicons` holds the local lexicon variables currently known to
+/// hold at least one entry (initialized from a non-empty literal and not
+/// mutated since). The traversal definite-initialization rule uses this proof
+/// (LDP-0005 criterion 30); because it is part of the flow state it joins
+/// across branches by intersection, so a proof established in only one branch
+/// does not survive the construct.
 #[derive(Debug, Clone, Default)]
 struct FlowState {
   moved: std::collections::HashSet<String>,
   terminated: bool,
+  nonempty_lexicons: std::collections::HashSet<String>,
+  /// The storage origin of each reference-typed binding along the current
+  /// linear path (LDP-0013 §3.1.4, LDP-0005 rev 38). A known origin is a
+  /// concrete storage path; a reference parameter or an unknown reference
+  /// keeps its root identity; anything else is `Unknown`. Branch joins keep a
+  /// binding only when every live path agrees, so a conflicting rebinding
+  /// becomes `Unknown` (conservative).
+  reference_origins: std::collections::HashMap<String, ReferenceOrigin>,
+}
+
+/// What a target path visits while walking its declared type through possible
+/// reference wrappers (assignment/compound/resize checks).
+#[derive(Debug, Clone, Default)]
+struct PathWalk {
+  declared_root_type: Option<String>,
+  final_type: Option<String>,
+  /// Type of the aggregate whose field is the final target segment, when the
+  /// target ends in a field access (used for descriptor read-only checks).
+  owner_type_before_last_field: Option<String>,
+  /// A write through a `readonly ref` holder was seen somewhere in the path.
+  readonly_deref: bool,
+  /// An optional reference target was projected through (`ref of T?`).
+  optional_ref_deref: bool,
+  /// A count-carrying reference was dereferenced while selecting the target.
+  count_carrying_ref_deref: bool,
+  /// Any reference wrapper was dereferenced.
+  dereferenced_reference: bool,
+}
+
+/// Where a reference-typed binding points, as far as the analyzer can prove.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReferenceOrigin {
+  /// A concrete storage path (`var r = ref to origin`).
+  Path(StoragePath),
+  /// An unknown origin whose identity follows a specific reference parameter
+  /// (or an alias copied from one). Distinct roots stay distinct; copies keep
+  /// the same identity.
+  UnknownRoot(String),
+  /// An unknown origin that cannot be tied to one root (for example a
+  /// reference read out of a struct field).
+  Unknown,
 }
 
 /// A `var copy as array of T = seed` declaration whose fold depends on `seed`
@@ -956,82 +1048,134 @@ enum OptionalPayloadKind {
   Aggregate,
 }
 
-/// A sub-object a live reference points at: the origin's root variable plus its
-/// field and index chain (LDP-0003 §3.1.4 “Freeze”, §8.1.2).
-///
-/// `fields` and `indices` mirror the split an assignment target already carries
-/// (`assign.target.node` minus the root, and `assign.indices`), so comparing a
-/// write against a frozen path needs no re-parsing. An index is `None` when it
-/// is not a compile-time constant; a `None` conservatively matches any element.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FrozenPath {
-  root: String,
-  fields: Vec<String>,
-  indices: Vec<Option<u64>>,
+/// A traversal header currently enclosing the statement being analyzed.
+#[derive(Clone)]
+struct ActiveTraversal {
+  /// Storage paths that identify the traversed lexicon and its containing
+  /// storage (reference variable, origin, containing array).
+  paths: Vec<StoragePath>,
+  /// Display name of the traversed receiver, for the diagnostic.
+  display: String,
+  /// The lexicon type being traversed (through any reference wrapper).
+  lexicon_type: String,
+  /// True when the receiver is a reference whose origin is not statically
+  /// known (a reference parameter or an unknown reference variable).
+  unknown_origin: bool,
+  /// Unknown reference-root identities that denote the traversed receiver
+  /// (e.g. a reference parameter and copies of it).
+  unknown_identities: Vec<String>,
+  /// Location of the `loop over` header, for the diagnostic.
+  location: SourceLocation,
 }
 
-impl FrozenPath {
-  /// The path a `ref to <expr>` operand designates, when it is a stored lvalue:
-  /// a variable, a member chain, or an index chain over one.
-  fn of_origin(expr: &Expr) -> Option<Self> {
+impl ActiveTraversal {
+  /// Root name used in diagnostics (`lex`, `arr`, `r`).
+  fn root(&self) -> &str {
+    self
+      .paths
+      .first()
+      .map(|path| path.root.as_str())
+      .unwrap_or(self.display.as_str())
+  }
+}
+
+/// A lexicon mutation whose receiver is frozen while its key/value operands are
+/// evaluated (LDP-0005 §2.2.1, criteria 9 and 51).
+#[derive(Debug, Clone)]
+struct ActiveReceiverFreeze {
+  /// The operation name for diagnostics: `"lexicon assignment"` or
+  /// `"lexicon removal"`.
+  operation: &'static str,
+  /// Where the mutation statement is, so a violation names the operation.
+  location: SourceLocation,
+  /// Frozen storage paths. A replacement write that overwrites any of them
+  /// while the context is active is a freeze violation.
+  paths: Vec<FrozenReceiverPath>,
+  /// Unknown reference origins that conservatively freeze any slot of the
+  /// same target type (LDP-0005 rev 38, criterion 46/51).
+  unknown_origins: Vec<UnknownFrozenOrigin>,
+}
+
+/// One frozen path of a mutation receiver, with its diagnostic label.
+#[derive(Debug, Clone)]
+struct FrozenReceiverPath {
+  path: StoragePath,
+  /// For diagnostics: `"receiver 'lex'"`, `"outer array 'arr'"`, or
+  /// `"captured element 'arr[i]'"`.
+  label: String,
+  /// Declared type of the frozen storage (for same-target-type aliasing).
+  target_type: Option<String>,
+}
+
+/// One unknown-origin reference receiver: a replacement of any slot of this
+/// target type could replace the frozen origin slot.
+#[derive(Debug, Clone)]
+struct UnknownFrozenOrigin {
+  target_type: String,
+  /// Diagnostic label, e.g. `"origin storage slot of receiver 'r'"`.
+  label: String,
+}
+
+/// The receiver path of a lexicon mutation, decomposed for freezing.
+struct ReceiverPaths {
+  /// The full path of the receiver object (the captured element for a
+  /// compound receiver).
+  full: StoragePath,
+  /// The array paths that must be frozen from the start of receiver
+  /// evaluation for a compound receiver (one per index selection). Empty for
+  /// a simple receiver.
+  arrays: Vec<(StoragePath, String)>,
+  /// Source spelling of the full receiver expression.
+  display: String,
+}
+
+impl ReceiverPaths {
+  /// Decompose a mutation receiver expression. Returns `None` when the receiver
+  /// is not a stored path (a temporary or a read expression, which other checks
+  /// reject).
+  fn of_expr(expr: &Expr) -> Option<Self> {
     match expr {
       Expr::Identifier(id) => Some(Self {
-        root: id.name().to_string(),
-        fields: Vec::new(),
-        indices: Vec::new(),
+        full: StoragePath {
+          root: id.name().to_string(),
+          steps: Vec::new(),
+        },
+        arrays: Vec::new(),
+        display: id.name().to_string(),
       }),
-      Expr::Grouped(inner) => Self::of_origin(inner),
+      Expr::Grouped(inner) => Self::of_expr(inner),
+      Expr::Conversion(conv) => Self::of_expr(&conv.operand),
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::RefTo) => Self::of_expr(&un.operand),
       Expr::MemberAccess(member) => {
-        let mut path = Self::of_origin(&member.object)?;
-        path.fields.push(member.member.node.clone());
-        Some(path)
+        let mut base = Self::of_expr(&member.object)?;
+        base
+          .full
+          .steps
+          .push(PathStep::Field(member.member.node.clone()));
+        base.display = format!("{}.{}", base.display, member.member.node);
+        Some(base)
       }
       Expr::ArrayIndex(index) => {
-        let mut path = Self::of_origin(&index.array)?;
-        for index_expr in &index.indices {
-          path.indices.push(constant_index_value(index_expr));
+        let mut base = Self::of_expr(&index.array)?;
+        for subscript in &index.indices {
+          // The array designated before this and every earlier index must stay
+          // stable while the index is evaluated (LDP-0005 §2.2.1).
+          base.arrays.push((base.full.clone(), base.display.clone()));
+          base
+            .full
+            .steps
+            .push(PathStep::Index(constant_index_value(subscript)));
+          base.display = format!(
+            "{}[{}]",
+            base.display,
+            ExpressionAnalyzer::expr_to_string(subscript)
+          );
         }
-        Some(path)
+        Some(base)
       }
       _ => None,
     }
   }
-
-  /// True when the path names a sub-object rather than the whole variable.
-  fn is_subobject(&self) -> bool {
-    !self.fields.is_empty() || !self.indices.is_empty()
-  }
-
-  /// True when assigning `target` overwrites this referenced sub-object.
-  ///
-  /// That is the case when `target` is this path or a **prefix** of it. A longer
-  /// `target` writes *inside* the referenced object, which a reference permits
-  /// (`xs[i] = v` through `ref to xs`; a field of a referenced row). An index
-  /// matches when both are the same constant, or when either is unknown — the
-  /// conservative reading (§8.1.2).
-  fn is_overwritten_by(&self, target: &Self) -> bool {
-    self.root == target.root
-      && is_field_prefix(&target.fields, &self.fields)
-      && is_index_prefix(&target.indices, &self.indices)
-  }
-}
-
-/// True when `prefix` is a prefix of `whole` with identical field names.
-fn is_field_prefix(prefix: &[String], whole: &[String]) -> bool {
-  prefix.len() <= whole.len()
-    && prefix
-      .iter()
-      .zip(whole)
-      .all(|(prefix_field, whole_field)| prefix_field == whole_field)
-}
-
-/// True when `prefix` is a prefix of `whole` under the freeze matching rule: a
-/// known constant must match, and an unknown (`None`) index matches anything.
-fn is_index_prefix(prefix: &[Option<u64>], whole: &[Option<u64>]) -> bool {
-  prefix.len() <= whole.len()
-    && prefix.iter().zip(whole).all(|(prefix_index, whole_index)| {
-      prefix_index.is_none() || whole_index.is_none() || prefix_index == whole_index
-    })
 }
 
 /// The compile-time value of an index expression, when it has one.
@@ -1050,8 +1194,8 @@ fn constant_index_value(expr: &Expr) -> Option<u64> {
 struct SharedMutation {
   /// Which long-lived storage the write targets.
   storage: SharedStorageId,
-  /// The written path; an empty path is a whole-variable write.
-  path: FrozenPath,
+  /// The written path (through resolved reference aliases).
+  path: StoragePath,
   /// Where the write is, so the diagnostic can point at it.
   location: SourceLocation,
 }
@@ -1062,8 +1206,8 @@ struct SharedMutation {
 struct SharedBorrow {
   /// Which long-lived storage the reference points into.
   storage: SharedStorageId,
-  /// The referenced path; an empty path is the whole variable.
-  path: FrozenPath,
+  /// The referenced path (resolved through reference aliases).
+  path: StoragePath,
   /// The origin as the source wrote it (`g`, `g[2]`, `math.values`), for the
   /// diagnostic.
   display: String,
@@ -1097,6 +1241,7 @@ impl<'a> SemanticAnalyzer<'a> {
       root_file_path: None,
       platform,
       current_assignment_type: None,
+      current_assignment_unit: None,
       optional_vars_in_scope: std::collections::HashMap::new(),
       checked_optional_vars: std::collections::HashSet::new(),
       div_zero_guard_stack: Vec::new(),
@@ -1116,9 +1261,10 @@ impl<'a> SemanticAnalyzer<'a> {
       local_owned_vars: std::collections::HashMap::new(),
       frozen_roots: std::collections::HashMap::new(),
       frozen_paths: Vec::new(),
+      active_traversals: Vec::new(),
+      active_receiver_freezes: Vec::new(),
       shared_mutations: Vec::new(),
       shared_borrows: Vec::new(),
-      ref_params: std::collections::HashSet::new(),
       stack_lowerable_names: std::collections::HashSet::new(),
       flow: FlowState::default(),
       flow_entry_stack: Vec::new(),
@@ -1407,6 +1553,9 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::BoolLiteral(l) => l.location.clone(),
       Expr::StringLiteral(l) => l.location.clone(),
       Expr::ArrayLiteral(l) => l.location.clone(),
+      Expr::LexiconLiteral(l) => l.location.clone(),
+      Expr::KeyIn(k) => k.location.clone(),
+      Expr::Exists(inner) => self.expr_location(inner),
       Expr::FnCallExpr(f) => f.location.clone(),
       Expr::MemberAccess(m) => m.location.clone(),
       Expr::ArrayIndex(a) => a.location.clone(),
@@ -1434,30 +1583,55 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// True when `expr` denotes stored, addressable count-carrying storage: a
-  /// variable, a stored field, or an **element or partial index** that lands on
-  /// an array, `text`, or `binary` subobject (`m[i]` of a rectangular array,
-  /// `rows[i]` of a jagged one, `xs[i]` of a `text` array; LDP-0003 §2.1.7,
-  /// §3.1.4). `ref to` accepts only these origins; a temporary has no stable
-  /// address.
+  /// True when `expr` denotes stored, addressable storage: a variable (local,
+  /// global, or imported), a stored field or array element/subobject, or a
+  /// module-qualified imported global (LDP-0013 §3.1.4). A call result, array
+  /// literal, optional unwrap temporary, or any other rvalue has no stable
+  /// address and returns false.
   fn is_referenceable_storage(&mut self, expr: &Expr) -> bool {
     match expr {
-      Expr::Identifier(_) => true,
-      // A stored field is addressable, but only if the aggregate it belongs to is
-      // itself stored: `make().row` is an rvalue product of a call.
-      Expr::MemberAccess(member) => self.is_referenceable_storage(&member.object),
-      Expr::Grouped(inner) => self.is_referenceable_storage(inner),
-      // An index chain is storage only when its root is and the element is
-      // itself count-carrying: `m[i]` of a stored matrix and `xs[i]` of a `text`
-      // array qualify, `make()[1]` and `xs[i]` of an `i32` array do not.
-      Expr::ArrayIndex(index) => {
-        let element_type = self.expr_type(expr);
-        let count_carrying = TypeInference::dynamic_array_rank(&element_type).is_some()
-          || element_type == "text"
-          || element_type == "binary";
-        count_carrying && self.is_referenceable_storage(&index.array)
+      Expr::Identifier(id) => {
+        if id.is_pi() {
+          return false;
+        }
+        let name = id.name();
+        self.symbols.is_variable_defined(name)
+          || matches!(self.symbols.lookup_var_symbol(name), Ok(Some(_)))
       }
+      // A module-qualified imported global (`math.values`) is stored for the
+      // whole run; its module alias is not a variable, so recognize it
+      // explicitly before requiring the object to be a stored place.
+      Expr::MemberAccess(member) => {
+        if let Expr::Identifier(id) = &*member.object
+          && self.is_module_imported_variable(id.name(), &member.member.node)
+        {
+          return true;
+        }
+        self.is_referenceable_storage(&member.object)
+      }
+      Expr::Grouped(inner) => self.is_referenceable_storage(inner),
+      // Any element or partial index rooted in stored storage is itself an
+      // addressable slot, whether it is scalar or count-carrying.
+      Expr::ArrayIndex(index) => self.is_referenceable_storage(&index.array),
       _ => false,
+    }
+  }
+
+  /// The static text/binary type of a pure literal expression, when it has one
+  /// (`ref to "literal"` yields a `readonly ref of text`; LDP-0012 §3.2.4).
+  /// An interpolated or runtime-composed string is not a static literal.
+  fn static_literal_reference_type(expr: &Expr) -> Option<&'static str> {
+    match expr {
+      Expr::StringLiteral(lit)
+        if lit
+          .parts
+          .iter()
+          .all(|part| matches!(part, StringPart::Text(_))) =>
+      {
+        Some("text")
+      }
+      Expr::Grouped(inner) => Self::static_literal_reference_type(inner),
+      _ => None,
     }
   }
 
@@ -1896,14 +2070,28 @@ impl<'a> SemanticAnalyzer<'a> {
         .iter()
         .flat_map(|exit| exit.moved.iter().cloned())
         .collect();
+      self.flow.nonempty_lexicons = exits
+        .iter()
+        .flat_map(|exit| exit.nonempty_lexicons.iter().cloned())
+        .collect();
+      // An unreachable join cannot prove any reference origin; keeping every
+      // reference unknown is the conservative choice.
+      self.flow.reference_origins.clear();
       self.flow.terminated = true;
       return;
     }
     let mut joined = live[0].moved.clone();
+    let mut joined_nonempty = live[0].nonempty_lexicons.clone();
+    let mut joined_origins = live[0].reference_origins.clone();
     for branch in &live[1..] {
       joined.retain(|name| branch.moved.contains(name));
+      joined_nonempty.retain(|name| branch.nonempty_lexicons.contains(name));
+      // A reference origin survives the join only when every live path agrees.
+      joined_origins.retain(|name, origin| branch.reference_origins.get(name) == Some(origin));
     }
     self.flow.moved = joined;
+    self.flow.nonempty_lexicons = joined_nonempty;
+    self.flow.reference_origins = joined_origins;
     self.flow.terminated = entry.terminated;
   }
 
@@ -1914,6 +2102,12 @@ impl<'a> SemanticAnalyzer<'a> {
   /// This mirrors `IrGenerator::type_owns_heap_data` on the rendered type string
   /// the symbol table stores. A reference or a view owns nothing (§3.1.4).
   fn type_owns_heap_data(&self, type_str: &str) -> bool {
+    self.type_owns_heap_data_inner(type_str, &mut Vec::new())
+  }
+
+  /// Recursive worker for [`Self::type_owns_heap_data`], with a visited-type
+  /// stack so a (rejected) by-value recursive type cannot loop.
+  fn type_owns_heap_data_inner(&self, type_str: &str, stack: &mut Vec<String>) -> bool {
     let ty = type_str.trim();
     if ty.is_empty() || ty == "unknown" || ty == "nothing" {
       return false;
@@ -1930,7 +2124,7 @@ impl<'a> SemanticAnalyzer<'a> {
     }
     // `T?` owns exactly what `T` owns.
     if let Some(inner) = ty.strip_suffix('?') {
-      return self.type_owns_heap_data(inner);
+      return self.type_owns_heap_data_inner(inner, stack);
     }
     if ty == "text" || ty == "binary" {
       return true;
@@ -1939,20 +2133,51 @@ impl<'a> SemanticAnalyzer<'a> {
     if TypeInference::dynamic_array_rank(ty).is_some() {
       return true;
     }
+    // A lexicon owns its entry buffer and its index buffer (LDP-0005 §3.7).
+    if is_lexicon_type_str(ty) {
+      return true;
+    }
     // A fixed array `T[N][M]` owns what its element type owns.
     if ty.ends_with(']')
       && let Some(open) = ty.find('[')
     {
-      return self.type_owns_heap_data(&ty[..open]);
+      return self.type_owns_heap_data_inner(&ty[..open], stack);
     }
-    // A struct owns heap data when any of its fields does.
-    match self.symbols.lookup_type(ty) {
-      Some(def) => def
-        .fields
-        .iter()
-        .any(|(_, field_ty, _, _, _)| self.type_owns_heap_data(field_ty)),
-      None => false,
+    // A named `type` or enum owns heap data when any field of any definition
+    // or variant does. An enum's payload belongs to its active variant, so the
+    // variant definitions are the only place the field types are visible
+    // (T-044; matches `IrGenerator::type_owns_heap_data`).
+    let simple = match ty.rsplit_once('.') {
+      Some((_, simple)) => simple,
+      None => ty,
+    };
+    if stack.iter().any(|name| name == ty || name == simple) {
+      return false;
     }
+    stack.push(simple.to_string());
+    let mut owns = false;
+    'definitions: for name in [ty, simple] {
+      if let Some(def) = self.symbols.lookup_type(name) {
+        for (_, field_ty, _, _, _) in &def.fields {
+          if self.type_owns_heap_data_inner(field_ty, stack) {
+            owns = true;
+            break 'definitions;
+          }
+        }
+      }
+      for (variant_type, _) in self.symbols.get_enum_variants(name) {
+        if let Some(def) = self.symbols.lookup_type(&variant_type) {
+          for (_, field_ty, _, _, _) in &def.fields {
+            if self.type_owns_heap_data_inner(field_ty, stack) {
+              owns = true;
+              break 'definitions;
+            }
+          }
+        }
+      }
+    }
+    stack.pop();
+    owns
   }
 
   /// The variable a `return` expression moves out, if it is a plain (possibly
@@ -2165,7 +2390,7 @@ impl<'a> SemanticAnalyzer<'a> {
   /// 4. Look up that variable's type
   /// 5. Return the variable's type as the type of the dereferenced pointer
   fn infer_value_at_type(&self, operand: &Expr) -> String {
-    // Handle `value at (unsafe bitcast ptr)` pattern: AST is ValueAt -> UnsafeBitcast -> Identifier
+    // Handle `value at (unsafe bitcast ptr)` pattern: AST is UnsafeValueAt -> UnsafeBitcast -> Identifier
     let ptr_expr = if let Expr::Unary(un) = operand {
       if matches!(un.operator, UnaryOp::UnsafeBitcast) {
         &*un.operand
@@ -2456,6 +2681,15 @@ impl<'a> SemanticAnalyzer<'a> {
       }
       Stmt::Assign(assign) => {
         self.validate_expr_type(&assign.value, &assign.location);
+      }
+      Stmt::LexiconAssign(assign) => {
+        self.validate_expr_type(&assign.key, &assign.location);
+        self.validate_expr_type(&assign.container, &assign.location);
+        self.validate_expr_type(&assign.value, &assign.location);
+      }
+      Stmt::LexiconRemove(remove) => {
+        self.validate_expr_type(&remove.key, &remove.location);
+        self.validate_expr_type(&remove.container, &remove.location);
       }
       Stmt::Grow(grow) => {
         self.validate_expr_type(&grow.amount, &grow.location);
@@ -2771,10 +3005,13 @@ impl<'a> SemanticAnalyzer<'a> {
         UnaryOp::SizeOf => "u64".to_string(),
         UnaryOp::PointerTo => "pointer".to_string(),
         UnaryOp::RefTo => {
-          // `ref to x` has type `ref of <x's type>`; the operand must already be
-          // an array (validated in `visit_unary`). An `inline` field already
+          // `ref to x` has type `ref of <x's type>`; a pure text/binary literal
+          // yields `readonly ref of text/binary`. An `inline` field already
           // reads as a reference over its own bytes (LDP-0003 §3.2.3), so
           // `ref to s.values` is that same reference, not a second wrapper.
+          if let Some(literal_type) = Self::static_literal_reference_type(&un.operand) {
+            return format!("readonly ref of {literal_type}");
+          }
           let operand_type = self.expr_type_with_context(&un.operand, context);
           if self.is_inline_field_access(&un.operand) {
             operand_type
@@ -2784,20 +3021,29 @@ impl<'a> SemanticAnalyzer<'a> {
         }
         UnaryOp::CopyOf => {
           // `copy of x` strips the reference wrapper: the result is the owning
-          // array type (LDP-0003 §3.1.4).
+          // target type; on an owning value it is an explicit deep copy of the
+          // same type (LDP-0013 §3.1.4).
           let operand_type = self.expr_type_with_context(&un.operand, context);
           match TypeInference::strip_reference_prefix(&operand_type) {
             Some((_, inner)) => inner.to_string(),
             None => operand_type,
           }
         }
-        UnaryOp::ValueAt => self.infer_value_at_type(&un.operand),
+        UnaryOp::UnsafeValueAt => self.infer_value_at_type(&un.operand),
+        UnaryOp::ValueAt => {
+          // Safe `value at r` reads the reference's target (LDP-0012 §3.3.5).
+          let operand_type = self.expr_type_with_context(&un.operand, context);
+          match Self::ref_wrapper(&operand_type) {
+            Some((_readonly, target)) => target.to_string(),
+            None => "unknown".to_string(),
+          }
+        }
         UnaryOp::ValueOf => {
           // `value of expr` strips the optional wrapper:
           //   value of (T?) → T
           //   value of (T) → T (error reported in visit_unary)
           let inner_type = self.expr_type_with_context(&un.operand, context);
-          if TypeInference::is_optional_type(&inner_type) {
+          if is_key_in_expression(&un.operand) || is_optional_owning_type(&inner_type) {
             TypeInference::optional_inner_type(&inner_type).to_string()
           } else {
             // Non-optional value_of is an error, but we'll report it in visit_unary
@@ -2941,10 +3187,10 @@ impl<'a> SemanticAnalyzer<'a> {
           // An optional declared type (`array of i32?`) wraps the array, not its
           // elements, so the literal infers against the inner array spelling.
           let array_context = match context {
-            Some(ctx) => match ctx.strip_suffix('?') {
-              Some(inner) => Some(inner),
-              None => Some(ctx),
-            },
+            Some(ctx) if is_optional_owning_type(ctx) => {
+              Some(TypeInference::optional_inner_type(ctx))
+            }
+            Some(ctx) => Some(ctx),
             None => None,
           };
           let element_context = array_context
@@ -2957,6 +3203,46 @@ impl<'a> SemanticAnalyzer<'a> {
           "[]".to_string()
         }
       }
+      Expr::LexiconLiteral(lit) => {
+        // The declared lexicon type supplies the key and value context for the
+        // entries; without a declaration the first value infers the value type.
+        let declared = match context {
+          Some(ctx) if is_lexicon_type_str(ctx) => Some(ctx.to_string()),
+          _ => match self.current_assignment_type.as_deref() {
+            Some(ctx) if is_lexicon_type_str(ctx) => Some(ctx.to_string()),
+            _ => None,
+          },
+        };
+        let value_context = declared
+          .as_deref()
+          .and_then(lexicon_type_parts)
+          .map(|(_, value)| value.to_string());
+        if let Some(first) = lit.entries.first() {
+          let _key_type = self.expr_type_with_context(&first.key, Some("text"));
+          let value_type = self.expr_type_with_context(&first.value, value_context.as_deref());
+          match declared {
+            Some(ctx) => ctx,
+            None => format!("lexicon of text to {value_type}"),
+          }
+        } else {
+          // An empty literal is typed contextually from its declaration or
+          // assignment target (LDP-0005 §2, criterion 11). A speculative type
+          // query without context reports `unknown`; the declaration path
+          // reports the missing-context diagnostic.
+          match declared {
+            Some(ctx) => ctx,
+            None => "unknown".to_string(),
+          }
+        }
+      }
+      Expr::KeyIn(key_in) => {
+        let container_type = self.expr_type_with_context(&key_in.container, None);
+        match lexicon_parts_with_reference(&container_type) {
+          Some((_key, value)) => format!("{value}?"),
+          None => "unknown".to_string(),
+        }
+      }
+      Expr::Exists(_) => "bool".to_string(),
       Expr::FnCallExpr(fn_call) => {
         let fn_name = fn_call.target.node.last().map(|s| s.as_str()).unwrap_or("");
         // First check if it's the built-in text constructor
@@ -3023,18 +3309,23 @@ impl<'a> SemanticAnalyzer<'a> {
         if let Some(member_type) = self.module_member_access_type(&acc.object, &acc.member.node) {
           return member_type;
         }
-        let object_type = self.expr_type_with_context(&acc.object, context);
+        let object_type_raw = self.expr_type_with_context(&acc.object, context);
+        let object_readonly = match Self::ref_wrapper(&object_type_raw) {
+          Some((readonly, _)) => readonly,
+          None => false,
+        };
+        let through_readonly =
+          object_readonly || self.expr_reads_through_readonly_reference(&acc.object);
+        let effective_object = Self::effective_type_through_reference(&object_type_raw);
         // An `inline` array field reads as a **reference** over its own bytes
         // (LDP-0003 §3.2.2): `ref of array of T` / `ref of ND array of T`.
-        if let Some(declared) = self.inline_field_type(&object_type, &acc.member.node) {
-          return format!("ref of {declared}");
+        if let Some(declared) = self.inline_field_type(&effective_object, &acc.member.node) {
+          let readonly = if through_readonly { "readonly " } else { "" };
+          return format!("{readonly}ref of {declared}");
         }
         // A reference is read through for its target's members: `r.bytes` on a
         // `ref of text` is the text's `bytes` word (LDP-0003 §3.1.4).
-        let object_type = match TypeInference::strip_reference_prefix(&object_type) {
-          Some((_readonly, inner)) => inner.to_string(),
-          None => object_type,
-        };
+        let object_type = Self::effective_type_through_reference(&object_type_raw);
         // Special case for `text`: its `ptr`/`bytes`/`chars` fields are defined
         // in builtins.lale and may not be resolvable through the type registry
         // in every analysis path, so resolve them directly.
@@ -3079,13 +3370,31 @@ impl<'a> SemanticAnalyzer<'a> {
             // surrounding statement asks for.
             _ => "unknown".to_string(),
           }
+        } else if is_lexicon_type_str(&object_type) {
+          // A lexicon exposes exactly one read-only property: `.elements`
+          // (LDP-0005 §2.2, Count). Every other member is rejected by
+          // `visit_member_access`.
+          match acc.member.node.as_str() {
+            "elements" => "u64".to_string(),
+            _ => "unknown".to_string(),
+          }
         } else if let Some(type_def) = self.symbols.lookup_type(&object_type) {
-          // Look up the field type in the type definition.
+          // Look up the field type in the type definition. A reference-typed
+          // field keeps its declared capability; projecting through a
+          // `readonly ref` holder turns any reference field into a `readonly`
+          // reference so the capability survives the projection.
           type_def
             .fields
             .iter()
             .find(|(name, _, _, _, _)| name == &acc.member.node)
-            .map(|(_, ty, _, _, _)| ty.clone())
+            .map(|(_, ty, _, _, _)| {
+              let ty = ty.clone();
+              if through_readonly && let Some((_ro, target)) = Self::ref_wrapper(&ty) {
+                format!("readonly ref of {target}")
+              } else {
+                ty
+              }
+            })
             .unwrap_or_else(|| {
               self.add_error(
                 format!(
@@ -3116,7 +3425,7 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::NothingExpr => {
         // `nothing` has type T? where T is determined by context.
         if let Some(ctx) = context
-          && TypeInference::is_optional_type(ctx)
+          && is_optional_owning_type(ctx)
         {
           ctx.to_string()
         } else if let Some(ctx) = context
@@ -3146,6 +3455,972 @@ impl<'a> SemanticAnalyzer<'a> {
     self.errors.extend(unit_errors);
 
     unit
+  }
+
+  /// True when the expression is provably a non-empty lexicon at this point
+  /// (a non-empty literal or a variable initialized from one and not mutated).
+  fn is_provably_nonempty_lexicon(&self, expr: &Expr) -> bool {
+    match expr {
+      Expr::Grouped(inner) => self.is_provably_nonempty_lexicon(inner),
+      Expr::LexiconLiteral(literal) => !literal.entries.is_empty(),
+      Expr::Identifier(id) => self.flow.nonempty_lexicons.contains(id.name()),
+      _ => false,
+    }
+  }
+
+  /// Reject a direct structural mutation of a lexicon while its own traversal
+  /// is active (LDP-0005 §3.5, criterion 31; criterion 52 for a traversed
+  /// element/reference). The diagnostic names both the mutation and the active
+  /// traversal. Reference receivers resolve through their known origin paths;
+  /// unknown-origin references match by tracked identity, and a global mutation
+  /// of the same lexicon type is conservatively rejected for an unknown-origin
+  /// traversal (criterion 52).
+  fn check_active_traversal_mutation(
+    &mut self,
+    container: &Expr,
+    container_type: &str,
+    location: &SourceLocation,
+  ) {
+    if self.active_traversals.is_empty() {
+      return;
+    }
+    let Some(path) = StoragePath::of_expr(container) else {
+      if let Some(root) = lvalue_root_name(container) {
+        self.check_active_traversal_root(&root, location);
+      }
+      return;
+    };
+    let candidates = self.resolve_path_candidates(&path);
+    let container_is_reference = Self::is_reference_typed_str(container_type);
+    let origin = if container_is_reference {
+      self.origin_of_reference_expr(container)
+    } else {
+      self.resolve_origin_for_path(&path)
+    };
+    let effective_type = Self::effective_type_through_reference(container_type);
+    let mutation_root = lvalue_root_name(container).unwrap_or_else(|| path.root.clone());
+    let receiver_unknown_ref = matches!(
+      origin,
+      ReferenceOrigin::Unknown | ReferenceOrigin::UnknownRoot(_)
+    ) || self.path_has_unknown_reference_projection(&path);
+
+    let mut matched: Option<SourceLocation> = None;
+    for active in &self.active_traversals {
+      let mut hit = candidates.iter().any(|candidate| {
+        active
+          .paths
+          .iter()
+          .any(|active_path| candidate.overwrites(active_path))
+      });
+      if !hit
+        && let ReferenceOrigin::UnknownRoot(identity) = &origin
+        && (active.unknown_identities.iter().any(|id| id == identity)
+          || active.paths.iter().any(|p| p.root == *identity))
+      {
+        hit = true;
+      }
+      if !hit && active.unknown_origin && effective_type == active.lexicon_type {
+        let touches_global = candidates
+          .iter()
+          .any(|candidate| self.root_denotes_global(&candidate.root));
+        // An unknown reference origin can alias another reference or a global
+        // slot of the same lexicon type. A plain local owning variable is
+        // provably distinct when the traversal identity is a reference
+        // parameter, so criterion 32's "different lexicon" stays allowed; a
+        // truly unconstrained unknown origin (an alias through a field or a
+        // branch merge) conservatively rejects every same-typed receiver.
+        if receiver_unknown_ref || touches_global || active.unknown_identities.is_empty() {
+          hit = true;
+        }
+      }
+      if hit {
+        matched = Some(active.location.clone());
+        break;
+      }
+    }
+    let Some(traversal_location) = matched else {
+      return;
+    };
+    self.add_error(
+      format!(
+        "cannot mutate lexicon '{}' while it is being traversed (traversal at line {}, \
+         column {}); copy the lexicon, mutate the copy, and write it back after the loop \
+         (LDP-0005 §3.5, criterion 31)",
+        mutation_root, traversal_location.line, traversal_location.col
+      ),
+      location,
+    );
+  }
+
+  /// Reject a storage write that replaces a path identifying an active lexicon
+  /// traversal or its containing storage (LDP-0005 criteria 31c and 52).
+  fn check_active_traversal_path_write(&mut self, path: &StoragePath, location: &SourceLocation) {
+    if self.active_traversals.is_empty() {
+      return;
+    }
+    let candidates = self.resolve_path_candidates(path);
+    let target_type = self.effective_path_type(path).unwrap_or_default();
+    let root_unknown_ref = self.path_has_unknown_reference_projection(path);
+    let mut matched: Option<(String, SourceLocation)> = None;
+    for active in &self.active_traversals {
+      let mut hit = candidates.iter().any(|candidate| {
+        active
+          .paths
+          .iter()
+          .any(|active_path| candidate.overwrites(active_path))
+      });
+      if !hit
+        && active.unknown_origin
+        && !target_type.is_empty()
+        && target_type == active.lexicon_type
+      {
+        let touches_global = candidates
+          .iter()
+          .any(|candidate| self.root_denotes_global(&candidate.root));
+        if root_unknown_ref || touches_global || active.unknown_identities.is_empty() {
+          hit = true;
+        }
+      }
+      if hit {
+        matched = Some((active.root().to_string(), active.location.clone()));
+        break;
+      }
+    }
+    let Some((root, traversal_location)) = matched else {
+      return;
+    };
+    self.add_error(
+      format!(
+        "cannot mutate lexicon '{root}' while it is being traversed (traversal at line {}, \
+         column {}); copy the lexicon, mutate the copy, and write it back after the loop \
+         (LDP-0005 §3.5, criterion 31)",
+        traversal_location.line, traversal_location.col
+      ),
+      location,
+    );
+  }
+
+  /// Reject a whole-variable reassignment of a variable that roots an active
+  /// traversal (criterion 31c; rewriting a containing binding also moves or
+  /// replaces a traversed element/reference, criterion 52).
+  fn check_active_traversal_root(&mut self, root: &str, location: &SourceLocation) {
+    let mut matched: Option<SourceLocation> = None;
+    for active in &self.active_traversals {
+      let mut hit = active.paths.iter().any(|path| path.root == root);
+      if !hit {
+        match self.flow.reference_origins.get(root) {
+          Some(ReferenceOrigin::Path(origin)) => {
+            hit = active.paths.iter().any(|active_path| {
+              origin.overwrites(active_path)
+                || active_path.overwrites(origin)
+                || active_path.root == origin.root
+            });
+          }
+          Some(ReferenceOrigin::UnknownRoot(identity)) => {
+            hit = active.unknown_identities.iter().any(|id| id == identity)
+              || active.paths.iter().any(|path| path.root == *identity);
+          }
+          _ => {}
+        }
+      }
+      if hit {
+        matched = Some(active.location.clone());
+        break;
+      }
+    }
+    let Some(traversal_location) = matched else {
+      return;
+    };
+    self.add_error(
+      format!(
+        "cannot mutate lexicon '{root}' while it is being traversed (traversal at line {}, \
+         column {}); copy the lexicon, mutate the copy, and write it back after the loop \
+         (LDP-0005 §3.5, criterion 31)",
+        traversal_location.line, traversal_location.col
+      ),
+      location,
+    );
+  }
+
+  /// Enforce traversal safety for a function call inside an active traversal
+  /// (LDP-0005 §3.5): Q1 (reference-parameter mutation summaries) and Q2
+  /// (global-reachability summaries), both interprocedural.
+  fn check_traversal_call(&mut self, fn_call: &FnCall) {
+    if self.active_traversals.is_empty() {
+      return;
+    }
+    let Some(fn_name) = fn_call.target.node.last() else {
+      return;
+    };
+    let resolved = self.resolve_fn_name(fn_name);
+    let Some(fn_info) = self.symbols.lookup_function(&resolved) else {
+      // Type constructors, builtins, and unresolved names are not user functions.
+      return;
+    };
+    let Some(summary) =
+      crate::semantic_analysis::lexicon_effects::summarize_function(self.symbols, &resolved)
+    else {
+      return;
+    };
+
+    let active_traversals = self.active_traversals.clone();
+    for active in active_traversals {
+      let mut reasons: Vec<String> = Vec::new();
+      for (param_index, param) in fn_info.parameters.iter().enumerate() {
+        let param_type = TypeInference::type_name_to_string(&param.type_annotation);
+        if !Self::is_reference_typed_str(&param_type) {
+          continue;
+        }
+        if !summary.mutated_ref_params.contains(&param_index) {
+          continue;
+        }
+        let Some(argument) = fn_call.arguments.get(param_index) else {
+          continue;
+        };
+        if !self.argument_overlaps_traversal(argument, &active) {
+          continue;
+        }
+        reasons.push(format!(
+          "'{resolved}' can mutate the traversed lexicon through reference parameter '{}'",
+          param.name.node
+        ));
+      }
+
+      for path in &active.paths {
+        let canonical = self.canonicalize_storage_path(path);
+        if self.root_may_be_global(&canonical.root) {
+          let global_name = canonical.root.clone();
+          if summary.mutated_globals.contains(&global_name) {
+            reasons.push(format!(
+              "'{resolved}' can mutate the traversed global lexicon '{global_name}'"
+            ));
+          } else if summary.opaque_global {
+            reasons.push(format!(
+              "'{resolved}' reaches an imported function whose global effect cannot be proven safe"
+            ));
+          }
+        }
+      }
+
+      if active.unknown_origin && summary.opaque_global {
+        reasons.push(format!(
+          "'{resolved}' reaches an imported function whose global effect cannot be proven safe"
+        ));
+      }
+      if active.unknown_origin {
+        for global in &summary.mutated_globals {
+          let global_type = self.symbols.lookup_var_type(global).unwrap_or_default();
+          if global_type == active.lexicon_type {
+            reasons.push(format!(
+              "'{resolved}' can mutate a global lexicon of the traversed lexicon's type \
+               '{0}' through the global namespace",
+              global
+            ));
+            break;
+          }
+        }
+      }
+
+      reasons.sort();
+      reasons.dedup();
+      if reasons.is_empty() {
+        continue;
+      }
+      self.add_error(
+        format!(
+          "cannot call '{resolved}' while lexicon '{}' is being traversed (traversal at \
+           line {}, column {}): {}; copy the lexicon, mutate the copy, and write it back \
+           after the loop (LDP-0005 §3.5, criterion 31)",
+          active.root(),
+          active.location.line,
+          active.location.col,
+          reasons.join("; ")
+        ),
+        &fn_call.location,
+      );
+    }
+  }
+
+  /// True when a call argument may alias the traversed lexicon storage.
+  /// `ref to x` unwraps to its origin; existing reference values resolve through
+  /// their tracked origin (or retained unknown identity). A same-target-type
+  /// global mutation/argument is conservatively treated as aliasing when the
+  /// traversal origin is unknown (criterion 52).
+  fn argument_overlaps_traversal(&mut self, argument: &Expr, active: &ActiveTraversal) -> bool {
+    let origins = self.reference_argument_origins(argument);
+    let argument_type = self.expr_type(argument);
+    let argument_target = Self::effective_type_through_reference(&argument_type);
+    let active_may_be_global = active
+      .paths
+      .iter()
+      .any(|path| self.root_may_be_global(&path.root));
+
+    for origin in origins {
+      match origin {
+        ReferenceOrigin::Path(path) => {
+          if active
+            .paths
+            .iter()
+            .any(|active_path| path.overwrites(active_path) || active_path.overwrites(&path))
+          {
+            return true;
+          }
+          if active.unknown_origin
+            && self.root_denotes_global(&path.root)
+            && !argument_target.is_empty()
+            && argument_target == active.lexicon_type
+          {
+            return true;
+          }
+        }
+        ReferenceOrigin::UnknownRoot(identity) => {
+          if active.unknown_identities.iter().any(|id| id == &identity)
+            || active.paths.iter().any(|path| path.root == identity)
+          {
+            return true;
+          }
+          // Another reference parameter (or a copy of one) can alias the
+          // traversed reference when the traversal origin is unknown or may be
+          // a global, even if it carries a distinct identity.
+          if (active.unknown_origin || active_may_be_global)
+            && !argument_target.is_empty()
+            && argument_target == active.lexicon_type
+          {
+            return true;
+          }
+        }
+        ReferenceOrigin::Unknown => {
+          // An untracked reference origin (for example a reference read out of
+          // a struct field, or a branch-merged binding) may alias any storage
+          // of the same target type, including a local traversed lexicon.
+          if !argument_target.is_empty() && argument_target == active.lexicon_type {
+            return true;
+          }
+        }
+      }
+    }
+    false
+  }
+
+  /// The unknown identity a reference root ultimately derives from (following
+  /// local copies back to the reference parameter that introduced it).
+  fn reference_root_identity(&self, root: &str) -> String {
+    match self.flow.reference_origins.get(root) {
+      Some(ReferenceOrigin::UnknownRoot(identity)) => identity.clone(),
+      _ => root.to_string(),
+    }
+  }
+
+  /// True when a root may denote module-global storage (or an unknown-origin
+  /// reference that may alias caller globals). Locals and by-value parameters
+  /// cannot be reached through the global namespace.
+  fn root_may_be_global(&self, root: &str) -> bool {
+    if let Some(ReferenceOrigin::Path(origin)) = self.flow.reference_origins.get(root) {
+      return self.root_denotes_global(&origin.root);
+    }
+    if self.var_is_reference_typed(root) {
+      return true;
+    }
+    self.root_denotes_global(root)
+  }
+
+  /// True when `root` denotes module-global storage in the current function:
+  /// it is neither a reference-typed variable, a local, nor any other
+  /// parameter.
+  fn root_denotes_global(&self, root: &str) -> bool {
+    !self.var_is_reference_typed(root)
+      && !(self.symbols.is_local_variable(root)
+        || self.symbols.is_parameter_in_current_function(root))
+  }
+
+  /// Canonicalise a `StoragePath` by rewriting a module-qualified global path
+  /// (`helper.g[1]` -> `g[1]`, dropping the module alias step).
+  fn canonical_global_path(&self, path: &StoragePath) -> StoragePath {
+    if let Some(PathStep::Field(member)) = path.steps.first()
+      && self.is_module_imported_variable(&path.root, member)
+    {
+      return StoragePath {
+        root: member.clone(),
+        steps: path.steps[1..].to_vec(),
+      };
+    }
+    path.clone()
+  }
+
+  /// Record replacement writes reaching long-lived storage through reference
+  /// arguments at a call site. The callee summary records paths relative to
+  /// each reference parameter; composing them with a resolved global/suite
+  /// origin lets the whole-module borrow check see cross-function invalidation
+  /// of count-carrying references to globals.
+  fn record_call_reference_replacements(&mut self, fn_call: &FnCall) {
+    let Some(fn_name) = fn_call.target.node.last() else {
+      return;
+    };
+    let resolved = self.resolve_fn_name(fn_name);
+    let Some(summary) =
+      crate::semantic_analysis::lexicon_effects::summarize_function(self.symbols, &resolved)
+    else {
+      return;
+    };
+    if summary.replaced_ref_params.is_empty() {
+      return;
+    }
+    for replaced in &summary.replaced_ref_params {
+      let Some(argument) = fn_call.arguments.get(replaced.param_index) else {
+        continue;
+      };
+      for origin in self.reference_argument_origins(argument) {
+        if let ReferenceOrigin::Path(origin_path) = origin {
+          let composed = self.canonicalize_storage_path(&origin_path.compose(&replaced.steps));
+          self.record_shared_mutation_path(&composed, &fn_call.location);
+        }
+      }
+    }
+  }
+
+  /// Enforce the receiver freeze for lexicon mutations (LDP-0005 §2.2.1,
+  /// criteria 9 and 51, rev 38): a call during receiver or operand evaluation
+  /// whose summary can replace a frozen path or origin storage slot is a
+  /// compile-time error at the call site. Lexicon content mutations are
+  /// permitted operand side effects and are not replacement writes in the
+  /// summary.
+  fn check_receiver_freeze_call(&mut self, fn_call: &FnCall) {
+    if self.active_receiver_freezes.is_empty() {
+      return;
+    }
+    let Some(fn_name) = fn_call.target.node.last() else {
+      return;
+    };
+    let resolved = self.resolve_fn_name(fn_name);
+    let Some(fn_info) = self.symbols.lookup_function(&resolved) else {
+      return;
+    };
+    let Some(summary) =
+      crate::semantic_analysis::lexicon_effects::summarize_function(self.symbols, &resolved)
+    else {
+      return;
+    };
+
+    let contexts = self.active_receiver_freezes.clone();
+    for context in contexts {
+      let mut violation: Option<(String, String)> = None;
+
+      for replaced in &summary.replaced_ref_params {
+        if violation.is_some() {
+          break;
+        }
+        let Some(argument) = fn_call.arguments.get(replaced.param_index) else {
+          continue;
+        };
+        let Some(param) = fn_info.parameters.get(replaced.param_index) else {
+          continue;
+        };
+        let param_type = TypeInference::type_name_to_string(&param.type_annotation);
+        let param_target = Self::effective_type_through_reference(&param_type);
+        let arg_origins = self.reference_argument_origins(argument);
+        let arg_type = self.expr_type(argument);
+        let arg_target = Self::effective_type_through_reference(&arg_type);
+        let mut identity_paths_cover_unknown = false;
+
+        for origin in &arg_origins {
+          match origin {
+            ReferenceOrigin::Path(origin_path) => {
+              let write_path =
+                self.canonicalize_storage_path(&origin_path.compose(&replaced.steps));
+              for frozen in &context.paths {
+                if write_path.overwrites(&self.canonicalize_storage_path(&frozen.path)) {
+                  violation = Some((
+                    format!(
+                      "'{resolved}' can replace a value through reference parameter '{}'",
+                      param.name.node
+                    ),
+                    frozen.label.clone(),
+                  ));
+                  break;
+                }
+              }
+            }
+            ReferenceOrigin::UnknownRoot(identity) => {
+              let frozen_identity = self.reference_root_identity(identity);
+              let relative_write = StoragePath {
+                root: identity.clone(),
+                steps: replaced.steps.clone(),
+              };
+              let mut matched_frozen_root = false;
+              for frozen in &context.paths {
+                if self.reference_root_identity(&frozen.path.root) == frozen_identity {
+                  matched_frozen_root = true;
+                  let frozen_relative = StoragePath {
+                    root: identity.clone(),
+                    steps: frozen.path.steps.clone(),
+                  };
+                  if relative_write.overwrites(&frozen_relative) {
+                    violation = Some((
+                      format!(
+                        "'{resolved}' can replace a value through reference parameter '{}' \
+                         which may alias the frozen origin",
+                        param.name.node
+                      ),
+                      frozen.label.clone(),
+                    ));
+                    break;
+                  }
+                }
+              }
+              if matched_frozen_root {
+                identity_paths_cover_unknown = true;
+              }
+              if violation.is_none() && !matched_frozen_root {
+                for frozen in &context.paths {
+                  let matches_target = frozen.target_type.as_deref().is_some_and(|target| {
+                    target == param_target || (!arg_target.is_empty() && target == arg_target)
+                  });
+                  if matches_target {
+                    violation = Some((
+                      format!(
+                        "'{resolved}' can replace a value through reference parameter '{}' \
+                         which may alias the frozen origin",
+                        param.name.node
+                      ),
+                      frozen.label.clone(),
+                    ));
+                    break;
+                  }
+                }
+              }
+            }
+            ReferenceOrigin::Unknown => {
+              for frozen in &context.paths {
+                let matches_target = frozen.target_type.as_deref().is_some_and(|target| {
+                  target == param_target || (!arg_target.is_empty() && target == arg_target)
+                });
+                if matches_target {
+                  violation = Some((
+                    format!(
+                      "'{resolved}' can replace a value through reference parameter '{}' \
+                       which may alias the frozen origin",
+                      param.name.node
+                    ),
+                    frozen.label.clone(),
+                  ));
+                  break;
+                }
+              }
+            }
+          }
+          if violation.is_some() {
+            break;
+          }
+        }
+
+        if violation.is_none() && !identity_paths_cover_unknown {
+          for unknown in &context.unknown_origins {
+            if unknown.target_type == param_target
+              || (!arg_target.is_empty() && unknown.target_type == arg_target)
+            {
+              violation = Some((
+                format!(
+                  "'{resolved}' can replace a value through reference parameter '{}' \
+                   that may alias the frozen origin slot",
+                  param.name.node
+                ),
+                unknown.label.clone(),
+              ));
+              break;
+            }
+          }
+        }
+      }
+
+      if violation.is_none() {
+        for replaced in &summary.replaced_globals {
+          if violation.is_some() {
+            break;
+          }
+          let global_write = StoragePath {
+            root: replaced.root.clone(),
+            steps: replaced.steps.clone(),
+          };
+          let global_type = self
+            .symbols
+            .lookup_var_type(&replaced.root)
+            .unwrap_or_default();
+          for unknown in &context.unknown_origins {
+            if !global_type.is_empty() && unknown.target_type == global_type {
+              violation = Some((
+                format!(
+                  "'{resolved}' can replace the global '{}' whose target type matches the \
+                   frozen origin slot",
+                  replaced.root
+                ),
+                unknown.label.clone(),
+              ));
+              break;
+            }
+          }
+          if violation.is_some() {
+            break;
+          }
+          for frozen in &context.paths {
+            let frozen_path = self.canonicalize_storage_path(&frozen.path);
+            let direct =
+              self.root_denotes_global(&frozen_path.root) && global_write.overwrites(&frozen_path);
+            // A frozen reference-variable path whose origin is unknown could
+            // alias a replaced global of the same target type.
+            let aliased = self.root_is_unknown_reference(&frozen_path.root)
+              && frozen
+                .target_type
+                .as_deref()
+                .is_some_and(|target| target == global_type);
+            if direct || aliased {
+              violation = Some((
+                format!("'{resolved}' can replace the global '{}'", replaced.root),
+                frozen.label.clone(),
+              ));
+              break;
+            }
+          }
+        }
+      }
+
+      if violation.is_none() && summary.opaque_global {
+        for frozen in &context.paths {
+          if self.root_may_be_global(&self.canonicalize_storage_path(&frozen.path).root) {
+            violation = Some((
+              format!(
+                "'{resolved}' reaches an imported function whose global effect cannot be proven safe"
+              ),
+              frozen.label.clone(),
+            ));
+            break;
+          }
+        }
+        if violation.is_none()
+          && let Some(unknown) = context.unknown_origins.first()
+        {
+          violation = Some((
+            format!(
+              "'{resolved}' reaches an imported function whose global effect cannot be proven safe"
+            ),
+            unknown.label.clone(),
+          ));
+        }
+      }
+
+      if let Some((reason, label)) = violation {
+        self.add_error(
+          format!(
+            "freeze violation: cannot call '{resolved}' while the {label} is frozen by the \
+             {} at line {}, column {}: {reason} (LDP-0005 §2.2.1, criterion 51)",
+            context.operation, context.location.line, context.location.col
+          ),
+          &fn_call.location,
+        );
+      }
+    }
+  }
+
+  /// Raw declared type of a storage path (without stripping a final reference
+  /// wrapper). Used to tell a reference-valued projection from an owning one.
+  fn path_declared_type(&self, path: &StoragePath) -> Option<String> {
+    let mut current = self.symbols.lookup_var_type(&path.root)?;
+    for step in &path.steps {
+      current = Self::effective_type_through_reference(&current);
+      match step {
+        PathStep::Field(field) => {
+          let simple = current
+            .rsplit_once('.')
+            .map(|(_, simple)| simple.to_string())
+            .unwrap_or(current);
+          let type_info = self.symbols.lookup_type(&simple)?;
+          current = type_info
+            .fields
+            .iter()
+            .find(|(name, ..)| name == field)
+            .map(|(_, ty, ..)| ty.clone())?;
+        }
+        PathStep::Index(_) => {
+          current = TypeInference::index_result_type(&current, 1);
+        }
+      }
+    }
+    Some(current)
+  }
+
+  /// Effective (reference-unwrapped) type of a storage path.
+  fn effective_path_type(&self, path: &StoragePath) -> Option<String> {
+    self
+      .path_declared_type(path)
+      .map(|ty| Self::effective_type_through_reference(&ty))
+  }
+
+  /// True when following `path` dereferences a reference whose origin is not
+  /// statically tracked: an unknown reference root, or a reference-typed field
+  /// or element (whose stored reference value can point anywhere).
+  fn path_has_unknown_reference_projection(&self, path: &StoragePath) -> bool {
+    let Some(mut current) = self.symbols.lookup_var_type(&path.root) else {
+      return false;
+    };
+    let root_known = matches!(
+      self.flow.reference_origins.get(&path.root),
+      Some(ReferenceOrigin::Path(_))
+    );
+    let mut first_step = true;
+    for step in &path.steps {
+      if let Some((_, target)) = Self::ref_wrapper(&current) {
+        if first_step {
+          if !root_known {
+            return true;
+          }
+        } else {
+          return true;
+        }
+        current = target.to_string();
+      }
+      first_step = false;
+      match step {
+        PathStep::Field(field) => {
+          let simple = current
+            .rsplit_once('.')
+            .map(|(_, simple)| simple.to_string())
+            .unwrap_or(current);
+          let Some(type_info) = self.symbols.lookup_type(&simple) else {
+            return false;
+          };
+          let Some(field_type) = type_info
+            .fields
+            .iter()
+            .find(|(name, ..)| name == field)
+            .map(|(_, ty, ..)| ty.clone())
+          else {
+            return false;
+          };
+          current = field_type;
+        }
+        PathStep::Index(_) => {
+          current = TypeInference::index_result_type(&current, 1);
+        }
+      }
+    }
+    if Self::is_reference_typed_str(&current) {
+      if path.steps.is_empty() {
+        return self.root_is_unknown_reference(&path.root);
+      }
+      return true;
+    }
+    false
+  }
+
+  /// Add the frozen entries for one receiver/array storage path, including any
+  /// resolved reference-origin storage slot and an unknown-origin marker when
+  /// the reference's origin cannot be proven concretely (LDP-0005 rev 38).
+  #[allow(clippy::too_many_arguments)]
+  fn add_receiver_freeze_paths(
+    &self,
+    paths_out: &mut Vec<FrozenReceiverPath>,
+    unknown_out: &mut Vec<UnknownFrozenOrigin>,
+    path: &StoragePath,
+    base_label: String,
+    target_type: Option<String>,
+  ) {
+    let canonical = self.canonicalize_storage_path(path);
+    let raw_type = self.path_declared_type(path);
+    let effective_type = target_type
+      .clone()
+      .or_else(|| self.effective_path_type(path));
+    paths_out.push(FrozenReceiverPath {
+      path: canonical.clone(),
+      label: base_label.clone(),
+      target_type: effective_type.clone(),
+    });
+    for origin in self.resolve_path_candidates(path) {
+      if origin == canonical {
+        continue;
+      }
+      let origin_type = self
+        .effective_path_type(&origin)
+        .or_else(|| effective_type.clone());
+      let label = format!(
+        "origin storage slot '{}' of {}",
+        Self::render_storage_path(&origin),
+        base_label
+      );
+      if !paths_out
+        .iter()
+        .any(|entry| entry.path == origin && entry.label == label)
+      {
+        paths_out.push(FrozenReceiverPath {
+          path: origin,
+          label,
+          target_type: origin_type,
+        });
+      }
+    }
+
+    let root_ref_known = self.var_is_reference_typed(&path.root)
+      && matches!(
+        self.flow.reference_origins.get(&path.root),
+        Some(ReferenceOrigin::Path(_))
+      );
+    let nested_unknown_reference = self.path_has_unknown_reference_projection(path);
+    let is_reference_storage = raw_type
+      .as_deref()
+      .is_some_and(Self::is_reference_typed_str)
+      || self.var_is_reference_typed(&path.root);
+    if (is_reference_storage && !root_ref_known) || nested_unknown_reference {
+      let label = format!("origin storage slot of {base_label}");
+      let mut slot_types: Vec<String> = Vec::new();
+      if let Some(root_decl) = self.symbols.lookup_var_type(&path.root) {
+        let root_type = Self::effective_type_through_reference(&root_decl);
+        if !root_type.is_empty() {
+          slot_types.push(root_type);
+        }
+      }
+      if let Some(ty) =
+        effective_type.or_else(|| raw_type.map(|ty| Self::effective_type_through_reference(&ty)))
+        && !ty.is_empty()
+        && !slot_types.contains(&ty)
+      {
+        slot_types.push(ty);
+      }
+      for ty in slot_types {
+        if !unknown_out
+          .iter()
+          .any(|entry| entry.target_type == ty && entry.label == label)
+        {
+          unknown_out.push(UnknownFrozenOrigin {
+            target_type: ty,
+            label: label.clone(),
+          });
+        }
+      }
+    }
+  }
+
+  /// Start a receiver-freeze context for a lexicon mutation (LDP-0005 §2.2.1).
+  /// For a compound receiver the outer array paths are frozen before the
+  /// receiver expression is evaluated (so an index expression cannot invalidate
+  /// the array); a simple receiver gets no context until it is captured.
+  /// Returns the stack mark to truncate back to after the operation.
+  fn begin_receiver_freeze(
+    &mut self,
+    receiver: Option<&ReceiverPaths>,
+    operation: &'static str,
+    location: &SourceLocation,
+  ) -> usize {
+    let mark = self.active_receiver_freezes.len();
+    if let Some(info) = receiver
+      && !info.arrays.is_empty()
+    {
+      let mut paths = Vec::new();
+      let mut unknown_origins = Vec::new();
+      for (path, display) in &info.arrays {
+        self.add_receiver_freeze_paths(
+          &mut paths,
+          &mut unknown_origins,
+          path,
+          format!("outer array '{display}'"),
+          None,
+        );
+      }
+      self.active_receiver_freezes.push(ActiveReceiverFreeze {
+        operation,
+        location: location.clone(),
+        paths,
+        unknown_origins,
+      });
+    }
+    mark
+  }
+
+  /// Add the captured receiver path once the receiver (or, for a compound
+  /// receiver, the selected element) has been evaluated. The freeze then
+  /// covers key and value operand evaluation.
+  fn capture_receiver_freeze(
+    &mut self,
+    receiver: Option<&ReceiverPaths>,
+    container: &Expr,
+    container_type: &str,
+    operation: &'static str,
+    location: &SourceLocation,
+    mark: usize,
+  ) {
+    let Some(info) = receiver else {
+      return;
+    };
+    let base_label = if info.arrays.is_empty() {
+      format!("receiver '{}'", info.display)
+    } else {
+      format!("captured element '{}'", info.display)
+    };
+    let target_type = Self::effective_type_through_reference(container_type);
+    let mut paths = Vec::new();
+    let mut unknown_origins = Vec::new();
+    self.add_receiver_freeze_paths(
+      &mut paths,
+      &mut unknown_origins,
+      &info.full,
+      base_label.clone(),
+      Some(target_type.clone()),
+    );
+    // A reference-typed receiver expression whose origin is not tracked (e.g. a
+    // reference held in a struct field) still freezes an unknown-origin slot.
+    if Self::is_reference_typed_str(container_type)
+      && !matches!(
+        self.origin_of_reference_expr(container),
+        ReferenceOrigin::Path(_)
+      )
+    {
+      let ty = target_type;
+      if !ty.is_empty() {
+        let label = format!("origin storage slot of {base_label}");
+        if !unknown_origins
+          .iter()
+          .any(|entry| entry.target_type == ty && entry.label == label)
+        {
+          unknown_origins.push(UnknownFrozenOrigin {
+            target_type: ty,
+            label,
+          });
+        }
+      }
+    }
+    if info.arrays.is_empty() {
+      self.active_receiver_freezes.push(ActiveReceiverFreeze {
+        operation,
+        location: location.clone(),
+        paths,
+        unknown_origins,
+      });
+    } else if let Some(context) = self.active_receiver_freezes.get_mut(mark) {
+      context.paths.extend(paths);
+      context.unknown_origins.extend(unknown_origins);
+    }
+  }
+
+  /// True when `expr` is a lexicon read (`k in lex` or `value of k in lex`),
+  /// which yields an optional value rather than a mutable lvalue (LDP-0005 §6,
+  /// criterion 48).
+  fn is_lexicon_read_expression(expr: &Expr) -> bool {
+    match expr {
+      Expr::KeyIn(_) => true,
+      Expr::Grouped(inner) => Self::is_lexicon_read_expression(inner),
+      Expr::Unary(unary) if matches!(unary.operator, UnaryOp::ValueOf) => {
+        Self::is_lexicon_read_expression(&unary.operand)
+      }
+      _ => false,
+    }
+  }
+
+  /// Fold a compile-time text key to its string value. Used for the lexicon
+  /// literal duplicate-key check (LDP-0005 §2, §3.3, criterion 1): constant
+  /// keys include string literals, constant text variables, and computed keys
+  /// that constant folding evaluates (`"a" ~ "b"`).
+  fn constant_text_expression(&mut self, expr: &Expr) -> Option<String> {
+    match self.expr_const_value_typed(expr, Some("text")) {
+      EvalResult::Value(ConstValue::Text(text)) => Some(text),
+      _ => None,
+    }
   }
 
   /// Check that argument units match declared parameter units.
@@ -3191,10 +4466,32 @@ impl<'a> SemanticAnalyzer<'a> {
         .enumerate()
       {
         // A reference-typed field accepts only a compatible reference: owning
-        // values never convert implicitly into references (LDP-0003 §3.1.4).
+        // values never convert implicitly into references (LDP-0013 §3.1.4).
         if TypeInference::type_string_contains_reference(field_type) {
           let arg_type = self.expr_type(arg);
-          if arg_type != "unknown" && !TypeInference::types_compatible(field_type, &arg_type) {
+          if !Self::is_reference_typed_str(&arg_type) {
+            let allow_unknown = arg_type == "unknown" && matches!(arg, Expr::Identifier(_))
+              || arg_type == "unknown"
+                && matches!(arg, Expr::Grouped(inner) if matches!(inner.as_ref(), Expr::Identifier(_)));
+            if !allow_unknown {
+              let arg_desc = if arg_type == "unknown" {
+                "an untyped owning value".to_string()
+              } else {
+                format!("an owning value '{arg_type}'")
+              };
+              self.add_error(
+                format!(
+                  "Argument {} for reference field '{}' is {}; pass a reference explicitly \
+                   with `ref to {}` (LDP-0012 §3.2)",
+                  i + 1,
+                  field_name,
+                  arg_desc,
+                  ExpressionAnalyzer::expr_to_string(arg)
+                ),
+                &fn_call.location,
+              );
+            }
+          } else if !TypeInference::types_compatible(field_type, &arg_type) {
             self.add_error(
               format!(
                 "Argument {} type mismatch for field '{}': expected '{}' but got '{}'",
@@ -3269,17 +4566,50 @@ impl<'a> SemanticAnalyzer<'a> {
       .zip(fn_call.arguments.iter())
       .enumerate()
     {
-      // Reference arguments are strict: `ref of T` takes a `ref of T` (or a
-      // writable reference where `readonly` is expected), and an owning value
-      // never converts implicitly (LDP-0003 §3.1.4). Other argument types keep
-      // the existing conversion behaviour in code generation.
+      // Reference arguments are strict: a reference-typed parameter takes a
+      // reference of the same target (writable may narrow to readonly). An
+      // owning value never converts implicitly — the caller writes `ref to x`
+      // (LDP-0012 §3.2). An existing reference value forwards directly. A pure
+      // `text`/`binary` literal has static storage, so it remains valid directly
+      // where a `readonly ref` of that type is expected (LDP-0012 §3.6 rule 2).
       let param_type_str = TypeInference::type_name_to_string(&param.type_annotation);
-      if TypeInference::type_string_contains_reference(&param_type_str) {
-        let arg_type = self.expr_type(arg);
-        if arg_type != "unknown" && !TypeInference::types_compatible(&param_type_str, &arg_type) {
+      let arg_type = self.expr_type(arg);
+      if Self::is_reference_typed_str(&param_type_str) {
+        if !Self::is_reference_typed_str(&arg_type) {
+          let literal_reference_argument =
+            Self::static_literal_reference_type(arg).is_some_and(|literal_type| {
+              matches!(
+                TypeInference::strip_reference_prefix(&param_type_str),
+                Some((true, target)) if target.eq_ignore_ascii_case(literal_type)
+              )
+            });
+          let allow_unknown = arg_type == "unknown" && matches!(arg, Expr::Identifier(_))
+            || arg_type == "unknown"
+              && matches!(arg, Expr::Grouped(inner) if matches!(inner.as_ref(), Expr::Identifier(_)));
+          if !literal_reference_argument && !allow_unknown {
+            let arg_desc = if arg_type == "unknown" {
+              "an untyped owning value".to_string()
+            } else {
+              format!("an owning value '{arg_type}'")
+            };
+            self.add_error(
+              format!(
+                "Argument {} for reference parameter '{}' is {}; pass a reference \
+                 explicitly with `ref to {}` (LDP-0012 §3.2)",
+                i + 1,
+                param.name.node,
+                arg_desc,
+                ExpressionAnalyzer::expr_to_string(arg)
+              ),
+              &fn_call.location,
+            );
+          }
+        } else if !TypeInference::types_compatible(&param_type_str, &arg_type) {
           self.add_error(
             format!(
-              "Argument {} type mismatch for parameter '{}': expected '{}' but got '{}'",
+              "Argument {} type mismatch for parameter '{}': expected '{}' but got '{}'. \
+               References do not convert implicitly: a writable reference is required here, \
+               or pass a value of the declared reference type (LDP-0012 §3.2)",
               i + 1,
               param.name.node,
               param_type_str,
@@ -3288,85 +4618,23 @@ impl<'a> SemanticAnalyzer<'a> {
             &fn_call.location,
           );
         }
-      }
-      // Strict conversions for count-carrying array parameters
-      // (LDP-0003 §3.1.4). A `ref` parameter aliases storage, so an `inline`
-      // field may supply its bytes through a synthesised descriptor (§3.2.3),
-      // while a `ref of` *value* may not be passed. An owning array parameter
-      // needs an owned value: `copy of` is the explicit spelling.
-      if !TypeInference::type_string_contains_reference(&param_type_str)
-        && TypeInference::dynamic_array_rank(&param_type_str).is_some()
-      {
-        let arg_type = self.expr_type(arg);
-        let arg_is_reference = TypeInference::type_string_contains_reference(&arg_type);
-        if param.pass_mode.is_ref() {
-          if arg_is_reference && !self.is_inline_field_access(arg) {
-            self.add_error(
-              format!(
-                "Argument {} for parameter '{}' is a reference; a `ref` parameter aliases the \
-                 origin directly, so pass the array itself (LDP-0003 §3.1.4)",
-                i + 1,
-                param.name.node
-              ),
-              &fn_call.location,
-            );
-          }
-          // A `ref` parameter aliases the caller's descriptor, so the callee
-          // reads its counts through the parameter's own array type. A rank or
-          // element mismatch would make those reads silently wrong, so it is
-          // rejected (LDP-0003 §2.1.7, §3.1.4).
-          let arg_view = match TypeInference::strip_reference_prefix(&arg_type) {
-            Some((_, target)) => target,
-            None => arg_type.as_str(),
-          };
-          if TypeInference::dynamic_array_rank(&param_type_str).is_some()
-            && let Some(arg_rank) = TypeInference::dynamic_array_rank(arg_view)
-            && let Some(param_rank) = TypeInference::dynamic_array_rank(&param_type_str)
-            && (arg_rank != param_rank
-              || TypeInference::dynamic_array_element_type(arg_view)
-                != TypeInference::dynamic_array_element_type(&param_type_str))
-          {
-            self.add_error(
-              format!(
-                "Argument {} type mismatch for parameter '{}': expected '{}' but got '{}'; a \
-                 `ref` parameter aliases the caller's storage, so the array rank and element \
-                 type must match exactly (LDP-0003 §3.1.4)",
-                i + 1,
-                param.name.node,
-                param_type_str,
-                arg_view
-              ),
-              &fn_call.location,
-            );
-          }
-        } else if arg_is_reference {
-          self.add_error(
-            format!(
-              "Argument {} for parameter '{}' is a reference; a reference is not implicitly \
-               converted to an owning array, use `copy of` (LDP-0003 §3.1.4)",
-              i + 1,
-              param.name.node
-            ),
-            &fn_call.location,
-          );
-        }
-      }
-      // A `ref` parameter aliases the caller's storage, so its argument must be
-      // addressable. A temporary has no storage to alias, and every write the
-      // callee performs through the parameter would be silently discarded
-      // (§8.2.1 D1). This applies to every parameter type, not only
-      // arrays; a `ref` parameter is itself addressable, and a string literal is
-      // static storage, so both stay legal.
-      if param.pass_mode.is_ref() && !is_addressable_storage_expr(arg) {
+      } else if TypeInference::strip_reference_prefix(&arg_type).is_some() {
+        // An owning parameter needs an owned value. `copy of r` is the explicit
+        // spelling; a reference never converts implicitly (LDP-0013 §3.1.4).
+        let detail = if TypeInference::dynamic_array_rank(&param_type_str).is_some() {
+          "a reference is not implicitly converted to an owning array, use `copy of` \
+           (LDP-0013 §3.1.4)"
+        } else {
+          "a reference is not implicitly converted to an owning value, use `copy of` \
+           (LDP-0013 §3.1.4)"
+        };
         self.add_error(
           format!(
-            "Argument {} for parameter '{}' must be a variable, field, element, or string \
-             literal: a `ref` parameter aliases the caller's storage, and this expression is a \
-             temporary (LDP-0003 §3.1.1, §3.1.4)",
+            "Argument {} for parameter '{}' is a reference; {detail}",
             i + 1,
             param.name.node
           ),
-          &self.expr_location(arg),
+          &fn_call.location,
         );
       }
       let arg_unit = self.expr_unit(arg);
@@ -3403,34 +4671,6 @@ impl<'a> SemanticAnalyzer<'a> {
           ),
           &fn_call.location,
         );
-      }
-    }
-  }
-
-  /// Invalidate any variables passed by `ref` to a function call.
-  ///
-  /// A `ref` parameter is a mutable view of the caller's variable: the callee
-  /// may write through it, so after the call the caller's variable can no longer
-  /// be assumed to hold its previous value. For div-zero analysis we therefore
-  /// mark the root name of each `ref` argument as shared. `lvalue_root_name`
-  /// also unwraps `arr[i]` / `p.field` so that a `ref` parameter taking an
-  /// element/field invalidates the whole aggregate.
-  fn invalidate_ref_passed_vars(&mut self, fn_call: &FnCall) {
-    let Some(fn_name) = fn_call.target.node.last() else {
-      return;
-    };
-    let Some(fn_info) = self.symbols.lookup_function(&self.resolve_fn_name(fn_name)) else {
-      return;
-    };
-    for (param, arg) in fn_info.parameters.iter().zip(fn_call.arguments.iter()) {
-      if param.pass_mode.is_ref()
-        && let Some(name) = lvalue_root_name(arg)
-      {
-        self.symbols.mark_variable_shared(&name);
-        self.block_stack_lowering(&name);
-        // The callee can write through the parameter, so the argument is no
-        // longer a compile-time constant seed (LDP-0003 §2.1.6).
-        self.mutated_array_globals.insert(name);
       }
     }
   }
@@ -3571,7 +4811,53 @@ impl<'a> SemanticAnalyzer<'a> {
   /// Convert a type string (e.g., "pointer", "i64", "u32") to a TypeName AST node.
   /// Used when inferring types for variables without explicit type annotations.
   fn type_string_to_type_name(type_str: &str) -> TypeName {
-    let base_type = match type_str {
+    let location = SourceLocation {
+      line: 0,
+      col: 0,
+      start_pos: 0,
+      end_pos: 0,
+      source_file: String::new(),
+    };
+
+    // Preserve ownership wrappers in inferred type strings (`var r = ref to xs`).
+    if let Some(wrapper) = parse_reference_wrapper(type_str) {
+      let ownership = match wrapper.kind {
+        ReferenceWrapperKind::Ref => TypeOwnership::Ref {
+          readonly: wrapper.is_readonly(),
+        },
+        ReferenceWrapperKind::View => TypeOwnership::View {
+          readonly: wrapper.is_readonly(),
+        },
+      };
+      let mut inner = Self::type_string_to_type_name(wrapper.target);
+      inner.wrap_ownership(ownership);
+      inner.location = location;
+      return inner;
+    }
+
+    if let Some(rest) = type_str.strip_prefix("lexicon of ")
+      && let Some((key, value)) = rest.split_once(" to ")
+    {
+      let key = Box::new(Self::type_string_to_type_name(key));
+      let value = Box::new(Self::type_string_to_type_name(value));
+      return TypeName {
+        base_type: BaseType::Custom("lexicon".to_string()),
+        array_element: None,
+        lexicon_key: Some(key),
+        lexicon_value: Some(value),
+        rank: 0,
+        array_dimensions: Vec::new(),
+        fill_value: None,
+        optional_depth: 0,
+        ownership: TypeOwnership::Owned,
+        nested_ownership: Vec::new(),
+        location,
+      };
+    }
+
+    let optional_depth = type_str.chars().rev().take_while(|c| *c == '?').count() as u32;
+    let core = type_str.trim_end_matches('?');
+    let base_type = match core {
       "pointer" => BaseType::Pointer,
       "i8" => BaseType::I8,
       "i16" => BaseType::I16,
@@ -3587,25 +4873,21 @@ impl<'a> SemanticAnalyzer<'a> {
       "text" => BaseType::Text,
       "char" => BaseType::Char,
       "bool" => BaseType::Bool,
-      _ => BaseType::Custom(type_str.to_string()), // Custom type names (structs, enums, etc.)
+      _ => BaseType::Custom(core.to_string()), // Custom type names (structs, enums, etc.)
     };
 
     TypeName {
       base_type,
       array_element: None,
+      lexicon_key: None,
+      lexicon_value: None,
       rank: 0,
       array_dimensions: vec![], // Inferred types don't track array dimensions yet
       fill_value: None,
-      is_optional: false,
+      optional_depth,
       ownership: TypeOwnership::Owned,
-      reference_nesting: 0,
-      location: SourceLocation {
-        line: 0,
-        col: 0,
-        start_pos: 0,
-        end_pos: 0,
-        source_file: String::new(),
-      },
+      nested_ownership: Vec::new(),
+      location,
     }
   }
 
@@ -3990,6 +5272,11 @@ impl<'a> SemanticAnalyzer<'a> {
     if is_array_type_str(base) {
       return true;
     }
+    // A lexicon is built once at module load from a constant literal
+    // (LDP-0005 §2); a computed initialiser is not a constant.
+    if is_lexicon_type_str(base) {
+      return true;
+    }
     // `binary` is `Other` in the category table, so it is named explicitly.
     matches!(
       TypeValidator::get_type_category(base),
@@ -4010,6 +5297,16 @@ impl<'a> SemanticAnalyzer<'a> {
       expr = inner;
     }
     match expr {
+      Expr::LexiconLiteral(literal) => {
+        // A lexicon literal is constant when every entry's key and value is.
+        let value_type = expected
+          .and_then(lexicon_type_parts)
+          .map(|(_, value)| value.to_string());
+        literal.entries.iter().all(|entry| {
+          self.is_constant_initializer(&entry.key, Some("text"))
+            && self.is_constant_initializer(&entry.value, value_type.as_deref())
+        })
+      }
       Expr::ArrayLiteral(literal) => {
         // The declared array type supplies the element type each leaf literal
         // needs (a bare integer literal has no type on its own).
@@ -4277,7 +5574,7 @@ impl<'a> SemanticAnalyzer<'a> {
     let Some(ty) = self.symbols.lookup_var_type(id.name()) else {
       return false;
     };
-    if !TypeInference::is_optional_type(&ty) {
+    if !is_optional_owning_type(&ty) {
       return false;
     }
     // The payload has to have a constant spelling: a scalar, `text`,
@@ -4319,7 +5616,7 @@ impl<'a> SemanticAnalyzer<'a> {
   /// when no global of that type has a constant initialiser; the caller decides
   /// whether the particular binding qualifies.
   fn optional_payload_kind(&self, type_str: &str) -> OptionalPayloadKind {
-    if !TypeInference::is_optional_type(type_str) {
+    if !is_optional_owning_type(type_str) {
       return OptionalPayloadKind::Unsupported;
     }
     let payload = TypeInference::optional_inner_type(type_str)
@@ -4380,7 +5677,7 @@ impl<'a> SemanticAnalyzer<'a> {
     value: &Expr,
     location: &SourceLocation,
   ) -> bool {
-    if !is_array_type_str(target_type) || target_type.trim_end().ends_with('?') {
+    if !is_array_type_str(target_type) || is_optional_owning_type(target_type) {
       return false;
     }
     let mut value = value;
@@ -5283,6 +6580,25 @@ impl<'a> SemanticAnalyzer<'a> {
     self.enter_construct();
     let flow_entry = self.flow_snapshot();
 
+    // A payload binding is a write-through alias of the scrutinee's payload
+    // (T-044): assigning to or reallocating a binding (or through a `ref`
+    // parameter bound to it) writes the scrutinee's storage. The scrutinee is
+    // therefore no longer a compile-time constant binding, and an array seed
+    // read through it is a runtime fact.
+    let binds_payload = switch_stmt.cases.iter().any(|case| {
+      matches!(
+        &case.pattern,
+        SwitchPattern::Enum { fields, .. }
+          if fields
+            .iter()
+            .any(|field| matches!(field, SwitchPatternField::Bind(_)))
+      )
+    });
+    if binds_payload && let Some(root) = lvalue_root_name(&switch_stmt.value) {
+      self.symbols.mark_variable_reassigned(&root);
+      self.mutated_array_globals.insert(root);
+    }
+
     for case in &switch_stmt.cases {
       let SwitchPattern::Enum {
         variant_name,
@@ -5824,17 +7140,19 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
     self.symbols.enter_test_case_scope(scope_key);
 
-    // Tracking for a test case's own frame: no variable is moved-from yet, no
-    // path has left it, and no reference freezes an origin (LDP-0003 §3.1.2,
-    // §3.1.4).
-    self.local_owned_vars.clear();
-    self.frozen_roots.clear();
-    self.frozen_paths.clear();
-    self.ref_params.clear();
-    self.stack_lowerable_names.clear();
-    self.flow = FlowState::default();
-    self.flow_entry_stack.clear();
-    self.flow_exits_stack.clear();
+    // Each test case gets a fresh frame like a function: save the enclosing
+    // state, clear the per-frame tracking, and restore it afterwards so one
+    // case (or the module) never sees another case's freezes, origins, or
+    // control-flow state (LDP-0003 §3.1.2/§3.1.4, LDP-0005 rev 38).
+    let outer_local_owned = std::mem::take(&mut self.local_owned_vars);
+    let outer_frozen_roots = std::mem::take(&mut self.frozen_roots);
+    let outer_frozen_paths = std::mem::take(&mut self.frozen_paths);
+    let outer_active_traversals = std::mem::take(&mut self.active_traversals);
+    let outer_receiver_freezes = std::mem::take(&mut self.active_receiver_freezes);
+    let outer_stack_lowerable = std::mem::take(&mut self.stack_lowerable_names);
+    let outer_flow = std::mem::take(&mut self.flow);
+    let outer_flow_entry = std::mem::take(&mut self.flow_entry_stack);
+    let outer_flow_exits = std::mem::take(&mut self.flow_exits_stack);
 
     // Save scope symbols to check for unused case-local variables.
     let scope_start = self.scope_symbols.len();
@@ -5843,6 +7161,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
     let local_symbols: Vec<String> = self.scope_symbols.drain(scope_start..).collect();
     self.emit_scope_unused_warnings(local_symbols);
+
+    self.local_owned_vars = outer_local_owned;
+    self.frozen_roots = outer_frozen_roots;
+    self.frozen_paths = outer_frozen_paths;
+    self.active_traversals = outer_active_traversals;
+    self.active_receiver_freezes = outer_receiver_freezes;
+    self.stack_lowerable_names = outer_stack_lowerable;
+    self.flow = outer_flow;
+    self.flow_entry_stack = outer_flow_entry;
+    self.flow_exits_stack = outer_flow_exits;
 
     self.symbols.exit_function();
     self.in_test_case = false;
@@ -6196,6 +7524,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       for field in &variant.fields {
         self.visit_type_name(&field.type_annotation);
         if let BaseType::Custom(type_name) = &field.type_annotation.base_type
+          && field.type_annotation.lexicon_value.is_none()
           && !self.symbols.lookup_type(type_name).is_some()
         {
           self.add_error(
@@ -6301,6 +7630,12 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       return;
     };
 
+    if self.is_provably_nonempty_lexicon(value_expr) {
+      self.flow.nonempty_lexicons.insert(def.name.node.clone());
+    } else {
+      self.flow.nonempty_lexicons.remove(&def.name.node);
+    }
+
     // Set the current assignment type context for binary operation checking
     let assignment_type = def
       .type_annotation
@@ -6308,6 +7643,8 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       .map(TypeInference::type_name_to_string);
     let old_context = self.current_assignment_type.take();
     self.current_assignment_type = assignment_type.clone();
+    let old_unit = self.current_assignment_unit.take();
+    self.current_assignment_unit = Some(ExprUnit::from_option(&def.unit));
 
     self.visit_expr(value_expr);
 
@@ -6334,7 +7671,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           // `value of` over it can fold too (LDP-0003 §2.1.6). `nothing` has no
           // payload, and unwrapping it would abort at run time, so it does not
           // qualify.
-          if is_array_type_str(&type_str) && !type_str.trim_end().ends_with('?') {
+          if is_array_type_str(&type_str) && !is_optional_owning_type(&type_str) {
             self.constant_array_globals.insert(def.name.node.clone());
           } else if self.optional_payload_kind(&type_str) == OptionalPayloadKind::Aggregate
             && !Self::is_nothing_expr(value_expr)
@@ -6418,10 +7755,25 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Restore the old context
     self.current_assignment_type = old_context;
+    self.current_assignment_unit = old_unit;
 
     // Check type for backend restrictions
     if let Some(declared_type) = &def.type_annotation {
       self.visit_type_name(declared_type);
+    }
+
+    // Type compatibility block above is skipped for an unannotated declaration;
+    // an empty lexicon literal needs a declared lexicon type for contextual
+    // typing (LDP-0005 §2, criterion 11).
+    if def.type_annotation.is_none()
+      && let Expr::LexiconLiteral(literal) = value_expr
+      && literal.entries.is_empty()
+    {
+      self.add_error(
+        "an empty lexicon literal needs a declared lexicon type for its key and value \
+         types (LDP-0005 §2, criterion 11)",
+        &literal.location,
+      );
     }
 
     // Check type compatibility: if a type is declared, RHS must match exactly
@@ -6431,8 +7783,6 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       let declared_type_str = TypeInference::type_name_to_string(declared_type);
       // Use context-aware type inference: literals infer type from the declaration
       let rhs_type = self.expr_type_with_context(value_expr, Some(&declared_type_str));
-
-      // Check if this is a fill literal (which returns [] from expr_type)
       let is_fill_literal = if let Expr::ArrayLiteral(arr) = value_expr {
         arr.fill.is_some()
       } else {
@@ -6440,10 +7790,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       };
 
       // Check if this is a `value at p unsafe bitcast` pattern
-      // AST structure: ValueAt(UnsafeBitcast(Identifier))
+      // AST structure: UnsafeValueAt(UnsafeBitcast(Identifier))
       // For unsafe bitcast, the type is determined by the assignment context (bit reinterpretation)
       let is_unsafe_bitcast_pattern = if let Expr::Unary(value_at_unary) = value_expr {
-        if matches!(value_at_unary.operator, UnaryOp::ValueAt) {
+        if matches!(value_at_unary.operator, UnaryOp::UnsafeValueAt) {
           if let Expr::Unary(unsafe_bitcast_unary) = &*value_at_unary.operand {
             matches!(unsafe_bitcast_unary.operator, UnaryOp::UnsafeBitcast)
           } else {
@@ -6633,6 +7983,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       Some(ta) => TypeInference::type_name_to_string(ta),
       None => inferred_type_str.clone(),
     };
+    self.track_reference_origin_from_value(&def.name.node, value_expr, &branch_ty);
     self.record_branch_def(
       &def.name.node,
       &branch_ty,
@@ -6663,7 +8014,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     if let Some(annotation) = &final_type_annotation
       && annotation.array_element.is_some()
       && !annotation.is_reference()
-      && !annotation.is_optional
+      && !annotation.is_optional()
     {
       let shape = if annotation.array_dimensions.is_empty() {
         match value_expr {
@@ -6686,7 +8037,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       && self.loop_depth == 0
       && !self.is_sibling_join(&def.name.node)
       && !TypeInference::type_string_contains_reference(&branch_ty)
-      && !TypeInference::is_optional_type(&branch_ty)
+      && !is_optional_owning_type(&branch_ty)
       && TypeInference::dynamic_array_rank(&branch_ty)
         .and_then(|rank| self.static_stack_lowerable_count(value_expr, rank))
         .is_some();
@@ -6758,7 +8109,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Track T? variables for unchecked-optional warnings.
     if let Some(ta) = &final_type_annotation
-      && TypeInference::is_optional_type(&TypeInference::type_name_to_string(ta))
+      && is_optional_owning_type(&TypeInference::type_name_to_string(ta))
     {
       self
         .optional_vars_in_scope
@@ -6785,6 +8136,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // clause supplies the shape (LDP-0003 §2.1.11). `unsafe decl` is the form
       // for storage whose elements are written before they are read.
       let declared_str = TypeInference::type_name_to_string(declared_type);
+      if is_lexicon_type_str(&declared_str) {
+        self.add_error(
+          "`unsafe decl` is not permitted for a lexicon: an uninitialised lexicon would be \
+           an owning container with uninitialised internals — declare an empty one with `{}` \
+           (LDP-0005 §2)",
+          &decl.location,
+        );
+      }
       if let Some(rank) = TypeInference::dynamic_array_rank(&declared_str) {
         for extent in &declared_type.array_dimensions {
           self.visit_expr(extent);
@@ -6848,13 +8207,54 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
   /// Analyze assignment statement.
   fn visit_assign(&mut self, assign: &AssignStmt) {
+    // The target supplies the declaration or assignment context for an empty
+    // lexicon literal `{}` (LDP-0005 §2, criterion 11) and for literal-entry
+    // checks. Only a lexicon target sets the context, so other assignments keep
+    // their existing rules.
+    let target_context = {
+      let target_name = assign.target.node.first().map_or("", |s| s.as_str());
+      let base = if assign.target.node.len() >= 2 {
+        self.field_path_type(&assign.target.node)
+      } else {
+        self.symbols.lookup_var_type(target_name)
+      };
+      match base {
+        Some(base) if !assign.indices.is_empty() => Some(Self::element_type_after_indices(
+          &base,
+          assign.indices.len(),
+        )),
+        other => other,
+      }
+    };
+    let old_context = self.current_assignment_type.take();
+    if target_context.as_deref().is_some_and(is_lexicon_type_str) {
+      self.current_assignment_type = target_context;
+    }
     self.visit_expr(&assign.value);
+    self.current_assignment_type = old_context;
 
     for index in &assign.indices {
       self.visit_expr(index);
     }
 
     let target_name = assign.target.node.first().map_or("", |s| s.as_str());
+    if assign.indices.is_empty() && assign.target.node.len() == 1 {
+      // Whole-variable reassignment of the traversed lexicon is a structural
+      // mutation of the active traversal (LDP-0005 §3.5, criterion 31c).
+      self.check_active_traversal_root(target_name, &assign.location);
+      let is_lexicon_target = self
+        .symbols
+        .lookup_var_type(target_name)
+        .as_deref()
+        .is_some_and(is_lexicon_type_str);
+      if is_lexicon_target {
+        if self.is_provably_nonempty_lexicon(&assign.value) {
+          self.flow.nonempty_lexicons.insert(target_name.to_string());
+        } else {
+          self.flow.nonempty_lexicons.remove(target_name);
+        }
+      }
+    }
     if !self.symbols.is_variable_defined(target_name) {
       // Module-qualified assignment: `math.e = value`.
       let is_module_assign = assign.target.node.len() == 2
@@ -6889,13 +8289,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.block_stack_lowering(&root);
     }
 
-    // Writing through an index, a field, or a `ref` parameter is a use of the
-    // root binding: the reference or struct is the handle through which the
+    // Writing through an index, a field, or a reference variable is a use of
+    // the root binding: the reference or struct is the holder through which the
     // write happens. A plain whole-variable assignment (`x = …`) is not a read
     // and keeps the existing unused warning.
     if !assign.indices.is_empty()
       || assign.target.node.len() > 1
-      || self.ref_params.contains(target_name)
+      || self.var_is_reference_typed(target_name)
     {
       self.mark_symbol_used(target_name);
       if let Ok(Some(symbol)) = self.symbols.lookup_var_symbol(target_name) {
@@ -6928,45 +8328,42 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.invalidate_array_shape(target_name);
     }
 
-    // Reference rules (LDP-0003 §3.1.4). A `readonly` reference denies writes
-    // *through* it; rebinding the reference variable itself is still allowed.
+    // Reference rules (LDP-0013 §3.1.4). A `readonly` reference denies writes
+    // *through* it, including projecting fields/elements and nested reference
+    // fields; rebinding the reference variable itself is still allowed. An
+    // optional reference target is not projected through — read/write it with
+    // `value at r` so the optional wrap/unwrap is explicit.
     let target_declared_type = self.symbols.lookup_var_type(target_name);
-    if !assign.indices.is_empty()
-      && let Some((true, _)) = target_declared_type
-        .as_deref()
-        .and_then(TypeInference::strip_reference_prefix)
-    {
+    let path_walk = self.walk_target_path(&assign.target.node, &assign.indices);
+    if path_walk.readonly_deref {
       self.add_error(
-        "cannot write through a `readonly` reference (LDP-0003 §3.1.4)",
+        "cannot write through a `readonly` reference (LDP-0013 §3.1.4)",
+        &assign.location,
+      );
+    }
+    if path_walk.optional_ref_deref {
+      self.add_error(
+        "cannot project a write through an optional reference target; write the optional \
+         slot with `value at r = v` (LDP-0013 §3.1.4)",
         &assign.location,
       );
     }
 
-    // A writable reference — or a `ref` array parameter — grants element
-    // **mutation** only. Replacing an element that owns its own buffer would
-    // release a buffer the reference's copied descriptor still names, which is
-    // the element-level freeze (LDP-0003 §3.1.1, §3.1.5, §8.1.2). A `readonly`
-    // holder is already rejected above, so only writable sources are checked.
-    if !assign.indices.is_empty() {
-      let reference_source: Option<&str> = match target_declared_type
+    // A count-carrying reference grants element **mutation** only. Replacing
+    // an element that owns its own buffer would release a buffer the copied
+    // descriptor still names (element-level freeze, LDP-0013 §3.1.1/§8.1.2).
+    if path_walk.count_carrying_ref_deref
+      && !assign.indices.is_empty()
+      && path_walk
+        .final_type
         .as_deref()
-        .and_then(TypeInference::strip_reference_prefix)
-      {
-        Some((false, inner)) => Some(inner),
-        Some((true, _)) => None,
-        None if self.ref_params.contains(target_name) => target_declared_type.as_deref(),
-        None => None,
-      };
-      if let Some(source) = reference_source {
-        let element_type = Self::element_type_after_indices(source, assign.indices.len());
-        if self.type_owns_heap_data(&element_type) {
-          self.add_error(
-            "cannot replace an owned-buffer element through a reference; a reference grants \
-             element mutation only (LDP-0003 §3.1.1, §3.1.5)",
-            &assign.location,
-          );
-        }
-      }
+        .is_some_and(|ty| self.type_owns_heap_data(ty))
+    {
+      self.add_error(
+        "cannot replace an owned-buffer element through a reference; a reference grants \
+         element mutation only (LDP-0013 §3.1.1, §3.1.5)",
+        &assign.location,
+      );
     }
 
     // A whole `inline` array field assignment (`s.values = other`) copies the
@@ -7005,26 +8402,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
     }
 
-    // A `ref` struct parameter grants field mutation only: replacing a field
-    // that owns its own buffer would release a buffer the caller's reference
-    // still names (LDP-0003 §3.1.1, §3.1.5). Scalar fields stay writable.
-    if assign.indices.is_empty()
-      && assign.target.node.len() >= 2
-      && self.ref_params.contains(target_name)
-      && let Some(field_type) = self.field_path_type(&assign.target.node)
-      && self.type_owns_heap_data(&field_type)
-    {
-      self.add_error(
-        "cannot replace an owned-buffer field through a `ref` parameter; a `ref` parameter \
-         grants field mutation only (LDP-0003 §3.1.1, §3.1.5)"
-          .to_string(),
-        &assign.location,
-      );
-    }
-
-    // Root freeze: while a reference to a root is live, reassigning the root as
-    // a whole would leave the reference's descriptor copy stale (LDP-0003
-    // §3.1.4, §8.1.2). Element writes stay allowed.
+    // Root freeze: while a count-carrying reference to a root is live,
+    // reassigning the root as a whole would leave its descriptor copy stale
+    // (LDP-0013 §3.1.4, §8.1.2). Element writes stay allowed.
     if assign.indices.is_empty()
       && assign.target.node.len() == 1
       && self.frozen_roots.contains_key(target_name)
@@ -7032,28 +8412,8 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.add_error(
         format!(
           "cannot reassign '{target_name}' while a reference to it is live; the reference \
-           would dangle (LDP-0003 §3.1.4)"
+           would dangle (LDP-0013 §3.1.4)"
         ),
-        &assign.location,
-      );
-    }
-
-    // A `ref` parameter of an owning type aliases the caller's storage, so
-    // rebinding it would replace a descriptor the caller may still reference
-    // (LDP-0003 §8.1.2). Field/element writes stay allowed subject to the
-    // owned-buffer rules below; a scalar `ref` parameter keeps its inout
-    // semantics and may be rebound.
-    if assign.indices.is_empty()
-      && assign.target.node.len() == 1
-      && self.ref_params.contains(target_name)
-      && target_declared_type
-        .as_deref()
-        .is_some_and(|ty| self.type_owns_heap_data(ty))
-    {
-      self.add_error(
-        "a `ref` parameter of an owning type cannot be rebound; it aliases the caller's \
-         storage (LDP-0003 §8.1.2)"
-          .to_string(),
         &assign.location,
       );
     }
@@ -7063,15 +8423,33 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // module, which the per-function freeze below cannot see.
     self.record_shared_mutation(&assign.target.node, &assign.indices, &assign.location);
 
+    // Replacing an element, field, or nested slot that identifies an active
+    // traversal (or its containing storage) is a traversal violation
+    // (LDP-0005 criteria 31c and 52).
+    if !(assign.indices.is_empty() && assign.target.node.len() == 1)
+      && let Some(path) = StoragePath::of_target(&assign.target.node, &assign.indices)
+    {
+      self.check_active_traversal_path_write(&path, &assign.location);
+    }
+
     // Element-level freeze: a live reference into a sub-object forbids
     // overwriting that sub-object, while writes *through* the reference (a
     // longer target path) stay allowed (LDP-0003 §3.1.4, §8.1.2).
     self.check_frozen_path_write(&assign.target.node, &assign.indices, &assign.location);
 
     // Binding a reference to an origin freezes that origin's root and, for a
-    // sub-object, the referenced path. A transient `ref to` (an argument or a
-    // `copy of` operand) is not a binding and does not freeze.
+    // sub-object, the referenced path (count-carrying targets only). A
+    // transient `ref to` (an argument or a `copy of` operand) is not a binding
+    // and does not freeze.
     self.freeze_reference_binding(&assign.value, &assign.location);
+
+    // Track reference-variable origins: rebinding a reference variable points
+    // it at the new origin; a whole assignment to a non-reference variable
+    // clears any stale entry (shadowing).
+    if assign.indices.is_empty() && assign.target.node.len() == 1 {
+      let declared = target_declared_type.clone().unwrap_or_default();
+      self.track_reference_origin_from_value(target_name, &assign.value, &declared);
+    }
 
     // Update constant tracking: reassignment sets the variable's constant value
     // to the new RHS (if that is a constant expression), or clears it otherwise.
@@ -7126,17 +8504,17 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Descriptor fields describe the buffer the value owns. Lale code may read
     // them (FFI needs the address) but must not fabricate them by assignment
-    // (LDP-0003 §4.2.16).
+    // (LDP-0013 §3.1.4, §4.2.16). The owner type is resolved through any
+    // reference wrapper, so `r.ptr` on a `ref of text` is caught too.
     if assign.target.node.len() >= 2
       && let Some(field_name) = assign.target.node.last()
-      // An undefined target was already reported; there is no type to inspect.
-      && let Some(declared_type) = self.symbols.lookup_var_type(target_name)
-      && is_readonly_descriptor_field(&declared_type, field_name.as_str())
+      && let Some(owner_type) = path_walk.owner_type_before_last_field.as_deref()
+      && is_readonly_descriptor_field(owner_type, field_name.as_str())
     {
       self.add_error(
         format!(
           "Cannot assign to read-only field '{}' of type '{}'",
-          field_name, declared_type
+          field_name, owner_type
         ),
         &assign.location,
       );
@@ -7273,7 +8651,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.validate_nested_array_literals(&declared, &assign.value, &assign.location);
     }
 
-    let value_type = self.expr_type(&assign.value);
+    let value_type = if is_lexicon_type_str(&target_type) {
+      // The target type supplies the context for an empty lexicon literal
+      // (`t = {}`) and for contextual entry typing (LDP-0005 §2, criterion 11).
+      self.expr_type_with_context(&assign.value, Some(&target_type))
+    } else {
+      self.expr_type(&assign.value)
+    };
 
     // Writing into long-lived storage — a module global or a suite variable
     // shared by every case — must not introduce a reference: it outlives the
@@ -7315,7 +8699,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // `nothing` is the absent value of every optional, so it is assignable to a
     // `T?` target even though its own type renders as `unknown`.
     let is_nothing_into_optional =
-      matches!(&assign.value, Expr::NothingExpr) && TypeInference::is_optional_type(&target_type);
+      matches!(&assign.value, Expr::NothingExpr) && is_optional_owning_type(&target_type);
 
     let types_ok = if is_nothing_into_optional {
       true
@@ -7386,6 +8770,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // A resize makes the target a runtime value; a global seeded from it can no
     // longer be folded (LDP-0003 §2.1.6).
     if let Some(root) = grow.target.node.first() {
+      self.check_active_traversal_root(root, &grow.location);
       self.block_stack_lowering(root);
       self.symbols.mark_variable_reassigned(root);
       self.mutated_array_globals.insert(root.clone());
@@ -7582,6 +8967,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // A resize makes the target a runtime value; a global seeded from it can no
     // longer be folded (LDP-0003 §2.1.6).
     if let Some(root) = shrink.target.node.first() {
+      self.check_active_traversal_root(root, &shrink.location);
       self.block_stack_lowering(root);
       self.symbols.mark_variable_reassigned(root);
       self.mutated_array_globals.insert(root.clone());
@@ -7656,38 +9042,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.mutated_array_globals.insert(root.clone());
     }
 
-    // A `readonly` reference denies writes through it, including compound
-    // updates (LDP-0003 §3.1.4).
-    if !compound.indices.is_empty()
-      && let Some(target_name) = compound.target.node.first()
-      && let Some((true, _)) = self
-        .symbols
-        .lookup_var_type(target_name)
-        .as_deref()
-        .and_then(TypeInference::strip_reference_prefix)
-    {
-      self.add_error(
-        "cannot write through a `readonly` reference (LDP-0003 §3.1.4)",
-        &compound.location,
-      );
-    }
-
     // Element-level freeze: a compound write that overwrites a sub-object a live
-    // reference points at would dangle it (LDP-0003 §3.1.4, §8.1.2). Writes
+    // reference points at would dangle it (LDP-0013 §3.1.4, §8.1.2). Writes
     // *inside* the referenced object (a longer target path) stay allowed.
     self.record_shared_mutation(&compound.target.node, &compound.indices, &compound.location);
     self.check_frozen_path_write(&compound.target.node, &compound.indices, &compound.location);
-
-    // Compound assignment through an indexed reference *field*
-    // (`obj.r[i] += 1`) is not lowered yet; reject it rather than silently
-    // ignoring the write.
-    if compound.target.node.len() == 2 && !compound.indices.is_empty() {
-      self.add_error(
-        "compound assignment through a reference field is not implemented yet; assign the \
-         element (LDP-0003)",
-        &compound.location,
-      );
-    }
 
     // Division-by-zero guard check for /= and %=
     if matches!(
@@ -7733,17 +9092,49 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       return;
     }
 
+    if let Some(path) = StoragePath::of_target(&compound.target.node, &compound.indices) {
+      self.check_active_traversal_path_write(&path, &compound.location);
+    }
+
+    // A `readonly` reference denies writes through it, including compound
+    // updates and projections (LDP-0013 §3.1.4).
+    let path_walk = self.walk_target_path(&compound.target.node, &compound.indices);
+    if path_walk
+      .final_type
+      .as_deref()
+      .is_some_and(Self::is_reference_typed_str)
+    {
+      self.add_error(
+        "compound assignment cannot target a reference value; write through it with \
+         `value at r = ...` or update a projected field (LDP-0013 §3.1.4)"
+          .to_string(),
+        &compound.location,
+      );
+    }
+    if path_walk.readonly_deref {
+      self.add_error(
+        "cannot write through a `readonly` reference (LDP-0013 §3.1.4)",
+        &compound.location,
+      );
+    }
+    if path_walk.optional_ref_deref {
+      self.add_error(
+        "cannot project a write through an optional reference target; write the optional \
+         slot with `value at r = v` (LDP-0013 §3.1.4)",
+        &compound.location,
+      );
+    }
+
     // Descriptor fields are read-only; compound assignment writes them too.
     if compound.target.node.len() >= 2
       && let Some(field_name) = compound.target.node.last()
-      // An undefined target was already reported; there is no type to inspect.
-      && let Some(declared_type) = self.symbols.lookup_var_type(target_name)
-      && is_readonly_descriptor_field(&declared_type, field_name.as_str())
+      && let Some(owner_type) = path_walk.owner_type_before_last_field.as_deref()
+      && is_readonly_descriptor_field(owner_type, field_name.as_str())
     {
       self.add_error(
         format!(
           "Cannot assign to read-only field '{}' of type '{}'",
-          field_name, declared_type
+          field_name, owner_type
         ),
         &compound.location,
       );
@@ -7830,13 +9221,138 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.visit_expr(&value_at.pointer);
     self.visit_expr(&value_at.value);
 
+    if !value_at.is_unsafe {
+      let pointer_type = self.expr_type(&value_at.pointer);
+      let Some((readonly, target)) = Self::ref_wrapper(&pointer_type) else {
+        if pointer_type != "unknown" {
+          self.add_error(
+            format!(
+              "safe `value at … = …` requires a reference, got '{pointer_type}'; use `unsafe \
+               value at` for a raw pointer (LDP-0012 §3.3.5)"
+            ),
+            &value_at.location,
+          );
+        }
+        return;
+      };
+      let target_type = target.to_string();
+      if readonly {
+        self.add_error(
+          "cannot write through a `readonly` reference (LDP-0013 §3.1.4)",
+          &value_at.location,
+        );
+        return;
+      }
+      if reference_target_kind(&pointer_type) == Some(ReferenceTargetKind::CountCarrying) {
+        self.add_error(
+          format!(
+            "cannot replace the whole origin '{target_type}' through a count-carrying reference; \
+             `value at r = v` would replace the whole origin, write its elements or use the \
+             owning binding (LDP-0013 §3.1.4)"
+          ),
+          &value_at.location,
+        );
+        return;
+      }
+      if is_lexicon_type_str(&target_type) {
+        self.add_error(
+          "whole-lexicon replacement through a reference (`value at r = other`) is rejected; \
+           mutate the origin's entries instead (LDP-0013 §3.1.4, LDP-0005 §2)"
+            .to_string(),
+          &value_at.location,
+        );
+        return;
+      }
+
+      // Ordinary assignment typing: an optional target uses the optional wrap
+      // rule (a concrete T or `nothing`); literals infer from the target type.
+      let literal_context = if is_optional_owning_type(&target_type) {
+        TypeInference::optional_inner_type(&target_type).to_string()
+      } else {
+        target_type.clone()
+      };
+      let value_type = self.expr_type_with_context(&value_at.value, Some(&literal_context));
+      let is_nothing = matches!(&value_at.value, Expr::NothingExpr);
+      let types_ok = if is_nothing {
+        is_optional_owning_type(&target_type)
+      } else if value_type == "unknown" {
+        // A bare literal that could not infer from the target has no type.
+        false
+      } else {
+        TypeInference::types_compatible(&target_type, &value_type)
+      };
+      if !types_ok {
+        self.add_error(
+          format!(
+            "Type mismatch in `value at r = v`: reference target has type '{target_type}' but \
+             value has type '{value_type}' (LDP-0013 §3.1.4)"
+          ),
+          &value_at.location,
+        );
+      }
+
+      let target_unit = self.expr_unit(&value_at.pointer);
+      let value_unit = self.expr_unit(&value_at.value);
+      if !target_unit.is_unknown()
+        && !value_unit.is_unknown()
+        && !ExprUnit::same_unit(&target_unit, &value_unit)
+      {
+        self.add_error(
+          format!(
+            "Unit mismatch in `value at r = v`: reference target has {} but value has {}",
+            target_unit.display(),
+            value_unit.display()
+          ),
+          &value_at.location,
+        );
+      }
+
+      // A whole-origin write through a storage reference also overwrites any
+      // frozen sub-object of the origin, is a module-wide shared mutation when
+      // the origin is long-lived storage, and may replace an active traversal's
+      // containing storage. Resolve the reference origin first; an untracked
+      // origin falls back to its written path for conservative traversal checks.
+      let mut origin_paths: Vec<StoragePath> = Vec::new();
+      for origin in self.reference_argument_origins(&value_at.pointer) {
+        if let ReferenceOrigin::Path(path) = origin {
+          let canonical = self.canonicalize_storage_path(&path);
+          if !origin_paths.contains(&canonical) {
+            origin_paths.push(canonical);
+          }
+        }
+      }
+      if origin_paths.is_empty()
+        && let Some(path) = StoragePath::of_expr(&value_at.pointer)
+      {
+        let canonical = self.canonicalize_storage_path(&path);
+        origin_paths.push(canonical);
+      }
+      for candidate in &origin_paths {
+        self.check_frozen_storage_path(candidate, &value_at.location);
+        self.record_shared_mutation_path(candidate, &value_at.location);
+        self.check_active_traversal_path_write(candidate, &value_at.location);
+      }
+      return;
+    }
+
+    let pointer_type = self.expr_type(&value_at.pointer);
+    if pointer_type != "pointer" && pointer_type != "unknown" {
+      self.add_error(
+        format!(
+          "`unsafe value at … = …` requires a raw `pointer`, got '{pointer_type}'; use safe \
+           `value at` for a reference (LDP-0013 §3.1.4)"
+        ),
+        &value_at.location,
+      );
+    }
+
     // Use-after-free: writing through a pointer that was already released.
     if let Some(name) = Self::pointer_identifier_name(&value_at.pointer)
       && self.explicitly_released_vars.contains(name)
     {
       self.add_warning(
         format!(
-          "`value at {}` used after `release {}` (use-after-free)",
+          "`unsafe value at {}` used after `release {}` (use-after-free)",
           name, name
         ),
         &value_at.location,
@@ -7933,13 +9449,6 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // not hide another.
     if fn_def.is_c_abi {
       for param in &fn_def.parameters {
-        if param.pass_mode.is_ref() {
-          self.add_error(
-            "a `ref` parameter has no C representation; declare a `pointer` parameter \
-             instead and document what it addresses (LDP-0003 §3.3.1)",
-            &param.location,
-          );
-        }
         let type_str = TypeInference::type_name_to_string(&param.type_annotation);
         if let Some(problem) = self.c_abi_type_problem(&type_str) {
           self.add_error(
@@ -7962,43 +9471,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
     }
 
-    // By-value dynamic-array parameters and returns are implemented; a `ref`
-    // parameter aliases the caller's descriptor and `copy` remains an explicit
-    // by-value acknowledgement (LDP-0003). `ref` on a value that is
-    // already a reference is meaningless.
-    for param in &fn_def.parameters {
-      if param.pass_mode.is_ref()
-        && matches!(param.type_annotation.ownership, TypeOwnership::Ref { .. })
-      {
-        self.add_error(
-          "`ref` on a reference value is not meaningful (LDP-0003 §4.2.12)",
-          &param.location,
-        );
-      }
-      // An optional array has no descriptor when it is absent, so there is no
-      // storage for a `ref` parameter to alias. The value form remains available
-      // (§8.2.1 D4).
-      if param.pass_mode.is_ref() {
-        let type_str = TypeInference::type_name_to_string(&param.type_annotation);
-        if TypeInference::is_optional_type(&type_str) {
-          let inner = TypeInference::optional_inner_type(&type_str);
-          if TypeInference::dynamic_array_rank(inner).is_some() {
-            self.add_error(
-              "a `ref` parameter cannot take an optional array: an absent optional has no \
-               descriptor to alias; pass the optional by value, or unwrap it first \
-               (LDP-0003 §2.1.2, §3.1.4)",
-              &param.location,
-            );
-          }
-        }
-      }
-    }
-
     // Warn (once, at the definition site) about aggregate parameters that are
     // copied by value without an explicit modifier. The default is by-value, so
     // a struct/array/str/enum parameter does an O(n) deep copy at every call.
     for param in &fn_def.parameters {
-      if param.pass_mode.is_ref() || param.pass_mode.is_explicit_copy() {
+      if param.pass_mode.is_explicit_copy() {
         continue;
       }
       if !TypeInference::is_aggregate(&param.type_annotation) {
@@ -8007,38 +9484,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       let type_str = TypeInference::type_name_to_string(&param.type_annotation);
       let name = &param.name.node;
       let fn_name = &fn_def.name.node;
-      // Lead with the option that matches the parameter's type, so the advice
-      // can be followed directly. A count-carrying value (an array or `text`)
-      // has a read-only handle, `readonly ref of T`; a struct or enum does not,
-      // because references are defined only for count-carrying values
-      // (LDP-0003 §3.1.4). A `text` has no writable operations and cannot be
-      // rebound through `ref`, so `ref` buys nothing over `readonly ref` there.
-      let is_text = matches!(param.type_annotation.base_type, BaseType::Text);
-      let is_count_carrying = param.type_annotation.is_array() || is_text;
-      let read_only_advice = if is_count_carrying {
-        format!(
-          "If the function only reads it, take a read-only reference — no copy, and\n\
-           writes through the parameter are rejected:\n\
-               fn {fn_name}({name} as readonly ref of {type_str})      // call: {fn_name}(ref to {name})\n\n\
-           `readonly ref` denies writes through the handle; it does not make the data\n\
-           immutable, because the owner can still change it.\n\n"
-        )
-      } else {
-        "A struct or enum has no read-only handle: `readonly ref` is defined only for\n\
-         count-carrying values (arrays, `text`, `binary`), so it is either copied or\n\
-         aliased with `ref`.\n\n"
-          .to_string()
-      };
-      let alias_advice = if is_text {
-        String::new()
-      } else {
-        format!(
-          "If the function writes through it, `ref` aliases the caller's binding — no\n\
-           copy, and the write is visible to the caller (the callee cannot replace the\n\
-           binding):\n\
-               fn {fn_name}(ref {name} as {type_str})\n\n"
-        )
-      };
+      // Lead with the reference spelling that fits every value type: a
+      // `readonly ref of T` for read-only use and a writable `ref of T` when the
+      // function writes through it (LDP-0012 §3.1). Both are called as
+      // `{fn_name}(ref to {name})`.
+      let read_only_advice = format!(
+        "If the function only reads it, take a read-only reference — no copy, and\n\
+         writes through the parameter are rejected:\n\
+             fn {fn_name}({name} as readonly ref of {type_str})      // call: {fn_name}(ref to {name})\n\n\
+         `readonly ref` denies writes through the reference; it does not make the data\n\
+         immutable, because the owner can still change it.\n\n"
+      );
+      let alias_advice = format!(
+        "If the function writes through it, take a writable reference — no copy, and\n\
+         the write is visible to the caller (the callee cannot replace the origin\n\
+         binding):\n\
+             fn {fn_name}({name} as ref of {type_str})      // call: {fn_name}(ref to {name})\n\n"
+      );
       let message = format!(
         "parameter '{name}' of type '{type_str}' is copied by value at every call.\n\n\
          This performs a deep copy of the whole value (O(n) in its size), which may be\n\
@@ -8199,27 +9661,29 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let outer_local_owned = std::mem::take(&mut self.local_owned_vars);
     let outer_frozen_roots = std::mem::take(&mut self.frozen_roots);
     let outer_frozen_paths = std::mem::take(&mut self.frozen_paths);
-    let outer_ref_params = std::mem::take(&mut self.ref_params);
+    let outer_active_traversals = std::mem::take(&mut self.active_traversals);
+    let outer_receiver_freezes = std::mem::take(&mut self.active_receiver_freezes);
     let outer_stack_lowerable = std::mem::take(&mut self.stack_lowerable_names);
     let outer_flow = std::mem::take(&mut self.flow);
     let outer_flow_entry = std::mem::take(&mut self.flow_entry_stack);
     let outer_flow_exits = std::mem::take(&mut self.flow_exits_stack);
 
-    // Track `ref` parameters: they alias caller storage and may not be
-    // rebound, returned, or resized (LDP-0003 §8.1.2).
-    for param in &fn_def.parameters {
-      if param.pass_mode.is_ref() {
-        self.ref_params.insert(param.name.node.clone());
-      }
-    }
-
     // Track T? function parameters for unchecked-optional warnings
     for param in &fn_def.parameters {
       let param_type = TypeInference::type_name_to_string(&param.type_annotation);
-      if TypeInference::is_optional_type(&param_type) {
+      if is_optional_owning_type(&param_type) {
         self
           .optional_vars_in_scope
           .insert(param.name.node.clone(), param.name.span.clone());
+      }
+      // A reference-typed parameter is a by-value parameter whose value is a
+      // reference. Its origin is unknown (caller storage); its identity is the
+      // parameter root so transitive forwarding and alias copies resolve.
+      if Self::is_reference_typed_str(&param_type) {
+        self.flow.reference_origins.insert(
+          param.name.node.clone(),
+          ReferenceOrigin::UnknownRoot(param.name.node.clone()),
+        );
       }
       // A by-value parameter owns its copy, so returning it moves that copy to
       // the caller (LDP-0003 §3.1.2). A scalar parameter owns nothing and is
@@ -8297,7 +9761,8 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.local_owned_vars = outer_local_owned;
     self.frozen_roots = outer_frozen_roots;
     self.frozen_paths = outer_frozen_paths;
-    self.ref_params = outer_ref_params;
+    self.active_traversals = outer_active_traversals;
+    self.active_receiver_freezes = outer_receiver_freezes;
     self.stack_lowerable_names = outer_stack_lowerable;
     self.flow = outer_flow;
     self.flow_entry_stack = outer_flow_entry;
@@ -8341,6 +9806,80 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.visit_type_name(&param.type_annotation);
     }
 
+    // A reference value has no C representation: `ref of T` parameters are
+    // rejected on `import fn signature` as they are on `export C fn` (LDP-0012
+    // §3.5, LDP-0013 §3.3.1). The FFI return markers on the return type are
+    // owned-buffer declarations and stay unchanged.
+    for param in &fn_signature.parameters {
+      let type_str = TypeInference::type_name_to_string(&param.type_annotation);
+      if let Some(path) = self.reference_path_in_type(&type_str) {
+        let subject = if path.is_empty() {
+          format!(
+            "parameter '{}' of an imported function cannot be a reference",
+            param.name.node
+          )
+        } else {
+          format!(
+            "parameter '{}' of an imported function contains a reference (`{type_str}`, at \
+             '{path}')",
+            param.name.node
+          )
+        };
+        self.add_error(
+          format!(
+            "{subject}: a reference has no C representation; declare a `pointer` parameter \
+             instead (LDP-0012 §3.5, LDP-0013 §3.3.1)"
+          ),
+          &param.location,
+        );
+      }
+    }
+
+    // A lexicon has no C layout and no language-defined serialisation format
+    // (LDP-0005 §4, criterion 47): reject it at the import boundary exactly as
+    // the other non-C types are rejected, including when it is nested inside a
+    // struct, enum, optional, or array.
+    for param in &fn_signature.parameters {
+      let type_str = TypeInference::type_name_to_string(&param.type_annotation);
+      if self.type_contains_lexicon(&type_str) {
+        let subject = if is_lexicon_type_str(&type_str) {
+          format!(
+            "parameter '{}' of an imported function cannot be a lexicon",
+            param.name.node
+          )
+        } else {
+          format!(
+            "parameter '{}' of an imported function contains a lexicon (`{type_str}`)",
+            param.name.node
+          )
+        };
+        self.add_error(
+          format!(
+            "{subject}: a lexicon has no C layout and no language-defined serialisation \
+             format (LDP-0005 §4, criterion 47)"
+          ),
+          &param.location,
+        );
+      }
+    }
+    if let ReturnTypeKind::Type(return_type_name) = &fn_signature.return_type.kind {
+      let type_str = TypeInference::type_name_to_string(return_type_name);
+      if self.type_contains_lexicon(&type_str) {
+        let subject = if is_lexicon_type_str(&type_str) {
+          "the return type of an imported function cannot be a lexicon".to_string()
+        } else {
+          format!("the return type of an imported function contains a lexicon (`{type_str}`)")
+        };
+        self.add_error(
+          format!(
+            "{subject}: a lexicon has no C layout and no language-defined serialisation \
+             format (LDP-0005 §4, criterion 47)"
+          ),
+          &fn_signature.return_type.location,
+        );
+      }
+    }
+
     // Resolve the FFI return contract first (LDP-0003 §3.3.2). Its diagnostics
     // are authoritative for this declaration, so the generic "array return is
     // not implemented" gate below must not fire on top of them.
@@ -8367,7 +9906,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
     }
     for param in &fn_signature.parameters {
-      self.reject_dynamic_array_in_position(&param.type_annotation, "dynamic array parameters");
+      if !param.type_annotation.is_reference() {
+        self.reject_dynamic_array_in_position(&param.type_annotation, "dynamic array parameters");
+      }
     }
 
     let return_type = match &fn_signature.return_type.kind {
@@ -8403,6 +9944,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
   /// Analyze function call arguments and check parameter units.
   fn visit_fn_call_stmt(&mut self, fn_call: &FnCall) {
+    // A user call may mutate a lexicon through a `ref` parameter or a global,
+    // so a non-emptiness proof cannot survive it (criterion 30).
+    if !self.is_value_constructor(fn_call) {
+      self.flow.nonempty_lexicons.clear();
+    }
     // 'main' and '_start' are entry points and cannot be called by user code
     if let Some(fn_name) = fn_call.target.node.last() {
       match fn_name.as_str() {
@@ -8421,7 +9967,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
     self.check_fn_call_param_units(fn_call);
     self.check_inline_field_constructor_args(fn_call);
-    self.invalidate_ref_passed_vars(fn_call);
+    self.record_call_reference_replacements(fn_call);
+    self.check_traversal_call(fn_call);
+    self.check_receiver_freeze_call(fn_call);
 
     // Mark function as used (resolving a suite function name if present).
     if let Some(fn_name) = fn_call.target.node.last() {
@@ -8724,6 +10272,56 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
   /// Analyze loop variable, conditions, and body.
   fn visit_loop(&mut self, loop_stmt: &LoopStmt) {
+    if let Some(traversal) = &loop_stmt.traversal {
+      // Receiver-first: analyse the traversed lexicon expression first.
+      self.visit_expr(&traversal.container);
+      let container_type = self.expr_type(&traversal.container);
+      let (key_type, value_type, value_unit) = match lexicon_parts_with_reference(&container_type) {
+        Some((key, value)) => {
+          let unit = match self.expr_unit(&traversal.container) {
+            ExprUnit::Unit(unit) => Some(unit.to_string()),
+            _ => None,
+          };
+          (key.to_string(), value.to_string(), unit)
+        }
+        None => {
+          if container_type != "unknown" {
+            self.add_error(
+              format!("a lexicon traversal requires a lexicon, got '{container_type}'"),
+              &traversal.location,
+            );
+          }
+          ("text".to_string(), "unknown".to_string(), None)
+        }
+      };
+
+      // The loop variables are ordinary variables (no loop-specific scope),
+      // inferred from the lexicon type, key first then value (LDP-0005 §2.3).
+      let scope = self.symbols.current_scope().clone();
+      if let Err(err) = self.symbols.define_variable(
+        scope.clone(),
+        &traversal.key_var.node,
+        &traversal.key_var.span,
+        &key_type,
+        None,
+        Linkage::Internal,
+        true,
+      ) {
+        self.add_error(err, &traversal.key_var.span);
+      }
+      if let Err(err) = self.symbols.define_variable(
+        scope,
+        &traversal.value_var.node,
+        &traversal.value_var.span,
+        &value_type,
+        value_unit,
+        Linkage::Internal,
+        true,
+      ) {
+        self.add_error(err, &traversal.value_var.span);
+      }
+    }
+
     if let Some(range) = &loop_stmt.range {
       self.visit_range(range);
       // Variable registration is handled by the synthetic VarDefStmt injected by the AST builder
@@ -8731,6 +10329,86 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     if let Some(cond) = &loop_stmt.pre_condition {
       self.visit_condition(cond);
+    }
+
+    // Track the traversed lexicon while its body is analyzed, so direct
+    // structural mutations inside the loop are rejected (criterion 31; for an
+    // element receiver, criterion 52).
+    let traversal_mark = self.active_traversals.len();
+    let traversal_nonempty = loop_stmt
+      .traversal
+      .as_ref()
+      .is_some_and(|traversal| self.is_provably_nonempty_lexicon(&traversal.container));
+    if let Some(traversal) = &loop_stmt.traversal {
+      let container_type = self.expr_type(&traversal.container);
+      let lexicon_type = Self::effective_type_through_reference(&container_type);
+      let mut paths: Vec<StoragePath> = Vec::new();
+      let push_paths = |analyzer: &Self, path: &StoragePath, out: &mut Vec<StoragePath>| {
+        for candidate in analyzer.resolve_path_candidates(path) {
+          if !out.contains(&candidate) {
+            out.push(candidate);
+          }
+        }
+      };
+      if let Some(info) = ReceiverPaths::of_expr(&traversal.container) {
+        push_paths(self, &info.full, &mut paths);
+        for (array_path, _) in &info.arrays {
+          push_paths(self, array_path, &mut paths);
+        }
+      } else if let Some(path) = StoragePath::of_expr(&traversal.container) {
+        push_paths(self, &path, &mut paths);
+      }
+      if paths.is_empty()
+        && let Some(root) = lvalue_root_name(&traversal.container)
+      {
+        paths.push(StoragePath {
+          root,
+          steps: Vec::new(),
+        });
+      }
+
+      let mut unknown_identities: Vec<String> = Vec::new();
+      for path in &paths {
+        match self.flow.reference_origins.get(&path.root) {
+          Some(ReferenceOrigin::UnknownRoot(identity)) => {
+            unknown_identities.push(identity.clone());
+          }
+          Some(ReferenceOrigin::Path(_)) => {}
+          Some(ReferenceOrigin::Unknown) => {}
+          None if self.var_is_reference_typed(&path.root) => {
+            unknown_identities.push(path.root.clone());
+          }
+          None => {}
+        }
+      }
+      let origin = self.origin_of_reference_expr(&traversal.container);
+      if let ReferenceOrigin::UnknownRoot(identity) = &origin {
+        unknown_identities.push(identity.clone());
+      }
+      unknown_identities.sort();
+      unknown_identities.dedup();
+      // The containing storage may be a reference whose origin is unknown even
+      // when the lexicon itself is reached through a projection (`r.field`).
+      let path_has_unknown_reference = paths
+        .iter()
+        .any(|path| self.path_has_unknown_reference_projection(path));
+      let origin_is_unknown_ref = Self::is_reference_typed_str(&container_type)
+        && matches!(
+          origin,
+          ReferenceOrigin::Unknown | ReferenceOrigin::UnknownRoot(_)
+        );
+      let unknown_origin = origin_is_unknown_ref || path_has_unknown_reference;
+
+      if !paths.is_empty() {
+        self.active_traversals.push(ActiveTraversal {
+          paths,
+          display: ExpressionAnalyzer::expr_to_string(&traversal.container),
+          lexicon_type,
+          unknown_origin,
+          unknown_identities,
+          location: traversal.location.clone(),
+        });
+      }
     }
 
     // A loop body may execute zero times (entry-condition loops, counted loops
@@ -8743,6 +10421,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     for stmt in &loop_stmt.body {
       self.visit_stmt(stmt);
     }
+    self.active_traversals.truncate(traversal_mark);
     self.loop_depth -= 1;
     let body_defs = self.end_branch();
     self.join_branch_defs(vec![body_defs, BranchDefs::default()]);
@@ -8755,6 +10434,232 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     if let Some(cond) = &loop_stmt.post_condition {
       self.visit_condition(cond);
+    }
+
+    // Unless the traversed lexicon is provably non-empty at the traversal
+    // point, the loop variables are potentially uninitialised afterwards, so
+    // any post-loop use is rejected by the ordinary definite-assignment rule
+    // (criterion 30).
+    if let Some(traversal) = &loop_stmt.traversal
+      && !traversal_nonempty
+    {
+      self
+        .branch_only_vars
+        .insert(traversal.key_var.node.clone(), traversal.location.clone());
+      self
+        .branch_only_vars
+        .insert(traversal.value_var.node.clone(), traversal.location.clone());
+    }
+  }
+
+  /// Analyze a lexicon insertion or overwrite (`key in lex = value`).
+  fn visit_lexicon_assign(&mut self, assign: &LexiconAssignStmt) {
+    // Receiver-first evaluation order (LDP-0005 §2.2.1). The receiver is frozen
+    // during operand evaluation: for a compound receiver the outer array is
+    // frozen from the start of receiver evaluation, then the captured element
+    // is frozen once it has been selected (criteria 9 and 51).
+    let receiver = ReceiverPaths::of_expr(&assign.container);
+    let freeze_mark =
+      self.begin_receiver_freeze(receiver.as_ref(), "lexicon assignment", &assign.location);
+    self.visit_expr(&assign.container);
+    let container_type = self.expr_type(&assign.container);
+    self.capture_receiver_freeze(
+      receiver.as_ref(),
+      &assign.container,
+      &container_type,
+      "lexicon assignment",
+      &assign.location,
+      freeze_mark,
+    );
+    self.visit_expr(&assign.key);
+    self.visit_expr(&assign.value);
+    self.active_receiver_freezes.truncate(freeze_mark);
+
+    let Some((_key_type, value_type)) = lexicon_parts_with_reference(&container_type) else {
+      if container_type != "unknown" {
+        self.add_error(
+          format!("lexicon assignment requires a lexicon receiver, got '{container_type}'"),
+          &assign.location,
+        );
+      }
+      return;
+    };
+    let value_type = value_type.to_string();
+
+    if let Some(wrapper) = parse_reference_wrapper(&container_type)
+      && wrapper.kind == ReferenceWrapperKind::Ref
+      && wrapper.is_readonly()
+    {
+      self.add_error(
+        "cannot mutate a lexicon through a `readonly` reference (LDP-0013 §3.1.4, LDP-0005 \
+         §2.2)",
+        &assign.location,
+      );
+      return;
+    }
+    if self.expr_reads_through_readonly_reference(&assign.container) {
+      self.add_error(
+        "cannot mutate a lexicon through a `readonly` reference projection (LDP-0013 §3.1.4, \
+         LDP-0005 §2.2)",
+        &assign.location,
+      );
+      return;
+    }
+
+    // A lexicon stored inside another lexicon cannot be mutated in place:
+    // `j in (k in outer)` is an optional temporary, not an lvalue (criterion 48).
+    if Self::is_lexicon_read_expression(&assign.container) {
+      self.add_error(
+        "a lexicon read (`k in outer`) yields an optional value, not a mutable lvalue; \
+         nested lexicon mutation uses copy-out, mutate, and write-back (LDP-0005 §6, \
+         criterion 48)",
+        &assign.location,
+      );
+      return;
+    }
+
+    // Mutation receivers must designate writable storage (criterion 7).
+    let Some(receiver_root) = lvalue_root_name(&assign.container) else {
+      self.add_error(
+        invalid_lexicon_receiver_message(&assign.container, "mutating it"),
+        &assign.location,
+      );
+      return;
+    };
+    self.check_active_traversal_mutation(&assign.container, &container_type, &assign.location);
+    self.flow.nonempty_lexicons.remove(&receiver_root);
+    if let Some(path) = StoragePath::of_expr(&assign.container) {
+      for candidate in self.resolve_path_candidates(&path) {
+        self.flow.nonempty_lexicons.remove(&candidate.root);
+      }
+    }
+
+    let key_type = self.expr_type(&assign.key);
+    if key_type != "text" && key_type != "unknown" {
+      self.add_error(
+        format!("a lexicon key must be `text`, got '{key_type}'"),
+        &assign.location,
+      );
+    }
+
+    let actual_type = self.expr_type_with_context(&assign.value, Some(&value_type));
+    if actual_type != "unknown" && !TypeInference::types_compatible(&value_type, &actual_type) {
+      self.add_error(
+        format!(
+          "lexicon value type mismatch: expected '{value_type}' but assignment has \
+           '{actual_type}'"
+        ),
+        &assign.location,
+      );
+    } else if actual_type == "unknown"
+      && TypeChecker::is_numeric_literal_expr(&assign.value)
+      && !TypeInference::is_numeric_type(&value_type)
+    {
+      self.add_error(
+        format!(
+          "lexicon value type mismatch: expected '{value_type}' but assignment has a \
+           numeric literal"
+        ),
+        &assign.location,
+      );
+    }
+
+    let expected_unit = self.expr_unit(&assign.container);
+    let actual_unit = self.expr_unit(&assign.value);
+    if !expected_unit.is_unknown()
+      && !actual_unit.is_unknown()
+      && !ExprUnit::same_unit(&expected_unit, &actual_unit)
+    {
+      self.add_error(
+        format!(
+          "Unit mismatch in lexicon assignment: value has {} but the lexicon holds {}",
+          actual_unit.display(),
+          expected_unit.display()
+        ),
+        &assign.location,
+      );
+    }
+  }
+
+  /// Analyze a lexicon removal (`remove key from lex`).
+  fn visit_lexicon_remove(&mut self, remove: &LexiconRemoveStmt) {
+    // Receiver-first evaluation order (LDP-0005 §2.2.1); the same receiver
+    // freeze as an assignment applies during key evaluation (criteria 9 and 51).
+    let receiver = ReceiverPaths::of_expr(&remove.container);
+    let freeze_mark =
+      self.begin_receiver_freeze(receiver.as_ref(), "lexicon removal", &remove.location);
+    self.visit_expr(&remove.container);
+    let container_type = self.expr_type(&remove.container);
+    self.capture_receiver_freeze(
+      receiver.as_ref(),
+      &remove.container,
+      &container_type,
+      "lexicon removal",
+      &remove.location,
+      freeze_mark,
+    );
+    self.visit_expr(&remove.key);
+    self.active_receiver_freezes.truncate(freeze_mark);
+
+    if !is_lexicon_type_str_through_reference(&container_type) && container_type != "unknown" {
+      self.add_error(
+        format!("removal requires a lexicon receiver, got '{container_type}'"),
+        &remove.location,
+      );
+      return;
+    }
+
+    if let Some(wrapper) = parse_reference_wrapper(&container_type)
+      && wrapper.kind == ReferenceWrapperKind::Ref
+      && wrapper.is_readonly()
+    {
+      self.add_error(
+        "cannot remove entries from a lexicon through a `readonly` reference (LDP-0013 \
+         §3.1.4, LDP-0005 §2.2)",
+        &remove.location,
+      );
+      return;
+    }
+    if self.expr_reads_through_readonly_reference(&remove.container) {
+      self.add_error(
+        "cannot remove entries from a lexicon through a `readonly` reference projection \
+         (LDP-0013 §3.1.4, LDP-0005 §2.2)",
+        &remove.location,
+      );
+      return;
+    }
+
+    if Self::is_lexicon_read_expression(&remove.container) {
+      self.add_error(
+        "a lexicon read (`k in outer`) yields an optional value, not a mutable lvalue; \
+         nested lexicon mutation uses copy-out, mutate, and write-back (LDP-0005 §6, \
+         criterion 48)",
+        &remove.location,
+      );
+      return;
+    }
+
+    let Some(receiver_root) = lvalue_root_name(&remove.container) else {
+      self.add_error(
+        invalid_lexicon_receiver_message(&remove.container, "removing entries"),
+        &remove.location,
+      );
+      return;
+    };
+    self.check_active_traversal_mutation(&remove.container, &container_type, &remove.location);
+    self.flow.nonempty_lexicons.remove(&receiver_root);
+    if let Some(path) = StoragePath::of_expr(&remove.container) {
+      for candidate in self.resolve_path_candidates(&path) {
+        self.flow.nonempty_lexicons.remove(&candidate.root);
+      }
+    }
+
+    let key_type = self.expr_type(&remove.key);
+    if key_type != "text" && key_type != "unknown" {
+      self.add_error(
+        format!("a lexicon key must be `text`, got '{key_type}'"),
+        &remove.location,
+      );
     }
   }
 
@@ -8772,19 +10677,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           self.block_stack_lowering(&name);
         }
 
-        // A `ref` array parameter aliases the caller's storage; returning it
-        // would hand the caller's array to the return slot (LDP-0003 §3.1.4).
-        if let Some(name) = Self::moved_identifier(value)
-          && self.ref_params.contains(&name)
-          && self
-            .symbols
-            .lookup_var_type(&name)
-            .as_deref()
-            .is_some_and(|ty| TypeInference::dynamic_array_rank(ty).is_some())
-        {
+        // No reference may escape its function (LDP-0013 §3.1.4). The
+        // signature rejects a reference return type; an expression that
+        // produces a reference is rejected here as well.
+        let returned_type = self.expr_type(value);
+        if Self::is_reference_typed_str(&returned_type) {
           self.add_error(
-            "a `ref` array parameter cannot be returned; it aliases the caller's array \
-             (LDP-0003 §3.1.4)"
+            "a reference cannot be returned; references never escape their function \
+             (LDP-0013 §3.1.4)"
               .to_string(),
             &ret.location,
           );
@@ -8841,11 +10741,20 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         if let Some(name) = Self::moved_identifier(value) {
           self.block_stack_lowering(&name);
         }
+        let returned_type = self.expr_type(value);
+        if Self::is_reference_typed_str(&returned_type) {
+          self.add_error(
+            "a reference cannot be returned; references never escape their function \
+             (LDP-0013 §3.1.4)"
+              .to_string(),
+            &ret.location,
+          );
+        }
         self.check_escaping_pointer_in_return(value, &ret.location);
       }
       (None, Some(expected_type)) => {
         // Bare `return` (no value) - only valid when returning `nothing` or `T?`
-        if expected_type != "nothing" && !TypeInference::is_optional_type(expected_type) {
+        if expected_type != "nothing" && !is_optional_owning_type(expected_type) {
           self.add_error(
             format!(
               "Function returns '{}' but return statement has no value. Use 'return nothing' for absences.",
@@ -9191,7 +11100,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   fn visit_try_propagate(&mut self, expr: &Expr) {
     self.visit_expr(expr);
     let operand_type = self.expr_type(expr);
-    if !TypeInference::is_optional_type(&operand_type) && operand_type != "unknown" {
+    if !is_optional_owning_type(&operand_type) && operand_type != "unknown" {
       self.add_error(
         format!(
           "`?` operator requires an optional type (T?), got: {}",
@@ -9206,7 +11115,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let in_optional_fn = self
       .current_return_type
       .as_ref()
-      .map(|t| TypeInference::is_optional_type(t))
+      .map(|t| is_optional_owning_type(t))
       .unwrap_or(false);
     if !is_top_level && !in_optional_fn {
       self.add_error(
@@ -9266,8 +11175,8 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// Note: Unit checking is done via expr_unit() called from visit_var_def, visit_return, etc.
   fn visit_unary(&mut self, un: &UnaryExpr) {
     // Validate UnsafeBitcast: Due to Pratt parser precedence, the AST structure for
-    // `value at p unsafe bitcast` is: ValueAt(UnsafeBitcast(Identifier))
-    // So when we visit UnsafeBitcast, it should be inside a ValueAt (handled by the parent).
+    // `unsafe value at p unsafe bitcast` is: UnsafeValueAt(UnsafeBitcast(Identifier))
+    // So when we visit UnsafeBitcast, it should be inside an UnsafeValueAt (handled by the parent).
     // We just need to check that UnsafeBitcast's operand is an identifier (the pointer).
     if matches!(un.operator, UnaryOp::UnsafeBitcast) {
       match &*un.operand {
@@ -9293,7 +11202,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           self.visit_expr(&un.operand);
         }
       }
-    } else if matches!(un.operator, UnaryOp::ValueAt) {
+    } else if matches!(un.operator, UnaryOp::UnsafeValueAt) {
       // Use-after-free: dereferencing a pointer that was already released.
       if let Some(name) = Self::pointer_identifier_name(&un.operand)
         && self.explicitly_released_vars.contains(name)
@@ -9310,7 +11219,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       if let Expr::Unary(inner) = &*un.operand
         && matches!(inner.operator, UnaryOp::UnsafeBitcast)
       {
-        // This is the `value at p unsafe bitcast` pattern (AST: ValueAt -> UnsafeBitcast -> Identifier)
+        // This is the `unsafe value at p unsafe bitcast` pattern (AST: UnsafeValueAt -> UnsafeBitcast -> Identifier)
         // Validate bit-width and units, inferring target type from expression context.
         let value_at_expr = Expr::Unary(un.clone());
         let target_type = self.expr_type(&value_at_expr);
@@ -9321,15 +11230,29 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // Regular `value at` without unsafe bitcast - operand must be a pointer type
       let operand_type = self.expr_type(&un.operand);
       if operand_type != "pointer" && operand_type != "unknown" {
-        self.add_warning(
+        self.add_error(
           format!(
-            "value at operator expects pointer type, got: {}",
-            operand_type
+            "`unsafe value at` requires a raw `pointer`, got '{operand_type}' (LDP-0013 \
+             §3.1.4)"
           ),
           &un.location,
         );
       }
       self.visit_expr(&un.operand);
+    } else if matches!(un.operator, UnaryOp::ValueAt) {
+      // Safe `value at r` reads the target of a reference (LDP-0012 §3.3.5,
+      // LDP-0013 §3.1.4). A raw pointer requires the `unsafe` form.
+      self.visit_expr(&un.operand);
+      let operand_type = self.expr_type(&un.operand);
+      if operand_type != "unknown" && !Self::is_reference_typed_str(&operand_type) {
+        self.add_error(
+          format!(
+            "safe `value at` requires a reference, got '{operand_type}'; use `unsafe value at` \
+             for a raw pointer (LDP-0012 §3.3.5)"
+          ),
+          &un.location,
+        );
+      }
     } else if matches!(un.operator, UnaryOp::PointerTo) {
       // Pointer-to operator: creates a pointer from an lvalue
       // Any expression can be made into a pointer (though const values are tricky)
@@ -9345,29 +11268,19 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
       self.visit_expr(&un.operand);
     } else if matches!(un.operator, UnaryOp::RefTo) {
-      // `ref to x`: the operand must be addressable, stored count-carrying
-      // storage (LDP-0003 §3.1.4). A temporary is rejected because it is
-      // released at the end of the expression and the reference would dangle.
+      // `ref to x`: an explicit reference from addressable stored storage, or a
+      // pure static text/binary literal (LDP-0012 §3.2, LDP-0013 §3.1.4).
       self.visit_expr(&un.operand);
-      // A reference to long-lived storage must be provably stable across the
-      // whole module; the obligation is checked after the module is
-      // visited, because a write may sit in a later function.
-      self.record_shared_borrow(&un.operand, &un.location);
-      // Writes through the reference mutate the origin, so it is no longer a
-      // compile-time constant seed (LDP-0003 §2.1.6). The reference is a borrow,
-      // not an address escape, so it does not mark the origin `is_shared` (which
-      // would also make it un-borrowable).
-      if let Some(root) = lvalue_root_name(&un.operand) {
-        self.block_stack_lowering(&root);
-        self.symbols.mark_variable_reassigned(&root);
-        self.mutated_array_globals.insert(root);
-      }
-      // An `inline` field already reads as a reference over its own bytes, so
-      // `ref to s.values` is the explicit spelling of that same reference — it
-      // is not `ref of ref` (LDP-0003 §3.2.3). The view addresses the object's
-      // bytes, so the object itself must be stored: a temporary struct would
-      // leave the reference pointing at storage nobody owns.
-      if self.is_inline_field_access(&un.operand) {
+      let literal_type = Self::static_literal_reference_type(&un.operand);
+      let inline_field = self.is_inline_field_access(&un.operand);
+      let operand_type = self.expr_type(&un.operand);
+      let reads_readonly = self.expr_reads_through_readonly_reference(&un.operand);
+
+      if inline_field {
+        // An `inline` field already reads as a reference over its own bytes, so
+        // `ref to s.values` is the explicit spelling of that same reference —
+        // it is not `ref of ref` (LDP-0003 §3.2.3). The addressed object must
+        // itself be stored.
         let stored = match un.operand.as_ref() {
           Expr::MemberAccess(access) => Self::is_stored_place(&access.object),
           Expr::Grouped(inner) => match inner.as_ref() {
@@ -9379,58 +11292,98 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         if !stored {
           self.add_error(
             "`ref to` requires an addressable stored value; a temporary cannot be \
-             referenced (LDP-0003 §3.1.4)",
+             referenced (LDP-0013 §3.1.4)",
             &un.location,
           );
         }
-      } else {
-        let operand_type = self.expr_type(&un.operand);
-        let is_content = operand_type == "text" || operand_type == "binary";
-        if TypeInference::type_string_contains_reference(&operand_type) {
-          self.add_error(
-            "a reference cannot point at another reference (`ref of ref of T` is not \
-             allowed in Lale 1.0.0, LDP-0003 §3.1.4)",
-            &un.location,
-          );
-        } else if TypeInference::dynamic_array_rank(&operand_type).is_none() && !is_content {
-          self.add_error(
-            format!(
-              "`ref to` requires a count-carrying value (an array, `text`, or `binary`), got \
-               '{operand_type}' (LDP-0003 §3.1.4)"
-            ),
-            &un.location,
-          );
-        } else if !self.is_referenceable_storage(&un.operand) {
-          self.add_error(
-            "`ref to` requires an addressable stored value; a temporary cannot be \
-             referenced (LDP-0003 §3.1.4)",
-            &un.location,
-          );
+      } else if Self::is_reference_typed_str(&operand_type) {
+        self.add_error(
+          "a reference cannot point at another reference (`ref of ref of T` is not \
+           allowed in Lale 1.0.0, LDP-0013 §3.1.4)",
+          &un.location,
+        );
+      } else if literal_type.is_some() {
+        // A pure text/binary literal has static storage and yields a readonly
+        // reference; runtime-composed or interpolated strings are not static.
+      } else if (matches!(&*un.operand, Expr::Binary(_))
+        || matches!(&*un.operand, Expr::StringLiteral(_)))
+        && matches!(self.expr_type(&un.operand).as_str(), "text" | "binary")
+      {
+        self.add_error(
+          "`ref to` requires a pure static literal or an addressable stored value; \
+           a runtime-composed text/binary value is a temporary (LDP-0013 §3.1.4)",
+          &un.location,
+        );
+      } else if !self.is_referenceable_storage(&un.operand) {
+        self.add_error(
+          "`ref to` requires an addressable stored value; a temporary cannot be \
+           referenced (LDP-0013 §3.1.4)",
+          &un.location,
+        );
+      }
+
+      if literal_type.is_none() && reads_readonly {
+        self.add_error(
+          "cannot take a writable reference through a `readonly` reference; the holder \
+           only grants read access (LDP-0013 §3.1.4)",
+          &un.location,
+        );
+      }
+
+      let count_carrying = self.ref_to_origin_is_count_carrying(&un.operand);
+      if count_carrying {
+        // A count-carrying reference to long-lived storage must be provably
+        // stable across the whole module; checked after the module is visited.
+        self.record_shared_borrow(&un.operand, &un.location);
+      }
+      // Storage references may point at any global or imported variable, but
+      // writes through (or taking) a reference still affects constant-fold
+      // eligibility for the origin root.
+      if literal_type.is_none() {
+        let root = StoragePath::of_expr(&un.operand)
+          .map(|path| self.canonicalize_storage_path(&path).root)
+          .or_else(|| lvalue_root_name(&un.operand));
+        if let Some(root) = root {
+          self.block_stack_lowering(&root);
+          // Taking a reference exposes the origin's storage to a writable
+          // reference value, so the compiler can no longer treat it as a
+          // compile-time constant (LDP-0003 §2.1.6, ARCHITECTURE §4.5.7a).
+          // Clear the value without setting `is_shared`: that flag is reserved
+          // for address-taken/export/import exposure, which count-carrying
+          // references use for borrow eligibility (ARCHITECTURE §4.5.5).
+          self.symbols.update_variable_const_value(&root, None);
+          self.symbols.mark_variable_reassigned(&root);
+          self.mutated_array_globals.insert(root);
         }
       }
     } else if matches!(un.operator, UnaryOp::CopyOf) {
-      // `copy of x`: an owning deep copy from an owning value or a reference.
+      // `copy of x`: an owning deep copy from an owning value or a reference
+      // (LDP-0012 §3.2.5, LDP-0013 §3.1.4).
       self.visit_expr(&un.operand);
       let operand_type = self.expr_type(&un.operand);
-      let target = match TypeInference::strip_reference_prefix(&operand_type) {
-        Some((_, inner)) => inner,
-        None => &operand_type,
-      };
-      let is_content = target == "text" || target == "binary";
-      if TypeInference::dynamic_array_rank(target).is_none() && !is_content {
+      if let Some(wrapper) = parse_reference_wrapper(&operand_type)
+        && wrapper.kind == ReferenceWrapperKind::View
+      {
         self.add_error(
-          format!(
-            "`copy of` requires an array, `text`, `binary`, or a reference to one, got \
-             '{operand_type}' (LDP-0003 §3.1.4)"
-          ),
+          "`copy of` cannot materialise a view; views are deferred (LDP-0013 §3.5.4)",
+          &un.location,
+        );
+      } else if operand_type == "nothing" {
+        self.add_error(
+          "`copy of nothing` has no owned value to copy (LDP-0013 §3.1.4)",
           &un.location,
         );
       }
     } else if matches!(un.operator, UnaryOp::ValueOf) {
-      // `value of expr`: unwraps an optional type
-      // The operand must be an optional type (T?).
+      // `value of expr`: unwraps an owning optional type (T?). A key-in read
+      // yields an optional value even when that value is a lexicon spelling
+      // (`lexicon of text to V?` is not an optional lexicon unless it came from
+      // the read).
       let operand_type = self.expr_type(&un.operand);
-      if !TypeInference::is_optional_type(&operand_type) && operand_type != "unknown" {
+      if !is_optional_owning_type(&operand_type)
+        && !is_key_in_expression(&un.operand)
+        && operand_type != "unknown"
+      {
         self.add_error(
           format!(
             "`value of` requires an optional type (T?), got: {}",
@@ -9524,7 +11477,38 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // invalid combinations to run time; the array rule reports them here
       // because the generated loop cannot see the element type.
       let operand_type = self.expr_type(&un.operand);
-      if let Some(element) = TypeInference::dynamic_array_element_type(&operand_type) {
+      // A lexicon supports no unary arithmetic, logical, or bitwise operator
+      // (LDP-0005 §3.6); the scalar path would otherwise let it reach code
+      // generation.
+      if is_lexicon_type_str_through_reference(&operand_type) {
+        let operator = match un.operator {
+          UnaryOp::Neg => "negation (`-`)",
+          UnaryOp::Not => "`not`",
+          UnaryOp::Invert => "`invert`",
+          _ => "this unary operator",
+        };
+        self.add_error(
+          format!(
+            "{operator} is not defined for a lexicon (LDP-0005 §3.6); a lexicon has no \
+             arithmetic or logical operations"
+          ),
+          &un.location,
+        );
+      } else if Self::is_reference_typed_str(&operand_type) {
+        let operator = match un.operator {
+          UnaryOp::Neg => "negation (`-`)",
+          UnaryOp::Not => "`not`",
+          UnaryOp::Invert => "`invert`",
+          _ => "this unary operator",
+        };
+        self.add_error(
+          format!(
+            "{operator} cannot be applied directly to a reference; use `value at r` to read \
+             the target or `copy of r` for an owned value (LDP-0013 §3.1.4)"
+          ),
+          &un.location,
+        );
+      } else if let Some(element) = TypeInference::dynamic_array_element_type(&operand_type) {
         let supported = if TypeInference::dynamic_array_rank(element).is_some() {
           false
         } else {
@@ -9833,8 +11817,138 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
   }
 
+  /// Analyze a lexicon literal: entries evaluate in source order (key, then
+  /// value), and every compiler-resolvable duplicate key is rejected
+  /// (LDP-0005 §2, §3.3, criterion 1).
+  fn visit_lexicon_literal(&mut self, lit: &LexiconLiteral) {
+    let expected_value = self
+      .current_assignment_type
+      .as_deref()
+      .and_then(lexicon_type_parts)
+      .map(|(_, value)| value.to_string());
+    // Every entry carries the lexicon's unit, not only the first (LDP-0005 §2,
+    // criterion 20). A declaration unit is the authoritative context; without
+    // one, the first concrete entry unit fixes the literal's unit.
+    let declared_unit = match &self.current_assignment_unit {
+      Some(unit @ ExprUnit::Unit(_)) => Some(unit.clone()),
+      _ => None,
+    };
+    let has_declared_unit = declared_unit.is_some();
+    let reference_unit = match &declared_unit {
+      Some(unit) => Some(unit.clone()),
+      None => lit.entries.iter().find_map(|entry| {
+        let unit = self.expr_unit(&entry.value);
+        matches!(unit, ExprUnit::Unit(_)).then_some(unit)
+      }),
+    };
+    let mut seen_keys: Vec<String> = Vec::new();
+    for (entry_index, entry) in lit.entries.iter().enumerate() {
+      self.visit_expr(&entry.key);
+      // Visit the value with this lexicon's value type as the assignment
+      // context, so a nested literal (a lexicon of lexicons) checks its entries
+      // against its own type rather than the enclosing declaration's.
+      let old_context = self.current_assignment_type.take();
+      if let Some(expected) = &expected_value {
+        self.current_assignment_type = Some(expected.clone());
+      }
+      self.visit_expr(&entry.value);
+      self.current_assignment_type = old_context;
+
+      let key_type = self.expr_type(&entry.key);
+      if key_type != "text" && key_type != "unknown" {
+        self.add_error(
+          format!("a lexicon key must be `text`, got '{key_type}'"),
+          &entry.location,
+        );
+      }
+
+      if let Some(expected) = &expected_value
+        && !matches!(entry.value, Expr::NothingExpr)
+      {
+        let actual = self.expr_type_with_context(&entry.value, Some(expected));
+        if actual != "unknown"
+          && actual != "nothing"
+          && !TypeInference::types_compatible(expected, &actual)
+        {
+          self.add_error(
+            format!(
+              "lexicon value type mismatch: expected '{expected}' but literal entry has \
+               '{actual}'"
+            ),
+            &entry.location,
+          );
+        }
+      }
+
+      if let Some(reference) = &reference_unit {
+        let entry_unit = self.expr_unit(&entry.value);
+        // A unitless (bare literal) or unknown entry is accepted and adopts the
+        // lexicon's unit. The first entry's mismatch with a declaration unit is
+        // already reported by the declaration's own unit check.
+        if matches!(entry_unit, ExprUnit::Unit(_))
+          && !ExprUnit::same_unit(reference, &entry_unit)
+          && !(entry_index == 0 && has_declared_unit)
+        {
+          self.add_error(
+            format!(
+              "Unit mismatch in lexicon literal entry: entry has {} but the lexicon value \
+               unit is {}",
+              entry_unit.display(),
+              reference.display()
+            ),
+            &entry.location,
+          );
+        }
+      }
+
+      if let Some(text) = self.constant_text_expression(&entry.key) {
+        if seen_keys.contains(&text) {
+          self.add_error(
+            format!("duplicate lexicon key '{text}' in literal"),
+            &entry.location,
+          );
+        } else {
+          seen_keys.push(text);
+        }
+      }
+    }
+  }
+
+  /// Analyze a key-first lexicon lookup (`key in lex`).
+  fn visit_key_in(&mut self, key_in: &KeyInExpr) {
+    // Receiver-first evaluation order (LDP-0005 §2.2.1).
+    self.visit_expr(&key_in.container);
+    self.visit_expr(&key_in.key);
+
+    let container_type = self.expr_type(&key_in.container);
+    if !is_lexicon_type_str_through_reference(&container_type) && container_type != "unknown" {
+      self.add_error(
+        format!("`in` requires a lexicon receiver, got '{container_type}'"),
+        &key_in.location,
+      );
+    }
+
+    let key_type = self.expr_type(&key_in.key);
+    if key_type != "text" && key_type != "unknown" {
+      self.add_error(
+        format!("a lexicon key must be `text`, got '{key_type}'"),
+        &key_in.location,
+      );
+    }
+  }
+
+  /// Analyze the membership suffix (`expr exists`).
+  fn visit_exists(&mut self, expr: &Expr) {
+    self.visit_expr(expr);
+  }
+
   /// Analyze function call arguments and check parameter units.
   fn visit_fn_call_expr(&mut self, fn_call: &FnCall) {
+    // A user call may mutate a lexicon through a `ref` parameter or a global,
+    // so a non-emptiness proof cannot survive it (criterion 30).
+    if !self.is_value_constructor(fn_call) {
+      self.flow.nonempty_lexicons.clear();
+    }
     // 'main' and '_start' are entry points and cannot be called by user code
     if let Some(fn_name) = fn_call.target.node.last() {
       match fn_name.as_str() {
@@ -9996,7 +12110,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
     self.check_fn_call_param_units(fn_call);
     self.check_inline_field_constructor_args(fn_call);
-    self.invalidate_ref_passed_vars(fn_call);
+    self.record_call_reference_replacements(fn_call);
+    self.check_traversal_call(fn_call);
+    self.check_receiver_freeze_call(fn_call);
 
     // Validate module-qualified calls (`math.double`): the first path segment must
     // be a module that exports the function. Enum-variant access (`Shape.Point`)
@@ -10061,12 +12177,21 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Check private field access for reads
     let object_type = self.expr_type(&acc.object);
+    if reference_target_is_optional(&object_type) == Some(true) {
+      self.add_error(
+        format!(
+          "cannot project field '{}' through an optional reference target; use `value at r` \
+           to obtain the optional and unwrap it first (LDP-0013 §3.1.4)",
+          acc.member.node
+        ),
+        &acc.location,
+      );
+      return;
+    }
     // A reference reads through for its target's members (`r.bytes` on a
     // `ref of text`, `r.capacity` on a `ref of array of T`; LDP-0003 §3.1.4).
-    let effective_type = match TypeInference::strip_reference_prefix(&object_type) {
-      Some((_readonly, inner)) => inner,
-      None => object_type.as_str(),
-    };
+    let effective_type = Self::effective_type_through_reference(&object_type);
+    let effective_type = effective_type.as_str();
 
     // Array introspection (LDP-0003 §2.1.3, §4.2.14). The rules live here, not
     // only in `expr_type_with_context`, because a `write` operand or a call
@@ -10075,6 +12200,22 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // or a runtime `ExtractField` failure. Both introspection members accept an
     // rvalue array: its descriptor is materialised and released at the end of
     // the statement (LDP-0003 §3.1.2).
+    if is_lexicon_type_str(effective_type) {
+      // A lexicon exposes exactly one property: `.elements`, read-only
+      // (LDP-0005 §2.2, Count). Every other dot name is a compile-time error.
+      if acc.member.node != "elements" {
+        self.add_error(
+          format!(
+            "Lexicon type '{effective_type}' has no member '{}'; a lexicon exposes only \
+             the read-only '.elements' property",
+            acc.member.node
+          ),
+          &acc.location,
+        );
+      }
+      return;
+    }
+
     if is_array_type_str(effective_type) {
       match acc.member.node.as_str() {
         "elements" | "dimensions" | "rank" => {}
@@ -10143,9 +12284,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
     }
 
-    if object_type != "text"
-      && object_type != "unknown"
-      && let Some(type_info) = self.symbols.lookup_type(&object_type)
+    if effective_type != "text"
+      && effective_type != "unknown"
+      && let Some(type_info) = self.symbols.lookup_type(effective_type)
     {
       for (tf_name, _tf_type, _tf_unit, is_private, _is_inline) in &type_info.fields {
         if tf_name == &acc.member.node && *is_private {
@@ -10160,7 +12301,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             self.add_error(
               format!(
                 "Cannot access private field '{}' of type '{}' from outside its defining module '{}'",
-                acc.member.node, object_type, type_info.module_path
+                acc.member.node, effective_type, type_info.module_path
               ),
               &acc.location,
             );
@@ -10177,10 +12318,41 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Try to get the array type to check bounds
     let array_type = self.expr_type(&idx.array);
 
+    if reference_target_is_optional(&array_type) == Some(true) {
+      self.add_error(
+        "cannot index through an optional reference target; use `value at r` to obtain the \
+         optional and unwrap it first (LDP-0013 §3.1.4)"
+          .to_string(),
+        &idx.location,
+      );
+      for index in &idx.indices {
+        self.visit_expr(index);
+      }
+      return;
+    }
+
+    // A lexicon is keyed by `text`, not by position: `[...]` is an array
+    // operation, and `key in lex` is the lookup (LDP-0005 §2.2). A reference
+    // to a lexicon is read through for this check.
+    if is_lexicon_type_str_through_reference(&array_type) {
+      self.add_error(
+        format!(
+          "a lexicon cannot be indexed with `[...]`; look up a key with `key in lex` \
+           (LDP-0005 §2.2), got '{array_type}'"
+        ),
+        &idx.location,
+      );
+      for index in &idx.indices {
+        self.visit_expr(index);
+      }
+      return;
+    }
+
     // A dynamic array takes exactly one index per dimension. Fewer would yield a
     // sub-array (a row), which is supported only where the element type is itself
     // an array (the jagged form); more would index a scalar. Both are reported
-    // here so code generation never sees an arity it cannot honour.
+    // here so code generation never sees an arity it cannot honour. A count-
+    // carrying reference is read through (dynamic_array_rank is reference-aware).
     if TypeInference::dynamic_array_rank(&array_type).is_some() {
       let given = idx.indices.len() as u64;
       let layers = Self::dynamic_array_layer_ranks(&array_type);
@@ -10305,6 +12477,29 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
 
     if type_name.array_element.is_none() {
+      if let (Some(key), Some(value)) = (&type_name.lexicon_key, &type_name.lexicon_value) {
+        let key_type = TypeInference::type_name_to_string(key);
+        if key_type != "text" {
+          self.add_error(
+            format!("a lexicon key must be `text` in Lale 1.0.0 (got '{key_type}')"),
+            &type_name.location,
+          );
+        }
+        let value_type = TypeInference::type_name_to_string(value);
+        if Self::type_name_contains_view(value) {
+          self.add_error(
+            "a lexicon value type cannot be a view or contain one (`lexicon of text to view \
+             of T`; LDP-0005 §2.1.12)",
+            &type_name.location,
+          );
+        } else if self.type_contains_reference(&value_type) {
+          self.add_error(
+            "a lexicon value type cannot be a reference or contain one (`lexicon of text to \
+             ref of T`, or a struct with a `ref` field; LDP-0003 §2.1.12)",
+            &type_name.location,
+          );
+        }
+      }
       return;
     }
 
@@ -10317,6 +12512,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       self.add_error(
         "an array element type cannot be a reference or contain one (`array of ref of T`, \
          or a struct with a `ref` field; LDP-0003 §2.1.9, §3.1.4)",
+        &type_name.location,
+      );
+    } else if let Some(element) = &type_name.array_element
+      && Self::type_name_contains_view(element)
+    {
+      self.add_error(
+        "an array element type cannot be a view or contain one (`array of view of T`; \
+         LDP-0003 §2.1.9, §3.1.4)",
         &type_name.location,
       );
     }
@@ -10534,6 +12737,17 @@ fn check_binary_operand_types_impl(analyzer: &mut SemanticAnalyzer, bin: &Binary
   check_binary_type_compatibility(analyzer, bin, &left_type, &right_type);
 }
 
+/// Whether `expr` is a lexicon lookup (`key in lex`), possibly parenthesised.
+/// Every such read produces an optional result, even when the lexicon's value
+/// type is itself a lexicon spelling ending in `?`.
+fn is_key_in_expression(expr: &Expr) -> bool {
+  match expr {
+    Expr::KeyIn(_) => true,
+    Expr::Grouped(inner) => is_key_in_expression(inner),
+    _ => false,
+  }
+}
+
 /// Whether `expr` is `nothing`, possibly parenthesised.
 fn is_nothing_expression(expr: &Expr) -> bool {
   match expr {
@@ -10569,7 +12783,7 @@ fn check_binary_type_compatibility(
       } else {
         (&bin.left, left_type)
       };
-      if TypeInference::is_optional_type(other_type) {
+      if is_optional_owning_type(other_type) || is_key_in_expression(other_expr) {
         return;
       }
       analyzer.add_error(
@@ -10592,6 +12806,94 @@ fn check_binary_type_compatibility(
     analyzer.add_error(
       "`⊘` is the array element-wise (Hadamard) division; use `/` to divide two scalars \
        (LDP-0003 §3.7)",
+      &bin.location,
+    );
+    return;
+  }
+
+  // A lexicon has no operators beyond `==` and `!=` (LDP-0005 §3.6). Equality
+  // is deep content equality over the value type's own `==` (criterion 28). A
+  // value type without a defined `==` makes the comparison a compile-time error
+  // instead of silently comparing every distinct value as unequal; this mirrors
+  // array equality (LDP-0003 §3.1.2). Every other operator is rejected here —
+  // the generic scalar path would otherwise accept an exact lexicon-type match.
+  let left_effective_lexicon = match reference_target_is_lexicon(left_type) {
+    Some(true) => match reference_target_type(left_type) {
+      Some(target) => target,
+      None => left_type,
+    },
+    _ => left_type,
+  };
+  let right_effective_lexicon = match reference_target_is_lexicon(right_type) {
+    Some(true) => match reference_target_type(right_type) {
+      Some(target) => target,
+      None => right_type,
+    },
+    _ => right_type,
+  };
+  if is_lexicon_type_str(left_effective_lexicon) || is_lexicon_type_str(right_effective_lexicon) {
+    if matches!(bin.operator, BinaryOp::Eq | BinaryOp::NotEq) {
+      if is_lexicon_type_str(left_effective_lexicon) && is_lexicon_type_str(right_effective_lexicon)
+      {
+        if left_effective_lexicon != right_effective_lexicon {
+          analyzer.add_error(
+            format!(
+              "{} requires the same lexicon type on both sides; got '{}' and '{}' \
+               (LDP-0005 §3.6)",
+              TypeChecker::operator_name(&bin.operator),
+              left_type,
+              right_type
+            ),
+            &bin.location,
+          );
+        } else if let Some((_key, value_ty)) = lexicon_type_parts(left_effective_lexicon)
+          && !analyzer.lexicon_value_type_supports_equality(value_ty, &mut Vec::new())
+        {
+          analyzer.add_error(
+            format!(
+              "lexicon {} needs a value type with a defined `==`; '{value_ty}' has none, \
+               so compare the entries explicitly (LDP-0005 §3.6)",
+              TypeChecker::operator_name(&bin.operator)
+            ),
+            &bin.location,
+          );
+        }
+      } else {
+        analyzer.add_error(
+          format!(
+            "{} requires the same lexicon type on both sides; got '{}' and '{}' \
+             (LDP-0005 §3.6)",
+            TypeChecker::operator_name(&bin.operator),
+            left_type,
+            right_type
+          ),
+          &bin.location,
+        );
+      }
+      return;
+    }
+    analyzer.add_error(
+      format!(
+        "{} is not defined for a lexicon; only `==` and `!=` compare lexicons \
+         (LDP-0005 §3.6)",
+        TypeChecker::operator_name(&bin.operator)
+      ),
+      &bin.location,
+    );
+    return;
+  }
+
+  // A reference value is not an operand type on its own: use `value at r` for
+  // its current target or `copy of r` for an owned copy (LDP-0013 §3.1.4).
+  if TypeInference::strip_reference_prefix(left_type).is_some()
+    || TypeInference::strip_reference_prefix(right_type).is_some()
+  {
+    analyzer.add_error(
+      format!(
+        "{} cannot be applied directly to a reference; use `value at r` to read the \
+         target or `copy of r` for an owned value (LDP-0013 §3.1.4)",
+        TypeChecker::operator_name(&bin.operator)
+      ),
       &bin.location,
     );
     return;
@@ -11122,22 +13424,40 @@ impl<'a> SemanticAnalyzer<'a> {
     }
 
     let declared_type = self.symbols.lookup_var_type(&root)?;
-    if let Some((readonly, _)) = TypeInference::strip_reference_prefix(&declared_type) {
+    let path_walk = self.walk_target_path(&target.node, indices);
+    if let Some((readonly, _)) = Self::ref_wrapper(&declared_type) {
       let capability = if readonly { "readonly " } else { "" };
       self.add_error(
         format!(
           "a `{capability}ref of` value cannot be resized: `grow` / `shrink` need an owning \
-           binding (LDP-0003 §2.1.8)"
+           binding (LDP-0013 §3.1.4)"
         ),
         location,
       );
       return None;
     }
-    if self.ref_params.contains(&root) {
+    if path_walk.dereferenced_reference {
+      let capability = if path_walk.readonly_deref {
+        "readonly "
+      } else {
+        ""
+      };
       self.add_error(
-        "a `ref` parameter cannot resize the caller's array; pass an owning binding or a \
-         `ref` and resize at the call site (LDP-0003 §2.1.8)"
-          .to_string(),
+        format!(
+          "a `{capability}ref of` value cannot be resized: `grow` / `shrink` need an owning \
+           binding (LDP-0013 §3.1.4)"
+        ),
+        location,
+      );
+      return None;
+    }
+    if let Some((readonly, _)) = path_walk.final_type.as_deref().and_then(Self::ref_wrapper) {
+      let capability = if readonly { "readonly " } else { "" };
+      self.add_error(
+        format!(
+          "a `{capability}ref of` value cannot be resized: `grow` / `shrink` need an owning \
+           binding (LDP-0013 §3.1.4)"
+        ),
         location,
       );
       return None;
@@ -11527,9 +13847,10 @@ impl<'a> SemanticAnalyzer<'a> {
     }
     let mut current_type = self.symbols.lookup_var_type(root)?;
     for (index, segment) in rest.iter().enumerate() {
-      let type_name = match current_type.rsplit_once('.') {
+      let effective = Self::effective_type_through_reference(&current_type);
+      let type_name = match effective.rsplit_once('.') {
         Some((_, simple)) => simple.to_string(),
-        None => current_type.clone(),
+        None => effective,
       };
       if index + 1 == rest.len() {
         return self
@@ -11557,9 +13878,12 @@ impl<'a> SemanticAnalyzer<'a> {
     }
     let mut current_type = self.symbols.lookup_var_type(root)?;
     for segment in rest {
-      let type_name = match current_type.rsplit_once('.') {
+      // Project through a reference wrapper at any step: `r.field` on a
+      // `ref of Sample` reads the origin's field type (LDP-0013 §3.1.4).
+      let effective = Self::effective_type_through_reference(&current_type);
+      let type_name = match effective.rsplit_once('.') {
         Some((_, simple)) => simple.to_string(),
-        None => current_type.clone(),
+        None => effective,
       };
       let type_info = self.symbols.lookup_type(&type_name)?;
       current_type = type_info
@@ -11755,13 +14079,269 @@ impl<'a> SemanticAnalyzer<'a> {
     match expr {
       Expr::MemberAccess(acc) => {
         let object_type = self.expr_type(&acc.object);
+        let effective = Self::effective_type_through_reference(&object_type);
         self
-          .inline_field_type(&object_type, &acc.member.node)
+          .inline_field_type(&effective, &acc.member.node)
           .is_some()
       }
       Expr::Grouped(inner) => self.is_inline_field_access(inner),
       _ => false,
     }
+  }
+
+  /// Strip a `ref of T` / `readonly ref of T` wrapper. Views are not references
+  /// for these checks; `strip_reference_prefix` already limits itself to `ref`.
+  fn ref_wrapper(type_str: &str) -> Option<(bool, &str)> {
+    TypeInference::strip_reference_prefix(type_str.trim())
+  }
+
+  /// True when `type_str` is a `ref of T` / `readonly ref of T` reference.
+  fn is_reference_typed_str(type_str: &str) -> bool {
+    Self::ref_wrapper(type_str).is_some()
+  }
+
+  /// The target type of a reference spelling, as an owned string.
+  fn effective_type_through_reference(type_str: &str) -> String {
+    match Self::ref_wrapper(type_str) {
+      Some((_readonly, target)) => target.to_string(),
+      None => type_str.to_string(),
+    }
+  }
+
+  /// Whether the variable named `name` currently has a reference type.
+  fn var_is_reference_typed(&self, name: &str) -> bool {
+    self
+      .symbols
+      .lookup_var_type(name)
+      .as_deref()
+      .is_some_and(Self::is_reference_typed_str)
+  }
+
+  /// True for a reference-typed binding whose origin is not a concrete storage
+  /// path (a reference parameter, an unknown reference variable, or an alias
+  /// derived from one).
+  fn root_is_unknown_reference(&self, root: &str) -> bool {
+    self.var_is_reference_typed(root)
+      && !matches!(
+        self.flow.reference_origins.get(root),
+        Some(ReferenceOrigin::Path(_))
+      )
+  }
+
+  /// Canonicalize a storage path (module-qualified globals become their simple
+  /// defining-module name; see LDP-0005 criterion 36).
+  fn canonicalize_storage_path(&self, path: &StoragePath) -> StoragePath {
+    self.canonical_global_path(path)
+  }
+
+  /// The storage paths a write rooted at `path` may actually touch: the path as
+  /// written and, when its root is a reference with a known origin, the path
+  /// composed with that origin (LDP-0005 rev 38).
+  fn resolve_path_candidates(&self, path: &StoragePath) -> Vec<StoragePath> {
+    let mut candidates = vec![self.canonicalize_storage_path(path)];
+    if let Some(ReferenceOrigin::Path(origin)) = self.flow.reference_origins.get(&path.root) {
+      let resolved = self.canonicalize_storage_path(&origin.compose(&path.steps));
+      if !candidates.contains(&resolved) {
+        candidates.push(resolved);
+      }
+    }
+    candidates
+  }
+
+  /// Resolve a storage path through a known reference-variable origin, or keep
+  /// its unknown identity when the root is an unknown reference.
+  fn resolve_origin_for_path(&self, path: &StoragePath) -> ReferenceOrigin {
+    match self.flow.reference_origins.get(&path.root) {
+      Some(ReferenceOrigin::Path(origin)) => {
+        ReferenceOrigin::Path(self.canonicalize_storage_path(&origin.compose(&path.steps)))
+      }
+      Some(ReferenceOrigin::UnknownRoot(identity)) => {
+        ReferenceOrigin::UnknownRoot(identity.clone())
+      }
+      Some(ReferenceOrigin::Unknown) => ReferenceOrigin::Unknown,
+      None => {
+        if self.var_is_reference_typed(&path.root) {
+          ReferenceOrigin::UnknownRoot(path.root.clone())
+        } else {
+          ReferenceOrigin::Path(self.canonicalize_storage_path(path))
+        }
+      }
+    }
+  }
+
+  /// Origin of the operand of `ref to <operand>`.
+  fn origin_of_ref_to_operand(&self, operand: &Expr) -> ReferenceOrigin {
+    if Self::static_literal_reference_type(operand).is_some() {
+      return ReferenceOrigin::Unknown;
+    }
+    let Some(path) = StoragePath::of_expr(operand) else {
+      return ReferenceOrigin::Unknown;
+    };
+    self.resolve_origin_for_path(&path)
+  }
+
+  /// Origin of an expression whose value is a reference (`ref to x`, a
+  /// reference variable, or a copy of one).
+  fn origin_of_reference_expr(&self, expr: &Expr) -> ReferenceOrigin {
+    match expr {
+      Expr::Grouped(inner) => self.origin_of_reference_expr(inner),
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::RefTo) => {
+        self.origin_of_ref_to_operand(&un.operand)
+      }
+      Expr::Identifier(id) => {
+        let name = id.name();
+        match self.flow.reference_origins.get(name) {
+          Some(origin) => origin.clone(),
+          None if self.var_is_reference_typed(name) => {
+            ReferenceOrigin::UnknownRoot(name.to_string())
+          }
+          None => ReferenceOrigin::Unknown,
+        }
+      }
+      // A reference read out of a field or element has an origin the analyzer
+      // cannot track statically.
+      _ => ReferenceOrigin::Unknown,
+    }
+  }
+
+  /// Update the tracked origin of a reference-typed binding from its value.
+  fn track_reference_origin_from_value(&mut self, name: &str, value: &Expr, ty: &str) {
+    if Self::is_reference_typed_str(ty) {
+      let origin = self.origin_of_reference_expr(value);
+      self.flow.reference_origins.insert(name.to_string(), origin);
+    } else {
+      self.flow.reference_origins.remove(name);
+    }
+  }
+
+  /// The origin identities carried by a call argument expression that may be a
+  /// reference (an existing reference value or a newly taken `ref to x`).
+  fn reference_argument_origins(&mut self, expr: &Expr) -> Vec<ReferenceOrigin> {
+    match expr {
+      Expr::Grouped(inner) => self.reference_argument_origins(inner),
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::RefTo) => {
+        vec![self.origin_of_ref_to_operand(&un.operand)]
+      }
+      Expr::Identifier(id) => {
+        let name = id.name();
+        match self.flow.reference_origins.get(name) {
+          Some(origin) => vec![origin.clone()],
+          None if self.var_is_reference_typed(name) => {
+            vec![ReferenceOrigin::UnknownRoot(name.to_string())]
+          }
+          None => Vec::new(),
+        }
+      }
+      Expr::MemberAccess(_) | Expr::ArrayIndex(_) => {
+        let ty = self.expr_type(expr);
+        if Self::is_reference_typed_str(&ty) {
+          vec![ReferenceOrigin::Unknown]
+        } else {
+          Vec::new()
+        }
+      }
+      _ => Vec::new(),
+    }
+  }
+
+  /// Walk the declared type of a target path (`root.fields... [indices]`),
+  /// looking through reference wrappers and recording what the write touches.
+  fn walk_target_path(&self, target_node: &[String], indices: &[Expr]) -> PathWalk {
+    let Some(root) = target_node.first() else {
+      return PathWalk::default();
+    };
+    let Some(root_type) = self.symbols.lookup_var_type(root) else {
+      return PathWalk::default();
+    };
+    let mut walk = PathWalk::default();
+    let mut current = root_type.clone();
+    let deref_here = |current: &mut String, walk: &mut PathWalk| {
+      if let Some((readonly, target)) = Self::ref_wrapper(current) {
+        walk.dereferenced_reference = true;
+        if readonly {
+          walk.readonly_deref = true;
+        }
+        if reference_target_kind(current) == Some(ReferenceTargetKind::CountCarrying) {
+          walk.count_carrying_ref_deref = true;
+        }
+        if reference_target_is_optional(current) == Some(true) {
+          walk.optional_ref_deref = true;
+        }
+        *current = target.to_string();
+      }
+    };
+
+    for segment in &target_node[1..] {
+      deref_here(&mut current, &mut walk);
+      walk.owner_type_before_last_field = Some(current.clone());
+      let simple = current
+        .rsplit_once('.')
+        .map(|(_, simple)| simple)
+        .unwrap_or(current.as_str());
+      let Some(type_info) = self.symbols.lookup_type(simple) else {
+        return walk;
+      };
+      let Some(field_type) = type_info
+        .fields
+        .iter()
+        .find(|(name, ..)| name == segment)
+        .map(|(_, ty, ..)| ty.clone())
+      else {
+        return walk;
+      };
+      current = field_type;
+    }
+
+    for _ in indices {
+      deref_here(&mut current, &mut walk);
+      current = TypeInference::index_result_type(&current, 1);
+    }
+    walk.final_type = Some(current);
+    walk.declared_root_type = Some(root_type);
+    walk
+  }
+
+  /// True when `expr` reads through (dereferences) a `readonly ref` holder at
+  /// some point in its projection chain. The reference value itself is not a
+  /// dereference; member access and indexing are.
+  fn expr_reads_through_readonly_reference(&mut self, expr: &Expr) -> bool {
+    match expr {
+      Expr::Grouped(inner) => self.expr_reads_through_readonly_reference(inner),
+      Expr::Conversion(conv) => self.expr_reads_through_readonly_reference(&conv.operand),
+      Expr::MemberAccess(access) => {
+        let object_type = self.expr_type(&access.object);
+        match Self::ref_wrapper(&object_type) {
+          Some((readonly, _)) if readonly => true,
+          Some(_) => false,
+          None => self.expr_reads_through_readonly_reference(&access.object),
+        }
+      }
+      Expr::ArrayIndex(index) => {
+        let object_type = self.expr_type(&index.array);
+        match Self::ref_wrapper(&object_type) {
+          Some((readonly, _)) if readonly => true,
+          Some(_) => false,
+          None => self.expr_reads_through_readonly_reference(&index.array),
+        }
+      }
+      _ => false,
+    }
+  }
+
+  /// True when `origin` (the operand of a `ref to`) has a count-carrying target,
+  /// which activates the taken/freeze and shared-global eligibility rules.
+  /// Storage references (scalars, structs, enums, optionals, lexicons) do not
+  /// freeze their origin (LDP-0013 §3.1.4).
+  fn ref_to_origin_is_count_carrying(&mut self, origin: &Expr) -> bool {
+    if Self::static_literal_reference_type(origin).is_some() {
+      return false;
+    }
+    let origin_type = self.expr_type(origin);
+    let reference_type = match Self::ref_wrapper(&origin_type) {
+      Some(_) => origin_type,
+      None => format!("ref of {origin_type}"),
+    };
+    reference_target_kind(&reference_type) == Some(ReferenceTargetKind::CountCarrying)
   }
 
   /// Freeze the origin of a **bound** `ref to` (LDP-0003 §3.1.4, §8.1.2).
@@ -11784,7 +14364,11 @@ impl<'a> SemanticAnalyzer<'a> {
   fn freeze_stored_references(&mut self, value: &Expr, location: &SourceLocation) {
     match value {
       Expr::Unary(unary) => match unary.operator {
-        UnaryOp::RefTo => self.freeze_reference_origin(&unary.operand, location),
+        UnaryOp::RefTo => {
+          if self.ref_to_origin_is_count_carrying(&unary.operand) {
+            self.freeze_reference_origin(&unary.operand, location);
+          }
+        }
         UnaryOp::CopyOf => {}
         _ => {}
       },
@@ -11837,7 +14421,7 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// Record the two freeze marks for one `ref to` origin.
+  /// Record the two freeze marks for one count-carrying `ref to` origin.
   fn freeze_reference_origin(&mut self, origin: &Expr, location: &SourceLocation) {
     if let Some(root) = lvalue_root_name(origin) {
       self
@@ -11845,11 +14429,14 @@ impl<'a> SemanticAnalyzer<'a> {
         .entry(root)
         .or_insert_with(|| location.clone());
     }
-    if let Some(path) = FrozenPath::of_origin(origin)
-      && path.is_subobject()
-      && !self.frozen_paths.contains(&path)
+    if let Some(path) = StoragePath::of_expr(origin)
+      && !path.steps.is_empty()
     {
-      self.frozen_paths.push(path);
+      for candidate in self.resolve_path_candidates(&path) {
+        if !candidate.steps.is_empty() && !self.frozen_paths.contains(&candidate) {
+          self.frozen_paths.push(candidate);
+        }
+      }
     }
   }
 
@@ -11865,33 +14452,64 @@ impl<'a> SemanticAnalyzer<'a> {
     indices: &[Expr],
     location: &SourceLocation,
   ) {
-    let Some(root) = target_node.first() else {
+    let Some(target) = StoragePath::of_target(target_node, indices) else {
       return;
-    };
-    let target = FrozenPath {
-      root: root.clone(),
-      fields: target_node[1..].to_vec(),
-      indices: indices.iter().map(constant_index_value).collect(),
     };
     // Whole-variable reassignment is the root freeze; it reports on its own.
-    if !target.is_subobject() {
+    if target.steps.is_empty() {
       return;
     }
-    if !self
+    let candidates = self.resolve_path_candidates(&target);
+    if candidates.iter().any(|candidate| {
+      self
+        .frozen_paths
+        .iter()
+        .any(|frozen| candidate.overwrites(frozen))
+    }) {
+      self.add_error(
+        format!(
+          "cannot reassign '{}' while a reference to it is live; the reference would dangle \
+           (LDP-0013 §3.1.4)",
+          Self::render_assignment_path(target_node, indices)
+        ),
+        location,
+      );
+    }
+  }
+
+  /// Reject a whole-origin write through a storage reference that overwrites a
+  /// sub-object frozen by a live count-carrying reference.
+  fn check_frozen_storage_path(&mut self, path: &StoragePath, location: &SourceLocation) {
+    if self
       .frozen_paths
       .iter()
-      .any(|frozen| frozen.is_overwritten_by(&target))
+      .any(|frozen| path.overwrites(frozen))
     {
-      return;
+      self.add_error(
+        format!(
+          "cannot replace '{}' while a reference to it is live; the reference would dangle \
+           (LDP-0013 §3.1.4)",
+          Self::render_storage_path(path)
+        ),
+        location,
+      );
     }
-    self.add_error(
-      format!(
-        "cannot reassign '{}' while a reference to it is live; the reference would dangle \
-         (LDP-0003 §3.1.4)",
-        Self::render_assignment_path(target_node, indices)
-      ),
-      location,
-    );
+  }
+
+  /// Render a storage path for a diagnostic (`g`, `g.name`, `xs[2]`).
+  fn render_storage_path(path: &StoragePath) -> String {
+    let mut text = path.root.clone();
+    for step in &path.steps {
+      match step {
+        PathStep::Field(field) => {
+          text.push('.');
+          text.push_str(field);
+        }
+        PathStep::Index(Some(index)) => text.push_str(&format!("[{index}]")),
+        PathStep::Index(None) => text.push_str("[?]"),
+      }
+    }
+    text
   }
 
   /// Render an assignment target the way the source wrote it: `p.name`,
@@ -11934,37 +14552,45 @@ impl<'a> SemanticAnalyzer<'a> {
     indices: &[Expr],
     location: &SourceLocation,
   ) {
-    let Some(root) = target_node.first() else {
+    let Some(path) = StoragePath::of_target(target_node, indices) else {
       return;
     };
-    let Some(storage) = self.symbols.shared_storage_of(root) else {
+    // Resolve reference aliases so a write through `r.field` reaches the
+    // long-lived origin storage it actually touches.
+    for candidate in self.resolve_path_candidates(&path) {
+      self.record_shared_mutation_path(&candidate, location);
+    }
+  }
+
+  /// Record one resolved storage path as a module-wide shared-storage write.
+  fn record_shared_mutation_path(&mut self, path: &StoragePath, location: &SourceLocation) {
+    let Some(storage) = self.symbols.shared_storage_of(&path.root) else {
       return;
-    };
-    let path = FrozenPath {
-      root: root.clone(),
-      fields: target_node[1..].to_vec(),
-      indices: indices.iter().map(constant_index_value).collect(),
     };
     let storage = self.shared_storage_id(storage);
     self.shared_mutations.push(SharedMutation {
       storage,
-      path,
+      path: path.clone(),
       location: location.clone(),
     });
   }
 
-  /// Record a `ref to` whose root is long-lived storage.
+  /// Record a count-carrying `ref to` whose root is long-lived storage.
   fn record_shared_borrow(&mut self, origin: &Expr, location: &SourceLocation) {
-    let Some(path) = FrozenPath::of_origin(origin) else {
+    let Some(raw_path) = StoragePath::of_expr(origin) else {
       return;
     };
     let display = ExpressionAnalyzer::expr_to_string(origin);
     // A module-qualified origin (`ref to math.values`) names an imported global.
     // The module alias is not a variable, so the shared-storage resolver cannot
     // see it; reject it here, because an imported global is never borrowable.
-    if let Some(member) = path.fields.first()
-      && self.is_module_imported_variable(&path.root, member)
+    if let Some(PathStep::Field(member)) = raw_path.steps.first()
+      && self.is_module_imported_variable(&raw_path.root, member)
     {
+      let path = StoragePath {
+        root: member.clone(),
+        steps: raw_path.steps[1..].to_vec(),
+      };
       self.shared_borrows.push(SharedBorrow {
         storage: SharedStorageId::Global,
         path,
@@ -11974,31 +14600,33 @@ impl<'a> SemanticAnalyzer<'a> {
       });
       return;
     }
-    let Some(storage) = self.symbols.shared_storage_of(&path.root) else {
-      return;
-    };
-    let linkage = match self.symbols.lookup_var_symbol(&path.root) {
-      Ok(Some(symbol)) => symbol.linkage,
-      Ok(None) => {
-        ice!(
-          "shared borrow: '{}' resolved as shared storage but has no symbol",
-          path.root
-        )
-      }
-      Err(e) => ice!(
-        "shared borrow: symbol lookup failed for '{}': {}",
-        path.root,
-        e
-      ),
-    };
-    let storage = self.shared_storage_id(storage);
-    self.shared_borrows.push(SharedBorrow {
-      storage,
-      path,
-      display,
-      linkage,
-      location: location.clone(),
-    });
+    for path in self.resolve_path_candidates(&raw_path) {
+      let Some(storage) = self.symbols.shared_storage_of(&path.root) else {
+        continue;
+      };
+      let linkage = match self.symbols.lookup_var_symbol(&path.root) {
+        Ok(Some(symbol)) => symbol.linkage,
+        Ok(None) => {
+          ice!(
+            "shared borrow: '{}' resolved as shared storage but has no symbol",
+            path.root
+          )
+        }
+        Err(e) => ice!(
+          "shared borrow: symbol lookup failed for '{}': {}",
+          path.root,
+          e
+        ),
+      };
+      let storage = self.shared_storage_id(storage);
+      self.shared_borrows.push(SharedBorrow {
+        storage,
+        path,
+        display: display.clone(),
+        linkage,
+        location: location.clone(),
+      });
+    }
   }
 
   /// True when `root.member` names a variable exported by another module — that
@@ -12060,7 +14688,7 @@ impl<'a> SemanticAnalyzer<'a> {
       if let Some(mutation) = self
         .shared_mutations
         .iter()
-        .find(|m| m.storage == borrow.storage && borrow.path.is_overwritten_by(&m.path))
+        .find(|m| m.storage == borrow.storage && m.path.overwrites(&borrow.path))
       {
         self.add_error(
           format!(
@@ -12074,39 +14702,63 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// Validate the source type of a `ref of T` wrapper (LDP-0003 §3.1.4).
+  /// Validate the source type of a `ref of T` wrapper (LDP-0012 §3.3.2,
+  /// LDP-0013 §3.1.4).
   ///
-  /// 1.0.0 accepts a reference to a dynamic array, `text`, or `binary`.
-  /// `ref of ref of T` and non-count-carrying sources are rejected with a
-  /// specific diagnostic.
+  /// Any value type is accepted: scalars, `bool`, `byte`, `char`, `pointer`,
+  /// `text`, `binary`, arrays, structs, enums, optionals (including optional
+  /// arrays), and lexicons. The only rejected source types are `void` /
+  /// `nothing`, another reference (`ref of ref of T`), and a view
+  /// (`ref of view of T`).
   fn validate_reference_source(&mut self, type_name: &TypeName) {
-    if type_name.reference_nesting > 0 {
+    if let Some(inner_wrapper) = type_name.nested_ownership.first() {
+      // Preserve the inner wrapper kind in the diagnostic: `ref of view of T`
+      // and `ref of ref of T` are distinct rejected forms (LDP-0012 §3.3.2).
+      let is_view = matches!(inner_wrapper, TypeOwnership::View { .. });
+      let spelling = if is_view {
+        "`ref of view of T`"
+      } else {
+        "`ref of ref of T`"
+      };
       self.add_error(
-        "`ref of ref of T` is not allowed in Lale 1.0.0 (`ref`'s source type must be \
-         a count-carrying type, LDP-0003 §3.1.4)",
+        format!(
+          "{spelling} is not allowed in Lale 1.0.0 (`ref`'s source type may be any value \
+           type except another reference or a view; LDP-0013 §3.1.4)"
+        ),
         &type_name.location,
       );
       return;
     }
-    if type_name.is_optional {
-      // An optional array is not a count-carrying value at runtime: it may hold
-      // no descriptor at all, so a reference has nothing stable to point at.
+    if Self::type_name_mentions_void_or_nothing(type_name) {
       self.add_error(
-        "a reference's source type must be a count-carrying type, not an optional \
-         (`ref of array of T?` is not allowed; LDP-0003 §3.1.4)",
-        &type_name.location,
-      );
-      return;
-    }
-    let is_text = matches!(type_name.base_type, BaseType::Text);
-    let is_binary = matches!(&type_name.base_type, BaseType::Custom(name) if name == "binary");
-    if type_name.array_element.is_none() && !is_text && !is_binary {
-      self.add_error(
-        "a reference's source type must be a count-carrying type: an array, `text`, or \
-         `binary` (LDP-0003 §3.1.4)",
+        "a reference cannot target `void` / `nothing`; its source type must be a value \
+         type (LDP-0012 §3.3.2, LDP-0013 §3.1.4)",
         &type_name.location,
       );
     }
+  }
+
+  /// True when a type name mentions `void` / `nothing` directly or as an
+  /// element/key/value of its constructed type.
+  fn type_name_mentions_void_or_nothing(type_name: &TypeName) -> bool {
+    if type_name.array_element.is_none()
+      && type_name.lexicon_value.is_none()
+      && matches!(&type_name.base_type, BaseType::Custom(name) if name == "void" || name == "nothing")
+    {
+      return true;
+    }
+    type_name
+      .array_element
+      .as_deref()
+      .is_some_and(Self::type_name_mentions_void_or_nothing)
+      || type_name
+        .lexicon_key
+        .as_deref()
+        .is_some_and(Self::type_name_mentions_void_or_nothing)
+      || type_name
+        .lexicon_value
+        .as_deref()
+        .is_some_and(Self::type_name_mentions_void_or_nothing)
   }
 
   /// The long-lived storage class for a declaration in the current scope, or
@@ -12140,6 +14792,172 @@ impl<'a> SemanticAnalyzer<'a> {
     self.reference_path_in_type(type_str).is_some()
   }
 
+  /// True when `type_name` is or contains a `view` wrapper written in its own
+  /// syntax (a direct `view of T`, an array element, or a lexicon key/value).
+  /// `type_contains_reference` covers named types and `ref` wrappers; views
+  /// are a non-owning wrapper too and are equally excluded from lexicon value
+  /// types and array elements (LDP-0003 §2.1.9, LDP-0005 §2.1.12).
+  fn type_name_contains_view(type_name: &TypeName) -> bool {
+    if matches!(type_name.ownership, TypeOwnership::View { .. })
+      || type_name
+        .nested_ownership
+        .iter()
+        .any(|wrapper| matches!(wrapper, TypeOwnership::View { .. }))
+    {
+      return true;
+    }
+    type_name
+      .array_element
+      .as_deref()
+      .is_some_and(Self::type_name_contains_view)
+      || type_name
+        .lexicon_key
+        .as_deref()
+        .is_some_and(Self::type_name_contains_view)
+      || type_name
+        .lexicon_value
+        .as_deref()
+        .is_some_and(Self::type_name_contains_view)
+  }
+
+  /// True when `type_str` is or contains a lexicon, directly or through an
+  /// optional, array, named `type`, or enum variant (LDP-0005 §4, criterion 47).
+  fn type_contains_lexicon(&self, type_str: &str) -> bool {
+    self.lexicon_in_type(type_str, &mut Vec::new())
+  }
+
+  fn lexicon_in_type(&self, type_str: &str, stack: &mut Vec<String>) -> bool {
+    let ty = type_str.trim();
+    if ty.is_empty() {
+      return false;
+    }
+    if let Some(wrapper) = parse_reference_wrapper(ty) {
+      return self.lexicon_in_type(wrapper.target, stack);
+    }
+    if is_lexicon_type_str(ty) {
+      return true;
+    }
+    if let Some(inner) = ty.strip_suffix('?') {
+      return self.lexicon_in_type(inner, stack);
+    }
+    if let Some(element) = TypeInference::dynamic_array_element_type(ty) {
+      return self.lexicon_in_type(element, stack);
+    }
+    // Fixed-array spelling `T[N]` / `T[N][M]` (inline fields and legacy strings).
+    if ty.ends_with(']')
+      && let Some(open) = ty.find('[')
+    {
+      return self.lexicon_in_type(&ty[..open], stack);
+    }
+    let simple = match ty.rsplit_once('.') {
+      Some((_, simple)) => simple,
+      None => ty,
+    };
+    if stack.iter().any(|name| name == ty || name == simple) {
+      // A by-value recursive type is rejected elsewhere; do not loop here.
+      return false;
+    }
+    stack.push(simple.to_string());
+    let mut found = false;
+    'definitions: for name in [ty, simple] {
+      if let Some(def) = self.symbols.lookup_type(name) {
+        for (_, field_ty, _, _, _) in &def.fields {
+          if self.lexicon_in_type(field_ty, stack) {
+            found = true;
+            break 'definitions;
+          }
+        }
+      }
+      for (variant_type, _) in self.symbols.get_enum_variants(name) {
+        if let Some(def) = self.symbols.lookup_type(&variant_type) {
+          for (_, field_ty, _, _, _) in &def.fields {
+            if self.lexicon_in_type(field_ty, stack) {
+              found = true;
+              break 'definitions;
+            }
+          }
+        }
+      }
+    }
+    stack.pop();
+    found
+  }
+
+  /// Whether a lexicon value type has a defined `==` for deep lexicon
+  /// equality (LDP-0005 §3.6, criterion 28).
+  ///
+  /// Scalars compare by value or content, optionals and containers compare
+  /// recursively, and a named `type` or `enum` supports equality when every
+  /// field does. `binary` is an owning byte buffer with no language-defined
+  /// content comparison, so it (and any aggregate carrying one) makes lexicon
+  /// comparison a compile-time error, mirroring array comparison (LDP-0003
+  /// §3.1.2). An unknown name is left to the ordinary undefined-type
+  /// diagnostic rather than reported twice.
+  fn lexicon_value_type_supports_equality(&self, type_str: &str, stack: &mut Vec<String>) -> bool {
+    let ty = type_str.trim();
+    if ty.is_empty() || ty == "unknown" || ty == "nothing" {
+      return true;
+    }
+    if let Some(inner) = ty.strip_suffix('?') {
+      return self.lexicon_value_type_supports_equality(inner, stack);
+    }
+    if let Some(element) = TypeInference::dynamic_array_element_type(ty) {
+      return self.lexicon_value_type_supports_equality(element, stack);
+    }
+    if let Some((_key, value)) = lexicon_type_parts(ty) {
+      return self.lexicon_value_type_supports_equality(value, stack);
+    }
+    // Fixed-array spelling `T[N]` / `T[N][M]` (inline fields and legacy strings).
+    if ty.ends_with(']')
+      && let Some(open) = ty.find('[')
+    {
+      return self.lexicon_value_type_supports_equality(&ty[..open], stack);
+    }
+    if type_supports_equality(ty) {
+      return true;
+    }
+    if ty.eq_ignore_ascii_case("binary") {
+      return false;
+    }
+    // A named `type` or enum: every field of every definition or variant must
+    // support equality.
+    let simple = match ty.rsplit_once('.') {
+      Some((_, simple)) => simple,
+      None => ty,
+    };
+    if stack.iter().any(|name| name == ty || name == simple) {
+      // A by-value recursive type is rejected elsewhere; do not loop here.
+      return true;
+    }
+    stack.push(simple.to_string());
+    let mut result = true;
+    let mut found = false;
+    'definitions: for name in [ty, simple] {
+      if let Some(def) = self.symbols.lookup_type(name) {
+        found = true;
+        for (_, field_ty, _, _, _) in &def.fields {
+          if !self.lexicon_value_type_supports_equality(field_ty, stack) {
+            result = false;
+            break 'definitions;
+          }
+        }
+      }
+      for (variant_type, _) in self.symbols.get_enum_variants(name) {
+        if let Some(def) = self.symbols.lookup_type(&variant_type) {
+          found = true;
+          for (_, field_ty, _, _, _) in &def.fields {
+            if !self.lexicon_value_type_supports_equality(field_ty, stack) {
+              result = false;
+              break 'definitions;
+            }
+          }
+        }
+      }
+    }
+    stack.pop();
+    if found { result } else { true }
+  }
+
   fn reference_path_in(&self, type_str: &str, stack: &mut Vec<String>) -> Option<String> {
     let ty = type_str.trim();
     if ty.is_empty() || ty == "unknown" || ty == "nothing" {
@@ -12153,6 +14971,9 @@ impl<'a> SemanticAnalyzer<'a> {
     }
     if let Some(element) = TypeInference::dynamic_array_element_type(ty) {
       return self.reference_path_in(element, stack);
+    }
+    if let Some((_key, value)) = lexicon_type_parts(ty) {
+      return self.reference_path_in(value, stack);
     }
     // Fixed-array spelling `T[N]` / `T[N][M]` (inline fields and legacy strings).
     if ty.ends_with(']')
@@ -13652,12 +16473,14 @@ mod tests {
       target_type: TypeName {
         base_type,
         array_element: None,
+        lexicon_key: None,
+        lexicon_value: None,
         rank: 0,
         array_dimensions: Vec::new(),
         fill_value: None,
-        is_optional: false,
+        optional_depth: 0,
         ownership: TypeOwnership::Owned,
-        reference_nesting: 0,
+        nested_ownership: Vec::new(),
         location: SourceLocation::dummy(),
       },
       location: SourceLocation::dummy(),

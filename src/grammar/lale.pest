@@ -80,7 +80,6 @@ kw_unsafe     = _{ "unsafe" }
 kw_value_at   = _{ "value at" }
 kw_returns    = _{ "returns" }
 kw_copy       = { "copy" }
-kw_ref        = { "ref" }
 kw_export     = { "export" }
 // `C` is a *contextual* modifier (LDP-0003 §3.3, §3.6): it is meaningful only
 // immediately after `export` in a function definition, and stays an ordinary
@@ -216,7 +215,10 @@ pointer = { "pointer" ~ !(ms_ln ~ "to") }
 //   The specialised vector types (vec2/vec3/vec4) were removed with the array implementation;
 //   rank-1 and rank-2 arrays replace them.
 //   `of` = what it's made of (storage), `in` = what it represents (physics)
-optional_marker = _{ "?" }
+// One or more optional markers. The lexicon value-type position and nested
+// optionals (`lexicon of text to text?`, `text??`) need more than one `?`
+// (LDP-0005 §4, amendment 1); a single `?` keeps its existing meaning.
+optional_marker = _{ "?"+ }
 
 // Rank prefix for multi-dimensional arrays: 2D, 3D, 4D, ...
 // Digit-led, which no identifier can be, so it cannot be confused with a type name.
@@ -257,6 +259,7 @@ array_type_core = {
 array_element_type = {
   ownership_type |
   nested_array_type |
+  lexicon_type |
   ((u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
     f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier))
 }
@@ -267,6 +270,19 @@ array_element_type = {
 nested_array_type = { (rank ~ ms_ln)? ~ array_word ~ ms_ln ~ "of" ~ ms_ln ~ array_element_type }
 
 array_word = _{ "array" ~ !identifier_continue }
+
+// Built-in lexicon container (LDP-0005 §2, §4):
+//   lexicon of text to f64
+//   lexicon of text to text?
+// The key type is retained in the AST so semantic analysis can name an
+// offending non-`text` key (v1.0 restricts the key to `text`). An optional
+// marker after the value type binds to the value type; a marker after the
+// lexicon type itself is not part of this record. `lexicon` is contextual: it
+// stays available as an ordinary identifier when not followed by `of ... to`.
+lexicon_word = _{ "lexicon" ~ !identifier_continue }
+lexicon_type = {
+  lexicon_word ~ ms_ln ~ "of" ~ ms_ln ~ type_name ~ ms_ln ~ kw_to ~ ms_ln ~ type_name
+}
 
 // Ownership wrappers (LDP-0003 §4.2.11): `ref of T`, `view of T`, and a `readonly` prefix on
 // either. Only the owning forms are implemented; these parse so semantic analysis can report
@@ -296,6 +312,7 @@ element_word = _{ "elements" ~ !identifier_continue }
 type_name = {
   ownership_type |
   array_type |
+  lexicon_type |
   ((u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
     f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier) ~ optional_marker?)
 }
@@ -308,7 +325,7 @@ mul_sign = _{ "⋅" | "*" }
 div_sign = _{ "÷" | "⁄" | "∕" | "/" }
 dividend = { atomic_unit ~ exponent? ~ (mul_sign ~ atomic_unit ~ exponent?)* }
 divisor = { atomic_unit ~ exponent? ~ (mul_sign ~ atomic_unit ~ exponent?)* }
-atomic_unit = @{ (!div_sign ~ !mul_sign ~ !superscript ~ alpha)+ ~ ("⁺" | "⁻")? ~ superscript* }
+atomic_unit = @{ (!div_sign ~ !mul_sign ~ !superscript ~ (alpha | "°"))+ ~ ("⁺" | "⁻")? ~ superscript* }
 exponent = @{ "^" ~ sign? ~ digit+ }
 superscript = {"⁰" | "¹" | '²'..'³' | '⁴'..'⁹'}
 superscript_power = { ("⁺" | "⁻")? ~ superscript+ }
@@ -322,7 +339,11 @@ unit_op = { "#unit of" ~ ms_ln }
 size_op = { "size of" ~ ms_ln }
 invert_op = { "invert" ~ ms_ln }
 not_op = { kw_not ~ ms_ln }
-val_at_op = { kw_unsafe ~ ms_ln ~ kw_value_at ~ ms_ln }
+// `value at x` is the safe reference read; `unsafe value at p` is the raw-pointer
+// dereference (LDP-0012 §3.3.5, LDP-0013 §3.1.4). `unsafe_word` is non-silent so
+// the AST builder can record which form was written.
+unsafe_word = { "unsafe" ~ !identifier_continue }
+val_at_op = { (unsafe_word ~ ms_ln)? ~ kw_value_at ~ ms_ln }
 unsafe_bitcast_op = { kw_unsafe ~ ms_ln ~ kw_bitcast ~ ms_ln }
 ptr_op = { "pointer to" ~ ms_ln }
 // Reference creation and explicit copy (LDP-0003 §3.1.4). `ref to x` is the
@@ -359,18 +380,25 @@ append = { "~" }
 
 // Postfix operators
 conversion = { kw_as ~ ms ~ type_name }
-member_access = { "." ~ (fn_call | single_identifier) }
+member_access = {"." ~ (fn_call | single_identifier)}
 unsafe_bitcast_wrapper = { "unsafe bitcast" }
 has_value_op = { "has value" }
 has_no_value_op = { "has no value" }
 try_propagate_op = { "?" }
+// Membership suffix of the key-first `in` family (LDP-0005 §2.2, §4). It is a
+// contextual postfix word: `k in lex exists`. Guarded so `lexexists` stays an
+// identifier.
+exists_op = { "exists" ~ !identifier_continue }
 
 // Operator classification for `infix`. This flat list does NOT establish
 // precedence or associativity — those are applied by the Pratt parser in
 // `src/ast/expr_parser.rs` (see `PRATT_PARSER`).
 infix = _{ logical_or | logical_and | logical_xor | bitwise_and | bitwise_or | bitwise_xor | equality | comparison | addition | multiplication | unsigned_left_shift | unsigned_right_shift | signed_left_shift | signed_right_shift | power | append }
 prefix = _{ unary }
-postfix = _{ member_access | arr_index | superscript_power | conversion | unsafe_bitcast_wrapper | has_no_value_op | has_value_op | try_propagate_op }
+// Postfix set without `exists`: the operands of `key in lex` are complete
+// primary/postfix chains, and `exists` attaches to the whole key-in expression.
+postfix_core = _{ member_access | arr_index | superscript_power | conversion | unsafe_bitcast_wrapper | has_no_value_op | has_value_op | try_propagate_op }
+postfix = _{ postfix_core | exists_op }
 
 // Compiler constants
 comp_const = { _comp_main | _comp_file | _comp_line | _comp_time | _comp_ver | _comp_fn_name | _posix | _linux | _darwin | _wasi | _windows | _debug | _mode }
@@ -392,7 +420,27 @@ _mode = { "#mode" }
 // Expression parsing. Precedence and associativity are applied by the Pratt
 // parser in `src/ast/expr_parser.rs`, not by this flat rule.
 
-expression = { os ~ prefix? ~ primary ~ (os? ~ postfix)* ~ (os ~ infix ~ os ~ prefix? ~ primary ~ (os? ~ postfix)*)* }
+expression = { os ~ prefix? ~ (key_in_expr | primary) ~ (os? ~ postfix)* ~ (os ~ infix ~ os ~ prefix? ~ primary ~ (os? ~ postfix)*)* }
+
+// Key-first `in` operator (LDP-0005 §2.2, §4): `key in lex` / `key in lex exists`.
+// Accepted only as the first operand of an expression, never as an infix
+// right-hand operand, which makes an unparenthesised computed key
+// (`prefix ~ "lor" in lex`) a parse error while `(prefix ~ "lor") in lex`
+// parses. The surrounding space is mandatory (`ms_ln`), disjoint from `in`'s
+// unit-annotation role.
+key_in_expr = { key_in_operand ~ ms_ln ~ "in" ~ !identifier_continue ~ ms_ln ~ key_in_operand }
+key_in_operand = { primary ~ (os? ~ postfix_core)* }
+
+// Lexicon literal (LDP-0005 §2, §4): `{ key: value, ... }`; `{}` is the empty
+// lexicon. Curly braces do not delimit statement blocks in Lale, so a brace
+// group in expression position is unambiguously a lexicon literal. Trailing
+// comma is allowed.
+lexicon_literal = {
+  "{" ~ os_ln ~
+  (lexicon_entry ~ (os_ln ~ "," ~ os_ln ~ lexicon_entry)* ~ (os_ln ~ ",")?)? ~
+  os_ln ~ "}"
+}
+lexicon_entry = { expression ~ os_ln ~ ":" ~ os_ln ~ expression }
 
 nothing_expr = { kw_nothing }
 has_errors_expr = { "errors has messages" }
@@ -404,6 +452,7 @@ primary = _{
     last_error_expr |
     h_literal | c_literal | triple_string | s_literal | b_literal | n_literal | a_literal | comp_const |
     allocate_expr |
+    lexicon_literal |
     fn_call | single_identifier |
     "(" ~ os ~ expression ~ os ~ ")"
 }
@@ -526,12 +575,31 @@ match_stmt = {
 }
 
 // Looping statements
+// Loop statement. Two shapes share the `loop ... end loop` frame:
+//   - the range / conditional loop (existing), and
+//   - the lexicon traversal `loop over <lexicon> with <key> and <value>`
+//     (LDP-0005 §2.3, §4; shared with LDP-0006's array form). `over`, `with`,
+//     and `and` remain contextual: the traversal branch is tried first and
+//     fails cleanly when the word after `loop` is not `over`.
 loop_stmt = {
   statement_comments ~
-  kw_loop ~ (ms_ln ~ range)? ~ (ms ~ "when" ~ ms_ln ~ condition)? ~
-  ms_ln ~ statement ~ (sd ~ statement)* ~
-  ms_ln ~ "end loop" ~ (ms ~ "when" ~ ms_ln ~ condition)? ~
-  (info)?
+  kw_loop ~ (
+    traversal_header ~
+      ms_ln ~ statement ~ (sd ~ statement)* ~
+      ms_ln ~ "end loop" ~ (ms ~ "when" ~ ms_ln ~ condition)? ~
+      (info)?
+    |
+    (ms_ln ~ range)? ~ (ms ~ "when" ~ ms_ln ~ condition)? ~
+      ms_ln ~ statement ~ (sd ~ statement)* ~
+      ms_ln ~ "end loop" ~ (ms ~ "when" ~ ms_ln ~ condition)? ~
+      (info)?
+  )
+}
+
+traversal_header = {
+  ms_ln ~ "over" ~ !identifier_continue ~ ms_ln ~ expression ~
+  ms_ln ~ "with" ~ !identifier_continue ~ ms_ln ~ single_identifier ~
+  ms_ln ~ "and" ~ !identifier_continue ~ ms_ln ~ single_identifier
 }
 
 range = {
@@ -556,7 +624,7 @@ fn_call = {
   (os ~ &"<" ~ unit)?
 }
 
-fn_parameter = { ((kw_copy | kw_ref) ~ ms_ln)? ~ single_identifier ~ ms_ln ~ kw_as ~ ms_ln ~ type_name ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? }
+fn_parameter = { (kw_copy ~ ms_ln)? ~ single_identifier ~ ms_ln ~ kw_as ~ ms_ln ~ type_name ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? }
 parameters = { fn_parameter ~ (os_ln ~ "," ~ os_ln ~ fn_parameter)* ~ (os_ln ~ ",")? }
 return_type = { kw_nothing | type_name }
 
@@ -790,6 +858,24 @@ assign = {
   (info)?
 }
 
+// Lexicon mutation statements (LDP-0005 §2.2, §4). Both are ordered before the
+// identifier-led assignment rule (PEG ordered choice) because they start with
+// an expression word (`k in lex = v`) or a contextual keyword (`remove k from
+// lex`). `remove` stays usable as an ordinary identifier and function name:
+// the rule requires a blank after `remove` and `from` after the key, while
+// calls are parenthesised (`remove(items)` falls through to `fn_call`).
+lexicon_assign = {
+  statement_comments ~
+  key_in_expr ~ os ~ "=" ~ os ~ expression ~
+  (info)?
+}
+
+remove_stmt = {
+  statement_comments ~
+  "remove" ~ !identifier_continue ~ ms_ln ~ expression ~ ms_ln ~ "from" ~ !identifier_continue ~ ms_ln ~ expression ~
+  (info)?
+}
+
 // Compound assignment operators
 compound_op = { "+=" | "-=" | "*=" | "/=" | "%=" }
 
@@ -799,8 +885,11 @@ compound_assign = {
   (info)?
 }
 
+// `value at r = v` writes through a reference; `unsafe value at p = v` writes
+// through a raw pointer. `unsafe_word` is non-silent so the builder records the
+// safety kind on `ValueAtAssignStmt` (LDP-0012 §3.3.5).
 value_at_assign = {
-  statement_comments ~ kw_unsafe ~ ms_ln ~ kw_value_at ~ ms_ln ~ expression ~ os ~ "=" ~ os ~ expression ~
+  statement_comments ~ (unsafe_word ~ ms_ln)? ~ kw_value_at ~ ms_ln ~ expression ~ os ~ "=" ~ os ~ expression ~
   (info)?
 }
 
@@ -877,7 +966,7 @@ test_suite = {
 
 // Statement categories
 var_and_declaration_statement = _{ use_stmt | type_def | enum_def | var | unsafe_decl | fn_signature | fn_def }
-imperative_statement = _{ grow_stmt | shrink_stmt | compound_assign | value_at_assign | assign | release_stmt | fn_call | exit_program }
+imperative_statement = _{ grow_stmt | shrink_stmt | compound_assign | value_at_assign | lexicon_assign | remove_stmt | assign | release_stmt | fn_call | exit_program }
 conditional_statement = _{ if_stmt | when_stmt | switch_stmt | match_stmt }
 noop_statement = _{ move_on_stmt | missing_code_stmt | on_exit_stmt }
 looping_statement = _{ loop_stmt | return_stmt | exit_loop | rewind | assert_stmt }

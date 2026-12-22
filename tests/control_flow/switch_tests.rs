@@ -1092,4 +1092,362 @@ write kind(shape)
       stdout
     );
   }
+
+  // --- Switch payload bindings write through to the enum (T-044) ---
+
+  #[test]
+  fn test_switch_array_binding_grows_the_enum_payload() {
+    let code = r#"
+enum Payload
+    Empty
+    Numbers(array of i32)
+end enum
+
+var p as Payload = Numbers([1, 2])
+switch p
+    case Empty: write "empty"
+    case Numbers(xs):
+        grow xs by [3, 4]
+        write "binding {xs.elements} {xs[4]}"
+end switch
+switch p
+    case Empty: write "empty"
+    case Numbers(xs2): write "enum {xs2.elements} {xs2[4]}"
+end switch
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    assert_eq!(stdout.trim(), "binding 4 4\nenum 4 4", "stderr: {}", stderr);
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "Growing the binding must not leak the old buffer, stderr: {}",
+      stderr
+    );
+  }
+
+  #[test]
+  fn test_switch_lexicon_binding_mutates_the_enum_payload() {
+    let code = r#"
+enum Payload
+    Empty
+    Words(lexicon of text to i64)
+end enum
+
+var p as Payload = Words({"a": 1})
+switch p
+    case Empty: write "empty"
+    case Words(l):
+        "b" in l = 2
+        remove "a" from l
+        write "binding {"b" in l exists} {"a" in l exists}"
+end switch
+switch p
+    case Empty: write "empty"
+    case Words(l2): write "enum {"b" in l2 exists} {"a" in l2 exists}"
+end switch
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    assert_eq!(
+      stdout.trim(),
+      "binding true false\nenum true false",
+      "stderr: {}",
+      stderr
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "Lexicon insertion/removal through the binding must not leak, stderr: {}",
+      stderr
+    );
+  }
+
+  #[test]
+  fn test_switch_binding_reassignment_writes_through_and_frees_old_values() {
+    let code = r#"
+enum Payload
+    Empty
+    List(array of i32)
+    Named(text)
+    Words(lexicon of text to i64)
+end enum
+
+var p as Payload = List([1, 2])
+switch p
+    case List(xs):
+        xs = [7, 8, 9]
+        write "binding list {xs.elements} {xs[3]}"
+    case Empty: write "empty"
+    case Named(n): write "named {n}"
+    case Words(l): write "words"
+end switch
+switch p
+    case List(xs2): write "enum list {xs2.elements} {xs2[3]}"
+    case Empty: write "empty"
+    case Named(n2): write "named {n2}"
+    case Words(l2): write "words"
+end switch
+
+var q as Payload = Named("old")
+switch q
+    case Named(m):
+        m = "new"
+        write "binding text {m}"
+    case Empty: write "empty"
+    case List(xs3): write "list"
+    case Words(l3): write "words"
+end switch
+switch q
+    case Named(m2): write "enum text {m2}"
+    case Empty: write "empty"
+    case List(xs4): write "list"
+    case Words(l4): write "words"
+end switch
+
+var r as Payload = Words({"a": 1})
+var replacement as lexicon of text to i64 = {"z": 5}
+switch r
+    case Words(l5):
+        l5 = replacement
+        write "binding words {l5.elements}"
+    case Empty: write "empty"
+    case List(xs5): write "list"
+    case Named(n5): write "named {n5}"
+end switch
+switch r
+    case Words(l6): write "enum words {l6.elements} {"z" in l6 exists}"
+    case Empty: write "empty"
+    case List(xs6): write "list"
+    case Named(n6): write "named {n6}"
+end switch
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    assert_eq!(
+      stdout.trim(),
+      "binding list 3 9\nenum list 3 9\nbinding text new\nenum text new\nbinding words 1\nenum words 1 true",
+      "stderr: {}",
+      stderr
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "Reassigning a binding must release the old payload, stderr: {}",
+      stderr
+    );
+  }
+
+  #[test]
+  fn test_switch_struct_payload_mutation_writes_through() {
+    let code = r#"
+type Bundle
+    items as array of i32
+    lookup as lexicon of text to i64
+end type
+
+enum Payload
+    Empty
+    Box(Bundle)
+end enum
+
+var p as Payload = Box(Bundle([5], {"x": 10}))
+switch p
+    case Box(b):
+        grow b.items by [6]
+        "y" in b.lookup = 20
+        write "binding {b.items.elements} {b.items[2]} {"y" in b.lookup exists}"
+    case Empty: write "empty"
+end switch
+switch p
+    case Box(b2):
+        write "enum {b2.items.elements} {b2.items[2]} {"x" in b2.lookup exists} {"y" in b2.lookup exists}"
+    case Empty: write "empty"
+end switch
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    assert_eq!(
+      stdout.trim(),
+      "binding 2 6 true\nenum 2 6 true true",
+      "stderr: {}",
+      stderr
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "A struct payload's nested owning fields must be released once, stderr: {}",
+      stderr
+    );
+  }
+
+  #[test]
+  fn test_switch_rvalue_scrutinee_cleans_up_after_binding_mutation() {
+    let code = r#"
+enum Payload
+    Empty
+    List(array of i32)
+    Words(lexicon of text to i64)
+end enum
+
+fn make_list() returns Payload
+    return List([1, 2])
+end fn
+
+fn make_words() returns Payload
+    return Words({"a": 1})
+end fn
+
+fn consume() returns nothing
+    switch make_list()
+        case List(xs):
+            grow xs by [3]
+            write "list {xs.elements} {xs[3]}"
+        case Empty: write "empty"
+        case Words(l): write "words"
+    end switch
+    switch make_words()
+        case Words(l2):
+            "b" in l2 = 2
+            write "words {l2.elements} {"b" in l2 exists}"
+        case Empty: write "empty"
+        case List(xs2): write "list"
+    end switch
+end fn
+
+consume()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    assert_eq!(
+      stdout.trim(),
+      "list 3 3\nwords 2 true",
+      "stderr: {}",
+      stderr
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "An rvalue scrutinee must release the mutated spill slot, stderr: {}",
+      stderr
+    );
+  }
+
+  #[test]
+  fn test_switch_binding_writes_through_a_field_or_element_scrutinee() {
+    let code = r#"
+enum Payload
+    Empty
+    List(array of i32)
+end enum
+
+type Holder
+    e as Payload
+end type
+
+fn check() returns nothing
+    var arr as array of Payload of 1 elements filled with List([1])
+    var h as Holder = Holder(List([10]))
+    switch arr[1]
+        case List(xs):
+            grow xs by [2]
+            write "element binding {xs.elements} {xs[2]}"
+        case Empty: write "empty"
+    end switch
+    switch arr[1]
+        case List(xs2): write "element enum {xs2.elements} {xs2[2]}"
+        case Empty: write "empty"
+    end switch
+    switch h.e
+        case List(xs3):
+            grow xs3 by [20]
+            write "field binding {xs3.elements} {xs3[2]}"
+        case Empty: write "empty"
+    end switch
+    switch h.e
+        case List(xs4): write "field enum {xs4.elements} {xs4[2]}"
+        case Empty: write "empty"
+    end switch
+end fn
+
+check()
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    assert_eq!(
+      stdout.trim(),
+      "element binding 2 2\nelement enum 2 2\nfield binding 2 20\nfield enum 2 20",
+      "stderr: {}",
+      stderr
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "Field and element scrutinees must not leak, stderr: {}",
+      stderr
+    );
+  }
+
+  #[test]
+  fn test_switch_global_enum_binding_writes_through() {
+    let code = r#"
+enum Payload
+    Empty
+    List(array of i32)
+end enum
+
+var global_p as Payload = List([1])
+
+fn grow_global() returns nothing
+    switch global_p
+        case List(xs):
+            grow xs by [2]
+            write "binding {xs.elements} {xs[2]}"
+        case Empty: write "empty"
+    end switch
+end fn
+
+grow_global()
+switch global_p
+    case List(xs2): write "global {xs2.elements} {xs2[2]}"
+    case Empty: write "empty"
+end switch
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    assert_eq!(
+      stdout.trim(),
+      "binding 2 2\nglobal 2 2",
+      "stderr: {}",
+      stderr
+    );
+    assert!(
+      !stderr.contains("HEAP LEAK"),
+      "A global enum's payload must be released once at exit, stderr: {}",
+      stderr
+    );
+  }
+
+  #[test]
+  fn test_switch_shared_binding_after_switch_sees_executed_arm() {
+    let code = r#"
+enum Pair
+    First(i64)
+    Second(i64)
+end enum
+
+fn show(copy p as Pair) returns nothing
+    switch p
+        case First(v): write "first {v}"
+        case Second(v): write "second {v}"
+    end switch
+    write "after {v}"
+end fn
+
+show(First(1))
+show(Second(2))
+"#;
+    let (stdout, stderr, success) = run_lale(code);
+    assert!(success, "Expected success, stderr: {}", stderr);
+    assert_eq!(
+      stdout.trim(),
+      "first 1\nafter 1\nsecond 2\nafter 2",
+      "stderr: {}",
+      stderr
+    );
+  }
 }

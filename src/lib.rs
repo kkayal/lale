@@ -179,6 +179,7 @@ pub mod ffi;
 pub mod interpreter;
 pub mod ir;
 pub mod ir_gen;
+pub mod lexicon;
 pub mod printers;
 pub mod semantic_analysis;
 pub mod stdlib_cache;

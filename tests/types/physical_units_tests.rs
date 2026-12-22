@@ -215,6 +215,12 @@ fn test_atomic_unit_with_unicode() {
   assert!(result.is_ok(), "Greek unit");
 }
 
+#[test]
+fn test_atomic_unit_degree_celsius() {
+  let result = LaleParser::parse(Rule::atomic_unit, "°C");
+  assert!(result.is_ok(), "Degree Celsius unit");
+}
+
 // ==================== DIVIDEND/DIVISOR TESTS ====================
 // dividend = { atomic_unit ~ expo? ~ (mul_sign ~ atomic_unit ~ expo?)* }
 // divisor = { atomic_unit ~ expo? ~ (mul_sign ~ atomic_unit ~ expo?)* }
@@ -334,6 +340,18 @@ fn test_unit_with_float_dot_kg() {
 fn test_unit_complex() {
   let result = LaleParser::parse(Rule::unit, "<kg*m^2/s^2>");
   assert!(result.is_ok(), "Complex unit");
+}
+
+#[test]
+fn test_unit_degree_celsius() {
+  let result = LaleParser::parse(Rule::unit, "<°C>");
+  assert!(result.is_ok(), "Degree Celsius unit");
+}
+
+#[test]
+fn test_unit_degree_celsius_compound() {
+  let result = LaleParser::parse(Rule::unit, "<°C/m>");
+  assert!(result.is_ok(), "Degree Celsius per meter");
 }
 
 // Removed test: test_unit_only_divisor - divisor-only units may not be supported

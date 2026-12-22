@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::const_value::ConstValue;
-use super::type_compatibility::TypeInference;
+use super::type_compatibility::{ReferenceWrapperKind, TypeInference, parse_reference_wrapper};
 pub use crate::ast::{
   ExprUnit, Linkage, StorageClass, Symbol, SymbolKind, SymbolTable, Visibility,
 };
@@ -1939,6 +1939,44 @@ CREATE TABLE IF NOT EXISTS metadata (
       source_file: String::new(),
     };
 
+    // Preserve the ownership wrapper chain (`ref of T`, `readonly view of T`,
+    // and rejected nesting such as `ref of ref of T`) before reconstructing the
+    // owning target type.
+    if let Some(wrapper) = parse_reference_wrapper(type_str) {
+      let ownership = match wrapper.kind {
+        ReferenceWrapperKind::Ref => TypeOwnership::Ref {
+          readonly: wrapper.is_readonly(),
+        },
+        ReferenceWrapperKind::View => TypeOwnership::View {
+          readonly: wrapper.is_readonly(),
+        },
+      };
+      let mut inner = Self::reconstruct_type_name(wrapper.target);
+      inner.wrap_ownership(ownership);
+      inner.location = location;
+      return inner;
+    }
+
+    if let Some(rest) = type_str.strip_prefix("lexicon of ")
+      && let Some((key, value)) = rest.split_once(" to ")
+    {
+      let key = Box::new(Self::reconstruct_type_name(key));
+      let value = Box::new(Self::reconstruct_type_name(value));
+      return TypeName {
+        base_type: BaseType::Custom("lexicon".to_string()),
+        array_element: None,
+        lexicon_key: Some(key),
+        lexicon_value: Some(value),
+        rank: 0,
+        array_dimensions: Vec::new(),
+        fill_value: None,
+        optional_depth: 0,
+        ownership: TypeOwnership::Owned,
+        nested_ownership: Vec::new(),
+        location,
+      };
+    }
+
     if let Some(rank) = TypeInference::dynamic_array_rank(type_str)
       && let Some(element) = TypeInference::dynamic_array_element_type(type_str)
     {
@@ -1946,17 +1984,21 @@ CREATE TABLE IF NOT EXISTS metadata (
       return TypeName {
         base_type: element.base_type.clone(),
         array_element: Some(element),
+        lexicon_key: None,
+        lexicon_value: None,
         rank,
         array_dimensions: Vec::new(),
         fill_value: None,
-        is_optional: false,
+        optional_depth: 0,
         ownership: TypeOwnership::Owned,
-        reference_nesting: 0,
+        nested_ownership: Vec::new(),
         location,
       };
     }
 
-    let base_type = match type_str {
+    let optional_depth = type_str.chars().rev().take_while(|c| *c == '?').count() as u32;
+    let core = type_str.trim_end_matches('?');
+    let base_type = match core {
       "pointer" => BaseType::Pointer,
       "i8" => BaseType::I8,
       "i16" => BaseType::I16,
@@ -1978,12 +2020,14 @@ CREATE TABLE IF NOT EXISTS metadata (
     TypeName {
       base_type,
       array_element: None,
+      lexicon_key: None,
+      lexicon_value: None,
       rank: 0,
       array_dimensions: Vec::new(),
       fill_value: None,
-      is_optional: false,
+      optional_depth,
       ownership: TypeOwnership::Owned,
-      reference_nesting: 0,
+      nested_ownership: Vec::new(),
       location,
     }
   }
@@ -2884,6 +2928,29 @@ CREATE TABLE IF NOT EXISTS metadata (
     }
   }
 
+  /// Check whether `name` is a parameter of the current function scope.
+  #[allow(clippy::expect_used)] // Internal query on valid schema - panic indicates corruption
+  pub fn is_parameter_in_current_function(&self, name: &str) -> bool {
+    match &self.current_scope {
+      VarScope::Global | VarScope::Suite { .. } => false,
+      VarScope::Function { scope_key } => {
+        let qualified_name =
+          Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types);
+
+        let mut stmt = self.conn.prepare_cached(
+          "SELECT COUNT(*) FROM variables WHERE simple_name = ?1 AND function_qualified_name = ?2 AND is_parameter = 1"
+        ).expect("Failed to prepare is_parameter_in_current_function query");
+
+        let count: i32 = match stmt.query_row(params![name, &qualified_name], |row| row.get(0)) {
+          Ok(count) => count,
+          Err(_) => return false,
+        };
+
+        count > 0
+      }
+    }
+  }
+
   /// Update a symbol's unit in the current scope or global scope.
   /// Uses prepare_cached() for optimal performance on repeated updates.
   #[allow(clippy::expect_used)] // Internal update on valid schema - panic indicates corruption
@@ -3259,12 +3326,14 @@ mod tests {
       type_annotation: TypeName {
         base_type: BaseType::F64,
         array_element: None,
+        lexicon_key: None,
+        lexicon_value: None,
         rank: 0,
         array_dimensions: vec![],
         fill_value: None,
-        is_optional: false,
+        optional_depth: 0,
         ownership: TypeOwnership::Owned,
-        reference_nesting: 0,
+        nested_ownership: Vec::new(),
         location: location.clone(),
       },
       unit: param_unit,

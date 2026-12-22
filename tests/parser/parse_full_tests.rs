@@ -43,13 +43,26 @@ fn vector_type_spellings_were_removed() {
   }
 }
 
-// ==================== REFERENCES (LDP-0003) ====================
+// ==================== REFERENCES (LDP-0012, LDP-0013) ====================
 
 #[test]
 fn reference_type_spellings_parse_fully() {
   assert!(parse_fully(Rule::type_name, "ref of array of i32").is_ok());
   assert!(parse_fully(Rule::type_name, "readonly ref of 2D array of f64").is_ok());
   assert!(parse_fully(Rule::type_name, "ref of array of array of i32").is_ok());
+  for spelling in [
+    "ref of i32",
+    "ref of Sample",
+    "ref of i32?",
+    "ref of lexicon of text to i64",
+    "ref of array of i32?",
+    "readonly ref of text",
+  ] {
+    assert!(
+      parse_fully(Rule::type_name, spelling).is_ok(),
+      "`{spelling}` must parse as a reference type"
+    );
+  }
 }
 
 #[test]
@@ -61,15 +74,58 @@ fn ref_to_and_copy_of_expressions_parse_fully() {
 }
 
 #[test]
-fn reference_parameter_modifier_still_parses() {
+fn safe_and_unsafe_value_at_parse_fully() {
+  assert!(parse_fully(Rule::expression, "value at r").is_ok());
+  assert!(parse_fully(Rule::expression, "unsafe value at p").is_ok());
+  assert!(parse_fully(Rule::value_at_assign, "value at r = 5").is_ok());
+  assert!(parse_fully(Rule::value_at_assign, "unsafe value at p = 5").is_ok());
+}
+
+#[test]
+fn reference_parameter_type_spelling_parses_fully() {
+  let code = r#"
+fn mutate(xs as ref of array of i32) returns nothing
+  move on
+end fn
+"#;
+  assert!(
+    parse_fully(Rule::program, code).is_ok(),
+    "a reference-typed parameter must parse"
+  );
+}
+
+#[test]
+fn legacy_ref_parameter_modifier_no_longer_parses() {
+  assert!(
+    parse_fully(Rule::fn_parameter, "ref xs as array of i32").is_err(),
+    "the removed `ref` parameter modifier must not parse"
+  );
   let code = r#"
 fn mutate(ref xs as array of i32) returns nothing
   move on
 end fn
 "#;
   assert!(
-    parse_fully(Rule::program, code).is_ok(),
-    "a `ref` parameter must keep parsing"
+    parse_fully(Rule::program, code).is_err(),
+    "a legacy `ref x as T` parameter must be rejected (LDP-0012 #1)"
+  );
+}
+
+#[test]
+fn copy_parameter_annotation_parses_fully() {
+  assert!(parse_fully(Rule::fn_parameter, "copy xs as array of i32").is_ok());
+  assert!(parse_fully(Rule::fn_parameter, "xs as array of i32").is_ok());
+}
+
+#[test]
+fn copy_of_type_position_is_not_a_type() {
+  assert!(
+    parse_fully(Rule::type_name, "copy of i32").is_err(),
+    "`copy of T` is not a type (LDP-0012 §3.4)"
+  );
+  assert!(
+    parse_fully(Rule::var_symbol, "var x as copy of i32").is_err(),
+    "`copy of T` must not parse in a declaration"
   );
 }
 

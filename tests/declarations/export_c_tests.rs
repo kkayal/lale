@@ -276,11 +276,11 @@ end fn
   );
   assert_rejected(
     r#"
-export C fn bad(ref x as i32) returns i32
-    return x
+export C fn bad(x as ref of i32) returns i32
+    return value at x
 end fn
 "#,
-    "a `ref` parameter has no C representation",
+    "a reference has no C representation",
   );
   assert_rejected(
     r#"
@@ -289,6 +289,36 @@ export C fn bad(v as ref of array of i32) returns i32
 end fn
 "#,
     "a reference has no C representation",
+  );
+  assert_rejected(
+    r#"
+export C fn bad(v as readonly ref of text) returns i32
+    return 0
+end fn
+"#,
+    "a reference has no C representation",
+  );
+}
+
+#[test]
+fn imported_function_reference_parameters_are_rejected() {
+  assert_rejected(
+    r#"
+import fn signature bad(x as ref of i32) returns i32
+"#,
+    "parameter 'x' of an imported function cannot be a reference",
+  );
+  assert_rejected(
+    r#"
+import fn signature bad(v as ref of array of i32) returns i32
+"#,
+    "parameter 'v' of an imported function cannot be a reference",
+  );
+  assert_rejected(
+    r#"
+import fn signature bad(s as readonly ref of text) returns i32
+"#,
+    "parameter 's' of an imported function cannot be a reference",
   );
 }
 

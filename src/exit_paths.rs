@@ -571,6 +571,8 @@ fn collect_from_statements(stmts: &[Stmt], paths: &mut Vec<ExitPath>, is_debug: 
       | Stmt::Release(_)
       | Stmt::OnExit(_)
       | Stmt::Match(_)
+      | Stmt::LexiconAssign(_)
+      | Stmt::LexiconRemove(_)
       | Stmt::TestSuite(_) => {}
     }
   }
@@ -617,6 +619,19 @@ fn collect_from_expr(expr: &Expr, paths: &mut Vec<ExitPath>) {
     }
     Expr::MemberAccess(ma) => {
       collect_from_expr(&ma.object, paths);
+    }
+    Expr::LexiconLiteral(lit) => {
+      for entry in &lit.entries {
+        collect_from_expr(&entry.key, paths);
+        collect_from_expr(&entry.value, paths);
+      }
+    }
+    Expr::KeyIn(key_in) => {
+      collect_from_expr(&key_in.key, paths);
+      collect_from_expr(&key_in.container, paths);
+    }
+    Expr::Exists(inner) => {
+      collect_from_expr(inner, paths);
     }
     Expr::Grouped(inner) => {
       collect_from_expr(inner, paths);

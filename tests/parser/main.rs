@@ -12,6 +12,7 @@ mod comment_attachment_tests;
 mod comments_docs_tests;
 mod expressions_tests;
 mod identifiers_tests;
+mod lexicon_grammar_tests;
 mod literals_tests;
 mod operators_tests;
 mod parse_full_tests;

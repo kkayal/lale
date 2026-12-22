@@ -15,7 +15,247 @@ use crate::ast::*;
 /// Every array-recognition site routes through this one predicate so the forms
 /// cannot diverge.
 pub fn is_array_type_str(type_str: &str) -> bool {
-  type_str.contains("array of") || type_str == "[]"
+  // A lexicon whose value type is an array is not itself an array; its
+  // spelling contains `array of` and must not trip the array predicate
+  // (LDP-0005 §2.1). A reference or view is likewise not an owning array:
+  // callers that want to look through a reference use the reference-aware
+  // helpers (`dynamic_array_rank`, `reference_target_kind`).
+  let type_str = type_str.trim();
+  !is_lexicon_type_str(type_str)
+    && parse_reference_wrapper(type_str).is_none()
+    && (type_str.contains("array of") || type_str == "[]")
+}
+
+/// True when a rendered type string denotes a lexicon (`lexicon of K to V`).
+pub fn is_lexicon_type_str(type_str: &str) -> bool {
+  type_str.starts_with("lexicon of ") && lexicon_type_parts(type_str).is_some()
+}
+
+/// Split a rendered lexicon type string into its key and value spellings.
+pub fn lexicon_type_parts(type_str: &str) -> Option<(&str, &str)> {
+  type_str.strip_prefix("lexicon of ")?.split_once(" to ")
+}
+
+/// The keyword of a non-owning wrapper in a rendered type string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceWrapperKind {
+  /// `ref of T` / `readonly ref of T`.
+  Ref,
+  /// `view of T` / `readonly view of T`.
+  View,
+}
+
+/// Which operations a reference wrapper permits (LDP-0012 §3.3.5, LDP-0013 §3.1.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceCapability {
+  /// `readonly ref of T` / `readonly view of T`: reads only.
+  ReadOnly,
+  /// `ref of T` / `view of T`: reads and writes through the holder.
+  Writable,
+}
+
+impl ReferenceCapability {
+  /// True for the read-only capability.
+  pub fn is_readonly(self) -> bool {
+    matches!(self, Self::ReadOnly)
+  }
+}
+
+/// A parsed outermost non-owning wrapper in a rendered type string.
+///
+/// `ref of T` and `view of T` are distinguished by `kind`; the `readonly`
+/// prefix by `capability`. `target` is the complete spelling after `... of `,
+/// which may itself be another wrapper (`ref of view of T` yields
+/// `kind = Ref`, `target = "view of T"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReferenceWrapper<'a> {
+  /// The wrapper keyword.
+  pub kind: ReferenceWrapperKind,
+  /// Whether the wrapper is `readonly`.
+  pub capability: ReferenceCapability,
+  /// The target type spelling after the wrapper prefix.
+  pub target: &'a str,
+}
+
+impl<'a> ReferenceWrapper<'a> {
+  /// True when the wrapper is read-only.
+  pub fn is_readonly(&self) -> bool {
+    self.capability.is_readonly()
+  }
+
+  /// The target type spelling after the wrapper prefix.
+  pub fn target_type(&self) -> &'a str {
+    self.target
+  }
+}
+
+/// How a reference target is represented and constrained (LDP-0013 §3.1.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceTargetKind {
+  /// A non-optional count-carrying target: `array of T`, `text`, or `binary`.
+  CountCarrying,
+  /// A storage-slot target: numeric scalars, `bool`, `byte`, `char`, `pointer`,
+  /// structs, enums, optionals (including optional arrays), and lexicons.
+  Storage,
+}
+
+/// Parse the outermost `ref of` / `view of` wrapper (with optional `readonly`).
+///
+/// Returns `None` for owning type spellings. Nested wrappers stay in `target`;
+/// call the parser again on `target` to inspect a chain. This helper is
+/// structural: it does not use `is_optional_type` or `is_lexicon_type_str`, so
+/// a suffix (`?`) or a lexicon target cannot confuse the classification.
+pub fn parse_reference_wrapper(type_str: &str) -> Option<ReferenceWrapper<'_>> {
+  if let Some(target) = type_str.strip_prefix("readonly ref of ") {
+    return Some(ReferenceWrapper {
+      kind: ReferenceWrapperKind::Ref,
+      capability: ReferenceCapability::ReadOnly,
+      target,
+    });
+  }
+  if let Some(target) = type_str.strip_prefix("readonly view of ") {
+    return Some(ReferenceWrapper {
+      kind: ReferenceWrapperKind::View,
+      capability: ReferenceCapability::ReadOnly,
+      target,
+    });
+  }
+  if let Some(target) = type_str.strip_prefix("ref of ") {
+    return Some(ReferenceWrapper {
+      kind: ReferenceWrapperKind::Ref,
+      capability: ReferenceCapability::Writable,
+      target,
+    });
+  }
+  type_str
+    .strip_prefix("view of ")
+    .map(|target| ReferenceWrapper {
+      kind: ReferenceWrapperKind::View,
+      capability: ReferenceCapability::Writable,
+      target,
+    })
+}
+
+/// True when the rendered type has a top-level reference or view wrapper.
+pub fn is_reference_type_str(type_str: &str) -> bool {
+  parse_reference_wrapper(type_str).is_some()
+}
+
+/// Extract the target of the outermost reference wrapper, if any.
+pub fn reference_target_type(type_str: &str) -> Option<&str> {
+  parse_reference_wrapper(type_str).map(|wrapper| wrapper.target)
+}
+
+/// Classify a reference target spelling as count-carrying or storage-slot.
+///
+/// Optional targets (including optional arrays) are storage slots: an absent
+/// optional has no descriptor to copy. A lexicon is always a storage-slot
+/// target. `text` and `binary` are recognized as whole spellings, not by a
+/// substring test, so `lexicon of text to …` is not mistaken for `text`.
+pub fn classify_reference_target(target_type: &str) -> ReferenceTargetKind {
+  let target = target_type.trim();
+  if is_lexicon_type_str(target) {
+    return ReferenceTargetKind::Storage;
+  }
+  if is_optional_owning_type(target) {
+    return ReferenceTargetKind::Storage;
+  }
+  if is_array_type_str(target) || target == "text" || target == "binary" {
+    return ReferenceTargetKind::CountCarrying;
+  }
+  ReferenceTargetKind::Storage
+}
+
+/// Split an array type spelling (`array of E` / `ND array of E`) into its
+/// element spelling. Returns `None` for every non-array spelling.
+fn split_array_spelling(type_str: &str) -> Option<&str> {
+  let type_str = type_str.trim();
+  if let Some(element) = type_str.strip_prefix("array of ") {
+    return Some(element);
+  }
+  let (digits, element) = type_str.split_once("D array of ")?;
+  if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    return None;
+  }
+  let mut rank: u64 = 0;
+  for byte in digits.bytes() {
+    rank = rank.checked_mul(10)?.checked_add(u64::from(byte - b'0'))?;
+  }
+  (rank > 0).then_some(element)
+}
+
+/// Whether the *element* spelling of an array consumes trailing `?` markers
+/// as part of its own type, rather than leaving them for the enclosing array.
+///
+/// In the grammar an array element cannot itself carry an optional marker; a
+/// uniform `T?` suffix binds to the array. The exception is an element that is
+/// a lexicon or a reference wrapper: `array of lexicon of text to i64?` has an
+/// optional lexicon *value*, and `array of ref of i32?` has an optional
+/// reference *target*. Those markers are not the array's own.
+fn array_element_consumes_trailing_optional(element: &str) -> bool {
+  let element = element.trim();
+  if parse_reference_wrapper(element).is_some() || is_lexicon_type_str(element) {
+    return true;
+  }
+  split_array_spelling(element).is_some_and(array_element_consumes_trailing_optional)
+}
+
+/// Classify the target of a reference/view type string. Returns `None` when
+/// `type_str` is not a reference/view type.
+pub fn reference_target_kind(type_str: &str) -> Option<ReferenceTargetKind> {
+  parse_reference_wrapper(type_str).map(|wrapper| classify_reference_target(wrapper.target))
+}
+
+/// True when `type_str` is an owning optional spelling (`T?`).
+///
+/// This is structural: a reference (`ref of T?`), a view, or a lexicon whose
+/// value type is optional (`lexicon of text to T?`) is not itself an optional
+/// value, even though its rendered spelling ends in `?`.
+pub fn is_optional_owning_type(type_str: &str) -> bool {
+  let type_str = type_str.trim();
+  if parse_reference_wrapper(type_str).is_some() || is_lexicon_type_str(type_str) {
+    return false;
+  }
+  if let Some(element) = split_array_spelling(type_str)
+    && array_element_consumes_trailing_optional(element)
+  {
+    return false;
+  }
+  TypeInference::is_optional_type(type_str)
+}
+
+/// True when the target of a reference type is optional (`ref of i32?`), or
+/// `None` when `type_str` is not a reference type. `is_optional_type` itself
+/// stays strictly about owning spellings.
+pub fn reference_target_is_optional(type_str: &str) -> Option<bool> {
+  parse_reference_wrapper(type_str).map(|wrapper| is_optional_owning_type(wrapper.target))
+}
+
+/// True when `type_str` is optional either directly or as a reference target.
+pub fn is_optional_type_through_reference(type_str: &str) -> bool {
+  match parse_reference_wrapper(type_str) {
+    Some(wrapper) => is_optional_owning_type(wrapper.target),
+    None => is_optional_owning_type(type_str),
+  }
+}
+
+/// True when the target of a reference type is a lexicon.
+pub fn reference_target_is_lexicon(type_str: &str) -> Option<bool> {
+  parse_reference_wrapper(type_str).map(|wrapper| is_lexicon_type_str(wrapper.target))
+}
+
+/// True when `type_str` is a lexicon either directly or as a reference target.
+pub fn is_lexicon_type_str_through_reference(type_str: &str) -> bool {
+  match parse_reference_wrapper(type_str) {
+    Some(wrapper) => is_lexicon_type_str(wrapper.target),
+    None => is_lexicon_type_str(type_str),
+  }
+}
+
+/// Split a reference-to-lexicon type string into its key and value spellings.
+pub fn reference_lexicon_type_parts(type_str: &str) -> Option<(&str, &str)> {
+  let target = reference_target_type(type_str)?;
+  lexicon_type_parts(target)
 }
 
 /// Type inference for expressions
@@ -30,10 +270,11 @@ impl TypeInference {
   /// semantic analysis, so no caller needs to search deeper (LDP-0003 §3.1.4,
   /// §8.1.2).
   pub fn strip_reference_prefix(type_str: &str) -> Option<(bool, &str)> {
-    if let Some(inner) = type_str.strip_prefix("readonly ref of ") {
-      return Some((true, inner));
+    let wrapper = parse_reference_wrapper(type_str)?;
+    if wrapper.kind != ReferenceWrapperKind::Ref {
+      return None;
     }
-    type_str.strip_prefix("ref of ").map(|inner| (false, inner))
+    Some((wrapper.is_readonly(), wrapper.target))
   }
 
   /// True when the rendered type string itself is a reference type.
@@ -193,7 +434,18 @@ impl TypeInference {
         String::new()
       };
       let mut s = format!("{}array of {}", prefix, elem);
-      if type_name.is_optional {
+      for _ in 0..type_name.optional_depth {
+        s.push('?');
+      }
+      s
+    } else if let Some(value) = &type_name.lexicon_value {
+      let key = match &type_name.lexicon_key {
+        Some(key) => Self::type_name_to_string(key),
+        None => unreachable!("lexicon TypeName with a value type must carry a key type"),
+      };
+      let value = Self::type_name_to_string(value);
+      let mut s = format!("lexicon of {key} to {value}");
+      for _ in 0..type_name.optional_depth {
         s.push('?');
       }
       s
@@ -221,25 +473,28 @@ impl TypeInference {
       };
 
       let mut result = base;
-      if type_name.is_optional {
+      for _ in 0..type_name.optional_depth {
         result.push('?');
       }
       result
     };
 
-    // Render the ownership wrapper(s), if any (LDP-0003 §4.2.11).
-    // `reference_nesting` records wrappers applied to another wrapper
-    // (`ref of ref of T`), which 1.0.0 rejects; rendering every wrapper keeps
-    // the declaration's spelling consistent with the initialiser's inferred
-    // type, so only the restriction itself is reported.
-    let (keyword, readonly) = match type_name.ownership {
-      TypeOwnership::Owned => return body,
-      TypeOwnership::Ref { readonly } => ("ref", readonly),
-      TypeOwnership::View { readonly } => ("view", readonly),
-    };
+    // Render the ownership wrapper chain, if any (LDP-0003 §4.2.11). The chain
+    // is outermost-first, so applying it in reverse rebuilds `ref of view of T`
+    // (and rejected nesting such as `ref of ref of T`) with each wrapper's own
+    // keyword and `readonly` capability.
+    let chain = type_name.ownership_chain();
+    if chain.is_empty() {
+      return body;
+    }
     let mut rendered = body;
-    for depth in 0..=type_name.reference_nesting {
-      let prefix = if depth == type_name.reference_nesting && readonly {
+    for wrapper in chain.iter().rev() {
+      let (keyword, readonly) = match wrapper {
+        TypeOwnership::Owned => continue,
+        TypeOwnership::Ref { readonly } => ("ref", *readonly),
+        TypeOwnership::View { readonly } => ("view", *readonly),
+      };
+      let prefix = if readonly {
         format!("readonly {keyword} of ")
       } else {
         format!("{keyword} of ")
@@ -272,7 +527,7 @@ impl TypeInference {
   }
 
   /// Get the inner type of an optional type by stripping the trailing `?`.
-  /// Returns the original string if the type is not optional.
+  /// Returns the original type string if the type is not optional.
   pub fn optional_inner_type(type_str: &str) -> &str {
     type_str.strip_suffix('?').unwrap_or(type_str)
   }
@@ -294,18 +549,15 @@ impl TypeInference {
       Self::strip_reference_prefix(lhs_type),
       Self::strip_reference_prefix(rhs_type),
     ) {
-      return (!rhs_readonly || lhs_readonly) && lhs_inner == rhs_inner;
+      return (!rhs_readonly || lhs_readonly) && lhs_inner.eq_ignore_ascii_case(rhs_inner);
     }
-    // Optional type coercion: T? and T are compatible
-    if Self::is_optional_type(lhs_type) {
+    // Optional type coercion: a concrete T wraps into T?. The reverse is
+    // not implicit: an optional T? requires `has value` / `value of` before
+    // it can be used as T. A lexicon whose value type is optional is not an
+    // optional lexicon, so use the structural predicate here.
+    if is_optional_owning_type(lhs_type) {
       let lhs_inner = Self::optional_inner_type(lhs_type);
       if lhs_inner.to_lowercase() == rhs_type.to_lowercase() {
-        return true;
-      }
-    }
-    if Self::is_optional_type(rhs_type) {
-      let rhs_inner = Self::optional_inner_type(rhs_type);
-      if lhs_type.to_lowercase() == rhs_inner.to_lowercase() {
         return true;
       }
     }
@@ -454,5 +706,130 @@ impl TypeChecker {
       BinaryOp::Dot => "dot product",
       BinaryOp::Cross => "cross product",
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parses_reference_wrapper_kind_capability_and_target() {
+    let writable = parse_reference_wrapper("ref of array of i32").expect("ref wrapper");
+    assert_eq!(writable.kind, ReferenceWrapperKind::Ref);
+    assert_eq!(writable.capability, ReferenceCapability::Writable);
+    assert!(!writable.is_readonly());
+    assert_eq!(writable.target_type(), "array of i32");
+
+    let readonly = parse_reference_wrapper("readonly ref of text").expect("readonly ref wrapper");
+    assert_eq!(readonly.kind, ReferenceWrapperKind::Ref);
+    assert_eq!(readonly.capability, ReferenceCapability::ReadOnly);
+    assert!(readonly.is_readonly());
+    assert_eq!(readonly.target_type(), "text");
+
+    let view = parse_reference_wrapper("view of i32").expect("view wrapper");
+    assert_eq!(view.kind, ReferenceWrapperKind::View);
+    assert_eq!(view.target, "i32");
+
+    assert!(parse_reference_wrapper("i32").is_none());
+  }
+
+  #[test]
+  fn nested_wrapper_preserves_inner_wrapper_spelling() {
+    let outer = parse_reference_wrapper("ref of view of i32").expect("outer wrapper");
+    assert_eq!(outer.kind, ReferenceWrapperKind::Ref);
+    assert_eq!(outer.target_type(), "view of i32");
+    let inner = parse_reference_wrapper(outer.target_type()).expect("inner wrapper");
+    assert_eq!(inner.kind, ReferenceWrapperKind::View);
+    assert_eq!(inner.target_type(), "i32");
+  }
+
+  #[test]
+  fn classifies_count_carrying_and_storage_targets() {
+    assert_eq!(
+      reference_target_kind("ref of array of i32"),
+      Some(ReferenceTargetKind::CountCarrying)
+    );
+    assert_eq!(
+      reference_target_kind("ref of text"),
+      Some(ReferenceTargetKind::CountCarrying)
+    );
+    assert_eq!(
+      reference_target_kind("ref of binary"),
+      Some(ReferenceTargetKind::CountCarrying)
+    );
+    // An optional target, including an optional array, is addressed through its
+    // storage slot rather than a descriptor copy.
+    assert_eq!(
+      reference_target_kind("ref of array of i32?"),
+      Some(ReferenceTargetKind::Storage)
+    );
+    assert_eq!(
+      reference_target_kind("ref of i32?"),
+      Some(ReferenceTargetKind::Storage)
+    );
+    for target in [
+      "ref of i32",
+      "ref of bool",
+      "ref of byte",
+      "ref of char",
+      "ref of pointer",
+      "ref of Point",
+      "ref of Color",
+      "ref of lexicon of text to i64",
+    ] {
+      assert_eq!(
+        reference_target_kind(target),
+        Some(ReferenceTargetKind::Storage),
+        "target {target}"
+      );
+    }
+    assert!(reference_target_kind("i32").is_none());
+  }
+
+  #[test]
+  fn reference_aware_optional_and_lexicon_helpers_do_not_corrupt_owning_helpers() {
+    assert!(TypeInference::is_optional_type("i32?"));
+    // `is_optional_type` keeps its owning-spelling suffix rule unchanged; a
+    // reference-aware caller must use the explicit target helper.
+    assert!(TypeInference::is_optional_type("ref of i32?"));
+    assert_eq!(reference_target_is_optional("ref of i32?"), Some(true));
+    assert_eq!(reference_target_is_optional("ref of i32"), Some(false));
+    assert!(is_optional_type_through_reference("ref of i32?"));
+
+    assert!(is_lexicon_type_str("lexicon of text to i64"));
+    assert!(!is_lexicon_type_str("ref of lexicon of text to i64"));
+    assert_eq!(
+      reference_target_is_lexicon("ref of lexicon of text to i64"),
+      Some(true)
+    );
+    assert!(is_lexicon_type_str_through_reference(
+      "ref of lexicon of text to i64"
+    ));
+    assert_eq!(
+      reference_lexicon_type_parts("ref of lexicon of text to i64"),
+      Some(("text", "i64"))
+    );
+  }
+
+  #[test]
+  fn structural_optional_classification_ignores_nested_optional_values() {
+    assert!(is_optional_owning_type("i32?"));
+    assert!(is_optional_owning_type("array of i32?"));
+    assert!(is_optional_owning_type("2D array of f64?"));
+    assert!(!is_optional_owning_type("i32"));
+    assert!(!is_optional_owning_type("ref of i32?"));
+    assert!(!is_optional_owning_type("readonly ref of array of i32?"));
+    assert!(!is_optional_owning_type("lexicon of text to i64?"));
+    assert!(!is_optional_owning_type("array of lexicon of text to i64?"));
+    assert!(!is_optional_owning_type("array of ref of i32?"));
+    assert_eq!(
+      reference_target_kind("ref of array of lexicon of text to i64?"),
+      Some(ReferenceTargetKind::CountCarrying)
+    );
+    assert_eq!(
+      reference_target_kind("ref of lexicon of text to i64?"),
+      Some(ReferenceTargetKind::Storage)
+    );
   }
 }

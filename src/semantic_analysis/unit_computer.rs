@@ -24,6 +24,7 @@
 
 use super::error_types::SemanticError;
 use super::sqlite_symbol_management::SqliteSymbolManager;
+use super::type_compatibility::TypeInference;
 use crate::ast::*;
 use crate::types::Rational;
 use crate::unit_analysis::UnitAnalyzer as UtilityAnalyzer;
@@ -105,16 +106,27 @@ impl<'a> UnitComputer<'a> {
         }
       }
       Expr::MemberAccess(acc) => {
+        // Resolve the receiver's effective type, looking through reference
+        // wrappers, projections, indices, and `value at r` (LDP-0013 §3.1.4).
+        let obj_type = match self.lookup_expr_type(&acc.object) {
+          Some(ty) => ty,
+          None => return ExprUnit::Unknown,
+        };
         // Array introspection carries the element-count unit (LDP-0003
         // §2.1.3, §4.2.14): `.elements` is the total, `.capacity` the spare
         // slots (both a count of elements), and `.dimensions` holds the
         // per-dimension extents, which are themselves counts.
-        if let Expr::Identifier(obj) = &*acc.object
-          && let Some(obj_type) = self.symbols.lookup_var_type(obj.name())
-          && super::type_compatibility::is_array_type_str(&obj_type)
-        {
+        if super::type_compatibility::is_array_type_str(&obj_type) {
           return match acc.member.node.as_str() {
             "elements" | "dimensions" | "capacity" => ExprUnit::from_string("elements"),
+            _ => ExprUnit::Unitless,
+          };
+        }
+        // A lexicon exposes the same read-only count property `.elements`, with
+        // the same element-count unit as an array (LDP-0005 §2.2, Count).
+        if super::type_compatibility::is_lexicon_type_str(&obj_type) {
+          return match acc.member.node.as_str() {
+            "elements" => ExprUnit::from_string("elements"),
             _ => ExprUnit::Unitless,
           };
         }
@@ -122,10 +134,7 @@ impl<'a> UnitComputer<'a> {
         // (defined in builtins.lale). Resolve them directly, since these types
         // may not be resolvable through the type registry in every analysis
         // path.
-        if let Expr::Identifier(obj) = &*acc.object
-          && let Some(obj_type) = self.symbols.lookup_var_type(obj.name())
-          && (obj_type == "text" || obj_type == "binary")
-        {
+        if obj_type == "text" || obj_type == "binary" {
           return match acc.member.node.as_str() {
             "bytes" => ExprUnit::from_string("bytes"),
             "chars" if obj_type == "text" => ExprUnit::from_string("chars"),
@@ -133,10 +142,7 @@ impl<'a> UnitComputer<'a> {
           };
         }
         // Look up the field's unit from the type definition
-        if let Expr::Identifier(obj) = &*acc.object
-          && let Ok(Some(symbol)) = self.symbols.lookup_var_symbol(obj.name())
-          && let Some(type_info) = self.symbols.lookup_type(&symbol.data_type)
-        {
+        if let Some(type_info) = self.symbols.lookup_type(&obj_type) {
           for (field_name, _, field_unit, _, _) in &type_info.fields {
             if field_name == &acc.member.node {
               return ExprUnit::from_string(field_unit.as_deref().unwrap_or(""));
@@ -148,6 +154,12 @@ impl<'a> UnitComputer<'a> {
         }
       }
       Expr::ArrayIndex(idx) => self.expr_unit(&idx.array),
+      Expr::LexiconLiteral(lit) => lit
+        .entries
+        .first()
+        .map_or(ExprUnit::Unitless, |entry| self.expr_unit(&entry.value)),
+      Expr::KeyIn(key_in) => self.expr_unit(&key_in.container),
+      Expr::Exists(_) => ExprUnit::Unitless,
       Expr::CompilerConst(_) => ExprUnit::Unitless,
       Expr::Grouped(inner) => self.expr_unit(inner),
       Expr::Conversion(conv) => self.expr_unit(&conv.operand),
@@ -158,6 +170,49 @@ impl<'a> UnitComputer<'a> {
       Expr::LastError => ExprUnit::Unitless,
       Expr::TryPropagate(_) => ExprUnit::Unitless,
       Expr::Allocate(_) => ExprUnit::Unitless,
+    }
+  }
+
+  /// Resolve the effective (reference-unwrapped) declared type of an
+  /// expression for member-unit lookup. Covers identifiers, `value at r`,
+  /// `copy of r`, `ref to x`, field projections, and array indices so units of
+  /// paths through references resolve the same way as direct bindings.
+  fn lookup_expr_type(&self, expr: &Expr) -> Option<String> {
+    let strip_ref = |ty: String| match super::type_compatibility::parse_reference_wrapper(&ty) {
+      Some(wrapper) => wrapper.target.to_string(),
+      None => ty,
+    };
+    match expr {
+      Expr::Identifier(id) => self.symbols.lookup_var_type(id.name()).map(strip_ref),
+      Expr::Grouped(inner) => self.lookup_expr_type(inner),
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::ValueAt | UnaryOp::CopyOf) => {
+        self.lookup_expr_type(&un.operand)
+      }
+      Expr::Unary(un) if matches!(un.operator, UnaryOp::RefTo) => self
+        .lookup_expr_type(&un.operand)
+        .map(|ty| format!("ref of {ty}")),
+      Expr::MemberAccess(acc) => {
+        let object_type = self.lookup_expr_type(&acc.object)?;
+        let simple = object_type
+          .rsplit_once('.')
+          .map(|(_, simple)| simple.to_string())
+          .unwrap_or(object_type);
+        let type_info = self.symbols.lookup_type(&simple)?;
+        type_info
+          .fields
+          .iter()
+          .find(|(name, _, _, _, _)| name == &acc.member.node)
+          .map(|(_, ty, _, _, _)| strip_ref(ty.clone()))
+      }
+      Expr::ArrayIndex(idx) => {
+        let array_type = self.lookup_expr_type(&idx.array)?;
+        Some(TypeInference::index_result_type(
+          &array_type,
+          idx.indices.len(),
+        ))
+      }
+      Expr::Conversion(conv) => Some(TypeInference::type_name_to_string(&conv.target_type)),
+      _ => None,
     }
   }
 
@@ -379,7 +434,11 @@ impl<'a> UnitComputer<'a> {
 
       UnaryOp::PointerTo => ExprUnit::Unitless,
 
-      UnaryOp::ValueAt => ExprUnit::Unknown,
+      // Safe `value at r` reads the reference's target and propagates the
+      // target unit (the reference variable carries the same unit).
+      UnaryOp::ValueAt => u.clone(),
+      // Raw-pointer dereference has no tracked target unit.
+      UnaryOp::UnsafeValueAt => ExprUnit::Unknown,
 
       UnaryOp::UnsafeBitcast => {
         // `unsafe bitcast` only operates on unitless values (enforced by semantic analysis)
@@ -585,6 +644,11 @@ impl<'a> UnitComputer<'a> {
         self.expr_unit_with_substitution(&acc.object, param_map)
       }
       Expr::ArrayIndex(idx) => self.expr_unit_with_substitution(&idx.array, param_map),
+      Expr::LexiconLiteral(lit) => lit.entries.first().map_or(ExprUnit::Unitless, |entry| {
+        self.expr_unit_with_substitution(&entry.value, param_map)
+      }),
+      Expr::KeyIn(key_in) => self.expr_unit_with_substitution(&key_in.container, param_map),
+      Expr::Exists(_) => ExprUnit::Unitless,
       Expr::CompilerConst(_) => ExprUnit::Unitless,
       Expr::Grouped(inner) => self.expr_unit_with_substitution(inner, param_map),
       Expr::Conversion(conv) => self.expr_unit_with_substitution(&conv.operand, param_map),

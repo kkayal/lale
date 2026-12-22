@@ -56,6 +56,7 @@ static PRATT_PARSER: LazyLock<PrattParser<Rule>> = LazyLock::new(|| {
     .op(Op::postfix(Rule::has_value_op))
     .op(Op::postfix(Rule::has_no_value_op))
     .op(Op::postfix(Rule::try_propagate_op))
+    .op(Op::postfix(Rule::exists_op))
 });
 
 /// Build an expression using the Pratt parser (precedence-climbing algorithm).
@@ -185,122 +186,131 @@ pub fn build_expression(pair: Pair<Rule>) -> Result<Expr, String> {
     })
     .map_postfix(|lhs, op| {
       let lhs = lhs?;
-      match op.as_rule() {
-        Rule::conversion => {
-          let mut target_type = None;
-          for inner in op.clone().into_inner() {
-            if inner.as_rule() == Rule::type_name {
-              target_type = Some(build_type_name(inner)?);
-            }
-          }
-          Ok(Expr::Conversion(ConversionExpr {
-            operand: Box::new(lhs),
-            target_type: target_type.ok_or("Missing target type in conversion")?,
-            location: location_from_pair(&op),
-          }))
-        }
-        Rule::member_access => {
-          let location = location_from_pair(&op);
-          let mut member_name = String::new();
-          let mut member_location = location.clone();
-
-          for inner in op.clone().into_inner() {
-            match inner.as_rule() {
-              Rule::single_identifier => {
-                member_name = inner.as_str().to_string();
-                member_location = location_from_pair(&inner);
-              }
-              Rule::fn_call => {
-                // For function calls like obj.method(), extract the method name
-                let fn_call = build_fn_call(inner)?;
-                if let Some(last_part) = fn_call.target.node.last() {
-                  member_name = last_part.clone();
-                  member_location = fn_call.target.span.clone();
-                }
-              }
-              _ => {}
-            }
-          }
-
-          Ok(Expr::MemberAccess(MemberAccess {
-            object: Box::new(lhs),
-            member: Spanned {
-              node: member_name,
-              span: member_location,
-            },
-            location,
-          }))
-        }
-        Rule::unsafe_bitcast_wrapper => {
-          // `unsafe bitcast` wraps the previous expression (e.g., `value at p unsafe bitcast`)
-          let location = location_from_pair(&op);
-          Ok(Expr::Unary(UnaryExpr {
-            operator: UnaryOp::UnsafeBitcast,
-            operand: Box::new(lhs),
-            location,
-          }))
-        }
-        Rule::has_value_op => Ok(Expr::HasValue(Box::new(lhs))),
-        Rule::has_no_value_op => Ok(Expr::HasNoValue(Box::new(lhs))),
-        Rule::try_propagate_op => Ok(Expr::TryPropagate(Box::new(lhs))),
-        Rule::arr_index => {
-          let location = location_from_pair(&op);
-          let mut indices = Vec::new();
-          for inner in op.clone().into_inner() {
-            if inner.as_rule() == Rule::expression {
-              indices.push(build_expression(inner)?);
-            }
-          }
-          Ok(Expr::ArrayIndex(ArrayIndex {
-            array: Box::new(lhs),
-            indices,
-            location,
-          }))
-        }
-        Rule::superscript_power => {
-          // Parse superscript exponent: m² → m ^ 2, m⁻³ → m ^ (-3)
-          let location = location_from_pair(&op);
-          let text = op.as_str();
-          let (sign, digits) = if text.starts_with('⁻') {
-            (-1, &text["⁻".len()..])
-          } else if text.starts_with('⁺') {
-            (1, &text["⁺".len()..])
-          } else {
-            (1, text)
-          };
-          let mut exponent: i64 = 0;
-          for ch in digits.chars() {
-            let digit = match ch {
-              '⁰' => 0,
-              '¹' => 1,
-              '²' => 2,
-              '³' => 3,
-              '⁴' => 4,
-              '⁵' => 5,
-              '⁶' => 6,
-              '⁷' => 7,
-              '⁸' => 8,
-              '⁹' => 9,
-              _ => continue,
-            };
-            exponent = exponent * 10 + digit;
-          }
-          let exp_value = sign * exponent;
-          Ok(Expr::Binary(BinaryExpr {
-            left: Box::new(lhs),
-            operator: BinaryOp::Pow,
-            right: Box::new(Expr::IntLiteral(IntLiteral {
-              value: exp_value,
-              unit: None,
-              location: location.clone(),
-            })),
-            location,
-          }))
-        }
-        _ => Err(format!("Unknown postfix operator: {:?}", op.as_rule())),
-      }
+      apply_postfix(lhs, op)
     })
     .parse(pair.into_inner())
+}
+
+/// Apply one postfix operator to an already-built operand.
+///
+/// Shared by the Pratt parser and by the operands of `key in lex`
+/// (`key_in_operand`), which build their primary/postfix chains directly.
+fn apply_postfix(lhs: Expr, op: Pair<Rule>) -> Result<Expr, String> {
+  match op.as_rule() {
+    Rule::conversion => {
+      let mut target_type = None;
+      for inner in op.clone().into_inner() {
+        if inner.as_rule() == Rule::type_name {
+          target_type = Some(build_type_name(inner)?);
+        }
+      }
+      Ok(Expr::Conversion(ConversionExpr {
+        operand: Box::new(lhs),
+        target_type: target_type.ok_or("Missing target type in conversion")?,
+        location: location_from_pair(&op),
+      }))
+    }
+    Rule::member_access => {
+      let location = location_from_pair(&op);
+      let mut member_name = String::new();
+      let mut member_location = location.clone();
+
+      for inner in op.clone().into_inner() {
+        match inner.as_rule() {
+          Rule::single_identifier => {
+            member_name = inner.as_str().to_string();
+            member_location = location_from_pair(&inner);
+          }
+          Rule::fn_call => {
+            // For function calls like obj.method(), extract the method name
+            let fn_call = build_fn_call(inner)?;
+            if let Some(last_part) = fn_call.target.node.last() {
+              member_name = last_part.clone();
+              member_location = fn_call.target.span.clone();
+            }
+          }
+          _ => {}
+        }
+      }
+
+      Ok(Expr::MemberAccess(MemberAccess {
+        object: Box::new(lhs),
+        member: Spanned {
+          node: member_name,
+          span: member_location,
+        },
+        location,
+      }))
+    }
+    Rule::unsafe_bitcast_wrapper => {
+      // `unsafe bitcast` wraps the previous expression (e.g., `value at p unsafe bitcast`)
+      let location = location_from_pair(&op);
+      Ok(Expr::Unary(UnaryExpr {
+        operator: UnaryOp::UnsafeBitcast,
+        operand: Box::new(lhs),
+        location,
+      }))
+    }
+    Rule::has_value_op => Ok(Expr::HasValue(Box::new(lhs))),
+    Rule::has_no_value_op => Ok(Expr::HasNoValue(Box::new(lhs))),
+    Rule::try_propagate_op => Ok(Expr::TryPropagate(Box::new(lhs))),
+    Rule::exists_op => Ok(Expr::Exists(Box::new(lhs))),
+    Rule::arr_index => {
+      let location = location_from_pair(&op);
+      let mut indices = Vec::new();
+      for inner in op.clone().into_inner() {
+        if inner.as_rule() == Rule::expression {
+          indices.push(build_expression(inner)?);
+        }
+      }
+      Ok(Expr::ArrayIndex(ArrayIndex {
+        array: Box::new(lhs),
+        indices,
+        location,
+      }))
+    }
+    Rule::superscript_power => {
+      // Parse superscript exponent: m² → m ^ 2, m⁻³ → m ^ (-3)
+      let location = location_from_pair(&op);
+      let text = op.as_str();
+      let (sign, digits) = if text.starts_with('⁻') {
+        (-1, &text["⁻".len()..])
+      } else if text.starts_with('⁺') {
+        (1, &text["⁺".len()..])
+      } else {
+        (1, text)
+      };
+      let mut exponent: i64 = 0;
+      for ch in digits.chars() {
+        let digit = match ch {
+          '⁰' => 0,
+          '¹' => 1,
+          '²' => 2,
+          '³' => 3,
+          '⁴' => 4,
+          '⁵' => 5,
+          '⁶' => 6,
+          '⁷' => 7,
+          '⁸' => 8,
+          '⁹' => 9,
+          _ => continue,
+        };
+        exponent = exponent * 10 + digit;
+      }
+      let exp_value = sign * exponent;
+      Ok(Expr::Binary(BinaryExpr {
+        left: Box::new(lhs),
+        operator: BinaryOp::Pow,
+        right: Box::new(Expr::IntLiteral(IntLiteral {
+          value: exp_value,
+          unit: None,
+          location: location.clone(),
+        })),
+        location,
+      }))
+    }
+    _ => Err(format!("Unknown postfix operator: {:?}", op.as_rule())),
+  }
 }
 
 /// Build a unary operator.
@@ -316,7 +326,17 @@ fn build_unary_op(pair: Pair<Rule>) -> Result<UnaryOp, String> {
       Rule::ptr_op => return Ok(UnaryOp::PointerTo),
       Rule::ref_to_op => return Ok(UnaryOp::RefTo),
       Rule::copy_of_op => return Ok(UnaryOp::CopyOf),
-      Rule::val_at_op => return Ok(UnaryOp::ValueAt),
+      Rule::val_at_op => {
+        let is_unsafe = inner
+          .clone()
+          .into_inner()
+          .any(|part| part.as_rule() == Rule::unsafe_word);
+        return Ok(if is_unsafe {
+          UnaryOp::UnsafeValueAt
+        } else {
+          UnaryOp::ValueAt
+        });
+      }
       Rule::unsafe_bitcast_op => return Ok(UnaryOp::UnsafeBitcast),
       Rule::value_of_op => return Ok(UnaryOp::ValueOf),
       Rule::neg_op => return Ok(UnaryOp::Neg),
@@ -363,6 +383,8 @@ fn build_primary(pair: Pair<Rule>) -> Result<Expr, String> {
     Rule::s_literal => build_string_literal(pair),
     Rule::triple_string => build_triple_string(pair),
     Rule::a_literal => build_array_literal(pair),
+    Rule::lexicon_literal => build_lexicon_literal(pair),
+    Rule::key_in_expr => build_key_in_expr(pair),
     Rule::fn_call => Ok(Expr::FnCallExpr(build_fn_call(pair)?)),
     Rule::comp_const => build_compiler_const(pair),
     Rule::allocate_expr => {
@@ -538,6 +560,71 @@ fn expand_escapes(s: &str) -> String {
   result
 }
 
+/// Build a lexicon literal (`{ key: value, ... }`).
+fn build_lexicon_literal(pair: Pair<Rule>) -> Result<Expr, String> {
+  let location = location_from_pair(&pair);
+  let mut entries = Vec::new();
+  for inner in pair.into_inner() {
+    if inner.as_rule() == Rule::lexicon_entry {
+      let entry_location = location_from_pair(&inner);
+      let mut key = None;
+      let mut value = None;
+      for part in inner.into_inner() {
+        if part.as_rule() == Rule::expression {
+          let expr = build_expression(part)?;
+          if key.is_none() {
+            key = Some(expr);
+          } else {
+            value = Some(expr);
+          }
+        }
+      }
+      entries.push(LexiconEntry {
+        key: key.ok_or("lexicon entry requires a key expression")?,
+        value: value.ok_or("lexicon entry requires a value expression")?,
+        location: entry_location,
+      });
+    }
+  }
+  Ok(Expr::LexiconLiteral(LexiconLiteral { entries, location }))
+}
+
+/// Build one operand of `key in lex`: a primary followed by its postfix chain.
+fn build_key_in_operand(pair: Pair<Rule>) -> Result<Expr, String> {
+  let mut expr: Option<Expr> = None;
+  for inner in pair.into_inner() {
+    match expr {
+      None => {
+        // The primary rule is silent, so its inner rule appears directly.
+        expr = Some(build_primary(inner)?);
+      }
+      Some(lhs) => {
+        expr = Some(apply_postfix(lhs, inner)?);
+      }
+    }
+  }
+  expr.ok_or_else(|| "key-in operand requires a primary expression".to_string())
+}
+
+/// Build the key-first `in` expression (`key in lex`).
+pub fn build_key_in_expr(pair: Pair<Rule>) -> Result<Expr, String> {
+  let location = location_from_pair(&pair);
+  let mut operands = pair
+    .into_inner()
+    .filter(|p| p.as_rule() == Rule::key_in_operand);
+  let key = operands
+    .next()
+    .ok_or("key-in expression requires a key operand")?;
+  let container = operands
+    .next()
+    .ok_or("key-in expression requires a container operand")?;
+  Ok(Expr::KeyIn(KeyInExpr {
+    key: Box::new(build_key_in_operand(key)?),
+    container: Box::new(build_key_in_operand(container)?),
+    location,
+  }))
+}
+
 /// Build an array literal.
 fn build_array_literal(pair: Pair<Rule>) -> Result<Expr, String> {
   let location = location_from_pair(&pair);
@@ -621,7 +708,9 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
   let array_dimensions = Vec::new();
   let array_element: Option<Box<TypeName>> = None;
   let rank: u64 = 0;
-  let mut is_optional = false;
+
+  // Count the trailing `?` markers (`text??` is a twice-wrapped optional).
+  let trailing_optional = type_text.chars().rev().take_while(|c| *c == '?').count() as u32;
 
   for inner in pair.into_inner() {
     match inner.as_rule() {
@@ -666,7 +755,16 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
           }
         };
         let mut array = build_array_type(core)?;
-        array.is_optional = type_text.ends_with('?');
+        // `array of T?` marks the array optional, but a `?` that belongs to the
+        // element type (`array of lexicon of text to i64?`, `array of ref of
+        // i32?`) is not the array's marker. Subtract the markers the built
+        // element already carries; the remainder is the array's own depth.
+        let consumed_by_element = array
+          .array_element
+          .as_deref()
+          .map(rendered_trailing_optional_count)
+          .unwrap_or(0);
+        array.optional_depth = trailing_optional.saturating_sub(consumed_by_element);
         array.location = location;
         return Ok(array);
       }
@@ -674,6 +772,7 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
       // A nested array used as an element type (the jagged spelling). It has the
       // same shape minus the extent clause, so the same builder applies.
       Rule::nested_array_type => return build_array_type(inner),
+      Rule::lexicon_type => return build_lexicon_type(inner),
       _ => {
         // optional_marker is silent — detected via pair text below
       }
@@ -681,21 +780,65 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
   }
 
   // Detect optional marker from the pair text (silent rule, no inner pair)
-  if type_text.ends_with('?') {
-    is_optional = true;
-  }
-
   Ok(TypeName {
     base_type,
     array_dimensions,
     array_element,
+    lexicon_key: None,
+    lexicon_value: None,
     rank,
     fill_value: None,
-    is_optional,
+    optional_depth: trailing_optional,
     ownership: TypeOwnership::Owned,
-    reference_nesting: 0,
+    nested_ownership: Vec::new(),
     location,
   })
+}
+
+/// Build a lexicon type `lexicon of <key> to <value>`.
+///
+/// The key type is retained even though semantic analysis restricts it to
+/// `text` in v1.0, so the diagnostic can name the offending key type.
+fn build_lexicon_type(pair: Pair<Rule>) -> Result<TypeName, String> {
+  let location = location_from_pair(&pair);
+  let mut key: Option<TypeName> = None;
+  let mut value: Option<TypeName> = None;
+  for part in pair.into_inner() {
+    if part.as_rule() == Rule::type_name {
+      if key.is_none() {
+        key = Some(build_type_name(part)?);
+      } else {
+        value = Some(build_type_name(part)?);
+      }
+    }
+  }
+  let key = key.ok_or("lexicon type requires a key type (expected `lexicon of K to V`)")?;
+  let value = value.ok_or("lexicon type requires a value type (expected `lexicon of K to V`)")?;
+  Ok(TypeName {
+    base_type: BaseType::Custom("lexicon".to_string()),
+    array_element: None,
+    lexicon_key: Some(Box::new(key)),
+    lexicon_value: Some(Box::new(value)),
+    rank: 0,
+    array_dimensions: Vec::new(),
+    fill_value: None,
+    optional_depth: 0,
+    ownership: TypeOwnership::Owned,
+    nested_ownership: Vec::new(),
+    location,
+  })
+}
+
+/// Number of `?` markers at the end of a rendered `TypeName` spelling.
+fn rendered_trailing_optional_count(type_name: &TypeName) -> u32 {
+  let mut count = type_name.optional_depth;
+  if let Some(element) = &type_name.array_element {
+    count += rendered_trailing_optional_count(element);
+  }
+  if let Some(value) = &type_name.lexicon_value {
+    count += rendered_trailing_optional_count(value);
+  }
+  count
 }
 
 /// Build an `array of T` / `ND array of T` from its `array_type_core` pair.
@@ -755,11 +898,13 @@ fn build_array_type(pair: Pair<Rule>) -> Result<TypeName, String> {
     base_type: element.base_type.clone(),
     array_dimensions: extents,
     array_element: Some(Box::new(element)),
+    lexicon_key: None,
+    lexicon_value: None,
     rank,
     fill_value,
-    is_optional: false,
+    optional_depth: 0,
     ownership: TypeOwnership::Owned,
-    reference_nesting: 0,
+    nested_ownership: Vec::new(),
     location,
   })
 }
@@ -779,17 +924,16 @@ fn build_ownership_type(pair: Pair<Rule>, location: SourceLocation) -> Result<Ty
     }
   }
   let mut type_name = inner.ok_or("ownership type requires an inner type (expected `ref of T`)")?;
-  // An ownership wrapper may not be applied to another one: `ref of ref of T`
-  // is a Lale 1.0.0 restriction (LDP-0003 §3.1.4). Record the nesting so
-  // semantic analysis can report it instead of the wrappers flattening away.
-  if type_name.is_reference() {
-    type_name.reference_nesting += 1;
-  }
-  type_name.ownership = if is_view {
+  // Record the full wrapper chain rather than flattening it: `ref of view of T`
+  // and `ref of ref of T` must stay distinguishable for diagnostics (LDP-0003
+  // §3.1.4, LDP-0012 §3.3.2). `ownership_chain()` returns the existing wrappers
+  // outermost-first; the new wrapper becomes the outermost entry.
+  let wrapper = if is_view {
     TypeOwnership::View { readonly }
   } else {
     TypeOwnership::Ref { readonly }
   };
+  type_name.wrap_ownership(wrapper);
   type_name.location = location;
   Ok(type_name)
 }
