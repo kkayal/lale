@@ -297,7 +297,7 @@ check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "[4, 6]\n<m>\n<1>\n<m>", "stderr: {stderr}");
+  assert_eq!(stdout.trim(), "[4, 6]\nm\n1\nm", "stderr: {stderr}");
   assert_no_leak(&stderr);
 }
 
@@ -523,7 +523,7 @@ check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "0\n0\n0\n<m*m>\n<m*s>", "stderr: {stderr}");
+  assert_eq!(stdout.trim(), "0\n0\n0\nm*m\nm*s", "stderr: {stderr}");
   assert_no_leak(&stderr);
 }
 
@@ -621,7 +621,7 @@ check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "[0, 0, 1]\n<m*m>", "stderr: {stderr}");
+  assert_eq!(stdout.trim(), "[0, 0, 1]\nm*m", "stderr: {stderr}");
   assert_no_leak(&stderr);
 }
 
@@ -826,7 +826,7 @@ check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "<m*s>\n<m*m>", "stderr: {stderr}");
+  assert_eq!(stdout.trim(), "m*s\nm*m", "stderr: {stderr}");
   assert_no_leak(&stderr);
 }
 
@@ -931,7 +931,7 @@ check()
   assert!(success, "program failed: {stderr}");
   assert_eq!(
     stdout.trim(),
-    "[[a, c], [b, d]]\n<m>\n[[1, 3], [2, 4]]",
+    "[[a, c], [b, d]]\nm\n[[1, 3], [2, 4]]",
     "stderr: {stderr}"
   );
   assert_no_leak(&stderr);
@@ -1365,7 +1365,7 @@ check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "<K³>", "stderr: {stderr}");
+  assert_eq!(stdout.trim(), "K³", "stderr: {stderr}");
   assert_no_leak(&stderr);
 }
 

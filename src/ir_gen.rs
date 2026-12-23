@@ -426,6 +426,10 @@ pub struct IrGenerator<'a> {
   /// nested call releases the enclosing payloads (LDP-0003 Annex B). Empty
   /// outside such an expression.
   copy_frames: Vec<CopyCleanup>,
+  /// Nesting depth of an output-formatting operation that owns the per-print
+  /// binary label state (T-059). Only the outermost formatter resets the state
+  /// and releases its dedup table.
+  binary_format_depth: usize,
 }
 
 /// One frame of a partially built copy that must be released if a deeper
@@ -580,6 +584,7 @@ impl<'a> IrGenerator<'a> {
       statement_temporaries: Vec::new(),
       statement_temp_frames: Vec::new(),
       copy_frames: Vec::new(),
+      binary_format_depth: 0,
     }
   }
 
@@ -4859,16 +4864,17 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
-  /// Register a `text`/`binary` expression result as a statement temporary
-  /// when a lexicon instruction copies its bytes.
+  /// Register an expression result as a statement temporary when a lexicon
+  /// instruction copies it into an entry.
   ///
   /// `register_owned_temp` skips text/binary results because output and
   /// interpolation consume them; `lexset`, `lexget`, `lexexists`, and
-  /// `lexremove` copy the bytes, so a fresh allocation (`tick_key()`, a
-  /// concatenation) must be released at statement end. A stored place (a
+  /// `lexremove` copy the bytes/aggregate, so every fresh owning allocation
+  /// (`tick_key()`, a concatenation, a constructor result whose field owns
+  /// text or an array) must be released at statement end. A stored place (a
   /// variable, a field, an array element) keeps its owner.
   fn register_lexicon_text_temporary(&mut self, expr: &Expr, value: ValueId, ty: &IrType) {
-    if !matches!(ty, IrType::Struct { name } if name == "text" || name == "binary") {
+    if !self.type_owns_heap_data(ty) || self.is_statement_temp(value) {
       return;
     }
     if self.expr_reads_stored_owning_value(expr) || self.expr_borrows_dynamic_array_element(expr) {
@@ -10864,9 +10870,518 @@ impl<'a> IrGenerator<'a> {
     self.builder.concat(tmp, after_val)
   }
 
+  /// Strip the source-syntax angle brackets from a unit string so output paths
+  /// use the bare form (`"unit": "m"`, `in m`, `#unit of` → `m`).
+  fn bare_unit_text(unit: &str) -> String {
+    let trimmed = unit.trim();
+    if let Some(inner) = trimmed.strip_prefix('<')
+      && let Some(bare) = inner.strip_suffix('>')
+    {
+      bare.to_string()
+    } else {
+      trimmed.to_string()
+    }
+  }
+
+  /// Begin an output-formatting operation that may print binary placeholders.
+  /// The outermost operation resets the per-print label state; nested
+  /// formatters share it.
+  fn begin_binary_format(&mut self) {
+    if self.binary_format_depth == 0 && self.has_binary_format_globals() {
+      self.reset_binary_format_state();
+    }
+    self.binary_format_depth += 1;
+  }
+
+  /// End an output-formatting operation; the outermost one releases the dedup
+  /// table and resets the per-print state.
+  fn end_binary_format(&mut self) {
+    if self.binary_format_depth == 0 {
+      return;
+    }
+    self.binary_format_depth -= 1;
+    if self.binary_format_depth == 0 && self.has_binary_format_globals() {
+      self.release_binary_format_state();
+    }
+  }
+
+  /// Names of the module globals holding the per-print binary label state.
+  fn binary_format_global_names() -> [&'static str; 4] {
+    [
+      "__lale_bin_fmt_next",
+      "__lale_bin_fmt_count",
+      "__lale_bin_fmt_cap",
+      "__lale_bin_fmt_entries",
+    ]
+  }
+
+  /// Whether the binary label state globals have been created in this module.
+  fn has_binary_format_globals(&self) -> bool {
+    let names = Self::binary_format_global_names();
+    self.builder.module().global_by_name(names[0]).is_some()
+  }
+
+  /// Create the binary label state globals once per module.
+  fn ensure_binary_format_globals(&mut self) {
+    if self.has_binary_format_globals() {
+      return;
+    }
+    let [next, count, cap, entries] = Self::binary_format_global_names();
+    for name in [next, count, cap] {
+      let id = self
+        .builder
+        .add_global(name, IrType::U64, Linkage::Internal);
+      self.builder.set_global_init(id, Constant::Uint(0));
+    }
+    let entries_id = self
+      .builder
+      .add_global(entries, IrType::raw_ptr(), Linkage::Internal);
+    self.builder.set_global_init(entries_id, Constant::Null);
+  }
+
+  /// Store an empty binary label state into the globals.
+  fn reset_binary_format_state(&mut self) {
+    let [next, count, cap, entries] = Self::binary_format_global_names();
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let null = self.builder.const_null();
+    for name in [next, count, cap] {
+      let addr = self.builder.global_addr_by_name(name);
+      self.builder.store(zero, addr);
+    }
+    let entries_addr = self.builder.global_addr_by_name(entries);
+    self.builder.store(null, entries_addr);
+  }
+
+  /// Release the dedup table and the payload copies it owns, then clear the
+  /// state. Done by a generated helper so nested lexical scopes do not inline
+  /// a loop at every call site.
+  fn release_binary_format_state(&mut self) {
+    if !self.has_binary_format_globals() {
+      return;
+    }
+    self.ensure_binary_release_helper();
+    self
+      .builder
+      .call_named("__lale_binary_release", vec![], IrType::Void);
+  }
+
+  /// Return a fresh `text` label for a binary value: `binary object N (M bytes)`.
+  ///
+  /// Labels are numbered per output operation in first-encounter order, and
+  /// equal byte contents reuse the first label through content-based dedup
+  /// (T-059).
+  fn format_binary_placeholder(&mut self, value: ValueId) -> ValueId {
+    let binary_value = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+      self.builder.load(value, IrType::struct_ref("binary"))
+    } else {
+      value
+    };
+    let data_ptr = self
+      .builder
+      .extract_field(binary_value, "binary", 0, IrType::raw_ptr());
+    let bytes = self
+      .builder
+      .extract_field(binary_value, "binary", 1, IrType::U64);
+    self.ensure_binary_label_helper();
+    self.builder.call_named(
+      "__lale_binary_label",
+      vec![data_ptr, bytes],
+      IrType::struct_ref("text"),
+    )
+  }
+
+  /// Generate the reusable helper that assigns a binary placeholder label and
+  /// performs content-based dedup for the current output operation.
+  fn ensure_binary_label_helper(&mut self) {
+    if self
+      .builder
+      .module()
+      .func_id("__lale_binary_label")
+      .is_some()
+    {
+      return;
+    }
+    self.ensure_binary_format_globals();
+    let prev_func = self.builder.get_current_func();
+    let prev_block = self.builder.get_current_block();
+    self._start_function(
+      "__lale_binary_label",
+      IrType::struct_ref("text"),
+      Linkage::Internal,
+    );
+    self.push_scope();
+    let data_ptr = self.builder.add_param("data_ptr", IrType::raw_ptr(), None);
+    let bytes = self.builder.add_param("bytes", IrType::U64, None);
+
+    let [next_global, count_global, cap_global, entries_global] =
+      Self::binary_format_global_names();
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let one = self.builder.const_uint(IrType::U64, 1);
+    let entry_stride = self.builder.const_uint(IrType::U64, 16);
+    let eight = self.builder.const_uint(IrType::U64, 8);
+    let next_addr = self.builder.global_addr_by_name(next_global);
+    let count_addr = self.builder.global_addr_by_name(count_global);
+    let cap_addr = self.builder.global_addr_by_name(cap_global);
+    let entries_addr = self.builder.global_addr_by_name(entries_global);
+
+    let search_index = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, search_index);
+    let result_index = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, result_index);
+    let new_cap_slot = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, new_cap_slot);
+    let new_buffer_slot = self.builder.alloca(IrType::raw_ptr());
+    let null = self.builder.const_null();
+    self.builder.store(null, new_buffer_slot);
+    let payload_copy_slot = self.builder.alloca(IrType::raw_ptr());
+    self.builder.store(null, payload_copy_slot);
+    let payload_copy_index = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, payload_copy_index);
+    let equal_slot = self.builder.alloca(IrType::Bool);
+    let initial_equal = self.builder.const_bool(true);
+    self.builder.store(initial_equal, equal_slot);
+    let copy_index = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, copy_index);
+
+    let search_header = self.builder.create_block("binfmt.search.header");
+    let search_body = self.builder.create_block("binfmt.search.body");
+    let compare_header = self.builder.create_block("binfmt.compare.header");
+    let compare_body = self.builder.create_block("binfmt.compare.body");
+    let compare_mismatch = self.builder.create_block("binfmt.compare.mismatch");
+    let compare_inc = self.builder.create_block("binfmt.compare.inc");
+    let compare_check = self.builder.create_block("binfmt.compare.check");
+    let search_next = self.builder.create_block("binfmt.search.next");
+    let found = self.builder.create_block("binfmt.found");
+    let not_found = self.builder.create_block("binfmt.notfound");
+    let grow_check = self.builder.create_block("binfmt.grow.check");
+    let grow_init = self.builder.create_block("binfmt.grow.init");
+    let grow_double = self.builder.create_block("binfmt.grow.double");
+    let grow_alloc = self.builder.create_block("binfmt.grow.alloc");
+    let copy_check = self.builder.create_block("binfmt.copy.check");
+    let copy_body = self.builder.create_block("binfmt.copy.body");
+    let copy_done = self.builder.create_block("binfmt.copy.done");
+    let free_old = self.builder.create_block("binfmt.free.old");
+    let after_free = self.builder.create_block("binfmt.after.free");
+    let store_entry = self.builder.create_block("binfmt.store.entry");
+    let alloc_payload = self.builder.create_block("binfmt.payload.alloc");
+    let payload_copy_check = self.builder.create_block("binfmt.payload.check");
+    let payload_copy_body = self.builder.create_block("binfmt.payload.body");
+    let store_after_copy = self.builder.create_block("binfmt.store.after.copy");
+    let done = self.builder.create_block("binfmt.done");
+
+    self.builder.br(search_header);
+
+    self.builder.position_at(search_header);
+    let current_index = self.builder.load(search_index, IrType::U64);
+    let count = self.builder.load(count_addr, IrType::U64);
+    let has_more = self.builder.lt(current_index, count);
+    self.builder.cond_br(has_more, search_body, not_found);
+
+    self.builder.position_at(search_body);
+    let entries = self.builder.load(entries_addr, IrType::raw_ptr());
+    let offset = self.builder.mul(current_index, entry_stride, IrType::U64);
+    let entry_addr = self.builder.add(entries, offset, IrType::raw_ptr());
+    let entry_bytes_addr = self.builder.add(entry_addr, eight, IrType::raw_ptr());
+    let entry_ptr = self.builder.load(entry_addr, IrType::raw_ptr());
+    let entry_bytes = self.builder.load(entry_bytes_addr, IrType::U64);
+    let same_size = self.builder.eq(entry_bytes, bytes);
+    self.builder.cond_br(same_size, compare_header, search_next);
+
+    self.builder.position_at(compare_header);
+    let cmp_index = self.builder.load(copy_index, IrType::U64);
+    let cmp_more = self.builder.lt(cmp_index, bytes);
+    self.builder.cond_br(cmp_more, compare_body, compare_check);
+
+    self.builder.position_at(compare_body);
+    let left_addr = self.builder.add(data_ptr, cmp_index, IrType::raw_ptr());
+    let right_addr = self.builder.add(entry_ptr, cmp_index, IrType::raw_ptr());
+    let left_byte = self.builder.load(left_addr, IrType::U8);
+    let right_byte = self.builder.load(right_addr, IrType::U8);
+    let same_byte = self.builder.eq(left_byte, right_byte);
+    self
+      .builder
+      .cond_br(same_byte, compare_inc, compare_mismatch);
+
+    self.builder.position_at(compare_mismatch);
+    let false_value = self.builder.const_bool(false);
+    self.builder.store(false_value, equal_slot);
+    self.builder.br(compare_check);
+
+    self.builder.position_at(compare_inc);
+    let next_cmp = self.builder.add(cmp_index, one, IrType::U64);
+    self.builder.store(next_cmp, copy_index);
+    self.builder.br(compare_header);
+
+    self.builder.position_at(compare_check);
+    let is_equal = self.builder.load(equal_slot, IrType::Bool);
+    self.builder.cond_br(is_equal, found, search_next);
+
+    self.builder.position_at(search_next);
+    let next_index = self.builder.add(current_index, one, IrType::U64);
+    self.builder.store(next_index, search_index);
+    let reset_equal = self.builder.const_bool(true);
+    self.builder.store(reset_equal, equal_slot);
+    let reset_cmp = self.builder.const_uint(IrType::U64, 0);
+    self.builder.store(reset_cmp, copy_index);
+    self.builder.br(search_header);
+
+    self.builder.position_at(found);
+    let found_index = self.builder.load(search_index, IrType::U64);
+    self.builder.store(found_index, result_index);
+    self.builder.br(done);
+
+    self.builder.position_at(not_found);
+    let next_number = self.builder.load(next_addr, IrType::U64);
+    self.builder.store(next_number, result_index);
+    let following = self.builder.add(next_number, one, IrType::U64);
+    self.builder.store(following, next_addr);
+    let count = self.builder.load(count_addr, IrType::U64);
+    let capacity = self.builder.load(cap_addr, IrType::U64);
+    let is_full = self.builder.eq(count, capacity);
+    self.builder.cond_br(is_full, grow_check, store_entry);
+
+    self.builder.position_at(grow_check);
+    let cap_is_zero = self.builder.eq(capacity, zero);
+    self.builder.cond_br(cap_is_zero, grow_init, grow_double);
+
+    self.builder.position_at(grow_init);
+    let initial_cap = self.builder.const_uint(IrType::U64, 8);
+    self.builder.store(initial_cap, new_cap_slot);
+    self.builder.br(grow_alloc);
+
+    self.builder.position_at(grow_double);
+    let double_const = self.builder.const_uint(IrType::U64, 2);
+    let doubled = self.builder.mul(capacity, double_const, IrType::U64);
+    self.builder.store(doubled, new_cap_slot);
+    self.builder.br(grow_alloc);
+
+    self.builder.position_at(grow_alloc);
+    let new_cap = self.builder.load(new_cap_slot, IrType::U64);
+    let table_bytes = self.builder.mul(new_cap, entry_stride, IrType::U64);
+    let raw_buffer =
+      self
+        .builder
+        .call_named("__lale_malloc_u64", vec![table_bytes], IrType::raw_ptr());
+    self.builder.store(raw_buffer, new_buffer_slot);
+    let reset_copy = self.builder.const_uint(IrType::U64, 0);
+    self.builder.store(reset_copy, copy_index);
+    self.builder.br(copy_check);
+
+    self.builder.position_at(copy_check);
+    let count = self.builder.load(count_addr, IrType::U64);
+    let total_bytes = self.builder.mul(count, entry_stride, IrType::U64);
+    let copy_pos = self.builder.load(copy_index, IrType::U64);
+    let needs_copy = self.builder.lt(copy_pos, total_bytes);
+    self.builder.cond_br(needs_copy, copy_body, copy_done);
+
+    self.builder.position_at(copy_body);
+    let old_entries = self.builder.load(entries_addr, IrType::raw_ptr());
+    let old_addr = self.builder.add(old_entries, copy_pos, IrType::raw_ptr());
+    let new_buffer = self.builder.load(new_buffer_slot, IrType::raw_ptr());
+    let new_addr = self.builder.add(new_buffer, copy_pos, IrType::raw_ptr());
+    let copy_byte = self.builder.load(old_addr, IrType::U8);
+    self.builder.store(copy_byte, new_addr);
+    let next_copy = self.builder.add(copy_pos, one, IrType::U64);
+    self.builder.store(next_copy, copy_index);
+    self.builder.br(copy_check);
+
+    self.builder.position_at(copy_done);
+    let count = self.builder.load(count_addr, IrType::U64);
+    let has_old_table = self.builder.gt(count, zero);
+    self.builder.cond_br(has_old_table, free_old, after_free);
+
+    self.builder.position_at(free_old);
+    let old_table = self.builder.load(entries_addr, IrType::raw_ptr());
+    self
+      .builder
+      .call_void_named("__lale_free_pointer", vec![old_table]);
+    self.builder.br(after_free);
+
+    self.builder.position_at(after_free);
+    let allocated = self.builder.load(new_buffer_slot, IrType::raw_ptr());
+    self.builder.store(allocated, entries_addr);
+    let new_cap = self.builder.load(new_cap_slot, IrType::U64);
+    self.builder.store(new_cap, cap_addr);
+    self.builder.br(store_entry);
+
+    self.builder.position_at(store_entry);
+    let has_payload = self.builder.gt(bytes, zero);
+    self
+      .builder
+      .cond_br(has_payload, alloc_payload, store_after_copy);
+
+    self.builder.position_at(alloc_payload);
+    let payload_copy = self
+      .builder
+      .call_named("__lale_malloc_u64", vec![bytes], IrType::raw_ptr());
+    self.builder.store(payload_copy, payload_copy_slot);
+    let copy_reset = self.builder.const_uint(IrType::U64, 0);
+    self.builder.store(copy_reset, payload_copy_index);
+    self.builder.br(payload_copy_check);
+
+    self.builder.position_at(payload_copy_check);
+    let copy_pos = self.builder.load(payload_copy_index, IrType::U64);
+    let needs_payload_copy = self.builder.lt(copy_pos, bytes);
+    self
+      .builder
+      .cond_br(needs_payload_copy, payload_copy_body, store_after_copy);
+
+    self.builder.position_at(payload_copy_body);
+    let source_addr = self.builder.add(data_ptr, copy_pos, IrType::raw_ptr());
+    let source_byte = self.builder.load(source_addr, IrType::U8);
+    let destination_base = self.builder.load(payload_copy_slot, IrType::raw_ptr());
+    let destination_addr = self
+      .builder
+      .add(destination_base, copy_pos, IrType::raw_ptr());
+    self.builder.store(source_byte, destination_addr);
+    let next_pos = self.builder.add(copy_pos, one, IrType::U64);
+    self.builder.store(next_pos, payload_copy_index);
+    self.builder.br(payload_copy_check);
+
+    self.builder.position_at(store_after_copy);
+    let count = self.builder.load(count_addr, IrType::U64);
+    let entries = self.builder.load(entries_addr, IrType::raw_ptr());
+    let offset = self.builder.mul(count, entry_stride, IrType::U64);
+    let entry_addr = self.builder.add(entries, offset, IrType::raw_ptr());
+    let entry_bytes_addr = self.builder.add(entry_addr, eight, IrType::raw_ptr());
+    let stored_payload = self.builder.load(payload_copy_slot, IrType::raw_ptr());
+    self.builder.store(stored_payload, entry_addr);
+    self.builder.store(bytes, entry_bytes_addr);
+    let new_count = self.builder.add(count, one, IrType::U64);
+    self.builder.store(new_count, count_addr);
+    self.builder.br(done);
+
+    self.builder.position_at(done);
+    let number_index = self.builder.load(result_index, IrType::U64);
+    let display_number = self.builder.add(number_index, one, IrType::U64);
+    let number_text = self.builder.call_named(
+      "__lale_u64_to_str_u64",
+      vec![display_number],
+      IrType::struct_ref("text"),
+    );
+    let bytes_text = self.builder.call_named(
+      "__lale_u64_to_str_u64",
+      vec![bytes],
+      IrType::struct_ref("text"),
+    );
+    let prefix = self.builder.const_string("binary object ");
+    let open_size = self.builder.const_string(" (");
+    let close_size = self.builder.const_string(" bytes)");
+    let label = self.builder.concat(prefix, number_text);
+    let label = self.builder.concat(label, open_size);
+    let label = self.builder.concat(label, bytes_text);
+    let label = self.builder.concat(label, close_size);
+    self.emit_auto_free();
+    self.builder.ret(label);
+
+    self.pop_scope();
+    self.builder.set_current_func(prev_func);
+    self.builder.set_current_block(prev_block);
+    self.ensure_binary_release_helper();
+  }
+
+  /// Generate the helper that releases the per-print binary dedup table and its
+  /// copied payloads, then resets the state globals.
+  fn ensure_binary_release_helper(&mut self) {
+    if self
+      .builder
+      .module()
+      .func_id("__lale_binary_release")
+      .is_some()
+    {
+      return;
+    }
+    self.ensure_binary_format_globals();
+    let prev_func = self.builder.get_current_func();
+    let prev_block = self.builder.get_current_block();
+    self._start_function("__lale_binary_release", IrType::Void, Linkage::Internal);
+    self.push_scope();
+
+    let [next_global, count_global, cap_global, entries_global] =
+      Self::binary_format_global_names();
+    let next_addr = self.builder.global_addr_by_name(next_global);
+    let count_addr = self.builder.global_addr_by_name(count_global);
+    let cap_addr = self.builder.global_addr_by_name(cap_global);
+    let entries_addr = self.builder.global_addr_by_name(entries_global);
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let one = self.builder.const_uint(IrType::U64, 1);
+    let entry_stride = self.builder.const_uint(IrType::U64, 16);
+    let eight = self.builder.const_uint(IrType::U64, 8);
+    let null = self.builder.const_null();
+
+    let index_slot = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, index_slot);
+    let header = self.builder.create_block("binrel.header");
+    let body = self.builder.create_block("binrel.body");
+    let free_payload = self.builder.create_block("binrel.free.payload");
+    let next = self.builder.create_block("binrel.next");
+    let after_payloads = self.builder.create_block("binrel.after.payloads");
+    let free_table = self.builder.create_block("binrel.free.table");
+    let reset = self.builder.create_block("binrel.reset");
+
+    self.builder.br(header);
+    self.builder.position_at(header);
+    let count = self.builder.load(count_addr, IrType::U64);
+    let index = self.builder.load(index_slot, IrType::U64);
+    let more = self.builder.lt(index, count);
+    self.builder.cond_br(more, body, after_payloads);
+
+    self.builder.position_at(body);
+    let entries = self.builder.load(entries_addr, IrType::raw_ptr());
+    let offset = self.builder.mul(index, entry_stride, IrType::U64);
+    let entry_addr = self.builder.add(entries, offset, IrType::raw_ptr());
+    let entry_bytes_addr = self.builder.add(entry_addr, eight, IrType::raw_ptr());
+    let entry_bytes = self.builder.load(entry_bytes_addr, IrType::U64);
+    let has_bytes = self.builder.gt(entry_bytes, zero);
+    self.builder.cond_br(has_bytes, free_payload, next);
+
+    self.builder.position_at(free_payload);
+    let payload = self.builder.load(entry_addr, IrType::raw_ptr());
+    self
+      .builder
+      .call_void_named("__lale_free_pointer", vec![payload]);
+    self.builder.br(next);
+
+    self.builder.position_at(next);
+    let index = self.builder.load(index_slot, IrType::U64);
+    let following = self.builder.add(index, one, IrType::U64);
+    self.builder.store(following, index_slot);
+    self.builder.br(header);
+
+    self.builder.position_at(after_payloads);
+    let capacity = self.builder.load(cap_addr, IrType::U64);
+    let has_table = self.builder.gt(capacity, zero);
+    self.builder.cond_br(has_table, free_table, reset);
+
+    self.builder.position_at(free_table);
+    let table = self.builder.load(entries_addr, IrType::raw_ptr());
+    self
+      .builder
+      .call_void_named("__lale_free_pointer", vec![table]);
+    self.builder.br(reset);
+
+    self.builder.position_at(reset);
+    self.builder.store(zero, next_addr);
+    self.builder.store(zero, count_addr);
+    self.builder.store(zero, cap_addr);
+    self.builder.store(null, entries_addr);
+    self.emit_auto_free();
+    self.builder.ret_void();
+
+    self.pop_scope();
+    self.builder.set_current_func(prev_func);
+    self.builder.set_current_block(prev_block);
+  }
+
   /// Generate code for a debug statement: `debug expr` → stderr with label, timestamp, and type.
   /// In release mode (is_debug = false), emits nothing.
   fn generate_debug(&mut self, debug: &DebugStmt) {
+    self.begin_binary_format();
+    self.generate_debug_inner(debug);
+    self.end_binary_format();
+  }
+
+  fn generate_debug_inner(&mut self, debug: &DebugStmt) {
     if !self.is_debug {
       return;
     }
@@ -10874,10 +11389,11 @@ impl<'a> IrGenerator<'a> {
     // Compute the expression type and unit at compile time
     let expr_type = self.lookup_expr_type(&debug.value);
     let expr_unit = self.lookup_expr_unit(&debug.value);
-    let type_label = if expr_unit.is_empty() {
+    let bare_unit = Self::bare_unit_text(&expr_unit);
+    let type_label = if bare_unit.is_empty() {
       expr_type.clone()
     } else {
-      format!("{} in <{}>", expr_type, expr_unit)
+      format!("{} in {}", expr_type, bare_unit)
     };
 
     // Convert the expression type string to IrType for resolved type threading.
@@ -10967,6 +11483,31 @@ impl<'a> IrGenerator<'a> {
       } // end inner: variant type path
     }
 
+    // A lexicon's debug form uses the agreed non-JSON shape, with field
+    // metadata only for scalar values; composites keep their own typed shape
+    // (T-059, LDP-0005 §3.7).
+    if reference_lexicon_type_parts(&expr_type)
+      .or_else(|| lexicon_type_parts(&expr_type))
+      .is_some()
+    {
+      let (container, value_ty) = Self::unwrap_or_panic(
+        self.generate_lexicon_receiver(&debug.value, None),
+        "lexicon debug receiver",
+      );
+      let key_ty = IrType::struct_ref("text");
+      let lex = self.format_lexicon_value(container, &key_ty, &value_ty, &bare_unit, true);
+      let lex = self.as_text_value(lex);
+      let prefix =
+        self
+          .builder
+          .const_string(format!("{}DEBUG: {} = ", self.a_cyan(), debug.expr_text));
+      let suffix = self.debug_suffix_value(&debug.location, None);
+      let result = self.builder.concat(prefix, lex);
+      let result = self.builder.concat(result, suffix);
+      self.generate_output_text(result, false, self.diagnostic_dest());
+      return;
+    }
+
     // A dynamic array's debug form is §3.4's JSON: the element type and unit
     // appear once, with a `dimensions` list and the flat row-major values. A
     // reference reads through to its array target (LDP-0003 §3.1.4).
@@ -10985,7 +11526,7 @@ impl<'a> IrGenerator<'a> {
         Some(address) => address,
         None => ice!("an array operand has no storage to debug"),
       };
-      let json = self.format_dynamic_array_json(descriptor, element, rank, &expr_unit);
+      let json = self.format_dynamic_array_json(descriptor, element, rank, &bare_unit);
 
       let prefix = self.builder.const_string(format!(
         "{}DEBUG: {} = {}",
@@ -11006,7 +11547,8 @@ impl<'a> IrGenerator<'a> {
 
     // For composite (struct) types, generate JSON with type annotations directly
     // (bypass string embedding which omits types)
-    let is_composite = self.type_layouts.contains_key(&expr_type) && expr_type != "text";
+    let is_composite =
+      self.type_layouts.contains_key(&expr_type) && expr_type != "text" && expr_type != "binary";
 
     if is_composite {
       // Generate the value and get the struct value
@@ -11063,6 +11605,33 @@ impl<'a> IrGenerator<'a> {
   /// Shared implementation for stdout/stderr output.
   /// The string data and temporary newline allocas are freed after writing.
   fn generate_output(&mut self, expr: &Expr, inline: bool, dest: OutputDest) {
+    self.begin_binary_format();
+    self.generate_output_inner(expr, inline, dest);
+    self.end_binary_format();
+  }
+
+  fn generate_output_inner(&mut self, expr: &Expr, inline: bool, dest: OutputDest) {
+    // A lexicon renders as its agreed non-JSON shape (`{...}`), never as a raw
+    // descriptor value. Detection happens before expression generation so a
+    // stored, referenced, or rvalue lexicon all resolve to the same descriptor
+    // slot (LDP-0005 §3.7, T-059).
+    let output_type_str = self.lookup_expr_type(expr);
+    if reference_lexicon_type_parts(&output_type_str)
+      .or_else(|| lexicon_type_parts(&output_type_str))
+      .is_some()
+    {
+      let (container, value_ty) = Self::unwrap_or_panic(
+        self.generate_lexicon_receiver(expr, None),
+        "lexicon output receiver",
+      );
+      let key_ty = IrType::struct_ref("text");
+      let unit = Self::bare_unit_text(&self.lookup_expr_unit(expr));
+      let text = self.format_lexicon_value(container, &key_ty, &value_ty, &unit, false);
+      let text = self.as_text_value(text);
+      self.generate_output_text(text, inline, dest);
+      return;
+    }
+
     // `.dimensions` owns a fresh descriptor and payload; render it and release
     // the temporary, because nothing else will.
     if self.is_dimensions_expr(expr) {
@@ -11159,6 +11728,12 @@ impl<'a> IrGenerator<'a> {
           self.generate_output_text(text, inline, dest);
           return;
         }
+        IrType::Lexicon { key, value: inner } => {
+          let text = self.format_lexicon_value(value, key, inner, "", false);
+          let text = self.as_text_value(text);
+          self.generate_output_text(text, inline, dest);
+          return;
+        }
         other => {
           let loaded = self.load_reference_target(value, target.as_ref());
           (loaded, other.clone())
@@ -11166,6 +11741,44 @@ impl<'a> IrGenerator<'a> {
       },
       other => (value, other),
     };
+
+    // A binary value prints as a typed placeholder, never its internal
+    // descriptor or raw bytes (T-059).
+    if matches!(&value_type, IrType::Struct { name } if name == "binary") {
+      let label = self.format_binary_placeholder(value);
+      let label = self.as_text_value(label);
+      self.generate_output_text(label, inline, dest);
+      return;
+    }
+
+    // Composite and enum values render with the shared formatter instead of
+    // falling through to the scalar text path.
+    match &value_type {
+      IrType::Struct { name }
+        if name != "text"
+          && name != "binary"
+          && self.type_layouts.contains_key(name)
+          && !self.enum_types.contains(name) =>
+      {
+        let json = self.generate_struct_json(value, name, false);
+        let json = self.as_text_value(json);
+        self.generate_output_text(json, inline, dest);
+        return;
+      }
+      IrType::Struct { name } if self.enum_types.contains(name) => {
+        let enum_type = value_type.clone();
+        let enum_alloc = self.builder.alloca(enum_type);
+        self.builder.store(value, enum_alloc);
+        let dispatch_name = format!("__lale_enum_fmt_{}", name);
+        let formatted =
+          self
+            .builder
+            .call_named(&dispatch_name, vec![enum_alloc], IrType::struct_ref("text"));
+        self.generate_output_text(formatted, inline, dest);
+        return;
+      }
+      _ => {}
+    }
 
     // Extract ptr and bytes from the text value. For in-register structs
     // (e.g. const_string, build_text_value, fn return values), use
@@ -13772,7 +14385,7 @@ impl<'a> IrGenerator<'a> {
           Some(text) => text,
           // No fold is recorded when the analyzer did not visit this node;
           // fall back to the expression's recorded unit.
-          None => self.lookup_expr_unit(&unary.operand),
+          None => Self::bare_unit_text(&self.lookup_expr_unit(&unary.operand)),
         };
         self.builder.const_string(&unit_str)
       }
@@ -15003,6 +15616,13 @@ impl<'a> IrGenerator<'a> {
 
   /// Generate code for a string literal.
   fn generate_string_literal(&mut self, lit: &StringLiteral) -> ValueId {
+    self.begin_binary_format();
+    let result = self.generate_string_literal_inner(lit);
+    self.end_binary_format();
+    result
+  }
+
+  fn generate_string_literal_inner(&mut self, lit: &StringLiteral) -> ValueId {
     // Handle string embedded values by concatenating text and embedded expressions
     let mut parts_values = Vec::new();
 
@@ -15018,6 +15638,23 @@ impl<'a> IrGenerator<'a> {
           } else {
             Some(self.type_string_to_ir_type(&type_str))
           };
+
+          // A lexicon embedded in text uses the same non-JSON shape as `write`
+          // (T-059, LDP-0005 §3.7).
+          if reference_lexicon_type_parts(&type_str)
+            .or_else(|| lexicon_type_parts(&type_str))
+            .is_some()
+          {
+            let (container, value_ty) = Self::unwrap_or_panic(
+              self.generate_lexicon_receiver(expr, None),
+              "lexicon embedded receiver",
+            );
+            let key_ty = IrType::struct_ref("text");
+            let unit = Self::bare_unit_text(&self.lookup_expr_unit(expr));
+            let lex_str = self.format_lexicon_value(container, &key_ty, &value_ty, &unit, false);
+            parts_values.push(self.as_text_value(lex_str));
+            continue;
+          }
 
           // A dynamic array is rendered from its descriptor's storage: extents
           // are runtime facts, so formatting runs a real loop (§3.4). Resolve
@@ -17328,12 +17965,17 @@ impl<'a> IrGenerator<'a> {
     };
     let element_type_val = self.builder.const_string(element_type_name);
     self.concat_into(accumulator, element_type_val);
-    let unit_label = self.builder.const_string("\", \"unit\": \"");
-    self.concat_into(accumulator, unit_label);
-    let unit_val = self.builder.const_string(unit);
-    self.concat_into(accumulator, unit_val);
-    let dimensions_open = self.builder.const_string("\", \"dimensions\": [");
-    self.concat_into(accumulator, dimensions_open);
+    if unit.is_empty() {
+      let dimensions_open = self.builder.const_string("\", \"dimensions\": [");
+      self.concat_into(accumulator, dimensions_open);
+    } else {
+      let unit_label = self.builder.const_string("\", \"unit\": \"");
+      self.concat_into(accumulator, unit_label);
+      let unit_val = self.builder.const_string(Self::bare_unit_text(unit));
+      self.concat_into(accumulator, unit_val);
+      let dimensions_open = self.builder.const_string("\", \"dimensions\": [");
+      self.concat_into(accumulator, dimensions_open);
+    }
     for (dimension, count) in counts.iter().enumerate() {
       if dimension > 0 {
         let separator = self.builder.const_string(", ");
@@ -17649,6 +18291,310 @@ impl<'a> IrGenerator<'a> {
     self.builder.store(combined, accumulator);
   }
 
+  /// Normalise a formatter result (an in-register `text` value or a pointer to
+  /// one stored in a temporary slot) into an in-register `text` value.
+  fn as_text_value(&mut self, value: ValueId) -> ValueId {
+    match self.get_value_type(value) {
+      IrType::Struct { ref name } if name == "text" => value,
+      IrType::Ptr(inner) if matches!(inner.as_ref(), IrType::Struct { name } if name == "text") => {
+        self.builder.load(value, IrType::struct_ref("text"))
+      }
+      _ => value,
+    }
+  }
+
+  /// Copy a text value and wrap it in double quotes, returning fresh owned text.
+  fn format_quoted_text_copy(&mut self, value: ValueId) -> ValueId {
+    let copied = self.builder.copy_text(value);
+    let open = self.builder.const_string("\"");
+    let close = self.builder.const_string("\"");
+    let with_open = self.builder.concat(open, copied);
+    self.builder.concat(with_open, close)
+  }
+
+  /// Wrap a formatted value in the debug field object
+  /// `{"value": ..., "type": "T", "unit": "U"}`. The unit key is omitted
+  /// when `unit` is empty (T-059).
+  fn wrap_debug_value(&mut self, value: ValueId, type_name: &str, unit: &str) -> ValueId {
+    let open = self.builder.const_string("{\"value\": ");
+    let bold_on = self.builder.const_string(self.a_bold());
+    let bold_off = self.builder.const_string(self.a_rst_bold());
+    let type_label = self
+      .builder
+      .const_string(format!(", \"type\": \"{type_name}\""));
+    let unit_part = if unit.is_empty() {
+      String::new()
+    } else {
+      format!(", \"unit\": \"{unit}\"")
+    };
+    let unit_label = self.builder.const_string(unit_part);
+    let close = self.builder.const_string("}");
+    let result = self.builder.concat(open, bold_on);
+    let result = self.builder.concat(result, value);
+    let result = self.builder.concat(result, bold_off);
+    let result = self.builder.concat(result, type_label);
+    let result = self.builder.concat(result, unit_label);
+    self.builder.concat(result, close)
+  }
+
+  /// Format a value for composite or lexicon output as fresh owned `text`.
+  ///
+  /// In `write` mode (`include_types = false`) the result is values-only and
+  /// text is quoted when `quote_text` is set. In `debug` mode the result carries
+  /// the `"value"`/`"type"`/`"unit"` wrapper for scalars, while composite
+  /// values keep their own typed shape (T-059).
+  fn format_value_piece(
+    &mut self,
+    value: ValueId,
+    ty: &IrType,
+    unit: &str,
+    include_types: bool,
+    quote_text: bool,
+  ) -> ValueId {
+    let bare_unit = Self::bare_unit_text(unit);
+    match ty {
+      IrType::Struct { name } if name == "text" => {
+        let text = if quote_text {
+          self.format_quoted_text_copy(value)
+        } else {
+          self.builder.copy_text(value)
+        };
+        let text = self.as_text_value(text);
+        if include_types {
+          self.wrap_debug_value(text, "text", &bare_unit)
+        } else {
+          text
+        }
+      }
+      IrType::Struct { name } if name == "binary" => {
+        let label = self.format_binary_placeholder(value);
+        if include_types {
+          self.wrap_debug_value(label, "binary", &bare_unit)
+        } else {
+          label
+        }
+      }
+      IrType::Struct { name } if self.enum_types.contains(name) || name.contains("__") => {
+        let enum_alloc = self.builder.alloca(ty.clone());
+        self.builder.store(value, enum_alloc);
+        let dispatch_name = format!("__lale_enum_fmt_{}", name);
+        let formatted =
+          self
+            .builder
+            .call_named(&dispatch_name, vec![enum_alloc], IrType::struct_ref("text"));
+        if include_types {
+          self.wrap_debug_value(formatted, &self.ir_type_to_type_name_string(ty), &bare_unit)
+        } else {
+          formatted
+        }
+      }
+      IrType::Struct { name } if self.type_layouts.contains_key(name) && name != "text" => {
+        self.generate_struct_json(value, name, include_types)
+      }
+      IrType::Lexicon { key, value: inner } => {
+        let container = self.lexicon_container_pointer(value, ty);
+        self.format_lexicon_value(container, key, inner, "", include_types)
+      }
+      IrType::DynamicArray { element, rank } => {
+        let address = if matches!(self.get_value_type(value), IrType::Ptr(_)) {
+          value
+        } else {
+          let slot = self.builder.alloca(ty.clone());
+          self.builder.store(value, slot);
+          slot
+        };
+        if include_types {
+          self.format_dynamic_array_json(address, element, *rank, &bare_unit)
+        } else {
+          self.format_dynamic_array_value(address, element, *rank)
+        }
+      }
+      IrType::Array { .. } => {
+        let dims = Self::array_dimensions_from_ir_type(ty);
+        let element = Self::innermost_array_element(ty);
+        let mut cursor = 0i64;
+        let formatted = self.format_fixed_array_value(value, &dims, &element, &mut cursor);
+        if include_types {
+          self.wrap_debug_value(formatted, &self.ir_type_to_type_name_string(ty), &bare_unit)
+        } else {
+          formatted
+        }
+      }
+      IrType::Optional(inner) => {
+        let result = self.builder.alloca(IrType::struct_ref("text"));
+        let struct_name = self.ensure_optional_struct(inner);
+        let present = self
+          .builder
+          .extract_field(value, &struct_name, 0, IrType::Bool);
+        let present_block = self.builder.create_block("fmt.optional.present");
+        let absent_block = self.builder.create_block("fmt.optional.absent");
+        let done = self.builder.create_block("fmt.optional.done");
+        self.builder.cond_br(present, present_block, absent_block);
+        self.builder.position_at(present_block);
+        let payload = self
+          .builder
+          .extract_field(value, &struct_name, 1, (**inner).clone());
+        let inner_text = self.format_value_piece(payload, inner, &bare_unit, false, quote_text);
+        let inner_text = self.as_text_value(inner_text);
+        self.builder.store(inner_text, result);
+        self.builder.br(done);
+        self.builder.position_at(absent_block);
+        let absent = self.builder.const_string("nothing");
+        self.builder.store(absent, result);
+        self.builder.br(done);
+        self.builder.position_at(done);
+        let text = self.builder.load(result, IrType::struct_ref("text"));
+        if include_types {
+          let type_name = format!("{}?", self.ir_type_to_type_name_string(inner));
+          self.wrap_debug_value(text, &type_name, &bare_unit)
+        } else {
+          text
+        }
+      }
+      IrType::Reference { target } => {
+        let loaded = self.load_reference_target(value, target.as_ref());
+        self.format_value_piece(loaded, target, &bare_unit, include_types, quote_text)
+      }
+      IrType::Void => self.builder.const_string("nothing"),
+      _ => {
+        let text = self.value_to_text_ptr(value, ty, false);
+        let text = self.as_text_value(text);
+        if include_types {
+          let type_name = self.ir_type_to_type_name_string(ty);
+          self.wrap_debug_value(text, &type_name, &bare_unit)
+        } else {
+          text
+        }
+      }
+    }
+  }
+
+  /// Destroy the deep copies `LexiconEntryAt` returns for one traversal slot.
+  fn emit_entry_temp_destroy(&mut self, value: ValueId, ty: &IrType) {
+    if self.type_owns_dynamic_array(ty) {
+      self.emit_register_value_destroy(value, ty);
+    }
+    if self.type_owns_heap_data(ty) {
+      self.emit_register_text_destroy(value, ty);
+    }
+  }
+
+  /// Format a lexicon descriptor as the agreed non-JSON shape:
+  /// text-keyed entries use `"key": value`; a non-text key uses the pair form
+  /// `key => value`; empty lexicons print `{}`. Entries appear in insertion
+  /// order and dead slots are skipped (T-059, LDP-0005 §3.5).
+  fn format_lexicon_value(
+    &mut self,
+    container: ValueId,
+    key_ty: &IrType,
+    value_ty: &IrType,
+    value_unit: &str,
+    include_types: bool,
+  ) -> ValueId {
+    let key_ty = key_ty.clone();
+    let value_ty = value_ty.clone();
+    let accumulator = self.builder.alloca(IrType::struct_ref("text"));
+    let open = if include_types {
+      format!("{}{{", self.a_rst_bold())
+    } else {
+      "{".to_string()
+    };
+    let seed = self.builder.const_string(open);
+    self.builder.store(seed, accumulator);
+
+    let used = self.builder.lexicon_slot_count(container);
+    let zero = self.builder.const_uint(IrType::U64, 0);
+    let one = self.builder.const_uint(IrType::U64, 1);
+    let slot_alloc = self.builder.alloca(IrType::U64);
+    self.builder.store(zero, slot_alloc);
+    let first_alloc = self.builder.alloca(IrType::Bool);
+    let initial_first = self.builder.const_bool(true);
+    self.builder.store(initial_first, first_alloc);
+
+    let header = self.builder.create_block("lexfmt.header");
+    let body = self.builder.create_block("lexfmt.body");
+    let alive = self.builder.create_block("lexfmt.alive");
+    let first = self.builder.create_block("lexfmt.first");
+    let separator = self.builder.create_block("lexfmt.separator");
+    let entry_block = self.builder.create_block("lexfmt.entry");
+    let next = self.builder.create_block("lexfmt.next");
+    let increment = self.builder.create_block("lexfmt.increment");
+    let exit = self.builder.create_block("lexfmt.exit");
+
+    self.builder.br(header);
+    self.builder.position_at(header);
+    let slot = self.builder.load(slot_alloc, IrType::U64);
+    let more = self.builder.lt(slot, used);
+    self.builder.cond_br(more, body, exit);
+
+    self.builder.position_at(body);
+    let entry = self
+      .builder
+      .lexicon_entry_at(container, slot, value_ty.clone());
+    let is_alive = self
+      .builder
+      .extract_field(entry, "lexicon_entry", 0, IrType::Bool);
+    self.builder.cond_br(is_alive, alive, next);
+
+    self.builder.position_at(alive);
+    let key = self
+      .builder
+      .extract_field(entry, "lexicon_entry", 1, key_ty.clone());
+    let value = self
+      .builder
+      .extract_field(entry, "lexicon_entry", 2, value_ty.clone());
+    let is_first = self.builder.load(first_alloc, IrType::Bool);
+    self.builder.cond_br(is_first, first, separator);
+
+    self.builder.position_at(first);
+    let not_first = self.builder.const_bool(false);
+    self.builder.store(not_first, first_alloc);
+    self.builder.br(entry_block);
+
+    self.builder.position_at(separator);
+    let sep = self.builder.const_string(", ");
+    self.concat_into(accumulator, sep);
+    self.builder.br(entry_block);
+
+    self.builder.position_at(entry_block);
+    let key_is_text = matches!(&key_ty, IrType::Struct { name } if name == "text");
+    if key_is_text {
+      let quote_open = self.builder.const_string("\"");
+      self.concat_into(accumulator, quote_open);
+      let key_copy = self.builder.copy_text(key);
+      let key_copy = self.as_text_value(key_copy);
+      self.concat_into(accumulator, key_copy);
+      let key_close = self.builder.const_string("\": ");
+      self.concat_into(accumulator, key_close);
+    } else {
+      let key_text = self.format_value_piece(key, &key_ty, "", false, false);
+      let key_text = self.as_text_value(key_text);
+      self.concat_into(accumulator, key_text);
+      let arrow = self.builder.const_string(" => ");
+      self.concat_into(accumulator, arrow);
+    }
+    let value_text = self.format_value_piece(value, &value_ty, value_unit, include_types, true);
+    let value_text = self.as_text_value(value_text);
+    self.concat_into(accumulator, value_text);
+    self.emit_entry_temp_destroy(key, &key_ty);
+    self.emit_entry_temp_destroy(value, &value_ty);
+    self.builder.br(increment);
+
+    self.builder.position_at(next);
+    self.builder.br(increment);
+
+    self.builder.position_at(increment);
+    let current = self.builder.load(slot_alloc, IrType::U64);
+    let following = self.builder.add(current, one, IrType::U64);
+    self.builder.store(following, slot_alloc);
+    self.builder.br(header);
+
+    self.builder.position_at(exit);
+    let close = self.builder.const_string("}");
+    self.concat_into(accumulator, close);
+    self.builder.load(accumulator, IrType::struct_ref("text"))
+  }
+
   /// Generate a JSON representation of a struct value.
   /// Used for both debug output and string embedding.
   /// `include_types`: if true, adds "type" annotation per field (for debug).
@@ -17660,26 +18606,20 @@ impl<'a> IrGenerator<'a> {
   ) -> ValueId {
     let layout = match self.type_layouts.get(type_name) {
       Some(l) => l.clone(),
-      None => {
-        let empty = self.builder.const_string("?");
-        let alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(empty, alloc);
-        return alloc;
-      }
+      None => return self.builder.const_string("?"),
     };
 
-    // Build: {"TypeName": {"field1": {...}, "field2": {...}}}
-    // When include_types (debug mode), start with a color reset to cancel any outer
-    // bold before structural text, keeping only values bold via per-field markers.
+    // Correct documented shape: `{"TypeName": {"field": value, ...}}` for
+    // `write` and `{"TypeName": {"field": {"value": ..., "type": ...}}}`
+    // for `debug` (T-059).
+    let accumulator = self.builder.alloca(IrType::struct_ref("text"));
     let open_str = if include_types {
       format!("{}{{\"{}\": {{", self.a_rst_bold(), type_name)
     } else {
       format!("{{\"{}\": {{", type_name)
     };
-    let open = self.builder.const_string(&open_str);
-    let open_alloc = self.builder.alloca(IrType::struct_ref("text"));
-    self.builder.store(open, open_alloc);
-    let mut result = open_alloc;
+    let open = self.builder.const_string(open_str);
+    self.builder.store(open, accumulator);
 
     for (idx, ((field_name, field_type), field_unit)) in layout
       .field_names
@@ -17689,133 +18629,42 @@ impl<'a> IrGenerator<'a> {
       .enumerate()
     {
       if idx > 0 {
-        let sep = self.builder.const_string(", ");
-        let sep_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(sep, sep_alloc);
-        result = self.builder.concat(result, sep_alloc);
+        let separator = self.builder.const_string(", ");
+        self.concat_into(accumulator, separator);
       }
+      let field_label = self.builder.const_string(format!("\"{}\": ", field_name));
+      self.concat_into(accumulator, field_label);
 
       let field_value =
         self
           .builder
           .extract_field(struct_value, type_name, idx as u32, field_type.clone());
-
-      // Build the field JSON: {"fieldName": {"value": ..., ...}}
-      let field_open = self
-        .builder
-        .const_string(format!("{{\"{}\": {{", field_name));
-      let field_open_alloc = self.builder.alloca(IrType::struct_ref("text"));
-      self.builder.store(field_open, field_open_alloc);
-      result = self.builder.concat(result, field_open_alloc);
-
-      // "value": <formatted>
-      let value_label = self.builder.const_string("\"value\": ");
-      let value_label_alloc = self.builder.alloca(IrType::struct_ref("text"));
-      self.builder.store(value_label, value_label_alloc);
-      result = self.builder.concat(result, value_label_alloc);
-
-      // Format the field value based on its type
-      let formatted_val = if let IrType::Struct { name } = field_type {
-        if name == "text" {
-          // String field: wrap the text value in quotes
-          let quote_open = self.builder.const_string("\"");
-          let quote_open_alloc = self.builder.alloca(IrType::struct_ref("text"));
-          self.builder.store(quote_open, quote_open_alloc);
-          // Deep-copy the field's data so concat frees the copy, not the
-          // live field value stored in the parent struct.
-          let field_copy = self.builder.copy_text(field_value);
-          let str_alloc = self.builder.alloca(IrType::struct_ref("text"));
-          self.builder.store(field_copy, str_alloc);
-          let quote_close = self.builder.const_string("\"");
-          let quote_close_alloc = self.builder.alloca(IrType::struct_ref("text"));
-          self.builder.store(quote_close, quote_close_alloc);
-          let with_open = self.builder.concat(quote_open_alloc, str_alloc);
-          self.builder.concat(with_open, quote_close_alloc)
-        } else if self.enum_types.contains(name) || self.type_layouts.contains_key(name) {
-          // Nested composite type: recurse
-          self.generate_struct_json(field_value, name, include_types)
-        } else {
-          self.value_to_text_ptr(field_value, field_type, include_types)
-        }
-      } else {
-        self.value_to_text_ptr(field_value, field_type, include_types)
+      let unit = match field_unit {
+        Some(raw) => Self::bare_unit_text(raw),
+        None => String::new(),
       };
 
-      // In debug mode, wrap only the data value with bold markers so
-      // structural JSON (field names, brackets) stays non-bold cyan.
-      if include_types {
-        let bold_on = self.builder.const_string(self.a_bold());
-        let bold_on_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(bold_on, bold_on_alloc);
-        result = self.builder.concat(result, bold_on_alloc);
-        result = self.builder.concat(result, formatted_val);
-        let bold_off = self.builder.const_string(self.a_rst_bold());
-        let bold_off_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(bold_off, bold_off_alloc);
-        result = self.builder.concat(result, bold_off_alloc);
+      // A nested user struct keeps its own typed shape; in debug the outer
+      // field wrapper adds its value/type metadata.
+      let formatted = if include_types
+        && let IrType::Struct { name } = field_type
+        && self.type_layouts.contains_key(name)
+        && name != "text"
+        && name != "binary"
+        && !self.enum_types.contains(name)
+      {
+        let inner = self.generate_struct_json(field_value, name, true);
+        self.wrap_debug_value(inner, name, &unit)
       } else {
-        result = self.builder.concat(result, formatted_val);
-      }
-
-      // "type": "..." (debug only)
-      if include_types {
-        let type_sep = self.builder.const_string(", ");
-        let type_sep_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(type_sep, type_sep_alloc);
-        result = self.builder.concat(result, type_sep_alloc);
-
-        let type_label = self.builder.const_string("\"type\": \"");
-        let type_label_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(type_label, type_label_alloc);
-        result = self.builder.concat(result, type_label_alloc);
-
-        let type_name_str = self.ir_type_to_type_name_string(field_type);
-        let type_val = self.builder.const_string(&type_name_str);
-        let type_val_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(type_val, type_val_alloc);
-        result = self.builder.concat(result, type_val_alloc);
-
-        let type_close = self.builder.const_string("\"");
-        let type_close_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(type_close, type_close_alloc);
-        result = self.builder.concat(result, type_close_alloc);
-      }
-
-      // "unit": "..." (if present, both modes)
-      if let Some(unit_str) = field_unit {
-        let unit_sep = self.builder.const_string(", ");
-        let unit_sep_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(unit_sep, unit_sep_alloc);
-        result = self.builder.concat(result, unit_sep_alloc);
-
-        let unit_label = self.builder.const_string("\"unit\": \"");
-        let unit_label_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(unit_label, unit_label_alloc);
-        result = self.builder.concat(result, unit_label_alloc);
-
-        let unit_val = self.builder.const_string(unit_str);
-        let unit_val_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(unit_val, unit_val_alloc);
-        result = self.builder.concat(result, unit_val_alloc);
-
-        let unit_close = self.builder.const_string("\"");
-        let unit_close_alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(unit_close, unit_close_alloc);
-        result = self.builder.concat(result, unit_close_alloc);
-      }
-
-      // Close the field object: }}
-      let field_close = self.builder.const_string("}}");
-      let field_close_alloc = self.builder.alloca(IrType::struct_ref("text"));
-      self.builder.store(field_close, field_close_alloc);
-      result = self.builder.concat(result, field_close_alloc);
+        self.format_value_piece(field_value, field_type, &unit, include_types, true)
+      };
+      let formatted = self.as_text_value(formatted);
+      self.concat_into(accumulator, formatted);
     }
 
-    // Close the type and outer object: }}
-    let type_close = self.builder.const_string("}}");
-    let type_close_alloc = self.builder.alloca(IrType::struct_ref("text"));
-    self.builder.store(type_close, type_close_alloc);
-    self.builder.concat(result, type_close_alloc)
+    let close = self.builder.const_string("}}");
+    self.concat_into(accumulator, close);
+    self.builder.load(accumulator, IrType::struct_ref("text"))
   }
 
   /// Convert an IR value to a Ptr(str) for string concatenation.
@@ -17832,6 +18681,12 @@ impl<'a> IrGenerator<'a> {
         self.builder.store(value, alloc);
         alloc
       }
+      IrType::Struct { name } if name == "binary" => self.format_binary_placeholder(value),
+      IrType::Lexicon { key, value: inner } => {
+        let container = self.lexicon_container_pointer(value, value_type);
+        self.format_lexicon_value(container, key, inner, "", include_types)
+      }
+      IrType::Optional(_) => self.format_value_piece(value, value_type, "", include_types, false),
       IrType::Ptr(_) => value,
       IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 => {
         let text_val = self.call_int_to_str(value, value_type, false);

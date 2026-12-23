@@ -778,9 +778,9 @@ pub struct SemanticAnalyzer<'a> {
   /// Current type context for assignment checking (used for literal type inference)
   current_assignment_type: Option<String>,
   /// Declared unit context for the expression being checked (a declaration
-  /// annotation). Lexicon literal entry units are checked against it so every
-  /// entry carries the declared unit, not only the first (LDP-0005 §2,
-  /// criterion 20).
+  /// annotation or a lexicon assignment target). Lexicon literal entry units
+  /// are checked against it so every entry carries the declared unit, not only
+  /// the first (LDP-0005 §2, criterion 20).
   current_assignment_unit: Option<ExprUnit>,
   /// T? variables defined in the current function scope (name → definition location).
   /// Used to detect unchecked optional values — variables of type T? that are never
@@ -8226,12 +8226,17 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         other => other,
       }
     };
+    let lexicon_target = target_context.as_deref().is_some_and(is_lexicon_type_str);
     let old_context = self.current_assignment_type.take();
-    if target_context.as_deref().is_some_and(is_lexicon_type_str) {
+    let old_unit_context = self.current_assignment_unit.take();
+    if lexicon_target {
+      let target_name = assign.target.node.first().map_or("", |s| s.as_str());
+      self.current_assignment_unit = Some(self.symbols.lookup_var_unit(target_name));
       self.current_assignment_type = target_context;
     }
     self.visit_expr(&assign.value);
     self.current_assignment_type = old_context;
+    self.current_assignment_unit = old_unit_context;
 
     for index in &assign.indices {
       self.visit_expr(index);
@@ -8734,7 +8739,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
 
     let target_unit = self.symbols.lookup_var_unit(target_name);
-    let value_unit = self.expr_unit(&assign.value);
+    // A lexicon literal assigns the target's declared unit as a whole; its
+    // entries were unit-checked against that context by `visit_lexicon_literal`.
+    let value_unit =
+      if is_lexicon_type_str(&target_type) && matches!(&assign.value, Expr::LexiconLiteral(_)) {
+        target_unit.clone()
+      } else {
+        self.expr_unit(&assign.value)
+      };
 
     // For assignment, allow inferring unit if target has Unknown unit
     if target_unit.is_unknown() && !value_unit.is_unknown() {
@@ -11446,15 +11458,17 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             symbol
               .and_then(|symbol| symbol.physical_unit.clone())
               .map(|unit| {
-                // A declared unit is stored with its brackets; an inferred
-                // dimensionless unit is stored as `1`. Report both in the
-                // canonical `<unit>` form.
-                if unit.is_empty() {
+                // Output uses bare unit text (T-059): a declared unit stored as
+                // `<m>` reports `m`; an inferred dimensionless unit reports `1`.
+                let trimmed = unit.trim();
+                if trimmed.is_empty() {
                   String::new()
-                } else if unit.starts_with('<') {
-                  unit
+                } else if let Some(inner) = trimmed.strip_prefix('<')
+                  && let Some(bare) = inner.strip_suffix('>')
+                {
+                  bare.to_string()
                 } else {
-                  format!("<{unit}>")
+                  trimmed.to_string()
                 }
               })
           }
@@ -11463,7 +11477,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         let text = match recorded {
           Some(text) => text,
           None => match self.expr_unit(&un.operand) {
-            ExprUnit::Unit(unit) => format!("<{unit}>"),
+            ExprUnit::Unit(unit) => unit.to_string(),
             ExprUnit::Unitless | ExprUnit::Unknown => String::new(),
           },
         };
@@ -11827,22 +11841,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       .and_then(lexicon_type_parts)
       .map(|(_, value)| value.to_string());
     // Every entry carries the lexicon's unit, not only the first (LDP-0005 §2,
-    // criterion 20). A declaration unit is the authoritative context; without
-    // one, the first concrete entry unit fixes the literal's unit.
-    let declared_unit = match &self.current_assignment_unit {
-      Some(unit @ ExprUnit::Unit(_)) => Some(unit.clone()),
-      _ => None,
-    };
-    let has_declared_unit = declared_unit.is_some();
-    let reference_unit = match &declared_unit {
-      Some(unit) => Some(unit.clone()),
-      None => lit.entries.iter().find_map(|entry| {
-        let unit = self.expr_unit(&entry.value);
-        matches!(unit, ExprUnit::Unit(_)).then_some(unit)
-      }),
+    // criterion 20). The declared/context unit is the only authority: a
+    // unit-bearing entry is rejected when the lexicon value type is unitless or
+    // carries a different unit; unitless entries adopt the declared unit.
+    let reference_unit = match &self.current_assignment_unit {
+      Some(unit) => unit.clone(),
+      None => ExprUnit::Unitless,
     };
     let mut seen_keys: Vec<String> = Vec::new();
-    for (entry_index, entry) in lit.entries.iter().enumerate() {
+    for entry in lit.entries.iter() {
       self.visit_expr(&entry.key);
       // Visit the value with this lexicon's value type as the assignment
       // context, so a nested literal (a lexicon of lexicons) checks its entries
@@ -11880,25 +11887,25 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         }
       }
 
-      if let Some(reference) = &reference_unit {
-        let entry_unit = self.expr_unit(&entry.value);
-        // A unitless (bare literal) or unknown entry is accepted and adopts the
-        // lexicon's unit. The first entry's mismatch with a declaration unit is
-        // already reported by the declaration's own unit check.
-        if matches!(entry_unit, ExprUnit::Unit(_))
-          && !ExprUnit::same_unit(reference, &entry_unit)
-          && !(entry_index == 0 && has_declared_unit)
-        {
-          self.add_error(
-            format!(
-              "Unit mismatch in lexicon literal entry: entry has {} but the lexicon value \
-               unit is {}",
-              entry_unit.display(),
-              reference.display()
-            ),
-            &entry.location,
-          );
-        }
+      let entry_unit = self.expr_unit(&entry.value);
+      // A unitless (bare literal) or unknown entry is accepted and adopts the
+      // lexicon's declared unit. A unit-bearing entry must match that declared
+      // unit; when the lexicon value type is unitless it is a compile-time error.
+      if matches!(entry_unit, ExprUnit::Unit(_))
+        && !ExprUnit::same_unit(&reference_unit, &entry_unit)
+      {
+        self.add_error(
+          format!(
+            "Unit mismatch in lexicon literal entry: entry has {} but the lexicon value \
+             unit is {}. A lexicon has one value type, so all entries share the same unit. \
+             Declare the unit on the lexicon value type (`lexicon of text to T in <...>`) so \
+             every entry carries it, or remove the unit from this entry. For entries that \
+             genuinely need different units, define a new `type` with one field per quantity.",
+            entry_unit.display(),
+            reference_unit.display()
+          ),
+          &entry.location,
+        );
       }
 
       if let Some(text) = self.constant_text_expression(&entry.key) {

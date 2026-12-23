@@ -354,7 +354,7 @@ write "values unit={#unit of p.values}"
   let (stdout, stderr) = run_interpreter_with_stderr(code);
   assert_eq!(
     stdout.trim(),
-    "mass unit=<kg>\nvalues unit=",
+    "mass unit=kg\nvalues unit=",
     "stderr: {stderr}"
   );
 }

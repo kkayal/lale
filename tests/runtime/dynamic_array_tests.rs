@@ -947,7 +947,7 @@ check()
     "debug writes to stderr; stdout: {stdout}"
   );
   assert!(
-    stderr.contains(r#"{"type": "i32", "unit": "", "dimensions": [3], "values": [1, 2, 3]}"#),
+    stderr.contains(r#"{"type": "i32", "dimensions": [3], "values": [1, 2, 3]}"#),
     "expected the §3.4 JSON form, got: {stderr}"
   );
   assert!(
@@ -982,15 +982,11 @@ check()
   assert!(success, "program failed: {stderr}");
   assert!(stdout.is_empty(), "debug writes to stderr: {stdout}");
   assert!(
-    stderr.contains(
-      r#"DEBUG: b.xs = {"type": "i32", "unit": "", "dimensions": [2], "values": [1, 2]}"#
-    ),
+    stderr.contains(r#"DEBUG: b.xs = {"type": "i32", "dimensions": [2], "values": [1, 2]}"#),
     "field array debug form: {stderr}"
   );
   assert!(
-    stderr.contains(
-      r#"DEBUG: make() = {"type": "i32", "unit": "", "dimensions": [2], "values": [4, 5]}"#
-    ),
+    stderr.contains(r#"DEBUG: make() = {"type": "i32", "dimensions": [2], "values": [4, 5]}"#),
     "rvalue array debug form: {stderr}"
   );
   assert!(
@@ -3497,7 +3493,7 @@ check()
   let (_stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
   assert!(
-    stderr.contains("DEBUG: xs.elements = 3 as u64 in <elements>"),
+    stderr.contains("DEBUG: xs.elements = 3 as u64 in elements"),
     "expected the element-count unit, got: {stderr}"
   );
   assert!(

@@ -690,7 +690,7 @@ decl_symbol = { kw_decl ~ ms_ln ~ single_identifier ~
 var = {
   statement_comments ~
   ((kw_export | kw_import) ~ ms_ln)? ~ var_symbol ~
-  (os ~ "=" ~ os ~ expression)? ~
+  (os ~ "=" ~ os_ln ~ expression)? ~
   (info)?
 
 }

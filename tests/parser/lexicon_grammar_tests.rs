@@ -149,6 +149,20 @@ fn ref_of_lexicon_parses_for_semantic_rejection() {
 // ==================== LEXICON LITERAL ====================
 
 #[test]
+fn var_initializer_lexicon_literal_may_start_on_next_line() {
+  assert!(parses_fully(
+    Rule::program,
+    r#"var abbreviations as lexicon of text to text =
+{
+    "IETF": "Internet Engineering Task Force",
+    "QoS": "Quality of Service",
+    "RTFM": "Read the field manual",
+}
+"#
+  ));
+}
+
+#[test]
 fn lexicon_literal_forms_parse() {
   assert!(parses_fully(Rule::expression, "{}"));
   assert!(parses_fully(Rule::expression, "{ \"a\": \"b\" }"));

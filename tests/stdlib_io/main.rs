@@ -8,5 +8,6 @@ mod file_io_facade_tests;
 mod file_io_integration_tests;
 mod integration_write_test;
 mod io_tests;
+mod lexicon_output_tests;
 mod string_and_global_tests;
 mod string_embedding_constants_tests;

@@ -113,9 +113,17 @@ fn test_struct_with_units() {
   let code = "type Measurement\n  value as f64 in <m>\n  tolerance as f64 in <mm>\nend type\nvar m = Measurement(5.0 <m>, 0.1 <mm>)\ndebug m\n";
   let out = run_lale(code);
   let stderr = String::from_utf8_lossy(&out.stderr);
-  // The unit is stored with angle brackets: "<m>", "<mm>"
-  assert!(stderr.contains("<m>"), "Missing unit <m>: {}", stderr);
-  assert!(stderr.contains("<mm>"), "Missing unit <mm>: {}", stderr);
+  // Output uses bare unit text (T-059): "m", "mm"
+  assert!(
+    stderr.contains("\"unit\": \"m\""),
+    "Missing unit m: {}",
+    stderr
+  );
+  assert!(
+    stderr.contains("\"unit\": \"mm\""),
+    "Missing unit mm: {}",
+    stderr
+  );
   assert!(out.status.success());
 }
 

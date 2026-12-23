@@ -49,7 +49,7 @@ check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "<m>\n<m>", "stderr: {stderr}");
+  assert_eq!(stdout.trim(), "m\nm", "stderr: {stderr}");
 }
 
 /// Arithmetic and powers fold through `UnitComputer`, not through a symbol
@@ -69,7 +69,7 @@ check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "<m/s>\n<m²>\n<m²>", "stderr: {stderr}");
+  assert_eq!(stdout.trim(), "m/s\nm²\nm²", "stderr: {stderr}");
 }
 
 /// A declared field unit and a function's declared return unit resolve.
@@ -96,7 +96,7 @@ check()
 "#;
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
-  assert_eq!(stdout.trim(), "<s>\n<m/s>", "stderr: {stderr}");
+  assert_eq!(stdout.trim(), "s\nm/s", "stderr: {stderr}");
 }
 
 /// A unitless operand yields the empty text, as `#unit of` always has.
@@ -142,7 +142,7 @@ check()
   assert!(success, "program failed: {stderr}");
   assert_eq!(
     stdout.trim(),
-    "<K³>\n<K>\n0",
+    "K³\nK\n0",
     "the determinant and the call must not run: {stderr}"
   );
 }

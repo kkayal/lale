@@ -1470,7 +1470,12 @@ var groups2 as lexicon of text to lexicon of text to i64 = groups
   unit (they are lookup identities, not quantities). Numeric literals in the
   lexicon's context take the declared unit; a value expression of an incompatible
   unit is a compile-time error; reads yield an optional of the unit-bearing type;
-  and the traversal's value variable is inferred with that unit.
+  and the traversal's value variable is inferred with that unit. Unitless entries
+  in a literal adopt the declared unit. When the declaration omits `in <unit>`,
+  the lexicon value type is unitless and every entry must be unitless; a
+  unit-bearing entry is a compile-time unit error. For example,
+  `lexicon of text to i64` with entries `1` and `5 <s>` is rejected — declare
+  `lexicon of text to i64 in <s>` instead.
 - **Optional values are not flattened.** `lexicon of text to text?` stores an
   optional in each entry, so reading it produces a nested optional `text??` (see
   [Optional Types](#optional-types)).
@@ -1967,6 +1972,31 @@ binary record, a pointer plus count, or any encoding of your choosing), and
 pass that explicitly. The encoding is a library matter, not part of the built-in
 type's contract. See
 [C Foreign Function Interface (FFI)](#c-foreign-function-interface-ffi).
+
+##### Output and Debugging
+
+`write` (and string embedding) renders a lexicon as a values-only map: text-keyed
+levels use `"key": value`, nested lexicons recurse, and an empty lexicon is
+`{}`. A non-text key (reserved for a future key type) would use the pair form
+`key => value`. `debug` uses the same shape, adding `type` and optional bare
+`unit` metadata for scalar values, and it keeps the metadata on struct fields.
+
+```lale
+var abbreviations as lexicon of text to text =
+{
+    "IETF": "Internet Engineering Task Force",
+    "QoS": "Quality of Service",
+}
+write abbreviations
+// {"IETF": "Internet Engineering Task Force", "QoS": "Quality of Service"}
+```
+
+`write` prints values only — no type and no unit. `debug` prints bare units
+(`"unit": "°C"`, not `"<°C>"`) and omits `"unit"` when a value has none.
+Binary values anywhere in formatted output print as a typed placeholder such as
+`binary object 1 (4 bytes)`: the number is assigned per printed value in
+first-encounter order, equal contents share a label, and the numbering resets
+for each print.
 
 ##### Lexicon Performance and Memory
 
@@ -4516,7 +4546,7 @@ error — bind it to a declared variable (or write `1 as i32`) first.
 var x as i32 = 42
 write #type of x      // "i32"
 write size of x       // 4
-write #unit of speed  // "m/s"
+write #unit of speed  // m/s
 
 var xs as array of i32 = [10, 20, 30]
 write xs.elements     // 3
@@ -5157,7 +5187,7 @@ Cannot access private field 'key' of type 'Secure' from outside its defining mod
 
 ### Composite Type Formatting
 
-Struct types use JSON for both `debug` and embedded values. In `debug`, each field includes `"type"` and optional `"unit"` annotations. In `write`/embedded values, fields contain only `"value"` (and `"unit"` if present):
+Struct types use JSON-shaped output for both `debug` and `write`/embedded values. In `debug`, each field is `{"value": ..., "type": ..., "unit": ...}`; the `"unit"` key is omitted when the field has no unit, and units are bare (`"s"`, not `"<s>"`). In `write`/embedded values, fields print their bare value with no type or unit metadata:
 
 ```lale
 type Point
@@ -5166,19 +5196,24 @@ type Point
 end type
 var p = Point(1.5, 2.5)
 debug p    // {"Point": {"x": {"value": 1.5, "type": "f64"}, "y": {"value": 2.5, "type": "f64"}}}
-write "{p}"   // {"Point": {"x": {"value": 1.5}, "y": {"value": 2.5}}}
+write "{p}"   // {"Point": {"x": 1.5, "y": 2.5}}
 ```
+
+Binary values print as the typed placeholder `binary object N (M bytes)` — never as their internal `ptr`/`bytes` descriptor and never as raw bytes. Numbering is per printed value in first-encounter order; equal contents share a label, and the counter resets across prints.
 
 ### Formatting Rules
 
-| Feature                 | `debug`                                           | `write` / embedded values          |
-| ----------------------- | ------------------------------------------------- | ---------------------------------- |
-| Simple types            | `value as type in <unit>`                         | `value` (with `<unit>` if present) |
-| Composite types         | JSON with `"type"` per field, no `as Type` suffix | JSON, values only, no `"type"`     |
-| Zero-arg enum variants  | Treated as simple types                           | Treated as simple types            |
-| Enum variants with data | `VariantName(jsonFields)`                         | `VariantName(jsonFields)`          |
+| Feature                 | `debug`                                                                    | `write` / embedded values                  |
+| ----------------------- | -------------------------------------------------------------------------- | ------------------------------------------ |
+| Simple types            | `value as type in unit` (bare unit; no suffix if unitless)                 | `value` (values only, no unit)             |
+| Composite types         | JSON with `{"value": ..., "type": ..., "unit": ...}` per field, no suffix  | JSON, values only, no type or unit         |
+| Arrays                  | JSON with `"type"`, optional bare `"unit"`, `"dimensions"`, and `"values"` | `[a, b, ...]`                              |
+| Lexicons                | `{"key": value}`; scalar values carry metadata; non-text keys use `=>`     | `{"key": value}`; values only, text quoted |
+| Binary values           | `{"value": binary object N (M bytes), "type": "binary"}` in fields         | `binary object N (M bytes)`                |
+| Zero-arg enum variants  | Treated as simple types                                                    | Treated as simple types                    |
+| Enum variants with data | `VariantName(jsonFields)`                                                  | `VariantName(jsonFields)`                  |
 
-Composite JSON fields in debug: `{"value": ..., "type": ..., "unit": ...}`. In `write`/embedded values: `{"value": ..., "unit": ...}`. The `"unit"` key only appears when the field has a physical unit.
+In `debug`, struct fields use `{"value": ..., "type": ..., "unit": ...}`; the `"unit"` key only appears when the field has a physical unit, and unit text is always bare (`"s"`, `"m/s"`, `"K³"`). `#unit of` also returns the bare unit text. Angle brackets remain source syntax only (`f64 in <s>`, `0.05 <s>`).
 
 ### Enums
 

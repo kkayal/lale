@@ -13,7 +13,7 @@
 // switch, bitwise operators, the error stack, and the built-in test framework.
 // Read traffic_light.lale first, then come here.
 // ============================================================
-
+//
 // Use (by importing) the functions openFile, writeFile, closeFile from the
 // file_io module of the standard library
 use openFile, writeFile, closeFile from std.file_io

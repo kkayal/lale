@@ -50,7 +50,7 @@ convenience only and may change.
 38. ✅ ~~Assigning a non-optional value to an optional scalar silently clears it~~ — Small (~0.5–1 d) — [T-056] — **1.0.0 gate**
 39. ✅ ~~ABI descriptor stability across compiler versions is not stated~~ — Small (~0.5 d) — [T-057]
 40. ✅ ~~A write through a reference or field is reported “unused”~~ — Small (~0.5 d) — [T-058]
-41. Composite output formatting consistency (units in `write` vs `debug`, bare unit text, struct braces, binary placeholders) — Small–Medium (~1–2 d) — [T-059] — **1.0.0 gate**
+41. ✅ ~~Composite output formatting consistency (units in `write` vs `debug`, bare unit text, struct braces, binary placeholders)~~ — Small–Medium (~1–2 d) — [T-059] — **1.0.0 gate**
 
 Notes on the non-obvious placements:
 
@@ -2140,7 +2140,9 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Status
 
-    🔴 Not started — **1.0.0 gate**; deferred until the current LDP-0007 implementation work is finished.
+    ✅ Implemented (2026-12-23) — **1.0.0 gate** cleared. The shared formatter now
+    also renders lexicons in the agreed non-JSON shape (`{"key": value}` for text
+    keys, `key => value` for future non-text keys).
 
     #### Source
 
@@ -2173,7 +2175,11 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     - `#unit of`: return the bare unit (`s`, `m/s`, `K³`) rather than `<s>`.
     - Replace the internal-descriptor fallback for `binary` (`value_to_text_ptr` and every composite printer path: struct fields, enum payloads, arrays, future lexicons) with the `binary object N (M bytes)` placeholder and a per-print visitor counter/dedup table; keep `write` values-only and `debug` `type`/`unit` metadata for binary fields.
     - Update `doc/lale.md` (Composite Type Formatting table and examples, unit-query examples, binary display format) and `examples/complex.lale` expectations/comments as needed.
-    - This shared formatter is the basis for the future lexicon pretty printer; it is not part of the LDP-0005 1.0.0 contract.
+    - The shared formatter now also drives the lexicon pretty printer: text-keyed
+      levels print `"key": value`, non-text keys use the pair form `key => value`,
+      nested lexicons recurse, and `write`/`debug` share the same rules. The
+      output renderer is implemented; LDP-0005 acceptance still awaits further
+      testing per its proposal status.
 
     #### Tests
     - `write samples[1]` contains no `"type"` or `"unit"` keys, prints bare field values (`"x": 1`), and is valid single-brace JSON-shaped output.
@@ -2185,13 +2191,31 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     - `#unit of` expectations updated to bare units (`m`, `m/s`, `K`, `K³`, ...).
     - Existing struct/composite JSON tests pass with corrected braces and unit placement.
 
+    #### Done
+    - `src/ir_gen.rs`: `bare_unit_text`, shared `format_value_piece`, corrected
+      `generate_struct_json` single-brace and values-only shape,
+      `format_lexicon_value` for the agreed lexicon output, unit omission in
+      `format_dynamic_array_json`, bare scalar debug units, direct `write` of
+      structs/enums/binary/lexicons, and the generated
+      `__lale_binary_label`/`__lale_binary_release` helpers implementing the
+      per-print content-dedup placeholder `binary object N (M bytes)`.
+    - `src/semantic_analysis/analyzer.rs`: `#unit of` folds bare unit text.
+    - Tests: `tests/stdlib_io/lexicon_output_tests.rs` (9 tests) covers lexicon
+      write/embed/debug shapes, units, optional values, nested struct text
+      cleanup, corrected struct output, array unit omission, and binary
+      placeholder dedup/reset/leaks;
+      the affected unit-query, array, struct, zero-extent, semantics, and
+      composite tests were updated to the bare-unit and corrected-brace forms.
+    - Docs: `doc/lale.md` formatting sections and lexicon output documentation;
+      validation recorded with the change.
+
     #### Effort
 
     Small–Medium (~1–2 d).
 
     #### Depends on
 
-    None. Must land before the Lale 1.0.0 release; do not start while LDP-0007 implementation is in progress.
+    None (landed 2026-12-23).
 
 31. **[T-060] `text` payload of an enum nested inside another enum leaks at scope exit**
 

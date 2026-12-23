@@ -103,11 +103,11 @@ check()
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
   assert!(
-    stderr.contains(r#"{"type": "i32", "unit": "", "dimensions": [0], "values": []}"#),
+    stderr.contains(r#"{"type": "i32", "dimensions": [0], "values": []}"#),
     "empty array debug form: {stderr}"
   );
   assert!(
-    stderr.contains(r#"{"type": "i32", "unit": "", "dimensions": [1], "values": [0]}"#),
+    stderr.contains(r#"{"type": "i32", "dimensions": [1], "values": [0]}"#),
     "one-element array debug form: {stderr}"
   );
   assert!(stdout.is_empty(), "`debug` writes to stderr: {stdout}");
@@ -427,7 +427,7 @@ check()
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "program failed: {stderr}");
   assert!(
-    stderr.contains(r#"{"type": "i32", "unit": "", "dimensions": [3, 0], "values": []}"#),
+    stderr.contains(r#"{"type": "i32", "dimensions": [3, 0], "values": []}"#),
     "zero-column debug form: {stderr}"
   );
   assert!(stdout.is_empty(), "`debug` writes to stderr: {stdout}");

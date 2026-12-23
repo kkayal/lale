@@ -337,7 +337,7 @@ fn test_debug_unit_global_variable() {
   let code = "var dist as f64 in <m> = 100.0\ndebug dist\n";
   let stderr = run_debug_snippet(code);
   assert!(
-    stderr.contains("dist = ") && stderr.contains(" as f64 in <m>"),
+    stderr.contains("dist = ") && stderr.contains(" as f64 in m"),
     "global variable with unit, got: {}",
     stderr.escape_debug()
   );
@@ -357,18 +357,18 @@ result = compute(10.0 <kg>, 5.0 <m/s>)\n\
 write result\n";
   let stderr = run_debug_snippet(code);
   assert!(
-    stderr.contains("mass = ") && stderr.contains(" as f64 in <kg>"),
+    stderr.contains("mass = ") && stderr.contains(" as f64 in kg"),
     "function parameter with unit, got: {}",
     stderr.escape_debug()
   );
   assert!(
-    stderr.contains("vel = ") && stderr.contains(" as f64 in <m/s>"),
+    stderr.contains("vel = ") && stderr.contains(" as f64 in m/s"),
     "second parameter, got: {}",
     stderr.escape_debug()
   );
   assert!(
     stderr.contains("0.5 * mass * vel^2")
-      && stderr.contains(" as f64 in <kg")
+      && stderr.contains(" as f64 in kg")
       && stderr.contains("/s"),
     "compound expression in function, got: {}",
     stderr.escape_debug()
@@ -380,7 +380,7 @@ fn test_debug_unit_compound_expression() {
   let code = "var m as f64 in <kg> = 2.0\nvar a as f64 in <m/s^2> = 9.81\ndebug m * a\n";
   let stderr = run_debug_snippet(code);
   assert!(
-    stderr.contains("m * a") && stderr.contains(" as f64 in <kg") && stderr.contains("/s"),
+    stderr.contains("m * a") && stderr.contains(" as f64 in kg") && stderr.contains("/s"),
     "compound unit from multiplication, got: {}",
     stderr.escape_debug()
   );
@@ -391,7 +391,7 @@ fn test_debug_unit_power() {
   let code = "var v as f64 in <m/s> = 5.0\ndebug v^2\n";
   let stderr = run_debug_snippet(code);
   assert!(
-    stderr.contains("v^2") && stderr.contains(" as f64 in <m") && stderr.contains("/s"),
+    stderr.contains("v^2") && stderr.contains(" as f64 in m") && stderr.contains("/s"),
     "squared unit, got: {}",
     stderr.escape_debug()
   );

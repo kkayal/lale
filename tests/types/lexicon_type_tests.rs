@@ -766,6 +766,54 @@ end fn
 }
 
 #[test]
+fn lexicon_literal_unit_bearing_entry_without_declared_unit_is_rejected() {
+  let analyzer = analyze_code(
+    r#"
+var abbreviations as lexicon of text to i64 =
+{
+    "IETF": 1,
+    "QoS": 3,
+    "RTFM": 5 <s>,
+}
+"#,
+  );
+  assert!(!analyzer.is_valid());
+  assert!(
+    has_error_containing(&analyzer, "Unit mismatch in lexicon literal entry"),
+    "a lexicon literal needs `in <unit>` to carry unit-bearing entries: {:?}",
+    analyzer.get_errors()
+  );
+  assert!(
+    has_error_containing(&analyzer, "all entries share the same unit"),
+    "diagnostic must state that all lexicon entries share one unit: {:?}",
+    analyzer.get_errors()
+  );
+  assert!(
+    has_error_containing(&analyzer, "define a new `type`"),
+    "diagnostic must suggest a new type for different units: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn lexicon_literal_unitless_entries_adopt_declared_unit() {
+  let analyzer = analyze_code(
+    r#"
+fn f() returns nothing
+    var t as lexicon of text to i64 in <s> = {"a": 1, "b": 2}
+    var v as i64? in <s> = "a" in t
+    write v
+end fn
+"#,
+  );
+  assert!(
+    analyzer.is_valid(),
+    "unitless entries adopt an explicitly declared lexicon unit: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
 fn lexicon_literal_all_entries_matching_declared_unit_are_accepted() {
   let analyzer = analyze_code(
     r#"
