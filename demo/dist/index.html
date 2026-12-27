@@ -111,6 +111,63 @@
         outline: 2px solid var(--accent);
         outline-offset: -1px;
       }
+      dialog {
+        width: min(32rem, 90vw);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--pane);
+        color: var(--fg);
+        padding: 1rem;
+      }
+      dialog::backdrop {
+        background: rgb(0 0 0 / 0.4);
+      }
+      dialog h2 {
+        font-size: 1rem;
+        margin: 0 0 0.5rem;
+      }
+      dialog label {
+        display: block;
+        margin-bottom: 0.5rem;
+        font-size: 0.85rem;
+        color: var(--muted);
+      }
+      #stdin-input {
+        width: 100%;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: var(--mono);
+        font-size: 0.9rem;
+        padding: 0.5rem 0.6rem;
+      }
+      #stdin-input:focus {
+        outline: 2px solid var(--accent);
+        outline-offset: -1px;
+      }
+      .dialog-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 0.5rem;
+        margin-top: 0.75rem;
+      }
+      .dialog-actions button {
+        appearance: none;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--pane);
+        color: var(--fg);
+        font: inherit;
+        padding: 0.4rem 0.9rem;
+        cursor: pointer;
+      }
+      .dialog-actions #stdin-run {
+        border-color: var(--accent);
+        background: var(--accent);
+        color: var(--accent-fg);
+        font-weight: 600;
+      }
       @media (max-width: 720px) {
         main {
           grid-template-columns: 1fr;
@@ -135,6 +192,24 @@
         <textarea id="output" readonly></textarea>
       </section>
     </main>
-    <script type="module" src="main.2f26848f3221.js"></script>
+    <dialog id="stdin-dialog">
+      <form method="dialog">
+        <h2>Console input</h2>
+        <label id="stdin-label" for="stdin-input"
+          >Enter one line for the read statement.</label
+        >
+        <input
+          id="stdin-input"
+          type="text"
+          spellcheck="false"
+          autocomplete="off"
+        />
+        <div class="dialog-actions">
+          <button id="stdin-cancel" type="button">Cancel</button>
+          <button id="stdin-run" type="submit" value="run">Run</button>
+        </div>
+      </form>
+    </dialog>
+    <script type="module" src="main.0ccad908fb08.js"></script>
   </body>
 </html>
