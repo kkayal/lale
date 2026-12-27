@@ -1,19 +1,17 @@
 ---
 number: LDP-0006
 title: Array Traversal Form of the Loop Construct
-status: draft
+status: rejected
 scope: language
 milestone: 1.0.0
 author: Kağan Kayal
-decided-by:
+decided-by: Kağan Kayal
 created: 2026-12-06
-decided:
+decided: 2026-12-27
 implemented:
 supersedes:
 superseded-by:
-docs-touched:
-  - doc/lale.md
-  - doc/proposals/LDP-0003-dynamic-arrays-and-views.md
+docs-touched: []
 ---
 
 # Array Traversal Form of the Loop Construct
@@ -23,13 +21,12 @@ docs-touched:
 ## 1. Objective
 
 Lale's loop construct today has a counted form for traversing arrays, specified
-by LDP-0003 as the standard idiom:
+by LDP-0013 as the standard idiom:
 
-```
+```lale
 loop var i as u64 from 1 to xs.elements
-{
     ...
-}
+end loop
 ```
 
 This form is explicit and efficient, but it forces the programmer to manage a
@@ -40,7 +37,7 @@ the bound roles, and needs no counter management. The objective of this proposal
 is to give **one-dimensional arrays** the same direct traversal form, completing
 the symmetric pair:
 
-```
+```lale
 loop over myArr with i and val
 ```
 
@@ -48,22 +45,21 @@ so that the two container kinds of the core language share one loop mental model
 (position/element and key/value role pairs), a reader can traverse either
 container without reading its internals, and the common bug sources of counted
 loops (off-by-one, wrong bound, forgotten `end loop`) disappear for the
-read-only traversal case.
+common element-reading traversal case.
 
 This proposal is a **follow-up extracted from LDP-0005**, where the array form
 was deliberately excluded from that record's scope (LDP-0005 §8, O3). It decides
 the questions LDP-0005 deferred: the array form's basis, the counter's unit,
-and its documentation alignment with LDP-0003.
+and its documentation alignment with LDP-0013.
 
 ## 2. Definition
 
 The loop construct gains an array traversal form:
 
-```
+```lale
 loop over myArr with i and val
-{
     ...
-}
+end loop
 ```
 
 - `over` is the preposition of the traversal form, shared with the lexicon loop
@@ -73,13 +69,13 @@ loop over myArr with i and val
 - **Roles:** the first loop variable is the position of the element within the
   array; the second is the element itself.
 - **Basis:** the position is **1-based**, matching the counted idiom of
-  LDP-0003 (`from 1 to xs.elements`). One convention across all array
+  LDP-0013 (`from 1 to xs.elements`). One convention across all array
   positioning.
 - **Types are inferred from the array's type:** for `array of i32`, the element
   variable is `i32`; for `array of f64 in <K>`, it is `f64 in <K>` (the ordinary
   unit-inference rule, `lale.md` § Unit Inference).
 - **Unit of the position variable:** it carries the `<elements>` unit, exactly
-  as the counted form's counter does per LDP-0003 (a binding without a declared
+  as the counted form's counter does per LDP-0013 (a binding without a declared
   unit takes the unit of its value's context; positions are counts of elements).
   The position variable is therefore type-compatible with the counted form's
   counter and with `.elements`.
@@ -98,7 +94,7 @@ loop over myArr with i and val
 
 Allowed shorthand for the element-only case, documented as such:
 
-```
+```lale
 loop over myArr with val
 ```
 
@@ -116,84 +112,104 @@ form `loop var i as u64 from 1 to xs.elements` remains fully valid and remains
 the appropriate tool when the traversal needs custom bounds, steps, or mutation
 patterns. Equivalence for the standard case:
 
-```
-loop over xs with i and val { ... }        # traversal form
-loop var i as u64 from 1 to xs.elements
-{
-    var val as i32 = xs[i]                  # counted form, manually bound
+```lale
+loop over xs with i and val                # traversal form
     ...
-}
+end loop
+
+loop var i as u64 from 1 to xs.elements    # counted form, manually bound
+    var val as i32 = xs[i]
+    ...
+end loop
 ```
 
 Both visit the same elements in the same order; the traversal form simply
-performs the binding and the bounds-checking for the programmer.
+performs the binding and the bounds-checking for the programmer. Because the
+element variable is a copy of `xs[i]`, element writes inside the body use
+`xs[i] = …` in both forms and have the same effect (§3.2).
 
 ### 3.2 Mutation during traversal
 
-- **Writing to the current element through the element variable is not part of
-  this proposal.** The element variable is bound as a per-iteration copy in the
-  read-only traversal form; the body that needs to write the array uses the
-  counted form with `xs[i] = …`.
-- Resizing the array (`push`, `pop`, capacity growth, or any operation changing
-  `.elements`) during traversal is prohibited. The mechanism follows the
-  language-wide rules for invalid traversal state: LDP-0005 §3.5 adopts static
-  traversal-validity analysis for lexicons and LDP-0005 §5 records the rejected
-  runtime generation-stamp alternative; the precise enforcement for arrays (a
-  mutation stamp on the descriptor vs. a language-wide traversal rule) is
-  recorded as open point O1.
-- Overwriting elements at existing positions during traversal is not addressed
-  by this proposal (the element-variable copy is unaffected regardless); whether
-  a defined in-place overwrite semantic is added later is deferred with the view
-  and slice machinery.
+The traversal form is not read-only on the array as a whole; it differs from
+the counted form only in how the loop variables are bound.
 
-### 3.3 Ownership and views
+- **Writing through the element variable is not part of this proposal.** The
+  element variable is bound as a per-iteration copy of `xs[i]`, so assigning to
+  `val` changes only the copy and never writes the array. To change the element
+  at the current position, write the array itself (`xs[i] = …`).
+- **Overwriting elements at existing positions is permitted.** Each iteration
+  binds the element variable from the current `xs[i]` at the start of the
+  iteration; a store to position `j` through `xs[j] = …` (or a write through a
+  reference to the element slot) is an ordinary element write. A write to a
+  position the loop has not reached yet is observed when the loop reaches it; a
+  write to the current or an earlier position has no effect on the already-bound
+  copy. This is the same behaviour as the counted form of §3.1, and it does not
+  change `.elements`.
+- **Resizing or replacing the traversed array is prohibited** during traversal:
+  `grow`, `shrink`, whole-array reassignment (`xs = other`), replacing its
+  containing slot or container, or rebinding a reference receiver. These
+  operations change the descriptor or `.elements` and are the only operations
+  that invalidate an active traversal. Enforcement is the static
+  traversal-validity analysis resolved in O1 (mirroring LDP-0005 §3.5): a direct
+  resize or replacement inside the traversal is a compile-time error, and a call
+  is rejected unless its reachable call graph provably cannot resize or replace
+  the traversed array. No runtime mechanism participates and the array
+  descriptor is unchanged. (LDP-0013 §3.1.1 already forbids resizing and
+  whole-origin replacement through a reference, so the interprocedural path is
+  mainly a global or other owning binding the callee can reach.)
 
-- For an owned array, the traversal form takes no new reference: the loop reads
-  elements under the array's existing access rules.
-- For a `view of array of T`, the traversal form iterates the view's extent:
-  the position variable ranges over 1 through the view's `.elements`, and the
-  element variable yields the viewed elements. No new ownership semantics are
-  introduced.
-- Readonly views iterate normally; writes through the element variable are
-  already excluded by §3.2.
+### 3.3 Ownership and scope
+
+- This proposal covers **owned rank-1 arrays** (`array of T`) only. The
+  traversal form takes no new reference: the loop reads and overwrites elements
+  under the array's existing access rules.
+- Traversal over `view of array of T` and `readonly view of array of T` is
+  **deferred** to the view milestone (LDP-0013 defers ranged views to 2.0.0).
+  When views land, traversal over a view iterates the view's extent and yields
+  the viewed elements, with no new ownership semantics; that extension is
+  additive.
+- Multidimensional and jagged arrays remain out of scope (§6).
 
 ## 4. Implementation Boundary
 
 - Touched: the loop construct (accepting an array operand, inferring the two
   loop-variable types and their units from the array's type); the type checker
-  (loop-variable inference including `<elements>` and value units, and
-  already-defined-variable diagnostics for loop-variable names); the interpreter
-  and AOT code generator (lowering to the equivalent of the counted form, or to
-  a direct traversal when profitable — observable behaviour must be identical).
+  (loop-variable inference including `<elements>` and value units,
+  already-defined-variable diagnostics for loop-variable names, and the static
+  traversal-validity analysis of O1); the interpreter and AOT code generator
+  (lowering to the equivalent of the counted form, or to a direct traversal when
+  profitable — observable behaviour must be identical).
 - Not touched: the counted loop form (unchanged, still canonical for custom
-  bounds and mutation); array types, descriptors, and their ownership model
-  (LDP-0003's territory); the lexicon loop (LDP-0005 §2.3 — this proposal only
-  mirrors its naming); views' internal machinery; the variable scoping rules
-  (loop variables use them unchanged; no new scope is introduced).
+  bounds and steps); array types, descriptors, and their ownership model
+  (LDP-0013's territory); the lexicon loop (LDP-0005 §2.3 — this proposal only
+  mirrors its naming); views' internal machinery and view traversal (deferred,
+  §3.3); the variable scoping rules (loop variables use them unchanged; no new
+  scope is introduced).
 - The lowering is permitted to reuse the counted form's bounds logic, so no
   second bounds-checking implementation is required.
 
 ## 5. Alternatives Considered
 
-| Alternative                                                                    | Outcome                                                                                                                                                                                                                                                                                                            |
-| ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Keep the counted form only; no array traversal syntax                          | Rejected. It leaves lexicons and arrays with asymmetric loop forms, and keeps off-by-one and bound-management bugs in the most common read-only case. The two-container symmetry (`key`/`val` and `i`/`val` role pairs) is a teaching asset LDP-0005 deliberately anticipated.                                     |
-| Replace the counted form with the traversal form                               | Rejected. The counted form is needed for custom bounds, steps, write-back mutation, and position arithmetic; LDP-0003's idiom is established in existing code and documentation. Addition, not replacement (§3.1).                                                                                                 |
-| 0-based position                                                               | Rejected. LDP-0003's counted idiom is 1-based (`from 1 to xs.elements`); introducing a 0-based parallel position would create exactly the off-by-one confusion between the two forms that this proposal exists to remove. One convention everywhere.                                                               |
-| Position variable without the `<elements>` unit (plain `u64`)                  | Rejected. The counted form's counter carries `<elements>` by unit inference; the traversal form's position variable must be interchangeable with it and with `.elements`, or unit-checked code mixing the two forms would fail.                                                                                    |
-| Other binders: `each val`, bare `val`, `for`-style `in`                        | Rejected in favour of uniform `with`. One binder word across arrays and lexicons teaches once; `each` and `in` would add keywords and fragment the loop grammar.                                                                                                                                                   |
-| `with val` as the only array form (no position)                                | Rejected as primary, retained as shorthand. The full form mirrors the lexicon skeleton and names both roles; the element-only case is common enough to warrant the contraction.                                                                                                                                    |
-| Fixed loop-variable names (`i`, `val`) as grammar words                        | Rejected, consistent with LDP-0005: the names after `with` are freely chosen identifiers; fixing them would waste two words of the identifier space as pseudo-keywords. Only the _order_ of the roles (position first, element second) is fixed.                                                                   |
-| A loop-specific scope (loop-local variables, shadowing) for the loop variables | Rejected, consistent with LDP-0005 §2.3: loop variables are ordinary variables under Lale's two variable scopes; a name already defined in the applicable scope produces the ordinary already-defined-variable diagnostic. A third, loop-local scoping rule would be exactly the kind of special case Lale avoids. |
-| Iterator objects or an `entries()` API                                         | Rejected, for the same reasons recorded in LDP-0005: exposes machinery, needs protocols, buys nothing for a language whose arrays are already indexable.                                                                                                                                                           |
+| Alternative                                                                    | Outcome                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Keep the counted form only; no array traversal syntax                          | Rejected. It leaves lexicons and arrays with asymmetric loop forms, and keeps off-by-one and bound-management bugs in the most common element-reading case. The two-container symmetry (`key`/`val` and `i`/`val` role pairs) is a teaching asset LDP-0005 deliberately anticipated.                                                                                                                              |
+| Replace the counted form with the traversal form                               | Rejected. The counted form is needed for custom bounds, steps, position arithmetic, and writes through an explicitly bound element variable; LDP-0013's idiom is established in existing code and documentation. Addition, not replacement (§3.1).                                                                                                                                                                |
+| 0-based position                                                               | Rejected. LDP-0013's counted idiom is 1-based (`from 1 to xs.elements`); introducing a 0-based parallel position would create exactly the off-by-one confusion between the two forms that this proposal exists to remove. One convention everywhere.                                                                                                                                                              |
+| Position variable without the `<elements>` unit (plain `u64`)                  | Rejected. The counted form's counter carries `<elements>` by unit inference; the traversal form's position variable must be interchangeable with it and with `.elements`, or unit-checked code mixing the two forms would fail.                                                                                                                                                                                   |
+| Other binders: `each val`, bare `val`, `for`-style `in`                        | Rejected in favour of uniform `with`. One binder word across arrays and lexicons teaches once; `each` and `in` would add keywords and fragment the loop grammar.                                                                                                                                                                                                                                                  |
+| `with val` as the only array form (no position)                                | Rejected as primary, retained as shorthand. The full form mirrors the lexicon skeleton and names both roles; the element-only case is common enough to warrant the contraction.                                                                                                                                                                                                                                   |
+| Fixed loop-variable names (`i`, `val`) as grammar words                        | Rejected, consistent with LDP-0005: the names after `with` are freely chosen identifiers; fixing them would waste two words of the identifier space as pseudo-keywords. Only the _order_ of the roles (position first, element second) is fixed.                                                                                                                                                                  |
+| Forbid overwriting elements during traversal (read-only traversal form)        | Rejected. Arrays have no insert-vs-overwrite undecidability (the lexicon reason for rejecting assignment in LDP-0005 §3.5): `xs[i] = v` is always an overwrite at an existing position and cannot change `.elements`. Forbidding it would make the traversal form stricter than the counted form it is defined to be equivalent to. Only resize and whole-array replacement invalidate an array traversal (§3.2). |
+| A loop-specific scope (loop-local variables, shadowing) for the loop variables | Rejected, consistent with LDP-0005 §2.3: loop variables are ordinary variables under Lale's two variable scopes; a name already defined in the applicable scope produces the ordinary already-defined-variable diagnostic. A third, loop-local scoping rule would be exactly the kind of special case Lale avoids.                                                                                                |
+| Iterator objects or an `entries()` API                                         | Rejected, for the same reasons recorded in LDP-0005: exposes machinery, needs protocols, buys nothing for a language whose arrays are already indexable.                                                                                                                                                                                                                                                          |
 
 ## 6. Consequences
 
-- What becomes easier: read-only traversal of arrays without counter management;
-  one loop mental model across both core containers; fewer off-by-one
-  opportunities in the most common array operation; tutorial code that reads
-  like English ("loop over the samples with position and value"); loop variables
-  named to fit the program's domain vocabulary.
+- What becomes easier: traversal of arrays without counter management; one loop
+  mental model across both core containers; fewer off-by-one opportunities in
+  the most common array operation; tutorial code that reads like English ("loop
+  over the samples with position and value"); loop variables named to fit the
+  program's domain vocabulary.
 - What becomes harder: the loop construct now has two traversal forms and a
   counted form; the grammar must keep them unambiguous (an array operand
   selects the array roles, a lexicon operand the lexicon roles — the operand's
@@ -201,14 +217,15 @@ performs the binding and the bounds-checking for the programmer.
 - What becomes impossible (or postponed): writing through the element variable
   (stays with the counted form), position-only binding without an element
   (stays with the counted form), custom bounds or stepping in the traversal
-  form (stays with the counted form). Multidimensional and jagged arrays are
-  explicitly out of scope (they belong to LDP-0003's domain and have their own
+  form (stays with the counted form), resizing or replacing the traversed array
+  inside its own traversal (compile-time error, §3.2). View traversal is
+  deferred to the view milestone (§3.3). Multidimensional and jagged arrays are
+  explicitly out of scope (they belong to LDP-0013's domain and have their own
   established loop-per-dimension idiom).
-- Documentation consequence: LDP-0003, `lale.md`, and `ARCHITECTURE.md` must
-  present the two array loop forms side by side — traversal form as the
-  read-only default, counted form as the general instrument — so a single
-  canonical story exists (the reason this proposal lists all three in
-  `docs-touched`).
+- Documentation consequence: LDP-0013, `lale.md`, and `ARCHITECTURE.md` must
+  present the two array loop forms side by side — traversal form as the default
+  read pattern, counted form as the general instrument — so a single canonical
+  story exists (the reason this proposal lists all three in `docs-touched`).
 
 ## 6a. Brief Note on Scope Discipline
 
@@ -218,6 +235,8 @@ array types or views. It exists because LDP-0005 §8 O3 demanded a disposition,
 and the honest disposition was "wanted, but belonging to its own record".
 
 ## 7. Acceptance Criteria
+
+These criteria apply to owned rank-1 arrays; view traversal is deferred (§3.3).
 
 1. `loop over myArr with i and val` visits every element exactly once, in
    ascending positional order, for arrays of length 0, 1, and N (N > 1).
@@ -245,9 +264,15 @@ and the honest disposition was "wanted, but belonging to its own record".
 8. The shorthand `loop over myArr with val` binds the element only; `with`
    followed by a single position-variable spelling alone is rejected by the
    grammar (the counted form serves the position-only case).
-9. A traversal over a view iterates the view's extent and yields the viewed
-   elements; a traversal over a readonly view behaves identically apart from
-   write exclusion (writes are already not part of this form).
+9. Overwriting elements at existing positions during traversal (`xs[i] = v`,
+   `xs[j] = v`, or a write through a reference to an element slot) compiles and
+   behaves identically to the counted form: each iteration binds the element
+   variable from the current `xs[i]`, a write to a later position is observed
+   when the loop reaches it, and an already-bound copy is unaffected. Resizing
+   or replacing the traversed array (`grow`, `shrink`, whole-array reassignment,
+   replacing its containing slot) inside the traversal is a compile-time error,
+   as is a call whose reachable call graph could resize or replace the
+   traversed array.
 10. Interpreter and AOT produce identical traversal behaviour, including on
     empty and single-element arrays.
 11. Existing programs using the counted form are unaffected; no program that
@@ -258,7 +283,96 @@ and the honest disposition was "wanted, but belonging to its own record".
 
 ## 8. Open Points
 
-| #   | Open point                                                                                                                                                                                                                                                                                                                                                                                                                   | State                                                                                                                                                                                                                                                                    |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| O1  | Enforcement mechanism for the resize-during-traversal prohibition (§3.2): a mutation stamp on the array descriptor (the runtime mechanism LDP-0005 §5 rejects for lexicons) versus a language-wide traversal-validity rule covering all container loops (the static-analysis direction LDP-0005 §3.5 adopts). Arrays are resized in place and their descriptors copied; the mechanism must catch a resize through any alias. | Deferred — requires the aliasing/ownership analysis that belongs to the view machinery's follow-up in LDP-0003; must receive a disposition (numbered follow-up or explicit out-of-scope statement with the interim behaviour documented) before this record is accepted. |
-| O2  | Documentation alignment: the exact amendments to `lale.md`, LDP-0003, and `ARCHITECTURE.md` presenting the two array loop forms side by side.                                                                                                                                                                                                                                                                                | Open — resolve with the concrete edit list before acceptance; the affected documents are already in `docs-touched`.                                                                                                                                                      |
+| #   | Open point                                                                                                                                                                                                                                                                                                                                                                                                                   | State                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| O1  | Enforcement mechanism for the resize-during-traversal prohibition (§3.2): a mutation stamp on the array descriptor (the runtime mechanism LDP-0005 §5 rejects for lexicons) versus a language-wide traversal-validity rule covering all container loops (the static-analysis direction LDP-0005 §3.5 adopts). Arrays are resized in place and their descriptors copied; the mechanism must catch a resize through any alias. | Resolved (2026-12-27): static traversal-validity analysis mirroring LDP-0005 §3.5; no runtime mutation stamp and no descriptor change. Direct resize or replacement of the traversed array (including its containing slot or a reference receiver rebind) inside its own traversal is a compile-time error; a call is rejected unless its reachable call graph provably cannot resize or replace the traversed array (global-reachability conservatism as in LDP-0005 §3.5 Q2). Element overwrites at existing positions remain allowed (§3.2). Relaxing the analysis later to accept previously rejected programs is additive and non-breaking provided the newly accepted programs have defined behaviour.                                            |
+| O2  | Documentation alignment: the exact amendments to `lale.md`, LDP-0013, and `ARCHITECTURE.md` presenting the two array loop forms side by side.                                                                                                                                                                                                                                                                                | Resolved (2026-12-27): `doc/lale.md` adds the array traversal form beside the counted loop (roles, 1-based `<elements>` position, inferred element type and unit, freely chosen names, `with val` shorthand, scoping, allowed existing-position overwrite, prohibited resize/replacement). `doc/ARCHITECTURE.md` records the static traversal-validity analysis (§3.2/O1) alongside the LDP-0005 §3.5 lexicon analysis and the IR lowering equivalent to the counted form, noting that view traversal is deferred. `doc/proposals/LDP-0013-dynamic-arrays-views-and-general-references.md` cross-references LDP-0006 in the loop discussion and retains the 2.0.0 view deferral; no array or view rule changes. All three are listed in `docs-touched`. |
+
+## Rejection rationale (2026-12-27)
+
+LDP-0006 was rejected as a whole by the decider. Arrays continue to use the
+counted loop `loop var i as u64 from 1 to xs.elements` (LDP-0013); LDP-0005's
+lexicon traversal is unchanged. No specification, compiler, or test changes
+were made, and no documentation outside this record was changed.
+
+### Why the proposal was rejected
+
+- **The counted form already covers the cases.** An empty array
+  (`xs.elements == 0`) executes the body zero times, and growth inside the loop
+  is well-defined because the bound is fixed at loop entry; shrinking can fail
+  at the ordinary bounds check. The traversal form does not repair a correctness
+  gap.
+- **Direct indexed access covers element writes.**
+  `samples[i] = samples[i] * 2.0` compiles and works in the current
+  implementation without a reference binding. A reference is needed only when a
+  no-copy reference value is actually wanted, and the counted form already
+  provides it as `var s as ref of T = ref to xs[i]`.
+- **The gain is ergonomic, not expressive.** The traversal form offers a shorter
+  header, inferred element type and unit, the `with val` shorthand, and symmetry
+  with lexicon traversal. It adds no operation that the counted form cannot
+  express.
+- **The array/lexicon asymmetry is justified.** A lexicon has no positional
+  index and yields key/value pairs, so `loop over lex with key and val` is
+  necessary. An array already exposes its position and its element through
+  indexing and `.elements`, so a dedicated traversal form is optional sugar.
+- **The implementation cost is disproportionate.** Even the copy-only form
+  requires new grammar and AST shapes, type/unit inference, loop-variable and
+  definite-initialization rules, diagnostics, documentation, tests, and
+  LSP/validator coverage. The resolved O1 static traversal-validity analysis
+  would add an interprocedural pass mirroring LDP-0005 §3.5 (reachable call
+  graph, reference forwarding, global-reachability conservatism) for a
+  convenience construct. A second canonical spelling for the same loop also
+  creates a style and documentation burden.
+
+### C1 — reference-typed loop variable (explored, not in the written proposal)
+
+The review also considered an explicit opt-in reference binding such as
+`loop over xs with i and ref val` (with shorthand `loop over xs with ref val` and
+an optional `readonly ref` spelling). The element variable would be an ordinary
+variable of type `ref of T`, bound per iteration to `xs[i]`; the body would use
+LDP-0013 reference operations (`value at val` for scalar writes, projections for
+struct/array/text/lexicon elements), with no implicit dereference and an
+addressable-receiver requirement.
+
+- It is a shorter spelling of the counted binding
+  `var val as ref of T = ref to xs[i]` plus the automatic bound; it adds no
+  capability.
+- For a scalar element it does not give `val = val + 1`; the body is
+  `value at val = (value at val) + 1`, which is more verbose than the direct
+  counted `xs[i] = xs[i] + 1`. Struct and array projections work, but direct
+  indexed projection (`points[i].x = ...`) also works without a reference.
+- It adds grammar modifiers, an AST binding mode, inferred reference target
+  types and units, addressability and rvalue checks, global-origin eligibility,
+  lexicon/position rejection, root freeze for the rest of the function while
+  the loop variable exists, element-level freeze for owning-buffer elements,
+  definite-initialization rules, and diagnostics. A `readonly ref` variant adds
+  further grammar without avoiding the freeze. This is too much surface for a
+  convenience.
+
+### C2 — write-through alias (explored, not in the written proposal)
+
+The other considered variant would bind an element lvalue alias whose apparent
+type is `T`, with `val = expr` writing `xs[i]` and `val.field = ...` writing the
+current element's field.
+
+- It contradicts Lale's ordinary variable assignment semantics: assigning a
+  variable rebinds or copies its value, whereas here assignment would write to a
+  different storage slot.
+- It reintroduces an implicit reference binding mode and implicit dereference,
+  contrary to LDP-0012 and LDP-0013 ("a reference is a type, not a mode"; no
+  implicit conversions).
+- For owning-buffer elements (`text`, `binary`, nested array), assigning a new
+  value through the alias would replace the element, which LDP-0013's
+  element-level freeze forbids while an element reference exists; it would need
+  a new reference kind or fail for exactly the element types where avoiding
+  copies matters most.
+- Operations such as `copy of val`, `ref to val`, passing `val`, and projection
+  semantics would need special rules. C2 therefore adds more complexity than C1
+  with less consistent semantics.
+
+### Outcome
+
+C1 and C2 were rejected together with the proposal: neither is part of the Lale
+1.0.0 language. The counted form is the canonical array loop. Per LDP-0001
+§4.3, rejection is permanent; a future proposal for an array traversal form
+must cite LDP-0006 and supply new facts, constraints, or a changed premise.
