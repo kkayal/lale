@@ -127,19 +127,20 @@ end loop
 // (written `i32?`): it holds a file handle, or nothing if the file could not
 // be opened. We must check which case we have before using it.
 //
-// A note on the three strings below ("trajectory.csv", "w", "t,x,y\n"): a
-// string passed straight to a function argument is a temporary — neither a
-// named variable nor an output statement — so Lale does not auto-free it, and
-// each one leaks one small allocation. This is a known, documented gap (see
-// doc/ARCHITECTURE.md §5.14a and §5.14b).
+// A note on the three `text` literals below ("trajectory.csv", "w",
+// "t,x,y\n"): a `text` literal passed to a reference parameter — or written
+// `ref to "..."` — uses static literal storage, so it is not a heap
+// allocation and there is nothing to free. The compiler turns these into
+// static reference literals.
 //
-// Lale turns this into a strength. Its interpreter has a built-in leak
-// detector that records every allocation with its source location and, at
-// program exit, prints a "HEAP LEAK" report for anything not freed. The report
-// you see at the end of this program is Lale's own self-diagnostic — it tells
-// you, the developer, "here is what leaked, now go find and fix it", rather
-// than failing silently. Bind these strings to named variables first and the
-// compiler will free them for you automatically.
+// Lale's interpreter also has a built-in leak detector. It records every heap
+// allocation with its source location and, at program exit, prints a
+// "HEAP LEAK" report for anything not freed. The report is a self-diagnostic:
+// it tells you what leaked so you can fix it. Named `text` variables and
+// output statements are auto-freed. A temporary `text` value *computed* by
+// embedding, concatenation, or conversion and passed straight to an ordinary
+// by-value argument (for example `consume("{x}")`) is not tracked — bind it to
+// a variable first for automatic cleanup.
 //
 // The `HEAP LEAK` report is a development aid: it is printed only when the
 // program runs in debug mode (the default). `lale run --release` omits it.

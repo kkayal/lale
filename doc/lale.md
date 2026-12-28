@@ -2153,12 +2153,15 @@ buf = allocate(2048)
 > memory management of the `text` type. String embedding, type-to-string
 > conversions, and concatenation all allocate heap memory behind the scenes.
 > The compiler automatically frees `text` data at scope exit — you never write
-> `release` for a string. One case is not auto-freed: a temporary string built
-> by embedding, concatenation, or conversion and passed **straight** to a
-> function argument (`consume("{x}")`) is neither named nor an output
-> statement, so it leaks one allocation per call. Bind it to a variable first
-> (`var line as text = "{x}"`), then pass `line`. This is an intentional,
-> documented compromise: simplicity of use wins over strict explicitness.
+> `release` for a string. A string literal passed to a `ref` or `readonly ref of
+text` parameter (or written `ref to "..."`) uses static literal storage, so it
+> allocates nothing. One case is not auto-freed: a computed temporary string
+> built by embedding, concatenation, or conversion and passed **straight** to an
+> ordinary by-value function argument (`consume("{x}")`) is neither named nor
+> an output statement, so it leaks one allocation per call. Bind it to a
+> variable first (`var line as text = "{x}"`), then pass `line`. This is an
+> intentional, documented compromise: simplicity of use wins over strict
+> explicitness.
 >
 > For raw pointer allocations, use `allocate` and `release`:
 >
