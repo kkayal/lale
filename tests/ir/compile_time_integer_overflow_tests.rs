@@ -46,6 +46,35 @@ fn run_unchecked(code: &str) -> Result<String, String> {
   run_lale(code, &["--unchecked-overflow"])
 }
 
+/// Run a Lale program with `--print-ir` and return `(stdout, ir)`.
+fn run_lale_with_ir(code: &str) -> (String, String) {
+  let mut child = Command::new(env!("CARGO_BIN_EXE_lale"))
+    .current_dir(env!("CARGO_MANIFEST_DIR"))
+    .args(["run", "--no-color", "--print-ir", "-"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("Failed to spawn lale");
+
+  let mut stdin = child.stdin.take().expect("Failed to open stdin");
+  stdin
+    .write_all(code.as_bytes())
+    .expect("Failed to write to stdin");
+  drop(stdin);
+
+  let output = child.wait_with_output().expect("Failed to wait on child");
+  assert!(
+    output.status.success(),
+    "program should compile and run; stderr:\n{}",
+    String::from_utf8_lossy(&output.stderr)
+  );
+  (
+    String::from_utf8_lossy(&output.stdout).to_string(),
+    String::from_utf8_lossy(&output.stderr).to_string(),
+  )
+}
+
 #[test]
 fn test_signed_add_constant_overflow_is_compile_error() {
   let code = r#"
@@ -111,6 +140,124 @@ write "b = {b}"
 "#;
   let output = run_default(code).expect("valid constant arithmetic must compile and run");
   assert!(output.contains("120"), "got: {}", output);
+}
+
+#[test]
+fn test_abs_of_constant_signed_minimum_is_compile_error() {
+  let code = r#"
+var a as i8 = -128
+var b as i8 = abs(a)
+"#;
+  let err = run_default(code).expect_err("constant abs of i8::MIN must be a compile error");
+  assert!(err.contains("integer overflow"), "got: {}", err);
+  assert!(err.contains("abs"), "got: {}", err);
+}
+
+#[test]
+fn test_abs_of_literal_signed_minimum_is_compile_error() {
+  let code = r#"
+var x as i16 = abs(-32768)
+"#;
+  let err = run_default(code).expect_err("constant abs of i16::MIN must be a compile error");
+  assert!(err.contains("integer overflow"), "got: {}", err);
+}
+
+#[test]
+fn test_abs_constant_minimum_is_compile_error_even_unchecked() {
+  let code = r#"
+var x as i8 = abs(-128)
+"#;
+  let err = run_unchecked(code)
+    .expect_err("abs of a constant signed minimum must still be rejected in unchecked mode");
+  assert!(err.contains("integer overflow"), "got: {}", err);
+}
+
+#[test]
+fn test_abs_of_constant_folds_and_can_seed_another_constant() {
+  let code = r#"
+var a as i8 = -5
+var b as i8 = abs(a)
+var c as i8 = b + 1
+write "{c}"
+"#;
+  let output = run_default(code).expect("constant abs must fold");
+  assert_eq!(output.trim(), "6");
+}
+
+#[test]
+fn test_abs_constant_is_folded_into_the_ir_global_initializer() {
+  let code = r#"
+var b as i8 = abs(-5)
+var c as i8 = b + 1
+write "{b} {c}"
+"#;
+  let (stdout, ir) = run_lale_with_ir(code);
+  assert_eq!(stdout.trim(), "5 6");
+  assert!(
+    ir.contains("@b: i8 = 5"),
+    "expected folded initializer for b, IR:\n{ir}"
+  );
+  assert!(
+    ir.contains("@c: i8 = 6"),
+    "expected folded initializer for c, IR:\n{ir}"
+  );
+}
+
+#[test]
+fn test_abs_of_constant_minimum_as_call_argument_is_compile_error() {
+  let code = r#"
+fn take(v as i8) returns nothing
+    write "{v}"
+end fn
+take(abs(-128))
+"#;
+  let err = run_default(code)
+    .expect_err("constant abs minimum passed as an argument must be a compile error");
+  assert!(err.contains("integer overflow"), "got: {}", err);
+  assert_eq!(
+    err
+      .matches("integer overflow in constant expression")
+      .count(),
+    1,
+    "the error must be reported once, got: {}",
+    err
+  );
+}
+
+#[test]
+fn test_abs_of_constant_minimum_in_return_is_compile_error() {
+  let code = r#"
+fn f() returns i8
+    return abs(-128)
+end fn
+write "{f()}"
+"#;
+  let err =
+    run_default(code).expect_err("constant abs minimum in a return must be a compile error");
+  assert!(err.contains("integer overflow"), "got: {}", err);
+  assert_eq!(
+    err
+      .matches("integer overflow in constant expression")
+      .count(),
+    1,
+    "the error must be reported once, got: {}",
+    err
+  );
+}
+
+#[test]
+fn test_abs_constant_in_call_argument_and_return_is_accepted() {
+  let code = r#"
+fn take(v as i8) returns i8
+    return v
+end fn
+fn f() returns i8
+    return abs(-5)
+end fn
+write "{take(abs(-7))} {f()}"
+"#;
+  let output = run_default(code).expect("in-range constant abs in call/return must compile");
+  assert_eq!(output.trim(), "7 5");
 }
 
 #[test]

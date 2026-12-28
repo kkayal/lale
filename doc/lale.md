@@ -2746,6 +2746,10 @@ a signed minimum (`i8::MIN` … `i64::MIN`), because the positive value cannot b
 represented in the same type. A user-defined or imported function named `abs`
 shadows the built-in.
 
+When the argument is a compile-time constant, `abs` is evaluated at compile
+time: a constant signed minimum is a compile error rather than a runtime trap,
+and `abs` of a constant is accepted as a module-level constant initializer.
+
 #### Parameter Passing
 
 Every parameter is passed **by value** — there is no parameter pass mode

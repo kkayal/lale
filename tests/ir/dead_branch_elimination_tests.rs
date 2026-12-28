@@ -189,11 +189,32 @@ end if
   let (stdout, ir) = run_lale_full(code, &["--print-ir"]).expect("program should run");
   assert!(
     stdout.contains("LIVE_MARKER"),
-    "then branch must run: {stdout}"
+    "live branch must run: {stdout}"
   );
   assert!(
     !ir.contains("DEAD_MARKER"),
-    "else branch must be eliminated"
+    "dead branch must not appear in the IR:\n{ir}"
+  );
+}
+
+#[test]
+fn test_condition_using_constant_abs_global_folds() {
+  let code = r#"
+var magnitude as i8 = abs(-5)
+if magnitude == 5 as i8
+    write "LIVE_MARKER"
+else
+    write "DEAD_MARKER"
+end if
+"#;
+  let (stdout, ir) = run_lale_full(code, &["--print-ir"]).expect("program should run");
+  assert!(
+    stdout.contains("LIVE_MARKER"),
+    "live branch must run: {stdout}"
+  );
+  assert!(
+    !ir.contains("DEAD_MARKER"),
+    "dead branch must not appear in the IR:\n{ir}"
   );
 }
 

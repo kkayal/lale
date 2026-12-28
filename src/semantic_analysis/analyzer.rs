@@ -106,7 +106,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use super::const_eval::{
-  ArithOp, EvalResult, fold_binary, fold_binary_op, fold_bit_not, fold_concat, fold_neg,
+  ArithOp, EvalResult, fold_abs, fold_binary, fold_binary_op, fold_bit_not, fold_concat, fold_neg,
   operator_fold,
 };
 use super::const_value::ConstValue;
@@ -1594,6 +1594,15 @@ impl<'a> SemanticAnalyzer<'a> {
       }
       self.visit_expr(arg);
       self.current_assignment_type = old_context;
+      if let Some(param_type) = param_types.as_ref().and_then(|types| types.get(index)) {
+        // The parameter's declared type is the argument's type context; a
+        // constant signed minimum passed to `abs` is caught with it.
+        let expected = match param_type.split_once(" in ") {
+          Some((ty, _)) => ty,
+          None => param_type.as_str(),
+        };
+        self.check_builtin_abs_constant_minimum_at(arg, Some(expected));
+      }
     }
   }
 
@@ -1681,7 +1690,8 @@ impl<'a> SemanticAnalyzer<'a> {
     }
   }
 
-  /// Validate a call to the built-in `abs`: one numeric scalar argument.
+  /// Validate a call to the built-in `abs`: one numeric scalar argument, and a
+  /// constant signed minimum is rejected at compile time.
   fn validate_builtin_abs_call(&mut self, fn_call: &FnCall) {
     if fn_call.arguments.len() != 1 {
       self.add_error(
@@ -1693,7 +1703,9 @@ impl<'a> SemanticAnalyzer<'a> {
       );
       return;
     }
-    let argument_type = self.expr_type(&fn_call.arguments[0]);
+    let context = self.current_assignment_type.clone();
+    let argument = &fn_call.arguments[0];
+    let argument_type = self.expr_type_with_context(argument, context.as_deref());
     if argument_type != "unknown"
       && !matches!(
         argument_type.as_str(),
@@ -1704,7 +1716,74 @@ impl<'a> SemanticAnalyzer<'a> {
         format!("abs requires a numeric scalar, got '{argument_type}'"),
         &fn_call.location,
       );
+      return;
     }
+    self.check_builtin_abs_constant_minimum(fn_call, context.as_deref());
+  }
+
+  /// Report a call to the built-in `abs` whose constant argument is the signed
+  /// minimum of `expected` (or of the argument's own resolved type).
+  ///
+  /// `abs` keeps its argument's type, so the declared type of the enclosing
+  /// site is the argument's type context. Some sites (call arguments and return
+  /// values) keep their expected type out of `current_assignment_type` while
+  /// visiting, so they call this directly with the expected type.
+  fn check_builtin_abs_constant_minimum(&mut self, fn_call: &FnCall, expected: Option<&str>) {
+    let [argument] = fn_call.arguments.as_slice() else {
+      return;
+    };
+    let argument_type = self.expr_type_with_context(argument, expected);
+    if !matches!(argument_type.as_str(), "i8" | "i16" | "i32" | "i64") {
+      return;
+    }
+    let TypeCategory::Numeric(info) = TypeValidator::get_type_category(&argument_type) else {
+      return;
+    };
+    // Compile-time `abs` of a constant signed minimum has no representable
+    // result — the runtime `Abs` instruction traps unconditionally — so report
+    // it at the call site instead of waiting for the trap.
+    if let EvalResult::Value(value) = self.expr_const_value_typed(argument, Some(&argument_type))
+      && fold_abs(&info, &value).is_trap()
+    {
+      self.add_error(
+        format!(
+          "integer overflow in constant expression 'abs({})' (type '{}'): the signed \
+           minimum has no positive value in the same type; use a wider type or an \
+           explicit conversion",
+          ExpressionAnalyzer::expr_to_string(argument),
+          argument_type
+        ),
+        &fn_call.location,
+      );
+    }
+  }
+
+  /// Run [`Self::check_builtin_abs_constant_minimum`] on a call argument or
+  /// return expression whose expected type is known at the site but is not put
+  /// into `current_assignment_type` while visiting.
+  fn check_builtin_abs_constant_minimum_at(&mut self, expr: &Expr, expected: Option<&str>) {
+    let Some(expected) = expected else {
+      return;
+    };
+    let mut expr = expr;
+    while let Expr::Grouped(inner) = expr {
+      expr = inner;
+    }
+    let Expr::FnCallExpr(fn_call) = expr else {
+      return;
+    };
+    if fn_call.target.node.last().map(String::as_str) != Some("abs") || !self.is_builtin_abs() {
+      return;
+    }
+    // `visit_expr` already ran `validate_builtin_abs_call`; when the argument's
+    // type was resolvable without this site's expected type, that check already
+    // reported the minimum. Only fill in the missing type context here.
+    if let Some(argument) = fn_call.arguments.first()
+      && self.expr_type_with_context(argument, None) != "unknown"
+    {
+      return;
+    }
+    self.check_builtin_abs_constant_minimum(fn_call, Some(expected));
   }
 
   /// Analyze a suite-level function definition.
@@ -2164,7 +2243,8 @@ impl<'a> SemanticAnalyzer<'a> {
   }
 
   /// Evaluate an expression to a *typed* compile-time constant, folding binary
-  /// arithmetic and comparisons according to the declared numeric type.
+  /// arithmetic, comparisons and the built-in `abs` according to the declared
+  /// numeric type.
   ///
   /// This extends [`Self::expr_const_value`] (which only folds leaves,
   /// transparent wrappers, and unary negation) with declared-type-aware binary
@@ -2257,6 +2337,26 @@ impl<'a> SemanticAnalyzer<'a> {
       // folds instead of being treated as an unknown leaf.
       Expr::Grouped(inner) => self.expr_const_value_typed(inner, ty_hint),
       Expr::Conversion(conv) => self.expr_const_value_typed(&conv.operand, ty_hint),
+      // The built-in `abs` preserves its argument's type; a constant argument
+      // folds to the value the runtime `Abs` instruction would compute (a
+      // signed minimum traps).
+      Expr::FnCallExpr(fn_call) => {
+        let is_builtin_abs =
+          fn_call.target.node.last().map(String::as_str) == Some("abs") && self.is_builtin_abs();
+        if !is_builtin_abs || fn_call.arguments.len() != 1 {
+          return EvalResult::Unknown;
+        }
+        let argument = &fn_call.arguments[0];
+        let argument_type = self.expr_type_with_context(argument, ty_hint);
+        let info = match TypeValidator::get_type_category(&argument_type) {
+          TypeCategory::Numeric(info) => info,
+          _ => return EvalResult::Unknown,
+        };
+        match self.expr_const_value_typed(argument, Some(&argument_type)) {
+          EvalResult::Value(value) => fold_abs(&info, &value),
+          other => other,
+        }
+      }
       // Other leaves (literals, identifiers) are handled by the untyped evaluator.
       _ => match self.expr_const_value(expr) {
         Some(v) => EvalResult::Value(v),
@@ -5765,8 +5865,9 @@ impl<'a> SemanticAnalyzer<'a> {
   ///
   /// The rule is recursive: a literal is constant when its parts are; a uniform
   /// fill needs a constant count and a constant value; a type or enum-variant
-  /// constructor is constant when its arguments are; a variable reference is
-  /// constant only when the variable's value is tracked as a constant.
+  /// constructor or the built-in `abs` is constant when its arguments are; a
+  /// variable reference is constant only when the variable's value is tracked
+  /// as a constant.
   fn is_constant_initializer(&mut self, expr: &Expr, expected: Option<&str>) -> bool {
     let mut expr = expr;
     while let Expr::Grouped(inner) = expr {
@@ -5863,8 +5964,14 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::FnCallExpr(call) => {
         // A type constructor (`Person("a", 1)`) or an enum-variant constructor
         // (`Named("x")`, stored as `Thing__Named`) is constant when every
-        // argument is; a user function is not.
+        // argument is; a user function is not. The built-in `abs` preserves its
+        // constant argument's value (and its type, so the declared type is the
+        // argument's type context).
         let last = call.target.node.last().map(String::as_str).unwrap_or("");
+        if last == "abs" && self.is_builtin_abs() {
+          return call.arguments.len() == 1
+            && self.is_constant_initializer(&call.arguments[0], expected);
+        }
         let joined = call.target.node.join("__");
         let call_type = self.expr_type(expr);
         let is_variant_constructor = expected.is_some_and(|enum_name| {
@@ -11194,6 +11301,9 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         }
         self.visit_expr(value);
         self.current_assignment_type = old_context;
+        // The return type is the expression's type context; a constant signed
+        // minimum passed to `abs` is caught with it.
+        self.check_builtin_abs_constant_minimum_at(value, Some(expected_type));
         // Returning a local moves its payload out of the frame, so a
         // stack-lowered buffer would dangle (LDP-0003 §6.1.3).
         if let Some(name) = Self::moved_identifier(value) {
@@ -17955,5 +18065,105 @@ mod tests {
       analyzer.expr_const_value_typed(&expr, Some("i32")),
       EvalResult::Trap
     );
+  }
+
+  // ==================== built-in abs folding tests ====================
+
+  fn abs_call(arg: Expr) -> Expr {
+    Expr::FnCallExpr(FnCall {
+      target: Spanned::new(vec!["abs".to_string()], SourceLocation::dummy()),
+      arguments: vec![arg],
+      unit: None,
+      location: SourceLocation::dummy(),
+      comments: AttachedComments::default(),
+      inline_comments: Vec::new(),
+    })
+  }
+
+  fn neg(inner: Expr) -> Expr {
+    Expr::Unary(UnaryExpr {
+      operator: UnaryOp::Neg,
+      operand: Box::new(inner),
+      location: SourceLocation::dummy(),
+    })
+  }
+
+  fn define_var_without_const(analyzer: &mut SemanticAnalyzer<'static>, name: &str, ty: &str) {
+    let location = SourceLocation::dummy();
+    let _ = analyzer.symbols.define_variable(
+      VarScope::Global,
+      name,
+      &location,
+      ty,
+      None,
+      Linkage::Internal,
+      true,
+    );
+  }
+
+  fn define_shadowing_abs(analyzer: &mut SemanticAnalyzer<'static>) {
+    let location = SourceLocation::dummy();
+    let _ = analyzer.symbols.define_function(
+      "abs",
+      &location,
+      "i8",
+      None,
+      FnInfo {
+        parameters: Vec::new(),
+        return_unit: None,
+        body: Vec::new(),
+      },
+      Linkage::Internal,
+    );
+  }
+
+  #[test]
+  fn test_typed_fold_builtin_abs() {
+    let mut analyzer = make_analyzer();
+    let negative = abs_call(neg(int(5)));
+    assert_eq!(
+      analyzer.expr_const_value_typed(&negative, Some("i8")),
+      EvalResult::Value(ConstValue::Int(5))
+    );
+    // A signed minimum has no representable absolute value in the same width.
+    let minimum = abs_call(neg(int(128)));
+    assert_eq!(
+      analyzer.expr_const_value_typed(&minimum, Some("i8")),
+      EvalResult::Trap
+    );
+    // An unsigned argument passes through (the source literal is tagged Int).
+    let unsigned = abs_call(int(5));
+    assert_eq!(
+      analyzer.expr_const_value_typed(&unsigned, Some("u8")),
+      EvalResult::Value(ConstValue::Uint(5))
+    );
+  }
+
+  #[test]
+  fn test_typed_fold_builtin_abs_shadowed_is_unknown() {
+    let mut analyzer = make_analyzer();
+    define_shadowing_abs(&mut analyzer);
+    assert!(!analyzer.is_builtin_abs());
+    let expr = abs_call(neg(int(5)));
+    assert_eq!(
+      analyzer.expr_const_value_typed(&expr, Some("i8")),
+      EvalResult::Unknown
+    );
+  }
+
+  #[test]
+  fn test_is_constant_initializer_builtin_abs() {
+    let mut analyzer = make_analyzer();
+    // `-5` is constant, and `abs` folds it (even the trapping minimum is
+    // constant; the specific overflow diagnostic reports it).
+    assert!(analyzer.is_constant_initializer(&abs_call(neg(int(5))), Some("i8")));
+    assert!(analyzer.is_constant_initializer(&abs_call(neg(int(128))), Some("i8")));
+    // A variable with no compile-time value is not constant.
+    define_var_without_const(&mut analyzer, "x", "i8");
+    assert!(!analyzer.is_constant_initializer(&abs_call(id("x")), Some("i8")));
+    // A shadowing user-defined `abs` is a regular call, not a constant fold.
+    let mut shadowed = make_analyzer();
+    define_shadowing_abs(&mut shadowed);
+    assert!(!shadowed.is_constant_initializer(&abs_call(neg(int(5))), Some("i8")));
   }
 }

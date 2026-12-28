@@ -193,6 +193,47 @@ pub fn fold_neg(info: &NumericTypeInfo, checked_overflow: bool, src: &ConstValue
   }
 }
 
+/// Fold the built-in `abs` of declared type `info`.
+///
+/// Mirrors the interpreter's `Abs` instruction: unsigned values pass through,
+/// a float has its sign cleared (a non-finite float traps), and a signed
+/// integer's absolute value is computed. A signed minimum has no positive
+/// representation in its own type, so it traps — unconditionally, because a
+/// negative result is never acceptable (`--unchecked-overflow` does not wrap
+/// it).
+pub fn fold_abs(info: &NumericTypeInfo, src: &ConstValue) -> EvalResult {
+  if info.is_float {
+    let Some(f) = to_f64(src) else {
+      return EvalResult::Unknown;
+    };
+    if !f.is_finite() {
+      return EvalResult::Trap;
+    }
+    EvalResult::Value(ConstValue::float(f.abs()))
+  } else if info.is_signed {
+    let Some(i) = to_i128(src) else {
+      return EvalResult::Unknown;
+    };
+    if i >= 0 {
+      return EvalResult::Value(ConstValue::Int(i as i64));
+    }
+    let magnitude = -i;
+    let (_, max) = signed_range(info);
+    if magnitude > max {
+      EvalResult::Trap
+    } else {
+      EvalResult::Value(ConstValue::Int(magnitude as i64))
+    }
+  } else {
+    // Unsigned absolute value is the identity. Every `ConstValue::Uint`/
+    // non-negative `Int` fits in `u64`, so the reduction is exact.
+    match to_u128(src) {
+      Some(u) => EvalResult::Value(ConstValue::Uint(u as u64)),
+      None => EvalResult::Unknown,
+    }
+  }
+}
+
 /// Fold a comparison of declared type `info` to a `Bool` constant.
 ///
 /// A comparison involving a `NaN` float operand traps rather than folding to a
@@ -810,6 +851,13 @@ mod tests {
       is_float: false,
     }
   }
+  fn signed_info(bits: usize) -> NumericTypeInfo {
+    NumericTypeInfo {
+      bits,
+      is_signed: true,
+      is_float: false,
+    }
+  }
   fn u8_info() -> NumericTypeInfo {
     NumericTypeInfo {
       bits: 8,
@@ -903,6 +951,96 @@ mod tests {
     assert_eq!(
       fold_neg(&i8_info(), false, &int(-128)),
       EvalResult::Value(int(-128))
+    );
+  }
+
+  #[test]
+  fn signed_abs_folds_and_traps_on_minimum() {
+    assert_eq!(fold_abs(&i8_info(), &int(-5)), EvalResult::Value(int(5)));
+    assert_eq!(fold_abs(&i8_info(), &int(5)), EvalResult::Value(int(5)));
+    // The signed minimum traps — there is no positive value in the same width,
+    // and `--unchecked-overflow` does not change that.
+    assert_eq!(fold_abs(&i8_info(), &int(-128)), EvalResult::Trap);
+  }
+
+  #[test]
+  fn unsigned_abs_is_identity() {
+    assert_eq!(
+      fold_abs(&u8_info(), &uint(200)),
+      EvalResult::Value(uint(200))
+    );
+  }
+
+  #[test]
+  fn float_abs_clears_sign_and_traps_on_non_finite() {
+    assert_eq!(
+      fold_abs(&f64_info(), &ConstValue::float(-2.5)),
+      EvalResult::Value(ConstValue::float(2.5))
+    );
+    assert_eq!(
+      fold_abs(&f64_info(), &ConstValue::float(f64::NAN)),
+      EvalResult::Trap
+    );
+  }
+
+  #[test]
+  fn signed_abs_traps_on_every_signed_minimum() {
+    assert_eq!(
+      fold_abs(&signed_info(8), &int(i8::MIN as i64)),
+      EvalResult::Trap
+    );
+    assert_eq!(
+      fold_abs(&signed_info(16), &int(i16::MIN as i64)),
+      EvalResult::Trap
+    );
+    assert_eq!(
+      fold_abs(&signed_info(32), &int(i32::MIN as i64)),
+      EvalResult::Trap
+    );
+    assert_eq!(fold_abs(&signed_info(64), &int(i64::MIN)), EvalResult::Trap);
+  }
+
+  #[test]
+  fn signed_abs_of_min_plus_one_is_max() {
+    assert_eq!(
+      fold_abs(&signed_info(8), &int((i8::MIN as i64) + 1)),
+      EvalResult::Value(int(i8::MAX as i64))
+    );
+    assert_eq!(
+      fold_abs(&signed_info(16), &int((i16::MIN as i64) + 1)),
+      EvalResult::Value(int(i16::MAX as i64))
+    );
+    assert_eq!(
+      fold_abs(&signed_info(32), &int((i32::MIN as i64) + 1)),
+      EvalResult::Value(int(i32::MAX as i64))
+    );
+    assert_eq!(
+      fold_abs(&signed_info(64), &int(i64::MIN + 1)),
+      EvalResult::Value(int(i64::MAX))
+    );
+  }
+
+  #[test]
+  fn unsigned_abs_accepts_int_tagged_literal() {
+    // An unsuffixed literal is stored with the `Int` source tag; the declared
+    // unsigned type coerces it.
+    assert_eq!(fold_abs(&u8_info(), &int(5)), EvalResult::Value(uint(5)));
+    assert_eq!(fold_abs(&u64_info(), &int(5)), EvalResult::Value(uint(5)));
+  }
+
+  #[test]
+  fn float_abs_handles_negative_zero_and_infinities() {
+    assert_eq!(
+      fold_abs(&f64_info(), &ConstValue::float(-0.0)),
+      EvalResult::Value(ConstValue::float(0.0))
+    );
+    assert_eq!(
+      fold_abs(&f64_info(), &ConstValue::float(f64::INFINITY)),
+      EvalResult::Trap
+    );
+    assert_eq!(
+      fold_abs(&f64_info(), &ConstValue::float(f64::NEG_INFINITY)),
+      EvalResult::Trap
     );
   }
 

@@ -1624,7 +1624,11 @@ traps (its positive value cannot be represented in the same type), unsigned
 values pass through, and a float has its sign cleared. Because a negative
 result is never acceptable, the signed-minimum trap is unconditional —
 `--unchecked-overflow` does not turn it into wrapping. A user-defined or
-imported function named `abs` shadows the built-in.
+imported function named `abs` shadows the built-in. The constant folders
+(`expr_const_value_typed` and IR generation's `eval_const_typed`, via
+`const_eval::fold_abs`) fold a constant `abs` with the same semantics, so
+`abs(iN::MIN)` on a constant is a compile-time error and a constant `abs` is a
+valid module-level initializer.
 
 `determinant` returns the scalar whose value is the product of the pivots of
 the canonical elimination of LDP-0003 §3.7. `inverse` returns the **optional**

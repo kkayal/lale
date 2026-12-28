@@ -347,3 +347,38 @@ write "{abs_i8(-128)}"
     err
   );
 }
+
+#[test]
+fn test_abs_constant_unsigned_and_float_fold() {
+  let code = r#"
+var x as u8 = abs(200)
+var y as f64 = abs(-2.5)
+write "{x} {y}"
+"#;
+  let output = run_default(code).expect("constant unsigned/float abs must compile and run");
+  assert_eq!(output.trim(), "200 2.5");
+}
+
+#[test]
+fn test_abs_constant_preserves_unit() {
+  let code = r#"
+var a as f64 in <m> = -5.0
+var b as f64 in <m> = abs(a)
+write "{b} {#unit of b}"
+"#;
+  let output = run_default(code).expect("constant abs must preserve the unit");
+  assert_eq!(output.trim(), "5 m");
+}
+
+#[test]
+fn test_user_abs_shadows_builtin_for_compile_time_check() {
+  let code = r#"
+fn abs(x as i8) returns i8
+    return x
+end fn
+
+write "{abs(-128)}"
+"#;
+  let output = run_default(code).expect("user-defined abs must shadow the built-in");
+  assert_eq!(output.trim(), "-128");
+}

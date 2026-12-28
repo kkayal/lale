@@ -13,7 +13,7 @@ convenience only and may change.
 1. ✅ ~~LSP keyword list update~~ — Trivial (<2 h)
 2. ✅ ~~Comment representation decision~~ — Small (~0.5 d)
 3. ✅ ~~Euclidean remainder for negative operands~~ — Small (~0.5 d)
-4. `abs` of a signed minimum — Small (~0.5–1 d)
+4. ✅ ~~`abs` of a signed minimum~~ — Small (~0.5–1 d) — [T-006]
 5. ✅ ~~Symbol table oddities (FK fix)~~ — Small (~0.5–1 d)
 6. ✅ ~~Multiple trailing comments~~ — Small (~0.5–1 d) — _after #2_
 7. ✅ ~~Compile-time `allocate`/`release` pairing lint~~ — Small (~1 d)
@@ -331,6 +331,10 @@ option is chosen; option 1 also unblocks the integer-`^` initialiser.
   and interpreter support: a signed integer minimum traps, unsigned values pass
   through, and a float has its sign cleared. The signed-minimum trap is
   unconditional — `--unchecked-overflow` does not wrap it to a negative value.
+- Constant-folded the built-in `abs` in both the semantic analyzer and the IR
+  generator (`const_eval::fold_abs`), so a constant `abs` can seed module-level
+  constants and `abs` of a constant signed minimum is a compile-time error
+  (`tests/ir/compile_time_integer_overflow_tests.rs`, `tests/runtime/overflow_tests.rs`).
 - Documented in `doc/lale.md`, `doc/ARCHITECTURE.md` §4.5.10, and
   `doc/IR_SPECIFICATION.md`.
 - Tests in `tests/runtime/overflow_tests.rs` (`abs` values, `i8`/`i64` minimum

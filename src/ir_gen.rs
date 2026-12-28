@@ -63,7 +63,7 @@ use crate::error::{CompileError, CompileResult, IrGenError};
 use crate::semantic_analysis::ConstValue;
 use crate::semantic_analysis::VarScope;
 use crate::semantic_analysis::const_eval::{
-  EvalResult, fold_binary_op, fold_bit_not, fold_concat, fold_neg, operator_fold,
+  EvalResult, fold_abs, fold_binary_op, fold_bit_not, fold_concat, fold_neg, operator_fold,
 };
 use crate::semantic_analysis::expression_analysis::ExpressionAnalyzer;
 use crate::semantic_analysis::type_compatibility::{
@@ -1858,11 +1858,12 @@ impl<'a> IrGenerator<'a> {
   ///
   /// This is the IR-generation counterpart to the analyzer's
   /// `expr_const_value_typed`. It folds arithmetic, comparison, logical,
-  /// shift, bitwise, power, and text-concatenation operations with `const_eval`,
-  /// keyed off the declared numeric type. Unlike the analyzer, IR generation has
-  /// no flow-sensitive information, so an identifier only folds when it is
-  /// *effectively constant* (a true program-wide constant) and a module-global —
-  /// mirroring the constraints of [`Self::emit_const_value`].
+  /// shift, bitwise, power, text-concatenation, and built-in `abs` operations
+  /// with `const_eval`, keyed off the declared numeric type. Unlike the
+  /// analyzer, IR generation has no flow-sensitive information, so an
+  /// identifier only folds when it is *effectively constant* (a true
+  /// program-wide constant) and a module-global — mirroring the constraints of
+  /// [`Self::emit_const_value`].
   ///
   /// The result is three-valued: `Value` (folded), `Unknown` (an operand is not
   /// a known constant, or the operation is not foldable), or `Trap` (the
@@ -2067,6 +2068,27 @@ impl<'a> IrGenerator<'a> {
         {
           Some(value) => EvalResult::Value(value),
           None => EvalResult::Unknown,
+        }
+      }
+      // The built-in `abs` keeps its argument's type; a constant argument folds
+      // to the value the runtime `Abs` instruction would compute (a signed
+      // minimum traps).
+      Expr::FnCallExpr(call) => {
+        if !call.target.node.last().is_some_and(|name| name == "abs")
+          || !self.is_builtin_abs()
+          || call.arguments.len() != 1
+        {
+          return EvalResult::Unknown;
+        }
+        let argument = &call.arguments[0];
+        let info = match Self::numeric_type_hint(ty_hint).or_else(|| self.numeric_type_of(argument))
+        {
+          Some(info) => info,
+          None => return EvalResult::Unknown,
+        };
+        match self.eval_const_typed(argument, ty_hint) {
+          EvalResult::Value(value) => fold_abs(&info, &value),
+          other => other,
         }
       }
       _ => EvalResult::Unknown,
