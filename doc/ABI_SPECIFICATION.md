@@ -2,7 +2,7 @@
 
 **Status:** Authoritative reference for the Lale runtime ABI and FFI boundary
 **ABI version:** 3.0 (vector types removed; supersedes 2.0)
-**Snapshot:** Lale v0.2.0
+**Snapshot:** Lale v0.3.1
 
 This document freezes the runtime contract shared by the interpreter and future
 AOT backends.

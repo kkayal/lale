@@ -1,0 +1,116 @@
+// Lale Standard Library — public API conformance tests
+//
+// Run with: lale test stdlib/tests/public_api_tests.lale
+// (or `cargo make test-stdlib`). These suites cover the frozen public
+// entry points documented in doc/stdlib.md: std.core parsing, std.full
+// math helpers, and the std.file_io platform-neutral facade.
+
+use parse_float, parse_int, parse_uint from std.core
+use abs, absf from std.full
+use openFile, readFile, closeFile, O_RDONLY, SEEK_SET, SEEK_CUR, SEEK_END, STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO from std.file_io
+
+// Module-level functions remain callable from test suites, while module-level
+// variables are intentionally invisible inside suites. Wrap the exported
+// file_io constants in a function so the suite can check them.
+fn file_io_constants_are_standard() returns bool
+    when O_RDONLY != 0 as i32
+        return false
+    end when
+    when SEEK_SET != 0 as i32
+        return false
+    end when
+    when SEEK_CUR != 1 as i32
+        return false
+    end when
+    when SEEK_END != 2 as i32
+        return false
+    end when
+    when STDIN_FILENO != 0 as i32
+        return false
+    end when
+    when STDOUT_FILENO != 1 as i32
+        return false
+    end when
+    when STDERR_FILENO != 2 as i32
+        return false
+    end when
+    return true
+end fn
+
+test suite Core
+    test case parse_float_valid
+        var parsed as f64? = parse_float(ref to "3.5")
+        assert parsed has value
+        var value as f64 = value of parsed
+        assert value == 3.5 as f64
+    end test case
+
+    test case parse_float_invalid
+        var parsed as f64? = parse_float(ref to "abc")
+        assert parsed has no value
+    end test case
+
+    test case parse_float_empty
+        var parsed as f64? = parse_float(ref to "")
+        assert parsed has no value
+    end test case
+
+    test case parse_int_valid
+        var parsed as i64? = parse_int(ref to "-42")
+        assert parsed has value
+        var value as i64 = value of parsed
+        assert value == -42 as i64
+    end test case
+
+    test case parse_int_rejects_float
+        var parsed as i64? = parse_int(ref to "3.14")
+        assert parsed has no value
+    end test case
+
+    test case parse_uint_valid
+        var parsed as u64? = parse_uint(ref to "42")
+        assert parsed has value
+        var value as u64 = value of parsed
+        assert value == 42 as u64
+    end test case
+
+    test case parse_uint_rejects_negative
+        var parsed as u64? = parse_uint(ref to "-1")
+        assert parsed has no value
+    end test case
+end test suite
+
+test suite Full
+    test case abs_i32_negative
+        assert abs(-5 as i32) == 5 as i32
+    end test case
+
+    test case abs_i32_positive
+        assert abs(5 as i32) == 5 as i32
+    end test case
+
+    test case absf_negative
+        assert absf(-1.5 as f64) == 1.5 as f64
+    end test case
+
+    test case absf_zero
+        assert absf(0.0 as f64) == 0.0 as f64
+    end test case
+end test suite
+
+test suite FileIO
+    test case constants
+        assert file_io_constants_are_standard()
+    end test case
+
+    test case open_and_read_sample
+        var fd_opt as i32? = openFile(ref to "tests/fixtures/sample.txt", ref to "r")
+        assert fd_opt has value
+        var fd as i32 = value of fd_opt
+        assert fd >= 0 as i32
+        var content as text = readFile(fd, 1024 as i64)
+        assert content != ""
+        var closed as i32 = closeFile(fd)
+        assert closed == 0 as i32
+    end test case
+end test suite

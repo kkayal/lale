@@ -18,7 +18,7 @@ This document is a comprehensive guide to the Lale standard library for users. I
 4. [Tutorial: Common Patterns](#4-tutorial-common-patterns)
 5. [Module Reference](#5-module-reference)
    - 5.1 [Full Library Module](#51-full-library-module)
-   - 5.2 [File I/O Module](#52-file-io-module-phase-1-posix)
+   - 5.2 [File I/O Module](#52-file-io-module)
 6. [Error Handling](#6-error-handling)
 7. [Platform-Specific Behavior](#7-platform-specific-behavior)
 8. [Building the Standard Library](#8-building-the-standard-library)
@@ -35,27 +35,23 @@ The Lale standard library is organized into modules providing specialized functi
 
 These functions are documented for users:
 
-- **Math operations**: Absolute value (`abs`, `absf`) from `std` module
-- **String parsing**: `parse_float`, `parse_int`, `parse_uint` from the `core` module (import with `use … from std.core`)
-- **File I/O**: Reading, writing, and seeking within files from `file_io` module (POSIX systems only)
+- **Math operations**: Absolute value (`abs`, `absf`) from the `full` module (`use … from std.full`)
+- **String parsing**: `parse_float`, `parse_int`, `parse_uint` from the `core` module (`use … from std.core`)
+- **File I/O**: Reading, writing, and seeking within files from the platform-neutral `file_io` facade (`use … from std.file_io`), over platform implementations for POSIX, WASI, and Windows
 
 ### Internal Implementation Details
 
-The stdlib also contains internal functions (prefixed with `__`) that are used by the compiler and runtime:
+The stdlib also contains internal helpers and runtime hooks (prefixed with `__`) used by the compiler and runtime. The authoritative hook list and signatures are in [ABI_SPECIFICATION.md](ABI_SPECIFICATION.md); these symbols are **not intended for user code**. Use the language statements (`write`, `allocate`, `release`, `exit program`) instead.
 
-- `__lale_malloc()` — Memory allocation hook (compiler use)
-- `__lale_pow()` — Power function hook (compiler use)
-- `__lale_write_stdout()`, `__lale_write_stderr()`, `__lale_error()` — Output hooks (compiler use)
+The stdlib builds exclusively on the single low-level FFI boundary documented in the ABI specification. Buffered/stream abstractions are Lale code on top of that boundary, not additional `import fn` externs; new stdlib functions must not introduce a new `import fn` unless it is a genuinely low-level OS/FFI primitive.
 
-These internal functions are **not intended for user code** and are not documented here. Users should use the `write` language statement for output instead.
-
-For advanced use cases (such as custom entry points without the standard library), see [ARCHITECTURE.md § 4.6 Module System](ARCHITECTURE.md#46-module-system) for details on the `--no_std_lib` flag and providing custom runtime function implementations.
+For advanced use cases (such as custom entry points without the standard library), see [ARCHITECTURE.md § 4.6 Module System](ARCHITECTURE.md#46-module-system) for details on `--stdlib-level=none` and providing custom runtime function implementations.
 
 The stdlib is designed following Lale's principles:
 
 - **Explicit**: All operations are clear and visible in code
 - **Safe**: No hidden allocations or type coercions
-- **Modular**: Organize functionality into logical modules (util, file_io, etc.)
+- **Modular**: Organize functionality into logical modules (core, full, file_io, etc.)
 - **Portable**: Works on the interpreter backend
 
 ---
@@ -84,9 +80,9 @@ var abs_x as i32 = abs(x)
 write "Absolute value of {x} is {abs_x}"
 ```
 
-### Using File I/O (Phase 1)
+### Using File I/O
 
-File operations are in the file_io module (POSIX systems only):
+File operations are in the platform-neutral file_io module:
 
 ```lale
 use openFile, readFile, writeFile, closeFile from std.file_io
@@ -140,13 +136,13 @@ use parse_float, parse_int, parse_uint from std.core
 Unlike the compiler built-ins, these are standard-library functions — they are not
 implicitly available.
 
-### Import from File I/O Module (Phase 1)
+### Import from File I/O Module
 
 ```lale
 use openFile, readFile, writeFile, closeFile from std.file_io
 ```
 
-The `stdlib.file_io` syntax imports from the file_io module within the standard library.
+The `std.file_io` syntax imports from the platform-neutral file_io facade within the standard library.
 
 ### Import from the Platform-Neutral Facade
 
@@ -356,21 +352,25 @@ var m as f64 in <kg> = raw * (1.0 <kg>)       // unitless → <kg>
 
 ---
 
-### 5.2 File I/O Module (Phase 1 - POSIX)
+### 5.2 File I/O Module
 
 #### Location
 
-`stdlib/src/file_io_posix.lale`
+`stdlib/src/file_io.lale` (public facade) over the platform modules
+`file_io_posix.lale`, `file_io_wasi.lale`, and `file_io_windows.lale`.
 
 ##### Platform
 
-POSIX systems only (Linux, macOS, BSD)
+POSIX systems (Linux, macOS, BSD), WASI, and Windows (Windows interpreter
+handlers pending).
 
 ##### Status
 
-Phase 1 implementation (basic operations)
+Current implementation (unbuffered file operations behind a platform-neutral
+facade).
 
-This module provides file operations built on POSIX syscalls.
+This module provides file operations built on each platform's low-level I/O
+boundary.
 
 #### Overview
 
@@ -460,14 +460,8 @@ export fn readFile(fd as i32, count as i64) returns text
 - Reads up to `count` bytes from current file position
 - Returns empty string (`""`) if error occurs
 - Returns empty string at end of file
-- Current implementation limited to 1024-byte buffer (Phase 1 limitation)
+- Reads at most `count` bytes (the caller chooses the buffer size)
 - Advances file position by bytes read
-
-#### Phase 1 Limitations
-
-- Fixed buffer size of 1024 bytes
-- Cannot read files larger than 1024 bytes in single call
-- Future phases will support dynamic buffer allocation
 
 ##### Example
 
@@ -850,60 +844,29 @@ end fn
 
 ### POSIX Systems (Linux, macOS, BSD)
 
-File I/O is fully supported:
+File I/O is supported through the platform-neutral `std.file_io` facade backed
+by `file_io_posix.lale` using native POSIX syscalls
+(`open`/`read`/`write`/`close`/`lseek`).
 
-- All file operations available
-- Uses native POSIX syscalls
-- Standard Unix file semantics
-- File permissions respect umask
+### WASI
 
-### Windows (Not Yet Supported)
+File I/O is supported through the same facade backed by `file_io_wasi.lale`
+using `wasi-libc`; paths resolve against the sandbox's preopened directories.
 
-File I/O is not available in Phase 1. Phase 3 will add Windows support via WinAPI.
+### Windows
 
-To conditionally compile for POSIX only:
-
-```lale
-#if #posix
-    use openFile, readFile, writeFile, closeFile from std.file_io
-#end if
-```
+`file_io_windows.lale` implements the facade using the C-runtime low-level
+functions (`_open`/`_read`/`_write`/`_close`/`_lseeki64`). The interpreter does
+not yet provide handlers for those Windows low-level externs, so Windows-host
+execution is pending.
 
 ### Portable Code Pattern
 
-For code that works on both platforms:
+User code imports the platform-neutral facade directly; no `#if` guard is needed
+for supported targets:
 
 ```lale
-use all from std.full
-
-#if #posix
-  use openFile, readFile, writeFile, closeFile from std.file_io
-
-  fn read_config() returns text
-    var fd_opt as i32? = openFile(ref to "config.txt", ref to "r")
-    when fd_opt has no value
-        return ""
-    end when
-    var fd as i32 = value of fd_opt
-    var content as text = readFile(fd, 1024 as i64)
-    var _ as i32 = closeFile(fd)
-    return content
-  end fn
-#end if
-
-#if not #posix
-  fn read_config() returns text
-    // Fallback for non-POSIX systems
-    return ""
-  end fn
-#end if
-
-var config as text = read_config()
-if config == ""
-  write "No configuration available"
-else
-  write "Loaded: {config}"
-end if
+use openFile, readFile, writeFile, closeFile from std.file_io
 ```
 
 ---
@@ -912,53 +875,25 @@ end if
 
 ### For Users
 
-The standard library is pre-built and installed with the Lale compiler:
-
-```bash
-# Installation includes both executable and stdlib
-cargo install lale
-```
-
-Both `lale` executable and `std.a` archive are installed together.
+The standard library ships as Lale source with the compiler (`stdlib/src/` in a
+checkout, or `lib/std/src/` when installed). The compiler loads the selected
+stdlib modules from source at compile time; there is no separate stdlib archive
+build step.
 
 ### For Developers
 
-To rebuild the stdlib after modifying `stdlib/src/full.lale` or `stdlib/src/file_io_posix.lale`:
+Edit the relevant files under `stdlib/src/` (for example `core.lale`,
+`full.lale`, or the platform file I/O modules) and rebuild the compiler with
+`cargo build --workspace`. The next compilation resolves the stdlib source via
+`resolve_stdlib_path()`:
 
-#### Debug Mode
+1. `$LALE_HOME/lib/std/src` when `LALE_HOME` is set,
+2. `../lib/std/src` relative to the executable (installed layout),
+3. `../../stdlib/src` relative to the executable (developer checkout).
 
-```bash
-cargo make build-stdlib-debug
-```
-
-#### Release Mode
-
-```bash
-cargo make build-stdlib-release
-```
-
-The build system automatically:
-
-1. Compiles the Lale compiler
-2. Uses the compiler to compile stdlib source
-3. Outputs `std.a` archive
-
-### Build Modes
-
-- **Debug stdlib**: Faster compilation, slower execution (development)
-- **Release stdlib**: Slower compilation, faster execution (production)
-
-Both modes must match the compiler mode:
-
-```bash
-# Debug compiler + debug stdlib
-cargo build
-cargo make build-stdlib-debug
-
-# Release compiler + release stdlib
-cargo build --release
-cargo make build-stdlib-release
-```
+The embedded `src/builtins/builtins.lale` is always compiled into the binary.
+`--stdlib-level none|core|full` selects whether no stdlib, `core`, or `full`
+source is loaded.
 
 ---
 
@@ -970,9 +905,12 @@ Stdlib modules are Lale source files in `stdlib/src/`:
 
 ```text
 stdlib/src/
-├── full.lale              # Full-level utility functions
-├── file_io_posix.lale    # POSIX file I/O (Phase 1)
-├── file_io_windows.lale  # Windows file I/O (future, Phase 3)
+├── core.lale             # Core hooks, parsing, uptime
+├── full.lale             # Full-level utilities (abs/absf)
+├── file_io.lale          # Platform-neutral file I/O facade and constants
+├── file_io_posix.lale    # POSIX file I/O implementation
+├── file_io_wasi.lale     # WASI file I/O implementation
+├── file_io_windows.lale  # Windows file I/O implementation
 └── other_module.lale     # Future modules
 ```
 
@@ -994,11 +932,8 @@ stdlib/src/
    use myFunction from std.new_module
    ```
 
-4. **Module compiles** when stdlib is built:
-
-   ```bash
-   cargo make build-stdlib-release
-   ```
+4. **Module compiles** on the next compilation; the compiler loads
+   `stdlib/src/*.lale` from source (no separate stdlib build step).
 
 ### Module Design Principles
 
@@ -1066,7 +1001,7 @@ write "2^8 = {p}"
 | `parse_int()`   | `parse_int(input: readonly ref of text)`   | `i64?`  | Nothing on empty/invalid/non-int  |
 | `parse_uint()`  | `parse_uint(input: readonly ref of text)`  | `u64?`  | Nothing on empty/invalid/negative |
 
-#### File I/O Functions (POSIX only)
+#### File I/O Functions (platform-neutral facade)
 
 | Function       | Signature                                                          | Returns | Error     |
 | -------------- | ------------------------------------------------------------------ | ------- | --------- |
@@ -1115,11 +1050,10 @@ end loop
 write "Sum of absolute values: {sum}"
 ```
 
-### Example 2: File Copy (POSIX)
+### Example 2: File Copy
 
 ```lale
-#if #posix
-  use openFile, readFile, writeFile, closeFile from std.file_io
+use openFile, readFile, writeFile, closeFile from std.file_io
 
   fn copyFile(source as text, dest as text) returns bool
     var in_opt as i32? = openFile(ref to source, ref to "r")
@@ -1142,7 +1076,6 @@ write "Sum of absolute values: {sum}"
 
     return written > 0 as i64
   end fn
-#end if
 ```
 
 ---

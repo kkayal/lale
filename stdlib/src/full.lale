@@ -29,44 +29,9 @@ export fn absf(x as f64) returns f64
 end fn
 
 // ============================================================================
-// C Library Imports (Full Level)
-// ============================================================================
-
-// C standard library: pow
-import fn signature pow(base as f64, exp as f64) returns f64
-
-// C standard library: exit
-// Note: The C function is called 'exit', we import it with that name
-import fn signature exit(code as i32) returns nothing
-
-// POSIX syscall: write
-// Writes 'count' bytes from 'buf' to file descriptor 'fd'
-// fd=1 is stdout, fd=2 is stderr
-import fn signature write(fd as i32, buf as pointer, count as u64 in <bytes>) returns i64
-
-// POSIX syscalls for file I/O
-import fn signature posix_open(path as pointer, flags as i32, mode as i32) returns i32
-import fn signature posix_read(fd as i32, buf as pointer, count as i64) returns i64
-import fn signature posix_write(fd as i32, buf as pointer, count as i64) returns i64
-import fn signature posix_close(fd as i32) returns i32
-import fn signature posix_lseek(fd as i32, offset as i64, whence as i32) returns i64
-
-// ============================================================================
-// Runtime Support Functions (called by all backends)
-// These are user-replaceable hooks for no-std support.
-// ============================================================================
-
-// Program exit hook
-// Terminates the program with the given exit code
-// Parameters: exit code (0 = success, non-zero = error)
-// This function does not return (terminates execution)
-export fn __lale_exit(code as i32) returns nothing
-    exit(code)
-end fn
-
-// ============================================================================
-// File I/O Functions (POSIX)
+// File I/O Functions
 // ============================================================================
 //
-// Note: File I/O functions have been moved to stdlib/src/file_io_posix.lale
-// They are conditionally compiled for POSIX systems only.
+// File I/O is provided by the platform-neutral `std.file_io` facade over the
+// per-platform implementation modules (`file_io_posix.lale`, `file_io_wasi.lale`,
+// and `file_io_windows.lale`).

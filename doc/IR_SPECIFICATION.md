@@ -2,7 +2,7 @@
 
 **Status:** Authoritative reference for the line-oriented IR serialization format
 **IR format version:** 2.0
-**Snapshot:** Lale v0.2.0
+**Snapshot:** Lale v0.3.1
 
 This document is the single source of truth for the Lale Intermediate
 Representation (IR) text format. It is produced by `src/ir/printer.rs` and

@@ -52,7 +52,7 @@ args = ["audit"]
 
 [tasks.ci]
 description = "Full CI pipeline: build → test → security"
-dependencies = ["build", "test", "security-check"]
+dependencies = ["build", "test", "test-stdlib", "security-check"]
 
 [tasks.test]
 description = "Run all tests"
@@ -68,6 +68,11 @@ args = ["nextest", "run", "-p", "lale", "--lib"]
 description = "Run doctests (nextest does not run them)"
 command = "cargo"
 args = ["test", "--workspace", "--doc"]
+
+[tasks.test-stdlib]
+description = "Run stdlib in-language test suites with lale test"
+command = "cargo"
+args = ["run", "--", "test", "stdlib/tests/public_api_tests.lale"]
 
 [tasks.test-t1]
 description = "T1: build, package tests, clippy (pre-commit)"
@@ -87,6 +92,7 @@ set -e
 cargo build --workspace
 cargo nextest run --workspace
 cargo test --workspace --doc
+cargo run -- test stdlib/tests/public_api_tests.lale
 cargo run --bin lale-validate
 '''
 

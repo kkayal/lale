@@ -710,7 +710,7 @@ mod tests {
     assert_eq!(module.name, "test");
     assert!(module.functions.is_empty());
     assert!(module.globals.is_empty());
-    // str is NOT pre-registered — it comes from builtins.lale.
+    // text is NOT pre-registered — it comes from builtins.lale.
     assert!(module.struct_def("text").is_none());
   }
 

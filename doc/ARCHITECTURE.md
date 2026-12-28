@@ -2050,6 +2050,45 @@ The escape hatch is a qualified path (`math.add`), resolved by module-qualified
 access against `get_exports(module_path)` — see the remaining gap in §4.6
 "Exports and Visibility".
 
+#### Module Contract (frozen)
+
+The following module-resolution and `use`/`import` behaviors are the frozen
+contract the stdlib relies on. They are implemented by `ModuleResolver` and the
+semantic analyzer and covered by `tests/modules/`:
+
+- **Origins and paths** — every `use` names an explicit origin (`std` or
+  `local`) and a dotted path; the last segment is the file and preceding
+  segments are directories. Paths resolve to `.lale` files, parent (`..`) access
+  is rejected, there is no reserved entry file, and a bare directory produces
+  `ModuleError::BareDirectory`. `std.*` resolves under the selected stdlib root;
+  `local.*` resolves relative to the importing file.
+- **Placement** — `use` appears at module top level; a `use` inside a function
+  is rejected, and a `use` after another non-comment statement warns.
+- **Visibility** — only symbols marked `export` are importable; `use` reads a
+  module's exports from SQLite (the single source of truth) and `use all`
+  imports every export. Same-named exports in different modules are allowed;
+  importing the same name from two different modules without qualification is
+  an ambiguity error, while re-importing from the same module is idempotent.
+- **DAG and order** — module dependencies form a directed acyclic graph;
+  circular `use` dependencies are rejected with a cycle-listing error, and
+  compilation order is topological (dependencies first).
+- **Identity** — module identities are canonical paths where the source is a
+  file; the synthetic `<stdin>` root is the single non-filesystem identity.
+  Canonicalisation failures are reported as
+  `ModuleError::PathCanonicalizationFailed`, never silently converted to a
+  different identity.
+
+Out of contract (tracked in `[T-031]`): unification of `import fn` with origin
+syntax, changes to the installed `std` layout, and re-export semantics. See
+Open Questions below.
+
+Test coverage lives in `tests/modules/`: `module_system_tests.rs` (path
+resolution, use placement, not-found/bare-directory errors, circular
+rejection, topological order), `module_import_ambiguity_tests.rs` (ambiguous
+imports), `module_shared_globals_tests.rs` (export filtering, shared globals,
+qualified access), `import_symbol_preservation_tests.rs`, and
+`compile_time_imports_tests.rs`.
+
 #### Stdlib Design Principles
 
 1. **Explicit error handling** – optional types (`T?`, `?` operator) for recoverable errors, error stack (`add error`/`last error`) for diagnostics. No hidden control flow — every error path is visible in the code.
