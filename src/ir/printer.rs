@@ -406,6 +406,30 @@ impl IrPrinter {
           format_parts(parts)
         )
       }
+      Instruction::CheckedPow {
+        dst,
+        base,
+        exp,
+        ty,
+        parts,
+      } => {
+        format!(
+          "{} = checked_pow {} {}, {}, {}",
+          dst,
+          ty,
+          base,
+          exp,
+          format_parts(parts)
+        )
+      }
+      Instruction::Abs {
+        dst,
+        src,
+        ty,
+        parts,
+      } => {
+        format!("{} = abs {} {}, {}", dst, ty, src, format_parts(parts))
+      }
       Instruction::CheckedNeg {
         dst,
         src,
@@ -621,6 +645,29 @@ impl IrPrinter {
           base.push_str(&format!(" ; {}", comment));
         }
         base
+      }
+      Instruction::CallIndirect {
+        dst,
+        func_ptr,
+        args,
+        source_file,
+        source_line,
+        source_col,
+      } => {
+        let args_str: Vec<String> = args.iter().map(|a| format!("{}", a)).collect();
+        let mut base = format!(
+          "{} = callindirect {}({})",
+          dst,
+          func_ptr,
+          args_str.join(", ")
+        );
+        if let Some(source) = format_source_suffix(source_file, source_line, source_col) {
+          base.push_str(&source);
+        }
+        base
+      }
+      Instruction::FnAddr { dst, func } => {
+        format!("{} = fnaddr {}", dst, self.format_func_ref(func, module))
       }
 
       // Type conversions

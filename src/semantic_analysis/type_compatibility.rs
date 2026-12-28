@@ -4,6 +4,7 @@
 //! and type conversion for expressions.
 
 use crate::ast::*;
+use crate::types::NormalizedUnit;
 
 /// True when a rendered type string denotes an array.
 ///
@@ -29,6 +30,466 @@ pub fn is_array_type_str(type_str: &str) -> bool {
 /// True when a rendered type string denotes a lexicon (`lexicon of K to V`).
 pub fn is_lexicon_type_str(type_str: &str) -> bool {
   type_str.starts_with("lexicon of ") && lexicon_type_parts(type_str).is_some()
+}
+
+/// True when a rendered type string denotes a function pointer type
+/// (`fn (params) returns ret`).
+pub fn is_function_type_str(type_str: &str) -> bool {
+  type_str.trim().starts_with("fn (")
+}
+
+/// Structured view of a rendered function type string (T-023).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionTypeInfo {
+  /// Parameter types and optional units (`f64 in <m>`), as rendered spellings.
+  pub parameters: Vec<(String, Option<String>)>,
+  /// Return type spelling; `None` for `returns nothing`.
+  pub return_type: Option<String>,
+  /// Optional return unit (`returns f64 in <s>`).
+  pub return_unit: Option<String>,
+}
+
+/// Split a rendered parameter list by commas at top level (outside nested
+/// function-type parentheses).
+fn split_function_params(inner: &str) -> Vec<&str> {
+  let mut parts = Vec::new();
+  let mut depth = 0usize;
+  let mut start = 0usize;
+  for (idx, ch) in inner.char_indices() {
+    match ch {
+      '(' => depth += 1,
+      ')' => depth = depth.saturating_sub(1),
+      ',' if depth == 0 => {
+        parts.push(&inner[start..idx]);
+        start = idx + 1;
+      }
+      _ => {}
+    }
+  }
+  let tail = &inner[start..];
+  if !tail.trim().is_empty() || !parts.is_empty() {
+    parts.push(tail);
+  }
+  parts
+}
+
+/// A cursor parser for the canonical rendered `TypeName` spellings.
+///
+/// It exists so that function types (and the types nested inside them) can be
+/// reconstructed from the symbol database. It mirrors the source grammar: a
+/// trailing `?` binds to the outer array (unless the element is a wrapper or
+/// lexicon), and a function type's `in <unit>` binds to its return type.
+struct RenderedTypeParser<'a> {
+  input: &'a str,
+  pos: usize,
+}
+
+impl<'a> RenderedTypeParser<'a> {
+  fn new(input: &'a str) -> Self {
+    Self { input, pos: 0 }
+  }
+
+  fn rest(&self) -> &'a str {
+    &self.input[self.pos..]
+  }
+
+  fn consume_prefix(&mut self, prefix: &str) -> bool {
+    if self.rest().starts_with(prefix) {
+      self.pos += prefix.len();
+      true
+    } else {
+      false
+    }
+  }
+
+  fn parse_unit_suffix(&mut self) -> Option<Unit> {
+    let rest = self.rest();
+    let after = rest.strip_prefix(" in <")?;
+    let close = after.find('>')?;
+    let raw = format!("<{}>", &after[..close]);
+    self.pos += " in <".len() + close + 1;
+    Some(Unit {
+      raw,
+      location: SourceLocation::dummy(),
+    })
+  }
+
+  fn parse_optional_markers(&mut self) -> u32 {
+    let mut depth = 0u32;
+    while self.rest().starts_with('?') {
+      self.pos += 1;
+      depth += 1;
+    }
+    depth
+  }
+
+  fn parse_type(&mut self) -> Option<TypeName> {
+    for (prefix, readonly, is_view) in [
+      ("readonly ref of ", true, false),
+      ("readonly view of ", true, true),
+      ("ref of ", false, false),
+      ("view of ", false, true),
+    ] {
+      if self.consume_prefix(prefix) {
+        let mut inner = self.parse_type()?;
+        let wrapper = if is_view {
+          TypeOwnership::View { readonly }
+        } else {
+          TypeOwnership::Ref { readonly }
+        };
+        inner.wrap_ownership(wrapper);
+        return Some(inner);
+      }
+    }
+
+    if self.rest().starts_with("fn (") {
+      return self.parse_function_type();
+    }
+
+    if self.consume_prefix("lexicon of ") {
+      let key = self.parse_type()?;
+      if !self.consume_prefix(" to ") {
+        return None;
+      }
+      let value = self.parse_type()?;
+      let optional_depth = self.parse_optional_markers();
+      return Some(TypeName {
+        base_type: BaseType::Custom("lexicon".to_string()),
+        function_signature: None,
+        array_element: None,
+        lexicon_key: Some(Box::new(key)),
+        lexicon_value: Some(Box::new(value)),
+        rank: 0,
+        array_dimensions: Vec::new(),
+        fill_value: None,
+        optional_depth,
+        ownership: TypeOwnership::Owned,
+        nested_ownership: Vec::new(),
+        location: SourceLocation::dummy(),
+      });
+    }
+
+    if let Some(rank) = self.parse_rank_prefix() {
+      let element = self.parse_array_element()?;
+      let optional_depth = self.parse_optional_markers();
+      return Some(TypeName {
+        base_type: element.base_type.clone(),
+        function_signature: None,
+        array_element: Some(Box::new(element)),
+        lexicon_key: None,
+        lexicon_value: None,
+        rank,
+        array_dimensions: Vec::new(),
+        fill_value: None,
+        optional_depth,
+        ownership: TypeOwnership::Owned,
+        nested_ownership: Vec::new(),
+        location: SourceLocation::dummy(),
+      });
+    }
+
+    let rest = self.rest();
+    let end = match rest
+      .char_indices()
+      .find(|(_, ch)| matches!(ch, ' ' | '?' | ',' | ')' | '(' | '[' | ']'))
+    {
+      Some((idx, _)) => idx,
+      None => rest.len(),
+    };
+    if end == 0 {
+      return None;
+    }
+    let token = &rest[..end];
+    self.pos += end;
+    let optional_depth = self.parse_optional_markers();
+    let base_type = match token {
+      "u8" => BaseType::U8,
+      "i8" => BaseType::I8,
+      "u16" => BaseType::U16,
+      "i16" => BaseType::I16,
+      "u32" => BaseType::U32,
+      "i32" => BaseType::I32,
+      "u64" => BaseType::U64,
+      "i64" => BaseType::I64,
+      "f16" => BaseType::F16,
+      "f32" => BaseType::F32,
+      "f64" => BaseType::F64,
+      "text" => BaseType::Text,
+      "bool" => BaseType::Bool,
+      "byte" => BaseType::Byte,
+      "char" => BaseType::Char,
+      "pointer" => BaseType::Pointer,
+      other => BaseType::Custom(other.to_string()),
+    };
+    Some(TypeName {
+      base_type,
+      function_signature: None,
+      array_element: None,
+      lexicon_key: None,
+      lexicon_value: None,
+      rank: 0,
+      array_dimensions: Vec::new(),
+      fill_value: None,
+      optional_depth,
+      ownership: TypeOwnership::Owned,
+      nested_ownership: Vec::new(),
+      location: SourceLocation::dummy(),
+    })
+  }
+
+  /// Consume `array of ` or `ND array of `, returning the rank.
+  fn parse_rank_prefix(&mut self) -> Option<u64> {
+    let rest = self.rest();
+    if rest.starts_with("array of ") {
+      self.pos += "array of ".len();
+      return Some(1);
+    }
+    let digits_end = match rest.find(|c: char| !c.is_ascii_digit()) {
+      Some(index) => index,
+      None => rest.len(),
+    };
+    if digits_end == 0 {
+      return None;
+    }
+    let marker = format!("{}D array of ", &rest[..digits_end]);
+    if !rest.starts_with(&marker) {
+      return None;
+    }
+    let rank = match rest[..digits_end].parse::<u64>() {
+      Ok(rank) => rank,
+      Err(_) => return None,
+    };
+    self.pos += marker.len();
+    Some(rank)
+  }
+
+  /// Parse an array element: wrappers and lexicons keep their own trailing
+  /// `?`; plain scalars and nested arrays leave `?` for the outer array.
+  fn parse_array_element(&mut self) -> Option<TypeName> {
+    let rest = self.rest();
+    if rest.starts_with("ref of ")
+      || rest.starts_with("view of ")
+      || rest.starts_with("readonly ref of ")
+      || rest.starts_with("readonly view of ")
+      || rest.starts_with("lexicon of ")
+      || rest.starts_with("fn (")
+    {
+      return self.parse_type();
+    }
+    // A nested array element is parsed without consuming the outer `?`.
+    let saved = self.pos;
+    if let Some(rank) = self.parse_rank_prefix() {
+      let element = self.parse_array_element()?;
+      return Some(TypeName {
+        base_type: element.base_type.clone(),
+        function_signature: None,
+        array_element: Some(Box::new(element)),
+        lexicon_key: None,
+        lexicon_value: None,
+        rank,
+        array_dimensions: Vec::new(),
+        fill_value: None,
+        optional_depth: 0,
+        ownership: TypeOwnership::Owned,
+        nested_ownership: Vec::new(),
+        location: SourceLocation::dummy(),
+      });
+    }
+    self.pos = saved;
+    let rest = self.rest();
+    let end = match rest
+      .char_indices()
+      .find(|(_, ch)| matches!(ch, ' ' | '?' | ',' | ')' | '(' | '[' | ']'))
+    {
+      Some((idx, _)) => idx,
+      None => rest.len(),
+    };
+    if end == 0 {
+      return None;
+    }
+    let token = &rest[..end];
+    self.pos += end;
+    let base_type = match token {
+      "u8" => BaseType::U8,
+      "i8" => BaseType::I8,
+      "u16" => BaseType::U16,
+      "i16" => BaseType::I16,
+      "u32" => BaseType::U32,
+      "i32" => BaseType::I32,
+      "u64" => BaseType::U64,
+      "i64" => BaseType::I64,
+      "f16" => BaseType::F16,
+      "f32" => BaseType::F32,
+      "f64" => BaseType::F64,
+      "text" => BaseType::Text,
+      "bool" => BaseType::Bool,
+      "byte" => BaseType::Byte,
+      "char" => BaseType::Char,
+      "pointer" => BaseType::Pointer,
+      other => BaseType::Custom(other.to_string()),
+    };
+    Some(TypeName {
+      base_type,
+      function_signature: None,
+      array_element: None,
+      lexicon_key: None,
+      lexicon_value: None,
+      rank: 0,
+      array_dimensions: Vec::new(),
+      fill_value: None,
+      optional_depth: 0,
+      ownership: TypeOwnership::Owned,
+      nested_ownership: Vec::new(),
+      location: SourceLocation::dummy(),
+    })
+  }
+
+  fn parse_function_type(&mut self) -> Option<TypeName> {
+    let location = SourceLocation::dummy();
+    if !self.consume_prefix("fn (") {
+      return None;
+    }
+    let params_start = self.pos;
+    let mut depth = 1usize;
+    let mut close = None;
+    for (offset, ch) in self.rest().char_indices() {
+      match ch {
+        '(' => depth += 1,
+        ')' => {
+          depth -= 1;
+          if depth == 0 {
+            close = Some(self.pos + offset);
+            break;
+          }
+        }
+        _ => {}
+      }
+    }
+    let close = close?;
+    let params_end = close;
+    let params_region = &self.input[params_start..params_end];
+    self.pos = close + 1;
+    if !self.consume_prefix(" returns ") {
+      return None;
+    }
+
+    let mut parameters = Vec::new();
+    let trimmed = params_region.trim();
+    if !trimmed.is_empty() {
+      for raw in split_function_params(trimmed) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+          return None;
+        }
+        let mut parser = RenderedTypeParser::new(raw);
+        let type_name = parser.parse_type()?;
+        let unit = parser.parse_unit_suffix();
+        if parser.pos != raw.len() {
+          return None;
+        }
+        parameters.push(FunctionTypeParameter {
+          type_name,
+          unit,
+          location: location.clone(),
+        });
+      }
+    }
+
+    let return_type = if self.rest().starts_with("nothing")
+      && self
+        .rest()
+        .chars()
+        .nth("nothing".len())
+        .is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_'))
+    {
+      self.pos += "nothing".len();
+      ReturnType {
+        kind: ReturnTypeKind::Nothing,
+        location: location.clone(),
+      }
+    } else {
+      let type_name = self.parse_type()?;
+      ReturnType {
+        kind: ReturnTypeKind::Type(type_name),
+        location: location.clone(),
+      }
+    };
+    let return_unit = self.parse_unit_suffix();
+
+    let signature = FunctionType {
+      parameters,
+      return_type,
+      return_unit,
+      location: location.clone(),
+    };
+    Some(TypeName {
+      base_type: BaseType::Function,
+      function_signature: Some(Box::new(signature)),
+      array_element: None,
+      lexicon_key: None,
+      lexicon_value: None,
+      rank: 0,
+      array_dimensions: Vec::new(),
+      fill_value: None,
+      optional_depth: 0,
+      ownership: TypeOwnership::Owned,
+      nested_ownership: Vec::new(),
+      location,
+    })
+  }
+}
+
+/// Parse a rendered function type string (`fn (params) returns ret`) into a
+/// `TypeName`. Returns `None` for any other spelling or a malformed string.
+pub fn parse_function_type_name(type_str: &str) -> Option<TypeName> {
+  let trimmed = type_str.trim();
+  if !trimmed.starts_with("fn (") {
+    return None;
+  }
+  let mut parser = RenderedTypeParser::new(trimmed);
+  let ty = parser.parse_type()?;
+  if parser.pos != trimmed.len() {
+    return None;
+  }
+  Some(ty)
+}
+
+/// Convert a function type string into its structured parameter/return view.
+pub fn parse_function_type_info(type_str: &str) -> Option<FunctionTypeInfo> {
+  let ty = parse_function_type_name(type_str)?;
+  let sig = ty.function_signature?;
+  let parameters = sig
+    .parameters
+    .iter()
+    .map(|param| {
+      (
+        TypeInference::type_name_to_string(&param.type_name),
+        param.unit.as_ref().map(|unit| unit.raw.clone()),
+      )
+    })
+    .collect();
+  let (return_type, return_unit) = match &sig.return_type.kind {
+    ReturnTypeKind::Nothing => (None, sig.return_unit.as_ref().map(|unit| unit.raw.clone())),
+    ReturnTypeKind::Type(ret) => (
+      Some(TypeInference::type_name_to_string(ret)),
+      sig.return_unit.as_ref().map(|unit| unit.raw.clone()),
+    ),
+  };
+  Some(FunctionTypeInfo {
+    parameters,
+    return_type,
+    return_unit,
+  })
+}
+
+/// Compare two optional unit spellings, normalising equivalent units (`<J>` ≡
+/// `<kg*m^2/s^2>`).
+fn unit_spellings_equivalent(a: &Option<String>, b: &Option<String>) -> bool {
+  match (a, b) {
+    (None, None) => true,
+    (Some(ua), Some(ub)) => NormalizedUnit::parse(ua) == NormalizedUnit::parse(ub),
+    _ => false,
+  }
 }
 
 /// Split a rendered lexicon type string into its key and value spellings.
@@ -391,6 +852,7 @@ impl TypeInference {
       BaseType::Byte => "byte".to_string(),
       BaseType::Char => "char".to_string(),
       BaseType::Pointer => "pointer".to_string(),
+      BaseType::Function => "fn".to_string(),
       BaseType::Custom(name) => name.clone(),
     }
   }
@@ -415,6 +877,7 @@ impl TypeInference {
       BaseType::Byte => "byte".to_string(),
       BaseType::Char => "char".to_string(),
       BaseType::Pointer => "pointer".to_string(),
+      BaseType::Function => "fn".to_string(),
       BaseType::Custom(name) => name.clone(),
     };
 
@@ -426,7 +889,9 @@ impl TypeInference {
   /// jagged element keeps its own spelling, so `array of array of i32` renders
   /// as itself (LDP-0003 §2.1.12).
   pub fn type_name_to_string_with_dimensions(type_name: &TypeName) -> String {
-    let body = if let Some(element) = &type_name.array_element {
+    let body = if let Some(signature) = &type_name.function_signature {
+      Self::render_function_type(signature)
+    } else if let Some(element) = &type_name.array_element {
       let elem = Self::type_name_to_string(element);
       let prefix = if type_name.rank > 1 {
         format!("{}D ", type_name.rank)
@@ -469,6 +934,7 @@ impl TypeInference {
         BaseType::Byte => "byte".to_string(),
         BaseType::Char => "char".to_string(),
         BaseType::Pointer => "pointer".to_string(),
+        BaseType::Function => "fn".to_string(),
         BaseType::Custom(name) => name.clone(),
       };
 
@@ -502,6 +968,33 @@ impl TypeInference {
       rendered = format!("{prefix}{rendered}");
     }
     rendered
+  }
+
+  /// Render a function type signature as `fn (T in <u>, ...) returns R in <u>`.
+  pub fn render_function_type(signature: &FunctionType) -> String {
+    let parameters = signature
+      .parameters
+      .iter()
+      .map(|param| {
+        let ty = Self::type_name_to_string(&param.type_name);
+        match &param.unit {
+          Some(unit) => format!("{ty} in {}", unit.raw),
+          None => ty,
+        }
+      })
+      .collect::<Vec<_>>()
+      .join(", ");
+    let return_type = match &signature.return_type.kind {
+      ReturnTypeKind::Nothing => "nothing".to_string(),
+      ReturnTypeKind::Type(ret) => {
+        let ty = Self::type_name_to_string(ret);
+        match &signature.return_unit {
+          Some(unit) => format!("{ty} in {}", unit.raw),
+          None => ty,
+        }
+      }
+    };
+    format!("fn ({parameters}) returns {return_type}")
   }
 
   /// Check if a type string represents an optional type (ends with `?`).
@@ -541,6 +1034,32 @@ impl TypeInference {
     // Exact match always compatible (case-insensitive)
     if lhs_type.to_lowercase() == rhs_type.to_lowercase() {
       return true;
+    }
+    // Function types are structural: both sides must name the same signature.
+    if let (Some(lhs_fn), Some(rhs_fn)) = (
+      parse_function_type_info(lhs_type),
+      parse_function_type_info(rhs_type),
+    ) {
+      if lhs_fn.parameters.len() != rhs_fn.parameters.len()
+        || !unit_spellings_equivalent(&lhs_fn.return_unit, &rhs_fn.return_unit)
+      {
+        return false;
+      }
+      let params_match = lhs_fn.parameters.iter().zip(rhs_fn.parameters.iter()).all(
+        |((lhs_ty, lhs_unit), (rhs_ty, rhs_unit))| {
+          Self::types_compatible(lhs_ty, rhs_ty)
+            && Self::types_compatible(rhs_ty, lhs_ty)
+            && unit_spellings_equivalent(lhs_unit, rhs_unit)
+        },
+      );
+      let returns_match = match (&lhs_fn.return_type, &rhs_fn.return_type) {
+        (None, None) => true,
+        (Some(lhs_ret), Some(rhs_ret)) => {
+          Self::types_compatible(lhs_ret, rhs_ret) && Self::types_compatible(rhs_ret, lhs_ret)
+        }
+        _ => false,
+      };
+      return params_match && returns_match;
     }
     // Reference variance (LDP-0003 §3.1.4): a writable reference may be used
     // where a `readonly` one is expected, never the other way round. An owning

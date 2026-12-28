@@ -63,6 +63,7 @@ pub use module_resolver::{
 };
 pub use qualified_names::{QualifiedFunctionName, QualifiedTypeName, VariableKey};
 pub use sqlite_symbol_management::{
-  FnInfo, FnScopeKey, SqliteSymbolManager, TypeDefInfo, TypeFieldInfo, VarScope,
+  CallArgSignature, CallArgUnit, FnInfo, FnScopeKey, FunctionRecord, FunctionResolution,
+  SqliteSymbolManager, TypeDefInfo, TypeFieldInfo, VarScope,
 };
 pub use type_conversion::{NumericTypeInfo, TypeCategory, TypeValidator};

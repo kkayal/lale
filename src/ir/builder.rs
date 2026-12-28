@@ -660,6 +660,66 @@ impl IrBuilder {
     dst
   }
 
+  /// Emit a checked integer exponentiation instruction. Traps on a negative
+  /// exponent or on overflow/underflow.
+  #[allow(clippy::too_many_arguments)]
+  pub fn checked_pow(
+    &mut self,
+    base: ValueId,
+    exp: ValueId,
+    ty: IrType,
+    file: impl Into<String>,
+    line: i64,
+    column: i64,
+  ) -> ValueId {
+    let dst = self.alloc_value(ty.clone());
+    let sign = if ty.is_signed_int() {
+      "signed"
+    } else {
+      "unsigned"
+    };
+    let message = format!(
+      "integer exponentiation trap in {} ({}) (negative exponent or overflow)",
+      sign, ty
+    );
+    let parts = trap_parts(&file.into(), line, column, &message);
+    self.emit(Instruction::CheckedPow {
+      dst,
+      base,
+      exp,
+      ty,
+      parts,
+    });
+    dst
+  }
+
+  /// Emit an absolute-value instruction. A signed minimum traps; unsigned
+  /// values pass through and floats have their sign cleared.
+  #[allow(clippy::too_many_arguments)]
+  pub fn abs(
+    &mut self,
+    src: ValueId,
+    ty: IrType,
+    file: impl Into<String>,
+    line: i64,
+    column: i64,
+  ) -> ValueId {
+    let dst = self.alloc_value(ty.clone());
+    let message = if ty.is_signed_int() {
+      checked_trap_message(true, "absolute value", &ty, false)
+    } else {
+      format!("non-finite value in absolute value ({})", ty)
+    };
+    let parts = trap_parts(&file.into(), line, column, &message);
+    self.emit(Instruction::Abs {
+      dst,
+      src,
+      ty,
+      parts,
+    });
+    dst
+  }
+
   /// Emit a power instruction.
   pub fn pow(&mut self, base: ValueId, exp: ValueId, ty: IrType) -> ValueId {
     let dst = self.alloc_value(ty);
@@ -1126,6 +1186,13 @@ impl IrBuilder {
     dst
   }
 
+  /// Materialize a function's address as a typed code pointer (T-023).
+  pub fn fn_addr(&mut self, func: FuncRef, fn_ty: IrType) -> ValueId {
+    let dst = self.alloc_value(fn_ty);
+    self.emit(Instruction::FnAddr { dst, func });
+    dst
+  }
+
   /// Emit a global address reference by name.
   /// Panics if the global does not exist.
   pub fn global_addr_by_name(&mut self, name: &str) -> ValueId {
@@ -1248,6 +1315,29 @@ impl IrBuilder {
       FuncRef::External(name.to_string())
     };
     self.call_void(func_ref, args);
+  }
+
+  /// Emit an indirect call through a typed function pointer, with source
+  /// location for stack traces (T-023).
+  pub fn call_indirect_at(
+    &mut self,
+    func_ptr: ValueId,
+    args: Vec<ValueId>,
+    ret_ty: IrType,
+    file: &str,
+    line: i64,
+    col: i64,
+  ) -> ValueId {
+    let dst = self.alloc_value(ret_ty);
+    self.emit(Instruction::CallIndirect {
+      dst,
+      func_ptr,
+      args,
+      source_file: Some(file.to_string()),
+      source_line: Some(line),
+      source_col: Some(col),
+    });
+    dst
   }
 
   // ========== Type Conversion Instructions ==========

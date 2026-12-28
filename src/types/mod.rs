@@ -9,6 +9,34 @@
 
 use std::collections::BTreeMap;
 
+/// Scale-1 SI derived unit names and their base-unit decompositions.
+///
+/// Aliasing is dimension-only (exponents). Units with a non-1 scale factor or
+/// an offset (`L`, `eV`, `°C`, `deg`, `arcmin`, …) are deliberately absent.
+/// `rad` is kept as a distinct angle dimension, and `sr` aliases to `rad²`.
+const DERIVED_SI_UNITS: &[(&str, &[(&str, i64)])] = &[
+  ("N", &[("kg", 1), ("m", 1), ("s", -2)]),
+  ("J", &[("kg", 1), ("m", 2), ("s", -2)]),
+  ("W", &[("kg", 1), ("m", 2), ("s", -3)]),
+  ("Pa", &[("kg", 1), ("m", -1), ("s", -2)]),
+  ("Hz", &[("s", -1)]),
+  ("V", &[("kg", 1), ("m", 2), ("s", -3), ("A", -1)]),
+  ("Ω", &[("kg", 1), ("m", 2), ("s", -3), ("A", -2)]),
+  ("C", &[("A", 1), ("s", 1)]),
+  ("F", &[("kg", -1), ("m", -2), ("s", 4), ("A", 2)]),
+  ("S", &[("kg", -1), ("m", -2), ("s", 3), ("A", 2)]),
+  ("Wb", &[("kg", 1), ("m", 2), ("s", -2), ("A", -1)]),
+  ("T", &[("kg", 1), ("s", -2), ("A", -1)]),
+  ("H", &[("kg", 1), ("m", 2), ("s", -2), ("A", -2)]),
+  ("lm", &[("cd", 1)]),
+  ("lx", &[("cd", 1), ("m", -2)]),
+  ("Bq", &[("s", -1)]),
+  ("Gy", &[("m", 2), ("s", -2)]),
+  ("Sv", &[("m", 2), ("s", -2)]),
+  ("kat", &[("mol", 1), ("s", -1)]),
+  ("sr", &[("rad", 2)]),
+];
+
 /// An exact rational number (`numerator / denominator`) used for unit exponents.
 ///
 /// The denominator is always positive and the fraction is reduced to lowest
@@ -134,6 +162,15 @@ impl NormalizedUnit {
     self.components.is_empty()
   }
 
+  /// The normalized components (base unit name → exponent), in sorted order.
+  ///
+  /// This is the canonical identity used for full-signature function mangling
+  /// (T-007): two spellings that normalize to the same components mangle to the
+  /// same signature.
+  pub fn components(&self) -> &BTreeMap<String, Rational> {
+    &self.components
+  }
+
   /// Parse a unit string into a normalized unit.
   ///
   /// Handles formats like:
@@ -226,12 +263,22 @@ impl NormalizedUnit {
     let (caret_exp, new_pos) = Self::parse_exponent(chars, pos);
     let exp = sup_exp * caret_exp;
 
-    let mut result = Self::base(&base);
+    let mut result = Self::derived_unit(&base).unwrap_or_else(|| Self::base(&base));
     if exp != 1 {
       result = result.power(Rational::from_int(exp));
     }
 
     (result, new_pos)
+  }
+
+  /// Expand a scale-1 SI derived unit name to its base-unit decomposition.
+  fn derived_unit(name: &str) -> Option<Self> {
+    let (_, entries) = DERIVED_SI_UNITS.iter().find(|(n, _)| *n == name)?;
+    let mut components = BTreeMap::new();
+    for (base, exp) in *entries {
+      components.insert((*base).to_string(), Rational::from_int(*exp));
+    }
+    Some(NormalizedUnit { components })
   }
 
   /// Strip trailing superscript exponent from a unit name.
@@ -579,8 +626,55 @@ mod tests {
   fn test_parse_dot_operator() {
     // ⋅ (U+22C5 DOT OPERATOR) should be treated the same as *
     let u = NormalizedUnit::parse("N⋅m");
-    assert_eq!(u.components.get("N").copied(), Some(rat(1)));
-    assert_eq!(u.components.get("m").copied(), Some(rat(1)));
+    assert_eq!(u, NormalizedUnit::parse("kg*m^2/s^2"));
+  }
+
+  #[test]
+  fn test_derived_si_units_alias_to_base_units() {
+    let j = NormalizedUnit::parse("J");
+    assert_eq!(j, NormalizedUnit::parse("kg*m^2/s^2"));
+    assert_eq!(j, NormalizedUnit::parse("N⋅m"));
+    assert_eq!(
+      NormalizedUnit::parse("N"),
+      NormalizedUnit::parse("kg*m/s^2")
+    );
+    assert_eq!(NormalizedUnit::parse("W"), NormalizedUnit::parse("V*A"));
+    assert_eq!(NormalizedUnit::parse("Pa"), NormalizedUnit::parse("N/m^2"));
+    assert_eq!(NormalizedUnit::parse("Hz"), NormalizedUnit::parse("s^-1"));
+    assert_eq!(NormalizedUnit::parse("Bq"), NormalizedUnit::parse("s^-1"));
+    assert_eq!(NormalizedUnit::parse("C"), NormalizedUnit::parse("A*s"));
+    assert_eq!(NormalizedUnit::parse("F"), NormalizedUnit::parse("C/V"));
+    assert_eq!(NormalizedUnit::parse("S"), NormalizedUnit::parse("A/V"));
+    assert_eq!(NormalizedUnit::parse("Wb"), NormalizedUnit::parse("V*s"));
+    assert_eq!(NormalizedUnit::parse("T"), NormalizedUnit::parse("Wb/m^2"));
+    assert_eq!(NormalizedUnit::parse("H"), NormalizedUnit::parse("Wb/A"));
+    assert_eq!(NormalizedUnit::parse("lm"), NormalizedUnit::parse("cd"));
+    assert_eq!(NormalizedUnit::parse("lx"), NormalizedUnit::parse("cd/m^2"));
+    assert_eq!(
+      NormalizedUnit::parse("Gy"),
+      NormalizedUnit::parse("m^2/s^2")
+    );
+    assert_eq!(
+      NormalizedUnit::parse("Sv"),
+      NormalizedUnit::parse("m^2/s^2")
+    );
+    assert_eq!(NormalizedUnit::parse("kat"), NormalizedUnit::parse("mol/s"));
+    assert_eq!(NormalizedUnit::parse("sr"), NormalizedUnit::parse("rad^2"));
+    assert_eq!(NormalizedUnit::parse("N²"), NormalizedUnit::parse("N^2"));
+  }
+
+  #[test]
+  fn test_non_scale_one_or_non_si_units_are_not_aliased() {
+    // Scale-1 SI aliasing must not equate dimension-only matches with different
+    // scales, offsets, or unrelated spellings.
+    assert_ne!(NormalizedUnit::parse("L"), NormalizedUnit::parse("m^3"));
+    assert_ne!(NormalizedUnit::parse("°C"), NormalizedUnit::parse("K"));
+    assert_ne!(NormalizedUnit::parse("eV"), NormalizedUnit::parse("J"));
+    assert_ne!(NormalizedUnit::parse("deg"), NormalizedUnit::parse("rad"));
+    assert_ne!(
+      NormalizedUnit::parse("arcmin"),
+      NormalizedUnit::parse("rad")
+    );
   }
 
   #[test]

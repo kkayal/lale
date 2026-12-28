@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use pest::iterators::{Pair, Pairs};
 
 use super::definitions::*;
-use super::expr_parser::{self, build_fn_call};
+use super::expr_parser::{self, build_fn_call, build_indirect_call};
 use super::{SourceLocation, Spanned};
 use crate::Rule;
 
@@ -330,6 +330,7 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
     Rule::fn_def => Ok(vec![Stmt::FnDef(build_fn_def(pair)?)]),
     Rule::fn_signature => Ok(vec![Stmt::FnSignature(build_fn_signature(pair)?)]),
     Rule::fn_call => Ok(vec![Stmt::FnCall(build_fn_call(pair)?)]),
+    Rule::indirect_call => Ok(vec![Stmt::IndirectCall(build_indirect_call(pair)?)]),
     Rule::if_stmt => Ok(vec![Stmt::If(build_if(pair)?)]),
     Rule::when_stmt => Ok(vec![Stmt::When(build_when(pair)?)]),
     Rule::match_stmt => Ok(vec![Stmt::Match(build_match(pair)?)]),
@@ -376,6 +377,7 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
           array_element: None,
           lexicon_key: None,
           lexicon_value: None,
+          function_signature: None,
           rank: 0,
           array_dimensions: vec![],
           fill_value: None,

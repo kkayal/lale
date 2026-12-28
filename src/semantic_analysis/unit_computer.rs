@@ -105,6 +105,7 @@ impl<'a> UnitComputer<'a> {
           self.compute_fn_call_unit(fn_call)
         }
       }
+      Expr::IndirectCall(call) => self.indirect_call_unit(call),
       Expr::MemberAccess(acc) => {
         // Resolve the receiver's effective type, looking through reference
         // wrappers, projections, indices, and `value at r` (LDP-0013 §3.1.4).
@@ -201,7 +202,31 @@ impl<'a> UnitComputer<'a> {
         ))
       }
       Expr::Conversion(conv) => Some(TypeInference::type_name_to_string(&conv.target_type)),
+      Expr::IndirectCall(call) => {
+        let target_type = self.lookup_expr_type(&call.target)?;
+        let info = super::type_compatibility::parse_function_type_info(&target_type)?;
+        info.return_type
+      }
       _ => None,
+    }
+  }
+
+  /// The unit of an indirect call `call cb(args)`: an explicit call-site unit
+  /// annotation wins, otherwise the return unit carried by the function type.
+  fn indirect_call_unit(&mut self, call: &IndirectCall) -> ExprUnit {
+    if let Some(unit) = &call.unit {
+      return ExprUnit::from_string(&unit.raw);
+    }
+    let Some(target_type) = self.lookup_expr_type(&call.target) else {
+      return ExprUnit::Unknown;
+    };
+    match super::type_compatibility::parse_function_type_info(&target_type) {
+      Some(info) => match &info.return_unit {
+        Some(unit) => ExprUnit::from_string(unit),
+        None if info.return_type.is_none() => ExprUnit::Unitless,
+        None => ExprUnit::Unitless,
+      },
+      None => ExprUnit::Unknown,
     }
   }
 
@@ -456,6 +481,14 @@ impl<'a> UnitComputer<'a> {
       };
     }
 
+    // The built-in `abs` preserves its argument's unit.
+    if fn_name == "abs" && !self.symbols.function_name_exists("abs") {
+      return match fn_call.arguments.first() {
+        Some(argument) => self.expr_unit(argument),
+        None => ExprUnit::Unknown,
+      };
+    }
+
     // `determinant` raises the element unit to the square extent and `inverse`
     // takes its reciprocal (LDP-0003 §3.7). A unit-bearing determinant whose
     // extent is not a compile-time constant was already rejected by semantic
@@ -491,8 +524,16 @@ impl<'a> UnitComputer<'a> {
       };
     }
 
-    let fn_info = match self.symbols.lookup_function(fn_name) {
-      Some(info) => info.clone(),
+    // Prefer the overload chosen by semantic analysis at this call site; it is
+    // keyed by full signature (T-007). Fall back to the simple name for unit
+    // queries that run before call resolution.
+    let fn_info = match self
+      .symbols
+      .call_resolution(&fn_call.location)
+      .and_then(|qualified| self.symbols.lookup_function(&qualified))
+      .or_else(|| self.symbols.lookup_function(fn_name))
+    {
+      Some(info) => info,
       None => return ExprUnit::Unknown,
     };
 
@@ -624,7 +665,19 @@ impl<'a> UnitComputer<'a> {
           ExprUnit::Unitless
         }
       }
-      Expr::FnCallExpr(_) => ExprUnit::Unknown,
+      Expr::FnCallExpr(fn_call) => {
+        let is_builtin_abs = fn_call.target.node.last().is_some_and(|name| name == "abs")
+          && !self.symbols.function_name_exists("abs");
+        if is_builtin_abs {
+          match fn_call.arguments.first() {
+            Some(argument) => self.expr_unit_with_substitution(argument, param_map),
+            None => ExprUnit::Unknown,
+          }
+        } else {
+          ExprUnit::Unknown
+        }
+      }
+      Expr::IndirectCall(_) => ExprUnit::Unknown,
       Expr::MemberAccess(acc) => {
         if let Expr::Identifier(obj) = &*acc.object
           && let Ok(Some(symbol)) = self.symbols.lookup_var_symbol(obj.name())

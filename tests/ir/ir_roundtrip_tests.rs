@@ -358,6 +358,23 @@ fn build_broad_module() -> Module {
         "ERROR at main.lale:62:3: integer overflow in signed negation (i64)".to_string(),
       )],
     },
+    Instruction::CheckedPow {
+      dst: ValueId::new(83),
+      base: ValueId::new(0),
+      exp: ValueId::new(1),
+      ty: IrType::I64,
+      parts: vec![RenderPart::Text(
+        "ERROR at main.lale:63:3: integer exponentiation trap in signed (i64) (negative exponent or overflow)".to_string(),
+      )],
+    },
+    Instruction::Abs {
+      dst: ValueId::new(84),
+      src: ValueId::new(0),
+      ty: IrType::I64,
+      parts: vec![RenderPart::Text(
+        "ERROR at main.lale:64:3: integer overflow in signed absolute value (i64)".to_string(),
+      )],
+    },
     Instruction::ConstUint {
       dst: ValueId::new(59),
       ty: IrType::U64,
@@ -502,6 +519,18 @@ fn build_broad_module() -> Module {
       lhs: ValueId::new(71),
       rhs: ValueId::new(71),
       value_ty: IrType::I64,
+    },
+    Instruction::FnAddr {
+      dst: ValueId::new(85),
+      func: FuncRef::Id(fid),
+    },
+    Instruction::CallIndirect {
+      dst: ValueId::new(86),
+      func_ptr: ValueId::new(85),
+      args: vec![],
+      source_file: None,
+      source_line: None,
+      source_col: None,
     },
     Instruction::CondBr {
       cond: ValueId::new(11),

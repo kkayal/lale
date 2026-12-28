@@ -200,6 +200,9 @@ impl Verifier {
       | Instruction::CheckedAdd { lhs, rhs, .. }
       | Instruction::CheckedSub { lhs, rhs, .. }
       | Instruction::CheckedMul { lhs, rhs, .. }
+      | Instruction::CheckedPow {
+        base: lhs, exp: rhs, ..
+      }
       | Instruction::Pow {
         base: lhs, exp: rhs, ..
       }
@@ -287,6 +290,64 @@ impl Verifier {
               id.0
             ),
           ));
+        }
+      }
+
+      Instruction::FnAddr { func, .. } => {
+        if let FuncRef::Id(id) = func
+          && module.function(*id).is_none()
+        {
+          errors.push(Self::lexicon_error(
+            idx,
+            format!(
+              "FnAddr: function id {} does not exist in the module",
+              id.0
+            ),
+          ));
+        }
+      }
+
+      Instruction::CallIndirect {
+        func_ptr, args, ..
+      } => {
+        match value_types.get(func_ptr) {
+          Some(IrType::Fn { params, ret: _ }) => {
+            if params.len() != args.len() {
+              errors.push(Self::lexicon_error(
+                idx,
+                format!(
+                  "CallIndirect: function pointer expects {} argument(s), got {}",
+                  params.len(),
+                  args.len()
+                ),
+              ));
+            }
+            for (index, (arg, param_ty)) in args.iter().zip(params.iter()).enumerate() {
+              if let Some(actual) = value_types.get(arg)
+                && actual != param_ty
+              {
+                errors.push(Self::lexicon_error(
+                  idx,
+                  format!(
+                    "CallIndirect: argument {} has type {:?}, expected {:?}",
+                    index + 1,
+                    actual,
+                    param_ty
+                  ),
+                ));
+              }
+            }
+          }
+          Some(other) => {
+            errors.push(Self::lexicon_error(
+              idx,
+              format!(
+                "CallIndirect: function pointer operand must have a function type (got {:?})",
+                other
+              ),
+            ));
+          }
+          None => {}
         }
       }
 
@@ -599,6 +660,7 @@ impl Verifier {
       // operand-existence and destination-type checks above.
       Instruction::Neg { .. }
       | Instruction::CheckedNeg { .. }
+      | Instruction::Abs { .. }
       | Instruction::PtrDiff { .. }
       | Instruction::Determinant { .. }
       | Instruction::Inverse { .. }
@@ -879,7 +941,9 @@ impl Verifier {
       Instruction::CheckedAdd { ty, .. }
       | Instruction::CheckedSub { ty, .. }
       | Instruction::CheckedMul { ty, .. }
-      | Instruction::CheckedNeg { ty, .. } => Some(ty.clone()),
+      | Instruction::CheckedNeg { ty, .. }
+      | Instruction::CheckedPow { ty, .. }
+      | Instruction::Abs { ty, .. } => Some(ty.clone()),
       Instruction::PtrDiff { .. } => Some(IrType::I64),
       Instruction::Determinant { element, .. } => Some(element.clone()),
       Instruction::Inverse { element, .. } => {
@@ -907,6 +971,21 @@ impl Verifier {
       Instruction::Call { func, .. } => match func {
         FuncRef::Id(id) => module.function(*id).map(|f| f.return_type.clone()),
         FuncRef::External(name) => module.extern_func(name).map(|f| f.return_type.clone()),
+      },
+      Instruction::FnAddr { func, .. } => match func {
+        FuncRef::Id(id) => module.function(*id).map(|f| {
+          IrType::fn_type(
+            f.params.iter().map(|param| param.ty.clone()).collect(),
+            f.return_type.clone(),
+          )
+        }),
+        FuncRef::External(name) => module
+          .extern_func(name)
+          .map(|f| IrType::fn_type(f.params.clone(), f.return_type.clone())),
+      },
+      Instruction::CallIndirect { func_ptr, .. } => match value_types.get(func_ptr) {
+        Some(IrType::Fn { ret, .. }) => Some((**ret).clone()),
+        _ => None,
       },
       Instruction::Trunc { to_ty, .. }
       | Instruction::SExt { to_ty, .. }

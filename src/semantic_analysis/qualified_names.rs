@@ -55,6 +55,70 @@ impl QualifiedFunctionName {
     }
   }
 
+  /// Construct a qualified name from a full signature: the simple name plus
+  /// each parameter's type and optional physical unit.
+  ///
+  /// Two parameter lists with the same types but different units produce
+  /// different names, and units are canonicalized through `NormalizedUnit` so
+  /// equivalent spellings (`<J>` and `<kg⋅m²/s²>`) share one signature and one
+  /// mangled name. A parameter without a unit produces the same component as
+  /// before, so signatures without units keep their existing golden names.
+  pub fn from_signature(simple_name: &str, params: &[(String, Option<String>)]) -> Self {
+    if params.is_empty() {
+      return QualifiedFunctionName(simple_name.to_string());
+    }
+    let components: Vec<String> = params
+      .iter()
+      .map(|(ty, unit)| Self::parameter_component(ty, unit.as_deref()))
+      .collect();
+    QualifiedFunctionName(format!("{}_{}", simple_name, components.join("_")))
+  }
+
+  /// Construct a qualified name from AST parameters (type annotations and
+  /// units), the canonical path used for definitions, calls, and scopes.
+  pub fn from_parameters(simple_name: &str, params: &[crate::ast::Parameter]) -> Self {
+    let pairs: Vec<(String, Option<String>)> = params
+      .iter()
+      .map(|param| {
+        (
+          super::type_compatibility::TypeInference::type_name_to_string(&param.type_annotation),
+          param.unit.as_ref().map(|unit| unit.raw.clone()),
+        )
+      })
+      .collect();
+    Self::from_signature(simple_name, &pairs)
+  }
+
+  /// The mangled component for one parameter: the sanitized type plus, when a
+  /// unit is present, a canonical ASCII-safe unit suffix.
+  fn parameter_component(type_name: &str, unit: Option<&str>) -> String {
+    let ty = Self::sanitize_type_component(type_name);
+    match unit.filter(|raw| !raw.trim().is_empty()) {
+      Some(raw) => format!("{ty}__{}", Self::unit_component(raw)),
+      None => ty,
+    }
+  }
+
+  /// Encode a unit as an ASCII-safe suffix built from its normalized base unit
+  /// names and exact rational exponents.
+  fn unit_component(raw: &str) -> String {
+    let normalized = crate::types::NormalizedUnit::parse(raw);
+    if normalized.is_unitless() {
+      return "unitless".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for (base, exp) in normalized.components() {
+      let base_key = Self::sanitize_type_component(base);
+      let sign = if exp.numerator() < 0 { "m" } else { "p" };
+      let numerator = exp.numerator().unsigned_abs();
+      parts.push(format!(
+        "{base_key}_{sign}{numerator}_{}",
+        exp.denominator()
+      ));
+    }
+    format!("unit_{}", parts.join("_"))
+  }
+
   /// Make a parameter type string safe to embed in a function name.
   ///
   /// The IR tokenizer splits on whitespace and on `= : , ( ) { } [ ] < > ; "`,
@@ -312,6 +376,35 @@ mod tests {
       QualifiedFunctionName::new("g", vec!["Point"]).as_str(),
       "g_Point"
     );
+  }
+
+  #[test]
+  fn test_signature_mangling_includes_units_and_normalizes() {
+    let no_unit = QualifiedFunctionName::from_signature("f", &[("f64".to_string(), None)]);
+    let metres =
+      QualifiedFunctionName::from_signature("f", &[("f64".to_string(), Some("m".to_string()))]);
+    let seconds =
+      QualifiedFunctionName::from_signature("f", &[("f64".to_string(), Some("s".to_string()))]);
+    assert_eq!(no_unit.as_str(), "f_f64");
+    assert_ne!(metres.as_str(), no_unit.as_str());
+    assert_ne!(metres.as_str(), seconds.as_str());
+
+    // Equivalent unit spellings produce one signature.
+    let joule =
+      QualifiedFunctionName::from_signature("f", &[("f64".to_string(), Some("J".to_string()))]);
+    let base = QualifiedFunctionName::from_signature(
+      "f",
+      &[("f64".to_string(), Some("kg*m^2/s^2".to_string()))],
+    );
+    assert_eq!(joule.as_str(), base.as_str());
+
+    // Units never introduce IR-tokenizer punctuation.
+    for name in [metres.as_str(), seconds.as_str(), joule.as_str()] {
+      assert!(
+        !name.chars().any(|c| IR_UNSAFE_CHARS.contains(&c)),
+        "mangled name '{name}' contains an IR-unsafe character"
+      );
+    }
   }
 
   #[test]

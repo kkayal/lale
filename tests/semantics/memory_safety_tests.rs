@@ -816,3 +816,273 @@ end fn
     "is released more than once (double free)"
   ));
 }
+
+// ==================== ALLOCATE-RELEASE PATH AND SCOPE WARNINGS ====================
+
+const MISSING_RELEASE_WARNING: &str =
+  "is allocated via allocate() but not released on every code path";
+
+#[test]
+fn test_conditional_release_does_not_cover_all_paths() {
+  let code = r#"
+fn do_work(cond as bool) returns nothing
+    var buf as pointer = allocate(8 as u64)
+    if cond
+        release buf
+    else
+        write "skip"
+    end if
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(has_warning_containing(&analyzer, MISSING_RELEASE_WARNING));
+}
+
+#[test]
+fn test_both_branches_release_no_missing_release_warning() {
+  let code = r#"
+fn do_work(cond as bool) returns nothing
+    var buf as pointer = allocate(8 as u64)
+    if cond
+        release buf
+    else
+        release buf
+    end if
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(!has_warning_containing(&analyzer, MISSING_RELEASE_WARNING));
+}
+
+#[test]
+fn test_release_in_loop_body_does_not_cover_zero_iterations() {
+  let code = r#"
+fn do_work() returns nothing
+    var buf as pointer = allocate(8 as u64)
+    loop var i as i32 from 1 to 3
+        release buf
+    end loop
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(has_warning_containing(&analyzer, MISSING_RELEASE_WARNING));
+}
+
+#[test]
+fn test_deref_after_conditional_release_warns_use_after_release() {
+  let code = r#"
+fn do_work(cond as bool) returns nothing
+    var buf as pointer = allocate(8 as u64)
+    if cond
+        release buf
+    else
+        write "skip"
+    end if
+    unsafe value at buf = 1 as u64
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(has_warning_containing(&analyzer, "use-after-free"));
+}
+
+#[test]
+fn test_deref_in_non_releasing_branch_no_use_after_release_warning() {
+  let code = r#"
+fn do_work(cond as bool) returns nothing
+    var buf as pointer = allocate(8 as u64)
+    if cond
+        release buf
+    else
+        unsafe value at buf = 1 as u64
+        release buf
+    end if
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(!has_warning_containing(&analyzer, "use-after-free"));
+  assert!(!has_warning_containing(&analyzer, MISSING_RELEASE_WARNING));
+}
+
+#[test]
+fn test_release_then_reallocate_then_deref_no_use_after_release() {
+  let code = r#"
+fn do_work() returns nothing
+    var buf as pointer = allocate(8 as u64)
+    release buf
+    buf = allocate(8 as u64)
+    unsafe value at buf = 1 as u64
+    release buf
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(!has_warning_containing(&analyzer, "use-after-free"));
+  assert!(!has_warning_containing(&analyzer, "double free"));
+  assert!(!has_warning_containing(&analyzer, MISSING_RELEASE_WARNING));
+}
+
+#[test]
+fn test_parameter_double_release_warns() {
+  let code = r#"
+fn release_twice(p as pointer) returns nothing
+    release p
+    release p
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(has_warning_containing(
+    &analyzer,
+    "is released more than once (double free)"
+  ));
+}
+
+#[test]
+fn test_parameter_release_then_deref_warns_use_after_release() {
+  let code = r#"
+fn release_then_write(p as pointer) returns nothing
+    release p
+    unsafe value at p = 1 as u64
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(has_warning_containing(&analyzer, "use-after-free"));
+}
+
+#[test]
+fn test_parameter_on_exit_release_then_release_warns_double_free() {
+  let code = r#"
+fn release_twice(p as pointer) returns nothing
+    on exit release p
+    release p
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(has_warning_containing(
+    &analyzer,
+    "is released more than once (double free)"
+  ));
+}
+
+#[test]
+fn test_release_then_reassign_no_double_release_warning() {
+  let code = r#"
+fn do_work() returns nothing
+    var p as pointer = allocate(8 as u64)
+    release p
+    p = 0 as pointer
+    release p
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(!has_warning_containing(&analyzer, "double free"));
+}
+
+#[test]
+fn test_global_allocate_with_function_no_missing_release_warning() {
+  let code = r#"
+var buf as pointer = allocate(16 as u64)
+
+fn helper() returns nothing
+    var x as i64 = 1
+    if x == 1 as i64
+        write "ok"
+    else
+        write "other"
+    end if
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(!has_warning_containing(&analyzer, MISSING_RELEASE_WARNING));
+}
+
+#[test]
+fn test_case_allocation_without_release_warns() {
+  let code = r#"
+test suite leaky
+    test case alloc_no_release
+        var buf as pointer = allocate(8 as u64)
+        assert 1 as i32 == 1 as i32
+    end test case
+end test suite
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(has_warning_containing(&analyzer, MISSING_RELEASE_WARNING));
+}
+
+#[test]
+fn test_case_on_exit_release_no_missing_release_warning() {
+  let code = r#"
+test suite tidy
+    test case alloc_and_defer
+        var buf as pointer = allocate(8 as u64)
+        on exit release buf
+        assert 1 as i32 == 1 as i32
+    end test case
+end test suite
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(!has_warning_containing(&analyzer, MISSING_RELEASE_WARNING));
+}
+
+#[test]
+fn test_case_release_state_isolated_between_cases() {
+  let code = r#"
+test suite scoped
+    test case releases_its_own
+        var buf as pointer = allocate(8 as u64)
+        release buf
+        assert 1 as i32 == 1 as i32
+    end test case
+
+    test case leaks_its_own
+        var buf as pointer = allocate(8 as u64)
+        assert 1 as i32 == 1 as i32
+    end test case
+end test suite
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  let alloc_warnings = analyzer
+    .get_warnings()
+    .iter()
+    .filter(|w| w.contains(MISSING_RELEASE_WARNING))
+    .count();
+  assert_eq!(
+    alloc_warnings,
+    1,
+    "Expected exactly one warning (only the leaking case), got: {:?}",
+    analyzer.get_warnings()
+  );
+}
+
+#[test]
+fn test_returning_branch_release_does_not_cause_double_release_after_join() {
+  let code = r#"
+fn do_work(cond as bool) returns nothing
+    var buf as pointer = allocate(8 as u64)
+    if cond
+        release buf
+        return
+    else
+        move on
+    end if
+    release buf
+end fn
+"#;
+  let analyzer = analyze_code(code);
+  assert!(analyzer.is_valid(), "Errors: {:?}", analyzer.get_errors());
+  assert!(!has_warning_containing(&analyzer, "double free"));
+  assert!(!has_warning_containing(&analyzer, MISSING_RELEASE_WARNING));
+}

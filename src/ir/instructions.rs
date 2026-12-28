@@ -89,6 +89,25 @@ pub enum Instruction {
     ty: IrType,
     parts: Vec<RenderPart>,
   },
+  /// Checked integer exponentiation: dst = base ^ exp by squaring, trapping on
+  /// a negative exponent for a signed base or on overflow/underflow. The
+  /// exponent is an integer of the same type as the base.
+  CheckedPow {
+    dst: ValueId,
+    base: ValueId,
+    exp: ValueId,
+    ty: IrType,
+    parts: Vec<RenderPart>,
+  },
+  /// Absolute value: dst = |src|. A signed minimum traps (its positive value
+  /// cannot be represented in the same type); an unsigned value is returned
+  /// unchanged and a float has its sign cleared.
+  Abs {
+    dst: ValueId,
+    src: ValueId,
+    ty: IrType,
+    parts: Vec<RenderPart>,
+  },
   /// Pointer difference: dst = ptr1 - ptr2 (returns signed i64 byte offset)
   PtrDiff {
     dst: ValueId,
@@ -342,6 +361,16 @@ pub enum Instruction {
     source_line: Option<i64>,
     source_col: Option<i64>,
   },
+  /// Call through a function pointer: dst = callindirect %ptr(args...)
+  CallIndirect {
+    dst: ValueId,
+    func_ptr: ValueId,
+    args: Vec<ValueId>,
+    /// Source location of the call, for stack traces.
+    source_file: Option<String>,
+    source_line: Option<i64>,
+    source_col: Option<i64>,
+  },
 
   // ========== Type Conversions ==========
   /// Truncate to smaller integer: dst = trunc src to ty
@@ -423,6 +452,9 @@ pub enum Instruction {
   // ========== Global Access ==========
   /// Get address of global variable: dst = global @name
   GlobalAddr { dst: ValueId, global: GlobalId },
+  /// Materialize the address of a function as a typed code pointer:
+  /// dst = fnaddr @func
+  FnAddr { dst: ValueId, func: FuncRef },
 
   // ========== Unit Assertions ==========
   /// Runtime unit assertion: assertunit val, expected_unit
@@ -661,6 +693,8 @@ impl Instruction {
       | Instruction::CheckedSub { dst, .. }
       | Instruction::CheckedMul { dst, .. }
       | Instruction::CheckedNeg { dst, .. }
+      | Instruction::CheckedPow { dst, .. }
+      | Instruction::Abs { dst, .. }
       | Instruction::PtrDiff { dst, .. }
       | Instruction::Pow { dst, .. }
       | Instruction::Dot { dst, .. }
@@ -700,6 +734,7 @@ impl Instruction {
 
       // Calls with return
       Instruction::Call { dst, .. } => Some(*dst),
+      Instruction::CallIndirect { dst, .. } => Some(*dst),
 
       // Type conversions
       Instruction::Trunc { dst, .. }
@@ -723,6 +758,7 @@ impl Instruction {
 
       // Global access
       Instruction::GlobalAddr { dst, .. } => Some(*dst),
+      Instruction::FnAddr { dst, .. } => Some(*dst),
 
       // String ops
       Instruction::Concat { dst, .. } => Some(*dst),
@@ -798,6 +834,11 @@ impl Instruction {
         exp: rhs,
         ..
       }
+      | Instruction::CheckedPow {
+        base: lhs,
+        exp: rhs,
+        ..
+      }
       | Instruction::BitAnd { lhs, rhs, .. }
       | Instruction::BitOr { lhs, rhs, .. }
       | Instruction::BitXor { lhs, rhs, .. }
@@ -844,6 +885,7 @@ impl Instruction {
       // Unary ops
       Instruction::Neg { src, .. }
       | Instruction::CheckedNeg { src, .. }
+      | Instruction::Abs { src, .. }
       | Instruction::BitNot { src, .. }
       | Instruction::Not { src, .. }
       | Instruction::Load { ptr: src, .. }
@@ -877,6 +919,11 @@ impl Instruction {
 
       // Calls
       Instruction::Call { args, .. } | Instruction::CallVoid { args, .. } => args.clone(),
+      Instruction::CallIndirect { func_ptr, args, .. } => {
+        let mut ops = vec![*func_ptr];
+        ops.extend(args.iter().copied());
+        ops
+      }
 
       // Unit assertion
       Instruction::AssertUnit { val, .. } => vec![*val],
@@ -933,7 +980,8 @@ impl Instruction {
       | Instruction::ConstString { .. }
       | Instruction::ConstNull { .. }
       | Instruction::None { .. }
-      | Instruction::GlobalAddr { .. } => vec![],
+      | Instruction::GlobalAddr { .. }
+      | Instruction::FnAddr { .. } => vec![],
     }
   }
 }

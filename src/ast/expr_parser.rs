@@ -386,6 +386,7 @@ fn build_primary(pair: Pair<Rule>) -> Result<Expr, String> {
     Rule::lexicon_literal => build_lexicon_literal(pair),
     Rule::key_in_expr => build_key_in_expr(pair),
     Rule::fn_call => Ok(Expr::FnCallExpr(build_fn_call(pair)?)),
+    Rule::indirect_call => Ok(Expr::IndirectCall(build_indirect_call(pair)?)),
     Rule::comp_const => build_compiler_const(pair),
     Rule::allocate_expr => {
       // allocate(size_expr)
@@ -773,6 +774,7 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
       // same shape minus the extent clause, so the same builder applies.
       Rule::nested_array_type => return build_array_type(inner),
       Rule::lexicon_type => return build_lexicon_type(inner),
+      Rule::fn_type => return build_fn_type(inner, location),
       _ => {
         // optional_marker is silent — detected via pair text below
       }
@@ -786,11 +788,92 @@ pub fn build_type_name(pair: Pair<Rule>) -> Result<TypeName, String> {
     array_element,
     lexicon_key: None,
     lexicon_value: None,
+    function_signature: None,
     rank,
     fill_value: None,
     optional_depth: trailing_optional,
     ownership: TypeOwnership::Owned,
     nested_ownership: Vec::new(),
+    location,
+  })
+}
+
+/// Build a function type `fn (params) returns ret` (T-023).
+fn build_fn_type(pair: Pair<Rule>, location: SourceLocation) -> Result<TypeName, String> {
+  let mut parameters = Vec::new();
+  let mut return_type: Option<ReturnType> = None;
+  let mut return_unit: Option<Unit> = None;
+
+  for inner in pair.into_inner() {
+    match inner.as_rule() {
+      Rule::fn_type_parameter => parameters.push(build_fn_type_parameter(inner)?),
+      Rule::return_type => return_type = Some(build_fn_return_type(inner)?),
+      Rule::unit => return_unit = Some(build_unit(inner)),
+      _ => {}
+    }
+  }
+
+  let return_type = return_type.ok_or("function type requires a return type")?;
+  let signature = FunctionType {
+    parameters,
+    return_type,
+    return_unit,
+    location: location.clone(),
+  };
+  Ok(TypeName {
+    base_type: BaseType::Function,
+    function_signature: Some(Box::new(signature)),
+    array_element: None,
+    lexicon_key: None,
+    lexicon_value: None,
+    rank: 0,
+    array_dimensions: Vec::new(),
+    fill_value: None,
+    optional_depth: 0,
+    ownership: TypeOwnership::Owned,
+    nested_ownership: Vec::new(),
+    location,
+  })
+}
+
+/// Build one parameter of a function type: `T in <u>`.
+fn build_fn_type_parameter(pair: Pair<Rule>) -> Result<FunctionTypeParameter, String> {
+  let location = location_from_pair(&pair);
+  let mut type_name: Option<TypeName> = None;
+  let mut unit: Option<Unit> = None;
+  for inner in pair.into_inner() {
+    match inner.as_rule() {
+      Rule::type_name => type_name = Some(build_type_name(inner)?),
+      Rule::unit => unit = Some(build_unit(inner)),
+      _ => {}
+    }
+  }
+  Ok(FunctionTypeParameter {
+    type_name: type_name.ok_or("function type parameter requires a type")?,
+    unit,
+    location,
+  })
+}
+
+/// Build the return type of a function type (`returns T` / `returns nothing`).
+fn build_fn_return_type(pair: Pair<Rule>) -> Result<ReturnType, String> {
+  let location = location_from_pair(&pair);
+  if pair.as_str().trim() == "nothing" {
+    return Ok(ReturnType {
+      kind: ReturnTypeKind::Nothing,
+      location,
+    });
+  }
+  for inner in pair.into_inner() {
+    if inner.as_rule() == Rule::type_name {
+      return Ok(ReturnType {
+        kind: ReturnTypeKind::Type(build_type_name(inner)?),
+        location,
+      });
+    }
+  }
+  Ok(ReturnType {
+    kind: ReturnTypeKind::Nothing,
     location,
   })
 }
@@ -819,6 +902,7 @@ fn build_lexicon_type(pair: Pair<Rule>) -> Result<TypeName, String> {
     array_element: None,
     lexicon_key: Some(Box::new(key)),
     lexicon_value: Some(Box::new(value)),
+    function_signature: None,
     rank: 0,
     array_dimensions: Vec::new(),
     fill_value: None,
@@ -900,6 +984,7 @@ fn build_array_type(pair: Pair<Rule>) -> Result<TypeName, String> {
     array_element: Some(Box::new(element)),
     lexicon_key: None,
     lexicon_value: None,
+    function_signature: None,
     rank,
     fill_value,
     optional_depth: 0,
@@ -1050,4 +1135,137 @@ pub fn build_fn_call(pair: Pair<Rule>) -> Result<FnCall, String> {
     comments: AttachedComments { leading, trailing },
     inline_comments,
   })
+}
+
+/// Build an indirect call `call <target>(args)` (T-023).
+pub fn build_indirect_call(pair: Pair<Rule>) -> Result<IndirectCall, String> {
+  let location = location_from_pair(&pair);
+  let mut leading = Vec::new();
+  let mut trailing = Vec::new();
+  let mut inline_comments = Vec::new();
+  let mut target: Option<Expr> = None;
+  let mut arguments = Vec::new();
+  let mut unit: Option<Unit> = None;
+  let mut in_leading = true;
+
+  for inner in pair.into_inner() {
+    match inner.as_rule() {
+      Rule::doc => {
+        let content_pair = inner
+          .clone()
+          .into_inner()
+          .find(|p| p.as_rule() == Rule::content);
+        let content_text = content_pair
+          .map(|p| p.as_str().to_string())
+          .unwrap_or_default();
+        let doc = AttachedComment::Doc(DocStmt {
+          content: content_text,
+          location: location_from_pair(&inner),
+        });
+        if in_leading {
+          leading.push(doc);
+        } else {
+          inline_comments.push(doc);
+        }
+      }
+      Rule::comment => {
+        let content_pair = inner
+          .clone()
+          .into_inner()
+          .find(|p| p.as_rule() == Rule::content);
+        let content_text = content_pair
+          .map(|p| p.as_str().to_string())
+          .unwrap_or_default();
+        let comment = AttachedComment::Comment(CommentStmt {
+          content: content_text,
+          location: location_from_pair(&inner),
+        });
+        if in_leading {
+          leading.push(comment);
+        } else {
+          inline_comments.push(comment);
+        }
+      }
+      Rule::call_target => {
+        in_leading = false;
+        target = Some(build_call_target(inner)?);
+      }
+      Rule::expression => {
+        in_leading = false;
+        arguments.push(build_expression(inner)?);
+      }
+      Rule::unit => {
+        unit = Some(build_unit(inner));
+      }
+      _ => {}
+    }
+  }
+
+  if !inline_comments.is_empty()
+    && let Some(comment) = inline_comments.pop()
+  {
+    trailing.push(comment);
+  }
+
+  Ok(IndirectCall {
+    target: Box::new(target.ok_or("Indirect call requires a target")?),
+    arguments,
+    unit,
+    location,
+    comments: AttachedComments { leading, trailing },
+    inline_comments,
+  })
+}
+
+/// Build the target expression of an indirect call: an identifier or a
+/// parenthesized expression followed by `.member` and `[index]` postfixes.
+fn build_call_target(pair: Pair<Rule>) -> Result<Expr, String> {
+  let mut target: Option<Expr> = None;
+  for inner in pair.into_inner() {
+    match inner.as_rule() {
+      Rule::single_identifier if target.is_none() => {
+        let location = location_from_pair(&inner);
+        let path = vec![inner.as_str().to_string()];
+        target = Some(Expr::Identifier(IdentifierExpr { path, location }));
+      }
+      Rule::expression => target = Some(build_expression(inner)?),
+      Rule::call_member => {
+        let location = location_from_pair(&inner);
+        let mut member_name = String::new();
+        let mut member_location = location.clone();
+        for part in inner.into_inner() {
+          if part.as_rule() == Rule::single_identifier {
+            member_name = part.as_str().to_string();
+            member_location = location_from_pair(&part);
+          }
+        }
+        let object = target.ok_or("member access on a missing indirect-call target")?;
+        target = Some(Expr::MemberAccess(MemberAccess {
+          object: Box::new(object),
+          member: Spanned {
+            node: member_name,
+            span: member_location,
+          },
+          location,
+        }));
+      }
+      Rule::arr_index => {
+        let location = location_from_pair(&inner);
+        let mut indices = Vec::new();
+        for part in inner.into_inner() {
+          if part.as_rule() == Rule::expression {
+            indices.push(build_expression(part)?);
+          }
+        }
+        let array = target.ok_or("indexing a missing indirect-call target")?;
+        target = Some(Expr::ArrayIndex(ArrayIndex {
+          array: Box::new(array),
+          indices,
+          location,
+        }));
+      }
+      _ => {}
+    }
+  }
+  target.ok_or("Indirect call requires a target".to_string())
 }

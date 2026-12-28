@@ -144,6 +144,7 @@ pub trait AstVisitor<T> {
       Stmt::FnDef(fn_def) => self.visit_fn_def(fn_def),
       Stmt::FnSignature(fn_signature) => self.visit_fn_signature(fn_signature),
       Stmt::FnCall(fn_call) => self.visit_fn_call_stmt(fn_call),
+      Stmt::IndirectCall(call) => self.visit_indirect_call_stmt(call),
       Stmt::If(if_stmt) => self.visit_if(if_stmt),
       Stmt::When(when_stmt) => self.visit_when(when_stmt),
       Stmt::Match(match_stmt) => self.visit_match(match_stmt),
@@ -218,6 +219,14 @@ pub trait AstVisitor<T> {
   fn visit_fn_signature(&mut self, fn_signature: &FnSignatureStmt) -> T;
   /// Visit function call statement.
   fn visit_fn_call_stmt(&mut self, fn_call: &FnCall) -> T;
+  /// Visit indirect call statement: `call cb(args)`.
+  fn visit_indirect_call_stmt(&mut self, call: &IndirectCall) -> T {
+    self.visit_expr(&call.target);
+    for arg in &call.arguments {
+      self.visit_expr(arg);
+    }
+    unimplemented!("visit_indirect_call_stmt must be implemented by the visitor")
+  }
   /// Visit if statement.
   fn visit_if(&mut self, if_stmt: &IfStmt) -> T;
   /// Visit when statement (one-sided action, no else).
@@ -359,6 +368,7 @@ pub trait AstVisitor<T> {
       Expr::KeyIn(key_in) => self.visit_key_in(key_in),
       Expr::Exists(inner) => self.visit_exists(inner),
       Expr::FnCallExpr(fn_call) => self.visit_fn_call_expr(fn_call),
+      Expr::IndirectCall(call) => self.visit_indirect_call_expr(call),
       Expr::MemberAccess(acc) => self.visit_member_access(acc),
       Expr::ArrayIndex(idx) => self.visit_array_index(idx),
       Expr::CompilerConst(cc) => self.visit_compiler_const(cc),
@@ -418,6 +428,14 @@ pub trait AstVisitor<T> {
   }
   /// Visit function call expression.
   fn visit_fn_call_expr(&mut self, fn_call: &FnCall) -> T;
+  /// Visit indirect call expression: `call cb(args)`.
+  fn visit_indirect_call_expr(&mut self, call: &IndirectCall) -> T {
+    self.visit_expr(&call.target);
+    for arg in &call.arguments {
+      self.visit_expr(arg);
+    }
+    unimplemented!("visit_indirect_call_expr must be implemented by the visitor")
+  }
   /// Visit member access expression.
   fn visit_member_access(&mut self, acc: &MemberAccess) -> T;
   /// Visit array indexing expression.

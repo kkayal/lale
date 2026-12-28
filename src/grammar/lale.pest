@@ -93,6 +93,7 @@ kw_private    = { "private" }
 kw_type   = _{ "type" }
 kw_var    = _{ "var" }
 kw_fn     = _{ "fn" }
+kw_call   = _{ "call" ~ !identifier_continue }
 kw_use    = _{ "use" }
 kw_from   = _{ "from" }
 kw_all    = _{ "all" }
@@ -257,6 +258,7 @@ array_type_core = {
 // its length is a property of each row value, not of the type, and the clause
 // belongs to the **outermost** array (LDP-0003 §2.1.7, §4.2.12).
 array_element_type = {
+  fn_type |
   ownership_type |
   nested_array_type |
   lexicon_type |
@@ -310,11 +312,20 @@ element_word = _{ "elements" ~ !identifier_continue }
 // array literals), so `[]` is still the empty literal and `[0]` a one-element zero
 // array.
 type_name = {
+  fn_type |
   ownership_type |
   array_type |
   lexicon_type |
   ((u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 |
     f16 | f32 | f64 | text | bool | byte | char | pointer | single_identifier) ~ optional_marker?)
+}
+
+// Function type `fn (T in <u>, ...) returns R in <u>` — the type-level mirror
+// of `fn signature` (T-023). It is a typed, non-capturing code pointer.
+fn_type_parameter = { type_name ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? }
+fn_type = {
+  kw_fn ~ os_ln ~ "(" ~ os_ln ~ (fn_type_parameter ~ (os_ln ~ "," ~ os_ln ~ fn_type_parameter)* ~ (os_ln ~ ",")?)? ~ os_ln ~ ")" ~
+  ms_ln ~ kw_returns ~ ms_ln ~ return_type ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)?
 }
 arr_index = { ("[" ~ os ~ expression ~ os ~ "]")+ }
 
@@ -453,7 +464,7 @@ primary = _{
     h_literal | c_literal | triple_string | s_literal | b_literal | n_literal | a_literal | comp_const |
     allocate_expr |
     lexicon_literal |
-    fn_call | single_identifier |
+    indirect_call | fn_call | single_identifier |
     "(" ~ os ~ expression ~ os ~ ")"
 }
 
@@ -627,6 +638,22 @@ fn_call = {
 fn_parameter = { (kw_copy ~ ms_ln)? ~ single_identifier ~ ms_ln ~ kw_as ~ ms_ln ~ type_name ~ (ms_ln ~ kw_in ~ ms_ln ~ unit)? }
 parameters = { fn_parameter ~ (os_ln ~ "," ~ os_ln ~ fn_parameter)* ~ (os_ln ~ ",")? }
 return_type = { kw_nothing | type_name }
+
+// Indirect call through a typed function pointer (T-023): `call cb(args)`.
+// The target is a primary/postfix chain that stops before the argument list
+// (an identifier, a field/index chain, or a parenthesized expression).
+call_member = { "." ~ single_identifier }
+call_target = {
+  (single_identifier | "(" ~ os ~ expression ~ os ~ ")") ~
+  (os? ~ call_member | os? ~ arr_index)*
+}
+indirect_call = {
+  statement_comments ~
+  kw_call ~ ms_ln ~ call_target ~
+  "(" ~ os_ln ~ (kw_nothing | (expression ~ ( os_ln ~ "," ~ os_ln ~ expression)* ~ ( os_ln ~ ",")?))? ~ os_ln ~ ")" ~
+  (info)? ~
+  (os ~ &"<" ~ unit)?
+}
 
 fn_def = {
   statement_comments ~
@@ -972,7 +999,7 @@ test_suite = {
 
 // Statement categories
 var_and_declaration_statement = _{ use_stmt | type_def | enum_def | var | unsafe_decl | fn_signature | fn_def }
-imperative_statement = _{ grow_stmt | shrink_stmt | compound_assign | value_at_assign | lexicon_assign | remove_stmt | assign | release_stmt | fn_call | exit_program }
+imperative_statement = _{ grow_stmt | shrink_stmt | compound_assign | value_at_assign | lexicon_assign | remove_stmt | assign | release_stmt | indirect_call | fn_call | exit_program }
 conditional_statement = _{ if_stmt | when_stmt | switch_stmt | match_stmt }
 noop_statement = _{ move_on_stmt | missing_code_stmt | on_exit_stmt }
 looping_statement = _{ loop_stmt | return_stmt | exit_loop | rewind | assert_stmt }

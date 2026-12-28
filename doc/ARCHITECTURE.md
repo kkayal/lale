@@ -1054,6 +1054,8 @@ Units are stored in normalized form using `NormalizedUnit` (defined in `types/mo
 
 Division binds the rest of a unit into the denominator (physics convention): `m²/s²⋅K` normalizes to `m²/(s²⋅K)`, not `(m²/s²)⋅K`. Unit annotations are limited to a single `/` at the grammar level. For the rationale and the contrast between unit syntax and expression associativity, see the [User Guide § How Division Works in Units vs. Expressions](lale.md#how-division-works-in-units-vs-expressions).
 
+Scale-1 SI derived unit names (`N`, `J`, `W`, `Pa`, `Hz`, `V`, `Ω`, `C`, `F`, `S`, `Wb`, `T`, `H`, `lm`, `lx`, `Bq`, `Gy`, `Sv`, `kat`, `sr`) are expanded to their base-unit decomposition by `NormalizedUnit::parse_term` through the `DERIVED_SI_UNITS` table (T-008, T-033). `rad` remains a distinct angle dimension and `sr` aliases to `rad²`. Units with a non-1 scale factor or an offset (`L`, `eV`, `°C`, `deg`, …) are deliberately not aliased. Display stays canonical (base units, no auto-shortening).
+
 ##### Unit Inference – No Unit Stripping
 
 When assigning a value with a unit to a variable without a declared unit, the unit is **inferred** from the RHS. There is no syntax to strip units from a value. This is a deliberate design decision:
@@ -1202,10 +1204,10 @@ supports _typed_ binary folding, not just leaves. Two layers make this sound:
    from a subexpression, and `Unknown` is returned when any operand is unknown or the operator has
    no fold (the logical operators and array `dot`/`cross`). Beyond arithmetic and comparison the
    core covers **shifts** (`fold_shift`), **bitwise** `and`/`or`/`xor` (`fold_bitwise`), **`invert`**
-   (`fold_bit_not`), **floating-point `^`** (`fold_pow`), and **text `~`** (`fold_concat`);
-   `operator_fold` maps an operator to the right one. An integer `^` deliberately stays `Unknown`:
-   the interpreter converts both operands to `f64` while `Pow` keeps the integer result type, so a
-   folded integer would disagree with the program.
+   (`fold_bit_not`), **`^`** (`fold_pow` for floats, `fold_integer_pow` for integers), and **text `~`**
+   (`fold_concat`); `operator_fold` maps an operator to the right one. An integer power folds with
+   the interpreter's integer semantics: a negative exponent traps, and overflow traps or wraps to
+   the declared width according to `--unchecked-overflow`.
 
 3. **`IrGenerator::eval_const` + dead-branch elimination** — the IR-generation consumer (in
    `src/ir_gen.rs`). `eval_const` is the IR-side counterpart of `expr_const_value_typed`: it folds
@@ -1317,22 +1319,40 @@ identifier to that constant instead of a `Load`.
 
 _This is a compiler diagnostic (warning), not a language feature._
 
-The semantic analyzer tracks `allocate()` calls in each function scope and verifies that
-every allocation has a corresponding `release` or `on exit release` on all code paths.
-Warnings are emitted for:
+The semantic analyzer tracks `allocate()` calls in each function scope — and each test
+case, which is a function-like scope (§4.5.7c) — and verifies that every allocation has a
+corresponding `release` or `on exit release`. Module-level (global) and suite-level
+allocations are outside the per-function check and are not reported. Warnings are emitted
+for:
 
-- **Unreleased allocations** — a variable allocated via `allocate()` is never passed to
-  `release` or `on exit release` within the same function.
+- **Unreleased allocations** — a variable allocated via `allocate()` is still pending on
+  some path when the function (or test case) ends. A release that happens only in one
+  branch of `if`/`when`/`match`/`switch`, or only in a loop body that may run zero times,
+  does not cover the paths that skip it.
 - **Overwritten allocations** — reassigning a pointer variable with `allocate()` without
   first releasing the previous allocation.
-- **Double release** — a variable is released more than once (explicitly, or via a
-  combination of `release` and `on exit release`).
+- **Double release** — a pointer variable is released more than once (explicitly, or via
+  a combination of `release` and `on exit release`). Any pointer variable is tracked,
+  including a parameter that was not allocated in the same function.
 - **Use-after-release** — a pointer is dereferenced with `value at` after an explicit
-  `release` in the same function.
+  `release` in the same function. An `on exit release` does not trigger this warning,
+  because the pointer stays live until scope exit.
 
 The check follows the same per-function-scope pattern as unused-symbol detection and
-unchecked-optional warnings. Tracking state (`allocated_vars_in_scope`, `released_vars`,
-`on_exit_released_vars`, `explicitly_released_vars`) is cleared at function exit.
+unchecked-optional warnings, and runs along the analyzer's `FlowState` (see
+[§4.5.7d](#457d-definite-assignment-across-branches)). At every branch join:
+
+- `FlowState.pending_allocations` joins by **union**, so an allocation that is pending on
+  any path (including a branch that already returned) still warns.
+- `FlowState.released` and `FlowState.explicitly_released` join by **union over live
+  paths**: a release on any reachable path makes a later release or dereference suspect.
+  Tracking is per variable: a pointer that is released and then reassigned, or
+  re-allocated, loses its released state.
+
+`FlowState` is saved and restored around each function and test case, so one scope never
+sees another's pending allocations or release state. The analysis is intra-procedural and
+does not track pointer aliases: a release through a copy, or inside a called function, is
+not seen.
 
 #### 4.5.7c Test Suite Validation
 
@@ -1429,8 +1449,8 @@ CREATE TABLE modules (
   is_analyzed BOOLEAN NOT NULL DEFAULT 0
 );
 
--- qualified_name = simple_name + "_" + param_types.join("_")
--- (C-style mangling; the return type is NOT part of the key)
+-- qualified_name = full signature mangling: simple_name + parameter types + units
+-- (the return type is NOT part of the key; overloads have distinct signatures)
 CREATE TABLE functions (
   qualified_name TEXT PRIMARY KEY,
   simple_name TEXT NOT NULL,
@@ -1446,8 +1466,7 @@ CREATE TABLE functions (
   visibility TEXT NOT NULL DEFAULT 'Private',
   storage_class TEXT NOT NULL DEFAULT 'Auto',
   is_definition BOOLEAN NOT NULL DEFAULT 1,
-  FOREIGN KEY (module_path) REFERENCES modules(path),
-  UNIQUE (module_path, simple_name, return_type)
+  FOREIGN KEY (module_path) REFERENCES modules(path)
 );
 
 -- function_qualified_name IS NULL for global variables
@@ -1597,6 +1616,15 @@ integer matrix has no implicit conversion, so the operand's declaration must be
 floating point (M2.04). A shape that is statically known to be non-square is a
 compile error; a runtime shape is checked before any element is read, and a
 failed check is a fatal runtime failure (Annex B).
+
+**`abs` is a built-in numeric call (T-006).** It takes one numeric scalar
+(`i8`–`i64`, `u8`–`u64`, `f16`–`f64`) and preserves the argument's type and
+unit. The IR carries a dedicated `Abs` instruction: a signed integer minimum
+traps (its positive value cannot be represented in the same type), unsigned
+values pass through, and a float has its sign cleared. Because a negative
+result is never acceptable, the signed-minimum trap is unconditional —
+`--unchecked-overflow` does not turn it into wrapping. A user-defined or
+imported function named `abs` shadows the built-in.
 
 `determinant` returns the scalar whose value is the product of the pivots of
 the canonical elimination of LDP-0003 §3.7. `inverse` returns the **optional**
@@ -1821,18 +1849,32 @@ enable the standard library to wrap C functions without hidden libc dependencies
 Lale has **two symbol-naming spaces**, aligned with the two ABIs
 (`doc/ABI_SPECIFICATION.md` §1–§4):
 
-| Axis                       | Naming                         | Overloading                      | Analogy               |
-| -------------------------- | ------------------------------ | -------------------------------- | --------------------- |
-| Internal (Lale→Lale)       | mangled (`name + "_" + types`) | intended — see `roadmap.md` §3.2 | C++ default (Itanium) |
-| FFI (`import fn`)          | plain C symbol name            | impossible — C has one `sqrt`    | C++ `extern "C"`      |
-| FFI export (`export C fn`) | plain C symbol name            | impossible — one flat name space | C++ `extern "C"`      |
+| Axis                       | Naming                                  | Overloading                      | Analogy               |
+| -------------------------- | --------------------------------------- | -------------------------------- | --------------------- |
+| Internal (Lale→Lale)       | mangled (full signature: types + units) | yes — resolved by type and unit  | C++ default (Itanium) |
+| FFI (`import fn`)          | plain C symbol name                     | impossible — C has one `sqrt`    | C++ `extern "C"`      |
+| FFI export (`export C fn`) | plain C symbol name                     | impossible — one flat name space | C++ `extern "C"`      |
 
-- **Internal functions** are mangled to keep distinct signatures distinct at link
-  time. The current scheme is `qualified_name = simple_name + "_" +
-param_types.join("_")` (no return type, no unit). It is an ad-hoc, incomplete
-  mangling: two functions differing only by unit (`sqrt(x as f64 in <m>)` vs.
-  `sqrt(x as f64 in <s>)`) would collide, and it does not encode module
-  qualification.
+- **Internal functions** are mangled from the full signature (T-007):
+  `QualifiedFunctionName::from_signature` appends each parameter's sanitized type
+  and, when present, a canonical unit suffix encoded from the normalized base
+  units and exact rational exponents (`<J>` and `<kg*m^2/s^2>` share one
+  suffix). The return type is not part of the identity. A function's scope key
+  carries the same parameter units, so locals of two unit-differing overloads do
+  not collide.
+- **Overload resolution** (`SqliteSymbolManager::resolve_function`) matches a
+  call's argument types and units against every function with the simple name:
+  exact matches beat compatible ones, which beat unresolved literals and numeric
+  conversions; a tie is an ambiguity error and no match lists the candidates.
+  Semantic analysis records the chosen full-signature name per call site, and IR
+  generation targets it directly (with `find_qualified_function_by_args` as the
+  fallback for calls without a recorded resolution). Defining the same full
+  signature twice is an explicit compile-time error, not a silent replacement.
+- **Module qualification is not encoded in the mangled name yet.** Two modules
+  defining the same full signature therefore collide at the symbol-table key and
+  are now rejected as duplicates instead of being silently overwritten. Encoding
+  the module requires the stdlib/builtins prelude loader to analyze each module
+  with its own module path rather than as one merged program (follow-up).
 - **Extern functions** (`import fn`) map directly to the C symbol name and are
   resolved by the linker. C has no overloading, so the FFI boundary is inherently
   single-name: `import fn` is Lale's analogue of C++ `extern "C"`, and overloading
@@ -1847,9 +1889,10 @@ param_types.join("_")` (no return type, no unit). It is an ad-hoc, incomplete
 
 This split is why C++-style overloading does **not** require abandoning C-style
 linking — it only requires upgrading the internal mangling to a complete,
-unambiguous scheme. See `doc/roadmap.md` §3.2 "Function overloading" for the
-current gaps (simple-name lookups, the `functions` UNIQUE constraint, and the
-dead arg-type resolver).
+unambiguous scheme. That scheme is implemented in T-007: full-signature mangling,
+signature-keyed cache and lookups, overload resolution by type and unit, explicit
+duplicate/ambiguity diagnostics, and no `functions` UNIQUE constraint over
+`(module_path, simple_name, return_type)`.
 
 #### Module Resolution
 
@@ -1931,10 +1974,11 @@ Remaining:
 1. **Qualified access without any `use`** (`write math.e` where `math` is never imported)
    is not supported — the module must be in the dependency graph. On-demand module
    discovery is a separate feature.
-2. **Same-named functions across modules** still collide at the IR level: function
-   mangling (`name + "_" + param_types`) does not encode the module, so `math.double` and
-   `physics.double` both mangle to `double_i32`. This is the function-overloading gap in
-   `roadmap.md` §3.2 item 2.
+2. **Same-signature functions across modules** still share one symbol-table key:
+   function mangling encodes the full signature (types + units) but not the module, so
+   `math.double(i32)` and `physics.double(i32)` collide and are reported as a duplicate
+   definition. Encoding the module requires the stdlib/builtins prelude to preserve each
+   file's module path during analysis (follow-up).
 
 #### Module Execution Model
 
@@ -2235,7 +2279,10 @@ explicit conversion instructions where needed.
 ##### Arithmetic and bitwise
 
 - Arithmetic: `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Pow`
-- Checked integer arithmetic: `CheckedAdd`, `CheckedSub`, `CheckedMul`, `CheckedNeg`
+- Checked integer arithmetic: `CheckedAdd`, `CheckedSub`, `CheckedMul`, `CheckedNeg`, `CheckedPow`
+  (`Pow` on integer operands is wrapping exponentiation; `CheckedPow` traps on overflow and on a
+  negative exponent)
+- Absolute value: `Abs` (traps on a signed minimum; unsigned passes through; float sign cleared)
 - Pointer difference: `PtrDiff`
 - Scalar dot product: `Dot` (multiplication on numbers; array dot products are
   generated as loops)
@@ -3893,13 +3940,16 @@ Since units cannot be stripped, `unsafe bitcast` can only be used with values th
 Lale uses a single `pointer` primitive type for **data** pointers rather than typed
 pointers like `pointer to T`.
 
-**Function pointers are a planned exception (roadmap, not yet implemented).** The
-roadmap (`doc/roadmap.md` §2) proposes a structural `fn (...)` type — not the raw `pointer`
-type — because an indirect `call` needs an _input_ contract (the parameter types) that an
-opaque data pointer cannot carry. A function pointer would be a typed _code_ pointer,
-distinct from the raw _data_ `pointer`: it would not unify with `pointer` and would not be
-dereferenceable via `unsafe value at`. This exception is proposed to apply only to function
-pointers; data pointers remain raw.
+**Function pointers are the one typed exception (T-023).** A function pointer uses
+the structural `fn (...)` type — not the raw `pointer` type — because an indirect
+`call` needs an _input_ contract (the parameter types) that an opaque data pointer
+cannot carry. A function pointer is a typed _code_ pointer, distinct from the raw
+_data_ `pointer`: it does not unify with `pointer` and is not dereferenceable via
+`unsafe value at`. Data pointers remain raw. At the IR level the type is
+`IrType::Fn { params, ret }`, materialized by `Instruction::FnAddr` and invoked
+by `Instruction::CallIndirect`; the interpreter represents the value as
+`Value::FnPtr(FuncRef)` and the AOT backend will use real code addresses with
+C-ABI thunks at the FFI boundary (`doc/ABI_SPECIFICATION.md` §4).
 
 #### Rationale
 
@@ -4687,7 +4737,7 @@ end switch
 
 #### Decision
 
-Integer `+`, `-`, `*`, and unary `-` trap on overflow/underflow by default in **both** debug and release builds. The only way to get wrapping arithmetic is the explicit `--unchecked-overflow` compiler flag.
+Integer `+`, `-`, `*`, `^`, and unary `-` trap on overflow/underflow by default in **both** debug and release builds. The only way to get wrapping arithmetic is the explicit `--unchecked-overflow` compiler flag. An integer power also traps on a negative exponent, which has no representable integer result.
 
 #### Rationale
 
@@ -4695,7 +4745,7 @@ Wrapping silently turns `127 as i8 + 1` into `-128` — a wrong number that prop
 
 #### Implementation
 
-- The IR carries both checked (`CheckedAdd`/`CheckedSub`/`CheckedMul`/`CheckedNeg`) and wrapping (`Add`/`Sub`/`Mul`/`Neg`) arithmetic instructions.
+- The IR carries both checked (`CheckedAdd`/`CheckedSub`/`CheckedMul`/`CheckedNeg`/`CheckedPow`) and wrapping (`Add`/`Sub`/`Mul`/`Neg`/`Pow`) arithmetic instructions.
 - IR generation selects which variant to emit based on `CompilerOptions::checked_overflow` (default `true`). The decision is therefore baked into the IR before any backend runs, preserving the backend-independence guarantee in §4.7.10.
 - The interpreter implements width-aware overflow checks using the instruction’s declared `IrType`, since SSA registers hold `i64`/`u64` values regardless of the declared width.
 

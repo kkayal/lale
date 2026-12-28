@@ -8,6 +8,7 @@ mod compile_time_tests;
 mod compound_assignment_folding_tests;
 mod constant_propagation_tests;
 mod dead_branch_elimination_tests;
+mod function_pointer_ir_tests;
 mod ir_fuzzer_tests;
 mod ir_generation_tests;
 mod ir_roundtrip_tests;

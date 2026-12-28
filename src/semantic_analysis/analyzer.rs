@@ -116,14 +116,15 @@ use super::lexicon_effects::{PathStep, StoragePath};
 use super::memory_safety::MemorySafetyChecker;
 use super::module_resolver::{ModuleId, ModuleResolver};
 use super::sqlite_symbol_management::{
-  FnInfo, FnScopeKey, SharedStorage, SharedStorageId, SqliteSymbolManager, TypeFieldInfo, VarScope,
+  CallArgSignature, CallArgUnit, FnInfo, FnScopeKey, FunctionRecord, FunctionResolution,
+  SharedStorage, SharedStorageId, SqliteSymbolManager, TypeFieldInfo, VarScope,
 };
 use super::type_compatibility::{
   ReferenceTargetKind, ReferenceWrapperKind, TypeChecker, TypeInference, is_array_type_str,
-  is_lexicon_type_str, is_lexicon_type_str_through_reference, is_optional_owning_type,
-  lexicon_type_parts, parse_reference_wrapper, reference_lexicon_type_parts,
-  reference_target_is_lexicon, reference_target_is_optional, reference_target_kind,
-  reference_target_type,
+  is_function_type_str, is_lexicon_type_str, is_lexicon_type_str_through_reference,
+  is_optional_owning_type, lexicon_type_parts, parse_function_type_info, parse_reference_wrapper,
+  reference_lexicon_type_parts, reference_target_is_lexicon, reference_target_is_optional,
+  reference_target_kind, reference_target_type,
 };
 use super::type_conversion::{TypeCategory, TypeValidator};
 use super::unit_computer::UnitComputer;
@@ -811,23 +812,10 @@ pub struct SemanticAnalyzer<'a> {
   /// (allowed) rather than a duplicate. After each branch, the branch's defined
   /// names are added to the top set so later sibling branches see them.
   sibling_defined_stack: Vec<std::collections::HashSet<String>>,
-  /// Variables allocated via `allocate` in the current function scope.
-  /// Used to detect missing `release` / `on exit release`.
-  allocated_vars_in_scope: std::collections::HashMap<String, SourceLocation>,
-  /// Subset of allocated_vars_in_scope — variables that have been explicitly
-  /// released via `release var` or `on exit release var`.
-  released_vars: std::collections::HashSet<String>,
-  /// Subset of allocated_vars_in_scope — variables covered by `on exit release`.
-  on_exit_released_vars: std::collections::HashSet<String>,
   /// Pointer variables in the current function scope known to point at a local
   /// variable (pointer name → pointed-to local name). Extends the escape rule to
   /// `var p = pointer to x; return p` / `global = p`.
   local_pointer_vars: std::collections::HashMap<String, String>,
-  /// Variables explicitly released via `release var` in the current function.
-  /// Used to warn about double-free and use-after-free. Kept separate from
-  /// `released_vars` (which also includes `on exit release`) so that an
-  /// `on exit release` does not falsely flag a dereference before scope end.
-  explicitly_released_vars: std::collections::HashSet<String>,
   /// True while visiting the body of an `on exit` statement. Prevents
   /// `visit_release` from treating an `on exit release` as an immediate release.
   in_on_exit_body: bool,
@@ -947,6 +935,23 @@ struct FlowState {
   /// binding only when every live path agrees, so a conflicting rebinding
   /// becomes `Unknown` (conservative).
   reference_origins: std::collections::HashMap<String, ReferenceOrigin>,
+  /// Pointer variables still holding an unreleased `allocate()` on the current
+  /// linear path (name → allocation site). A variable is removed when `release`
+  /// or `on exit release` covers it, or when a new `allocate()` replaces it.
+  /// Branch joins take the union, because a path that still holds an
+  /// allocation at the join can leak.
+  pending_allocations: std::collections::HashMap<String, SourceLocation>,
+  /// Pointer variables released on the current linear path, explicitly or via
+  /// `on exit release`. Used for double-release detection. Branch joins take the
+  /// union over live paths: a release on any reachable path makes a later
+  /// release a potential double release.
+  released: std::collections::HashSet<String>,
+  /// Pointer variables explicitly released via `release` on the current linear
+  /// path (not `on exit release`). Used for use-after-release detection: an
+  /// `on exit release` leaves the pointer live until scope exit. Branch joins
+  /// take the union over live paths, so a dereference after a join warns when
+  /// any reachable path released the pointer.
+  explicitly_released: std::collections::HashSet<String>,
 }
 
 /// What a target path visits while walking its declared type through possible
@@ -1249,11 +1254,7 @@ impl<'a> SemanticAnalyzer<'a> {
       branch_only_vars: std::collections::HashMap::new(),
       branch_def_stack: Vec::new(),
       sibling_defined_stack: Vec::new(),
-      allocated_vars_in_scope: std::collections::HashMap::new(),
-      released_vars: std::collections::HashSet::new(),
-      on_exit_released_vars: std::collections::HashSet::new(),
       local_pointer_vars: std::collections::HashMap::new(),
-      explicitly_released_vars: std::collections::HashSet::new(),
       in_on_exit_body: false,
       in_test_case: false,
       seen_test_suite_names: std::collections::HashSet::new(),
@@ -1401,11 +1402,309 @@ impl<'a> SemanticAnalyzer<'a> {
   fn resolve_fn_name(&self, name: &str) -> String {
     if let Some(suite) = &self.current_suite_name {
       let qualified = format!("{}::{}", suite, name);
-      if self.symbols.lookup_function(&qualified).is_some() {
+      if self.symbols.function_name_exists(&qualified) {
         return qualified;
       }
     }
     name.to_string()
+  }
+
+  /// Whether `abs` resolves to the compiler built-in (no user-defined or
+  /// imported function named `abs` shadows it).
+  fn is_builtin_abs(&self) -> bool {
+    !self
+      .symbols
+      .function_name_exists(&self.resolve_fn_name("abs"))
+  }
+
+  /// Compute an expression's unit without recording unit errors (used for
+  /// overload matching; the expression is visited separately and reports its
+  /// own diagnostics).
+  fn expr_unit_silent(&self, expr: &Expr) -> ExprUnit {
+    let mut errors = Vec::new();
+    let mut computer = UnitComputer::new(self.symbols, &self.array_var_extents, &mut errors);
+    computer.expr_unit(expr)
+  }
+
+  /// The argument signature used for overload matching (T-007).
+  fn call_arg_signature(&mut self, arg: &Expr) -> CallArgSignature {
+    let type_name = self.expr_type(arg);
+    let unit = match self.expr_unit_silent(arg) {
+      ExprUnit::Unit(unit) => CallArgUnit::Unit(unit.to_string()),
+      ExprUnit::Unitless => CallArgUnit::Unitless,
+      ExprUnit::Unknown => CallArgUnit::Unknown,
+    };
+    CallArgSignature {
+      type_name,
+      unit,
+      static_literal: Self::static_literal_reference_type(arg).is_some(),
+    }
+  }
+
+  /// Resolve a call to a function record. A name with one candidate resolves
+  /// directly (preserving single-function semantics); multiple candidates are
+  /// matched by argument types and units. The chosen qualified name is recorded
+  /// for IR generation.
+  fn resolve_call_signature(
+    &mut self,
+    fn_call: &FnCall,
+    resolved_name: &str,
+  ) -> FunctionResolution {
+    let candidates = match self.symbols.lookup_functions_by_simple_name(resolved_name) {
+      Ok(records) => records,
+      Err(e) => ice!("resolve_call_signature('{}'): {}", resolved_name, e),
+    };
+    if candidates.len() == 1 {
+      let record = match candidates.into_iter().next() {
+        Some(record) => record,
+        None => unreachable!("candidate length is 1"),
+      };
+      self
+        .symbols
+        .record_call_resolution(&fn_call.location, &record.qualified_name);
+      return FunctionResolution::Found(Box::new(record));
+    }
+    if candidates.is_empty() {
+      return FunctionResolution::NotFound(Vec::new());
+    }
+    let mut args = Vec::with_capacity(fn_call.arguments.len());
+    for arg in &fn_call.arguments {
+      args.push(self.call_arg_signature(arg));
+    }
+    let resolution = self.symbols.resolve_function(resolved_name, &args);
+    if let FunctionResolution::Found(record) = &resolution {
+      self
+        .symbols
+        .record_call_resolution(&fn_call.location, &record.qualified_name);
+    }
+    resolution
+  }
+
+  /// Render overload candidates for a diagnostic.
+  fn candidate_signatures(records: &[FunctionRecord]) -> String {
+    records
+      .iter()
+      .map(FunctionRecord::signature_display)
+      .collect::<Vec<_>>()
+      .join(", ")
+  }
+
+  /// The rendered function type string of a function record (T-023).
+  fn function_type_string_from_record(record: &FunctionRecord) -> String {
+    let parameters = record
+      .parameters
+      .iter()
+      .map(|param| {
+        let ty = TypeInference::type_name_to_string(&param.type_annotation);
+        match &param.unit {
+          Some(unit) => format!("{ty} in {}", unit.raw),
+          None => ty,
+        }
+      })
+      .collect::<Vec<_>>()
+      .join(", ");
+    let ret = match &record.return_unit {
+      Some(unit) => format!("{} in {}", record.return_type, unit.raw),
+      None => record.return_type.clone(),
+    };
+    format!("fn ({parameters}) returns {ret}")
+  }
+
+  /// Overload candidates compatible with a required function type.
+  fn matching_function_records<'r>(
+    records: &'r [FunctionRecord],
+    context: &str,
+  ) -> Vec<&'r FunctionRecord> {
+    records
+      .iter()
+      .filter(|record| {
+        let candidate = Self::function_type_string_from_record(record);
+        TypeInference::types_compatible(&candidate, context)
+      })
+      .collect()
+  }
+
+  /// If the operand of `pointer to` is a function name, return its records.
+  /// A local or global variable of the same name wins (a data pointer).
+  fn function_operand_records(&self, un: &UnaryExpr) -> Option<Vec<FunctionRecord>> {
+    let Expr::Identifier(ident) = un.operand.as_ref() else {
+      return None;
+    };
+    let name = ident.name();
+    if name == "π" || self.symbols.lookup_var_type(name).is_some() {
+      return None;
+    }
+    let records = match self.symbols.lookup_functions_by_simple_name(name) {
+      Ok(records) => records,
+      Err(e) => ice!("lookup_functions_by_simple_name('{}') failed: {}", name, e),
+    };
+    if records.is_empty() {
+      None
+    } else {
+      Some(records)
+    }
+  }
+
+  /// Analyze arguments of a direct call, supplying the declared parameter type
+  /// as assignment context when the parameter is a function pointer so an
+  /// overloaded `pointer to f` target can be resolved (T-023).
+  fn visit_fn_call_arguments(&mut self, fn_call: &FnCall) {
+    let fn_name = match fn_call.target.node.last() {
+      Some(name) => name.as_str(),
+      None => "",
+    };
+    let resolved_name = self.resolve_fn_name(fn_name);
+    let single_record = match self.symbols.lookup_functions_by_simple_name(&resolved_name) {
+      Ok(records) if records.len() == 1 => records.into_iter().next(),
+      Ok(_) => None,
+      Err(e) => ice!(
+        "visit_fn_call_arguments: lookup_functions_by_simple_name('{}') failed: {}",
+        resolved_name,
+        e
+      ),
+    };
+    let param_types: Option<Vec<String>> = match single_record {
+      Some(record) => Some(
+        record
+          .parameters
+          .iter()
+          .map(|param| {
+            let ty = TypeInference::type_name_to_string(&param.type_annotation);
+            match &param.unit {
+              Some(unit) => format!("{ty} in {}", unit.raw),
+              None => ty,
+            }
+          })
+          .collect(),
+      ),
+      None => self.symbols.lookup_type(fn_name).map(|type_info| {
+        type_info
+          .fields
+          .iter()
+          .map(|(_, field_type, _, _, _)| field_type.clone())
+          .collect()
+      }),
+    };
+    for (index, arg) in fn_call.arguments.iter().enumerate() {
+      let old_context = self.current_assignment_type.take();
+      if let Some(param_type) = param_types.as_ref().and_then(|types| types.get(index))
+        && is_function_type_str(param_type)
+      {
+        self.current_assignment_type = Some(param_type.clone());
+      }
+      self.visit_expr(arg);
+      self.current_assignment_type = old_context;
+    }
+  }
+
+  /// Validate an indirect call `call cb(args)` against the function pointer's
+  /// declared signature (T-023).
+  fn visit_indirect_call(&mut self, call: &IndirectCall) {
+    self.visit_expr(&call.target);
+    let target_type = self.expr_type(&call.target);
+    if target_type == "unknown" {
+      self.add_error(
+        format!(
+          "could not determine the function pointer type of `{}`",
+          ExpressionAnalyzer::expr_to_string(&call.target)
+        ),
+        &call.location,
+      );
+      for arg in &call.arguments {
+        self.visit_expr(arg);
+      }
+      return;
+    }
+    let Some(info) = parse_function_type_info(&target_type) else {
+      self.add_error(
+        format!(
+          "`call` requires a function pointer of type `fn (...) returns ...`, got '{target_type}'"
+        ),
+        &call.location,
+      );
+      for arg in &call.arguments {
+        self.visit_expr(arg);
+      }
+      return;
+    };
+
+    if call.arguments.len() != info.parameters.len() {
+      self.add_error(
+        format!(
+          "`call` expects {} argument(s) but got {}",
+          info.parameters.len(),
+          call.arguments.len()
+        ),
+        &call.location,
+      );
+      for arg in &call.arguments {
+        self.visit_expr(arg);
+      }
+      return;
+    }
+
+    for (index, arg) in call.arguments.iter().enumerate() {
+      let old_context = self.current_assignment_type.take();
+      self.current_assignment_type = Some(info.parameters[index].0.clone());
+      self.visit_expr(arg);
+      self.current_assignment_type = old_context;
+
+      let arg_type = self.expr_type_with_context(arg, Some(&info.parameters[index].0));
+      if arg_type != "unknown"
+        && !TypeInference::types_compatible(&info.parameters[index].0, &arg_type)
+      {
+        self.add_error(
+          format!(
+            "Argument {} type mismatch in indirect call: expected '{}' but got '{}'",
+            index + 1,
+            info.parameters[index].0,
+            arg_type
+          ),
+          &call.location,
+        );
+      }
+      if let Some(declared_unit) = &info.parameters[index].1 {
+        let declared = ExprUnit::from_string(declared_unit);
+        let arg_unit = self.expr_unit(arg);
+        if !ExprUnit::same_unit(&declared, &arg_unit) {
+          self.add_error(
+            format!(
+              "Argument {} unit mismatch in indirect call: expected {} but got {}",
+              index + 1,
+              declared.display(),
+              arg_unit.display()
+            ),
+            &call.location,
+          );
+        }
+      }
+    }
+  }
+
+  /// Validate a call to the built-in `abs`: one numeric scalar argument.
+  fn validate_builtin_abs_call(&mut self, fn_call: &FnCall) {
+    if fn_call.arguments.len() != 1 {
+      self.add_error(
+        format!(
+          "abs expects 1 numeric argument but got {}",
+          fn_call.arguments.len()
+        ),
+        &fn_call.location,
+      );
+      return;
+    }
+    let argument_type = self.expr_type(&fn_call.arguments[0]);
+    if argument_type != "unknown"
+      && !matches!(
+        argument_type.as_str(),
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
+      )
+    {
+      self.add_error(
+        format!("abs requires a numeric scalar, got '{argument_type}'"),
+        &fn_call.location,
+      );
+    }
   }
 
   /// Analyze a suite-level function definition.
@@ -1456,14 +1755,23 @@ impl<'a> SemanticAnalyzer<'a> {
     let enum_name = id.name().to_string();
     // The object must name a type (enum or struct).
     self.symbols.lookup_type(&enum_name)?;
-    // A zero-argument variant constructor returns the enum type.
+    // A zero-argument variant constructor returns the enum type. A
+    // zero-parameter function's qualified name is its simple name, so the
+    // exact record lookup is unambiguous even when the variant name is
+    // overloaded.
     let resolved = self.resolve_fn_name(member);
-    let fn_info = self.lookup_function(&resolved)?;
-    if !fn_info.parameters.is_empty() {
+    let record = match self.symbols.lookup_function_record(&resolved) {
+      Ok(record) => record?,
+      Err(e) => ice!(
+        "enum_variant_access_type: lookup_function_record('{}') failed: {}",
+        resolved,
+        e
+      ),
+    };
+    if !record.parameters.is_empty() {
       return None;
     }
-    let ret = self.lookup_function_return_type(&resolved)?;
-    if ret == enum_name {
+    if record.return_type == enum_name {
       Some(enum_name)
     } else {
       None
@@ -2087,6 +2395,17 @@ impl<'a> SemanticAnalyzer<'a> {
   /// branch, which is the not-taken path.
   fn flow_join(&mut self, entry: &FlowState, exits: Vec<FlowState>) {
     let live: Vec<&FlowState> = exits.iter().filter(|exit| !exit.terminated).collect();
+    // An allocation left pending on any branch (including a branch that already
+    // left the function) can leak, so pending state joins by union.
+    let joined_pending: std::collections::HashMap<String, SourceLocation> = exits
+      .iter()
+      .flat_map(|exit| {
+        exit
+          .pending_allocations
+          .iter()
+          .map(|(name, loc)| (name.clone(), loc.clone()))
+      })
+      .collect();
     if live.is_empty() {
       // Every branch left the function, so what follows is unreachable. Keep the
       // union of the moves so a read in that dead region still names the move it
@@ -2099,6 +2418,15 @@ impl<'a> SemanticAnalyzer<'a> {
         .iter()
         .flat_map(|exit| exit.nonempty_lexicons.iter().cloned())
         .collect();
+      self.flow.released = exits
+        .iter()
+        .flat_map(|exit| exit.released.iter().cloned())
+        .collect();
+      self.flow.explicitly_released = exits
+        .iter()
+        .flat_map(|exit| exit.explicitly_released.iter().cloned())
+        .collect();
+      self.flow.pending_allocations = joined_pending;
       // An unreachable join cannot prove any reference origin; keeping every
       // reference unknown is the conservative choice.
       self.flow.reference_origins.clear();
@@ -2117,6 +2445,17 @@ impl<'a> SemanticAnalyzer<'a> {
     self.flow.moved = joined;
     self.flow.nonempty_lexicons = joined_nonempty;
     self.flow.reference_origins = joined_origins;
+    // A release on any live path makes a later release or dereference suspect,
+    // so release state joins by union over the live paths.
+    self.flow.released = live
+      .iter()
+      .flat_map(|exit| exit.released.iter().cloned())
+      .collect();
+    self.flow.explicitly_released = live
+      .iter()
+      .flat_map(|exit| exit.explicitly_released.iter().cloned())
+      .collect();
+    self.flow.pending_allocations = joined_pending;
     self.flow.terminated = entry.terminated;
   }
 
@@ -2345,18 +2684,16 @@ impl<'a> SemanticAnalyzer<'a> {
   /// in the current function scope.
   fn emit_missing_release_warnings(&mut self) {
     let warnings: Vec<(String, SourceLocation)> = self
-      .allocated_vars_in_scope
+      .flow
+      .pending_allocations
       .iter()
-      .filter(|(name, _)| {
-        !self.released_vars.contains(*name) && !self.on_exit_released_vars.contains(*name)
-      })
       .map(|(name, loc)| (name.clone(), loc.clone()))
       .collect();
 
     for (name, location) in warnings {
       self.add_warning(
         format!(
-          "'{}' is allocated via allocate() but never released. \
+          "'{}' is allocated via allocate() but not released on every code path. \
            Add `release {}` or `on exit release {}` to free the memory.",
           name, name, name
         ),
@@ -2775,6 +3112,12 @@ impl<'a> SemanticAnalyzer<'a> {
       Stmt::MoveOn(_) | Stmt::MissingCode(_) => {
         // No-op statements: nothing to validate
       }
+      Stmt::IndirectCall(call) => {
+        self.validate_expr_type(&call.target, &call.location);
+        for arg in &call.arguments {
+          self.validate_expr_type(arg, &call.location);
+        }
+      }
       Stmt::Loop(loop_stmt) => {
         if let Some(cond) = &loop_stmt.pre_condition {
           self.validate_expr_type(&cond.expr, &loop_stmt.location);
@@ -3040,7 +3383,28 @@ impl<'a> SemanticAnalyzer<'a> {
         }
         UnaryOp::TypeOf | UnaryOp::UnitOf => "text".to_string(),
         UnaryOp::SizeOf => "u64".to_string(),
-        UnaryOp::PointerTo => "pointer".to_string(),
+        UnaryOp::PointerTo => {
+          if let Some(records) = self.function_operand_records(un) {
+            if let Some(qualified) = self.symbols.pointer_resolution(&un.location)
+              && let Ok(Some(record)) = self.symbols.lookup_function_record(&qualified)
+            {
+              return Self::function_type_string_from_record(&record);
+            }
+            if records.len() == 1 {
+              return Self::function_type_string_from_record(&records[0]);
+            }
+            if let Some(ctx) = context.filter(|c| is_function_type_str(c)) {
+              let matching = Self::matching_function_records(&records, ctx);
+              if let Some(record) = matching.first() {
+                return Self::function_type_string_from_record(record);
+              }
+            }
+            if let Some(record) = records.first() {
+              return Self::function_type_string_from_record(record);
+            }
+          }
+          "pointer".to_string()
+        }
         UnaryOp::RefTo => {
           // `ref to x` has type `ref of <x's type>`; a pure text/binary literal
           // yields `readonly ref of text/binary`. An `inline` field already
@@ -3105,25 +3469,22 @@ impl<'a> SemanticAnalyzer<'a> {
           .lookup_var_type(name)
           .or_else(|| {
             // Check if this is a zero-argument function (e.g., enum variant, or a
-            // suite function referenced as an identifier).
+            // suite function referenced as an identifier). A zero-parameter
+            // function's qualified name is its simple name, so the exact record
+            // lookup cannot be confused by overloads.
             let resolved = self.resolve_fn_name(name);
-            self.symbols.lookup_function(&resolved).and_then(|f| {
-              if f.parameters.is_empty() {
-                // Return type is stored in the database, not in FnInfo
-                self
-                  .symbols
-                  .lookup_function_return_type(&resolved)
-                  .unwrap_or_else(|e| {
-                    ice!(
-                      "expr_type_with_context: lookup_function_return_type('{}') failed: {}",
-                      resolved,
-                      e
-                    )
-                  })
-              } else {
-                None
-              }
-            })
+            self
+              .symbols
+              .lookup_function_record(&resolved)
+              .unwrap_or_else(|e| {
+                ice!(
+                  "expr_type_with_context: lookup_function_record('{}') failed: {}",
+                  resolved,
+                  e
+                )
+              })
+              .filter(|record| record.parameters.is_empty())
+              .map(|record| record.return_type)
           })
           .unwrap_or_else(|| "unknown".to_string())
       }
@@ -3332,16 +3693,47 @@ impl<'a> SemanticAnalyzer<'a> {
           }
           return "unknown".to_string();
         }
+        // The built-in `abs` returns its argument's type.
+        if fn_name == "abs" && self.is_builtin_abs() {
+          return match fn_call.arguments.first() {
+            Some(argument) => self.expr_type_with_context(argument, context),
+            None => "unknown".to_string(),
+          };
+        }
         // Otherwise look up as a function (resolving a suite function name first).
+        // Overloads resolve by argument types and units (T-007).
         let resolved_fn_name = self.resolve_fn_name(fn_name);
-        self
-          .symbols
-          .get_all_symbol_tables()
-          .unwrap_or_else(|e| ice!("get_all_symbol_tables failed: {}", e))
-          .get(&VarScope::Global)
-          .and_then(|t| t.get(&resolved_fn_name))
-          .map(|sym| sym.data_type.clone())
-          .unwrap_or_else(|| "unknown".to_string())
+        match self.resolve_call_signature(fn_call, &resolved_fn_name) {
+          FunctionResolution::Found(record) => record.return_type,
+          FunctionResolution::Ambiguous(records) => records
+            .first()
+            .map(|record| record.return_type.clone())
+            .unwrap_or_else(|| "unknown".to_string()),
+          FunctionResolution::NotFound(records) => {
+            if let Some(record) = records.first() {
+              record.return_type.clone()
+            } else {
+              self
+                .symbols
+                .get_all_symbol_tables()
+                .unwrap_or_else(|e| ice!("get_all_symbol_tables failed: {}", e))
+                .get(&VarScope::Global)
+                .and_then(|t| t.get(&resolved_fn_name))
+                .map(|sym| sym.data_type.clone())
+                .unwrap_or_else(|| "unknown".to_string())
+            }
+          }
+        }
+      }
+      Expr::IndirectCall(call) => {
+        let target_type = self.expr_type_with_context(&call.target, None);
+        match parse_function_type_info(&target_type) {
+          Some(info) => match info.return_type {
+            Some(return_type) => return_type,
+            None => "nothing".to_string(),
+          },
+          None => "unknown".to_string(),
+        }
       }
       Expr::MemberAccess(acc) => {
         // Enum-variant access (`Shape.Point`): return the enum type directly.
@@ -3678,7 +4070,11 @@ impl<'a> SemanticAnalyzer<'a> {
     let Some(fn_name) = fn_call.target.node.last() else {
       return;
     };
-    let resolved = self.resolve_fn_name(fn_name);
+    let display_name = self.resolve_fn_name(fn_name);
+    let resolved = self
+      .symbols
+      .call_resolution(&fn_call.location)
+      .unwrap_or_else(|| display_name.clone());
     let Some(fn_info) = self.symbols.lookup_function(&resolved) else {
       // Type constructors, builtins, and unresolved names are not user functions.
       return;
@@ -3707,7 +4103,7 @@ impl<'a> SemanticAnalyzer<'a> {
           continue;
         }
         reasons.push(format!(
-          "'{resolved}' can mutate the traversed lexicon through reference parameter '{}'",
+          "'{display_name}' can mutate the traversed lexicon through reference parameter '{}'",
           param.name.node
         ));
       }
@@ -3718,11 +4114,11 @@ impl<'a> SemanticAnalyzer<'a> {
           let global_name = canonical.root.clone();
           if summary.mutated_globals.contains(&global_name) {
             reasons.push(format!(
-              "'{resolved}' can mutate the traversed global lexicon '{global_name}'"
+              "'{display_name}' can mutate the traversed global lexicon '{global_name}'"
             ));
           } else if summary.opaque_global {
             reasons.push(format!(
-              "'{resolved}' reaches an imported function whose global effect cannot be proven safe"
+              "'{display_name}' reaches an imported function whose global effect cannot be proven safe"
             ));
           }
         }
@@ -3730,7 +4126,7 @@ impl<'a> SemanticAnalyzer<'a> {
 
       if active.unknown_origin && summary.opaque_global {
         reasons.push(format!(
-          "'{resolved}' reaches an imported function whose global effect cannot be proven safe"
+          "'{display_name}' reaches an imported function whose global effect cannot be proven safe"
         ));
       }
       if active.unknown_origin {
@@ -3739,7 +4135,7 @@ impl<'a> SemanticAnalyzer<'a> {
             && global_type == active.lexicon_type
           {
             reasons.push(format!(
-              "'{resolved}' can mutate a global lexicon of the traversed lexicon's type \
+              "'{display_name}' can mutate a global lexicon of the traversed lexicon's type \
                '{0}' through the global namespace",
               global
             ));
@@ -3755,7 +4151,7 @@ impl<'a> SemanticAnalyzer<'a> {
       }
       self.add_error(
         format!(
-          "cannot call '{resolved}' while lexicon '{}' is being traversed (traversal at \
+          "cannot call '{display_name}' while lexicon '{}' is being traversed (traversal at \
            line {}, column {}): {}; copy the lexicon, mutate the copy, and write it back \
            after the loop (LDP-0005 §3.5, criterion 31)",
           active.root(),
@@ -3883,7 +4279,10 @@ impl<'a> SemanticAnalyzer<'a> {
     let Some(fn_name) = fn_call.target.node.last() else {
       return;
     };
-    let resolved = self.resolve_fn_name(fn_name);
+    let resolved = self
+      .symbols
+      .call_resolution(&fn_call.location)
+      .unwrap_or_else(|| self.resolve_fn_name(fn_name));
     let Some(summary) =
       crate::semantic_analysis::lexicon_effects::summarize_function(self.symbols, &resolved)
     else {
@@ -3918,7 +4317,11 @@ impl<'a> SemanticAnalyzer<'a> {
     let Some(fn_name) = fn_call.target.node.last() else {
       return;
     };
-    let resolved = self.resolve_fn_name(fn_name);
+    let display_name = self.resolve_fn_name(fn_name);
+    let resolved = self
+      .symbols
+      .call_resolution(&fn_call.location)
+      .unwrap_or_else(|| display_name.clone());
     let Some(fn_info) = self.symbols.lookup_function(&resolved) else {
       return;
     };
@@ -3958,7 +4361,7 @@ impl<'a> SemanticAnalyzer<'a> {
                 if write_path.overwrites(&self.canonicalize_storage_path(&frozen.path)) {
                   violation = Some((
                     format!(
-                      "'{resolved}' can replace a value through reference parameter '{}'",
+                      "'{display_name}' can replace a value through reference parameter '{}'",
                       param.name.node
                     ),
                     frozen.label.clone(),
@@ -3984,7 +4387,7 @@ impl<'a> SemanticAnalyzer<'a> {
                   if relative_write.overwrites(&frozen_relative) {
                     violation = Some((
                       format!(
-                        "'{resolved}' can replace a value through reference parameter '{}' \
+                        "'{display_name}' can replace a value through reference parameter '{}' \
                          which may alias the frozen origin",
                         param.name.node
                       ),
@@ -4005,7 +4408,7 @@ impl<'a> SemanticAnalyzer<'a> {
                   if matches_target {
                     violation = Some((
                       format!(
-                        "'{resolved}' can replace a value through reference parameter '{}' \
+                        "'{display_name}' can replace a value through reference parameter '{}' \
                          which may alias the frozen origin",
                         param.name.node
                       ),
@@ -4024,7 +4427,7 @@ impl<'a> SemanticAnalyzer<'a> {
                 if matches_target {
                   violation = Some((
                     format!(
-                      "'{resolved}' can replace a value through reference parameter '{}' \
+                      "'{display_name}' can replace a value through reference parameter '{}' \
                        which may alias the frozen origin",
                       param.name.node
                     ),
@@ -4047,7 +4450,7 @@ impl<'a> SemanticAnalyzer<'a> {
             {
               violation = Some((
                 format!(
-                  "'{resolved}' can replace a value through reference parameter '{}' \
+                  "'{display_name}' can replace a value through reference parameter '{}' \
                    that may alias the frozen origin slot",
                   param.name.node
                 ),
@@ -4073,7 +4476,7 @@ impl<'a> SemanticAnalyzer<'a> {
             if global_type.as_deref() == Some(unknown.target_type.as_str()) {
               violation = Some((
                 format!(
-                  "'{resolved}' can replace the global '{}' whose target type matches the \
+                  "'{display_name}' can replace the global '{}' whose target type matches the \
                    frozen origin slot",
                   replaced.root
                 ),
@@ -4098,7 +4501,10 @@ impl<'a> SemanticAnalyzer<'a> {
                 .is_some_and(|target| global_type.as_deref().is_some_and(|gt| target == gt));
             if direct || aliased {
               violation = Some((
-                format!("'{resolved}' can replace the global '{}'", replaced.root),
+                format!(
+                  "'{display_name}' can replace the global '{}'",
+                  replaced.root
+                ),
                 frozen.label.clone(),
               ));
               break;
@@ -4112,7 +4518,7 @@ impl<'a> SemanticAnalyzer<'a> {
           if self.root_may_be_global(&self.canonicalize_storage_path(&frozen.path).root) {
             violation = Some((
               format!(
-                "'{resolved}' reaches an imported function whose global effect cannot be proven safe"
+                "'{display_name}' reaches an imported function whose global effect cannot be proven safe"
               ),
               frozen.label.clone(),
             ));
@@ -4124,7 +4530,7 @@ impl<'a> SemanticAnalyzer<'a> {
         {
           violation = Some((
             format!(
-              "'{resolved}' reaches an imported function whose global effect cannot be proven safe"
+              "'{display_name}' reaches an imported function whose global effect cannot be proven safe"
             ),
             unknown.label.clone(),
           ));
@@ -4134,7 +4540,7 @@ impl<'a> SemanticAnalyzer<'a> {
       if let Some((reason, label)) = violation {
         self.add_error(
           format!(
-            "freeze violation: cannot call '{resolved}' while the {label} is frozen by the \
+            "freeze violation: cannot call '{display_name}' while the {label} is frozen by the \
              {} at line {}, column {}: {reason} (LDP-0005 §2.2.1, criterion 51)",
             context.operation, context.location.line, context.location.col
           ),
@@ -4468,6 +4874,11 @@ impl<'a> SemanticAnalyzer<'a> {
       return;
     }
 
+    // The built-in `abs` preserves its argument's type and unit.
+    if fn_name == "abs" && self.is_builtin_abs() {
+      return;
+    }
+
     // Check if it's a type constructor — validate field units against argument units
     if let Some(type_info) = self.symbols.lookup_type(fn_name) {
       if fn_call.arguments.len() != type_info.fields.len() {
@@ -4549,27 +4960,58 @@ impl<'a> SemanticAnalyzer<'a> {
       return;
     }
 
-    let fn_info = match self.symbols.lookup_function(&self.resolve_fn_name(fn_name)) {
-      Some(info) => info.clone(),
-      None => {
-        // Report error for undefined function (not a type constructor or built-in str)
+    let resolved_fn_name = self.resolve_fn_name(fn_name);
+    let record = match self.resolve_call_signature(fn_call, &resolved_fn_name) {
+      FunctionResolution::Found(record) => *record,
+      FunctionResolution::Ambiguous(records) => {
         self.add_error(
-          format!("Function '{}' is not defined", fn_name),
+          format!(
+            "Ambiguous call to '{}': multiple overloads match the arguments ({}). Add explicit conversions to select one.",
+            fn_name,
+            Self::candidate_signatures(&records)
+          ),
           &fn_call.location,
         );
         return;
       }
+      FunctionResolution::NotFound(records) => {
+        if records.is_empty() {
+          if let Some(var_type) = self.symbols.lookup_var_type(fn_name)
+            && is_function_type_str(&var_type)
+          {
+            self.add_error(
+              format!(
+                "Function '{}' is not defined; '{}' is a function pointer variable - call it \
+                 with `call {}(...)`",
+                fn_name, fn_name, fn_name
+              ),
+              &fn_call.location,
+            );
+            return;
+          }
+          self.add_error(
+            format!("Function '{}' is not defined", fn_name),
+            &fn_call.location,
+          );
+        } else {
+          self.add_error(
+            format!(
+              "No overload of '{}' matches the argument types and units; candidates: {}",
+              fn_name,
+              Self::candidate_signatures(&records)
+            ),
+            &fn_call.location,
+          );
+        }
+        return;
+      }
     };
+    let fn_info = record.fn_info();
 
     // The FFI unit rule distinguishes imported (foreign) parameters from Lale
     // ones (LDP-0003 §4.2.5). A declared unit is checked for both; the
     // "unitless foreign parameter" warning applies only at the boundary.
-    let is_foreign = matches!(
-      self
-        .symbols
-        .lookup_function_qualified_name_and_linkage(&self.resolve_fn_name(fn_name)),
-      Ok(Some((_, linkage))) if linkage == "import"
-    );
+    let is_foreign = record.linkage == "import";
 
     if fn_call.arguments.len() != fn_info.parameters.len() {
       self.add_error(
@@ -4843,6 +5285,14 @@ impl<'a> SemanticAnalyzer<'a> {
       source_file: String::new(),
     };
 
+    if type_str.trim().starts_with("fn (")
+      && let Some(mut fn_type) =
+        crate::semantic_analysis::type_compatibility::parse_function_type_name(type_str)
+    {
+      fn_type.location = location;
+      return fn_type;
+    }
+
     // Preserve ownership wrappers in inferred type strings (`var r = ref to xs`).
     if let Some(wrapper) = parse_reference_wrapper(type_str) {
       let ownership = match wrapper.kind {
@@ -4869,6 +5319,7 @@ impl<'a> SemanticAnalyzer<'a> {
         array_element: None,
         lexicon_key: Some(key),
         lexicon_value: Some(value),
+        function_signature: None,
         rank: 0,
         array_dimensions: Vec::new(),
         fill_value: None,
@@ -4905,6 +5356,7 @@ impl<'a> SemanticAnalyzer<'a> {
       array_element: None,
       lexicon_key: None,
       lexicon_value: None,
+      function_signature: None,
       rank: 0,
       array_dimensions: vec![], // Inferred types don't track array dimensions yet
       fill_value: None,
@@ -7146,6 +7598,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     let scope_key = FnScopeKey {
       name: format!("{}::{}", suite_name, test_case.name),
       param_types: Vec::new(),
+      param_units: Vec::new(),
       return_type: "nothing".to_string(),
     };
     // Register a pseudo-function so the scope is reconstructable from the
@@ -7190,6 +7643,11 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     for stmt in &test_case.body {
       self.visit_stmt(stmt);
     }
+
+    // A test case is a function-like scope: warn about allocate() calls without
+    // a matching release / on exit release, just like in a function body.
+    self.emit_missing_release_warnings();
+
     let local_symbols: Vec<String> = self.scope_symbols.drain(scope_start..).collect();
     self.emit_scope_unused_warnings(local_symbols);
 
@@ -8136,12 +8594,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
 
     // Track allocate() assignments for missing-release detection.
-    // If the initializer is allocate(...), record the variable for post-body checking.
+    // If the initializer is allocate(...), record it as an unreleased allocation
+    // on the current path; otherwise the binding no longer holds a released value.
     if matches!(value_expr, Expr::Allocate(_)) {
       self
-        .allocated_vars_in_scope
+        .flow
+        .pending_allocations
         .insert(def.name.node.clone(), def.location.clone());
     }
+    self.flow.released.remove(&def.name.node);
+    self.flow.explicitly_released.remove(&def.name.node);
 
     // Track T? variables for unchecked-optional warnings.
     if let Some(ta) = &final_type_annotation
@@ -8269,6 +8731,10 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       let target_name = assign.target.node.first().map_or("", |s| s.as_str());
       self.current_assignment_unit = Some(self.symbols.lookup_var_unit(target_name));
       self.current_assignment_type = target_context;
+    } else if let Some(context) = target_context.clone()
+      && is_function_type_str(&context)
+    {
+      self.current_assignment_type = Some(context);
     }
     self.visit_expr(&assign.value);
     self.current_assignment_type = old_context;
@@ -8533,10 +8999,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Track allocate() reassignment: if a pointer variable is being
     // reassigned to allocate(...), the previous allocation is lost.
     if matches!(&assign.value, Expr::Allocate(_)) {
-      if self.allocated_vars_in_scope.contains_key(target_name)
-        && !self.released_vars.contains(target_name)
-        && !self.on_exit_released_vars.contains(target_name)
-      {
+      if self.flow.pending_allocations.contains_key(target_name) {
         self.add_warning(
           format!(
             "reassignment to '{}' overwrites a previous allocate() without releasing it first",
@@ -8546,11 +9009,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         );
       }
       self
-        .allocated_vars_in_scope
+        .flow
+        .pending_allocations
         .insert(target_name.to_string(), assign.location.clone());
       // A new allocate() resets the released status
-      self.released_vars.remove(target_name);
-      self.on_exit_released_vars.remove(target_name);
+      self.flow.released.remove(target_name);
+      self.flow.explicitly_released.remove(target_name);
+    } else if assign.indices.is_empty() && assign.target.node.len() == 1 {
+      // Replacing the pointer value drops the released state of the old value.
+      self.flow.released.remove(target_name);
+      self.flow.explicitly_released.remove(target_name);
     }
 
     // Descriptor fields describe the buffer the value owns. Lale code may read
@@ -9406,7 +9874,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
     // Use-after-free: writing through a pointer that was already released.
     if let Some(name) = Self::pointer_identifier_name(&value_at.pointer)
-      && self.explicitly_released_vars.contains(name)
+      && self.flow.explicitly_released.contains(name)
     {
       self.add_warning(
         format!(
@@ -9595,16 +10063,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // every module merged into the program (LDP-0003 §3.3). A Lale function
     // whose mangled name happens to equal that plain name (a zero-parameter
     // `fn foo()`) collides with it in the same way.
-    let param_type_texts: Vec<String> = fn_def
-      .parameters
-      .iter()
-      .map(|p| TypeInference::type_name_to_string(&p.type_annotation))
-      .collect();
-    let param_type_refs: Vec<&str> = param_type_texts.iter().map(String::as_str).collect();
     let ir_name = if fn_def.is_c_abi {
       fn_def.name.node.clone()
     } else {
-      crate::semantic_analysis::QualifiedFunctionName::new(&fn_def.name.node, param_type_refs).0
+      crate::semantic_analysis::QualifiedFunctionName::from_parameters(
+        &fn_def.name.node,
+        &fn_def.parameters,
+      )
+      .0
     };
     if let Some((previous_name, previous_is_c)) = self.defined_ir_names.get(&ir_name) {
       if fn_def.is_c_abi && *previous_is_c {
@@ -9801,11 +10267,8 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.current_return_unit = None;
     self.current_return_type = None;
 
-    // Clear allocation tracking for this function scope
-    self.allocated_vars_in_scope.clear();
-    self.released_vars.clear();
-    self.on_exit_released_vars.clear();
-    self.explicitly_released_vars.clear();
+    // Clear pointer provenance for this function scope. Allocation and release
+    // tracking lives in `FlowState`, which is restored with `outer_flow` below.
     self.local_pointer_vars.clear();
 
     // Restore the outer scope's branch-only variables.
@@ -10016,13 +10479,12 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             &fn_call.location,
           );
         }
+        "abs" if self.is_builtin_abs() => self.validate_builtin_abs_call(fn_call),
         _ => {}
       }
     }
 
-    for arg in &fn_call.arguments {
-      self.visit_expr(arg);
-    }
+    self.visit_fn_call_arguments(fn_call);
     self.check_fn_call_param_units(fn_call);
     self.check_inline_field_constructor_args(fn_call);
     self.record_call_reference_replacements(fn_call);
@@ -10192,22 +10654,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     if self.in_on_exit_body {
       return;
     }
-    // Track the released variable for missing-release detection.
+    // Track the released variable for missing-release, double-free and
+    // use-after-release detection. Any pointer variable is tracked, including
+    // one that was not allocated in this function (such as a parameter).
     if let Expr::Identifier(ident) = &stmt.pointer
       && ident.path.len() == 1
     {
       let name = &ident.path[0];
-      if self.allocated_vars_in_scope.contains_key(name) {
-        // Double-free: already released explicitly or via `on exit release`.
-        if self.released_vars.contains(name) {
-          self.add_warning(
-            format!("'{}' is released more than once (double free)", name),
-            &stmt.location,
-          );
-        }
-        self.released_vars.insert(name.clone());
-        self.explicitly_released_vars.insert(name.clone());
+      // Double-free: already released explicitly or via `on exit release`.
+      if self.flow.released.contains(name) {
+        self.add_warning(
+          format!("'{}' is released more than once (double free)", name),
+          &stmt.location,
+        );
       }
+      self.flow.pending_allocations.remove(name);
+      self.flow.released.insert(name.clone());
+      self.flow.explicitly_released.insert(name.clone());
     }
   }
 
@@ -10222,18 +10685,15 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       && ident.path.len() == 1
     {
       let name = &ident.path[0];
-      if self.allocated_vars_in_scope.contains_key(name) {
-        // Double-free: already released explicitly, so `on exit` would free again.
-        if self.released_vars.contains(name) {
-          self.add_warning(
-            format!("'{}' is released more than once (double free)", name),
-            &release.location,
-          );
-        }
-        self.on_exit_released_vars.insert(name.clone());
-        // on exit covers all paths, so also mark as explicitly released
-        self.released_vars.insert(name.clone());
+      // Double-free: already released explicitly, so `on exit` would free again.
+      if self.flow.released.contains(name) {
+        self.add_warning(
+          format!("'{}' is released more than once (double free)", name),
+          &release.location,
+        );
       }
+      self.flow.pending_allocations.remove(name);
+      self.flow.released.insert(name.clone());
     }
   }
 
@@ -10728,7 +11188,12 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     match (&ret.value, &expected_type) {
       (Some(value), Some(expected_type)) => {
         // Return with a value - check type compatibility
+        let old_context = self.current_assignment_type.take();
+        if is_function_type_str(expected_type) {
+          self.current_assignment_type = Some(expected_type.clone());
+        }
         self.visit_expr(value);
+        self.current_assignment_type = old_context;
         // Returning a local moves its payload out of the frame, so a
         // stack-lowered buffer would dangle (LDP-0003 §6.1.3).
         if let Some(name) = Self::moved_identifier(value) {
@@ -11288,7 +11753,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     } else if matches!(un.operator, UnaryOp::UnsafeValueAt) {
       // Use-after-free: dereferencing a pointer that was already released.
       if let Some(name) = Self::pointer_identifier_name(&un.operand)
-        && self.explicitly_released_vars.contains(name)
+        && self.flow.explicitly_released.contains(name)
       {
         self.add_warning(
           format!(
@@ -11337,19 +11802,69 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         );
       }
     } else if matches!(un.operator, UnaryOp::PointerTo) {
-      // Pointer-to operator: creates a pointer from an lvalue
-      // Any expression can be made into a pointer (though const values are tricky)
-      //
-      // Taking a variable's address makes it mutable through that pointer, so it
-      // can no longer be treated as a compile-time constant for div-zero analysis.
-      if let Some(name) = lvalue_root_name(&un.operand) {
-        self.symbols.mark_variable_shared(&name);
-        self.block_stack_lowering(&name);
-        // Writes through the pointer mutate the origin, so it is no longer a
-        // compile-time constant seed (LDP-0003 §2.1.6).
-        self.mutated_array_globals.insert(name);
+      if let Some(records) = self.function_operand_records(un) {
+        let operand_name = match un.operand.as_ref() {
+          Expr::Identifier(ident) => ident.name().to_string(),
+          _ => String::new(),
+        };
+        self.mark_symbol_used(&operand_name);
+        let context = self.current_assignment_type.clone();
+        if records.len() == 1 {
+          self
+            .symbols
+            .record_pointer_resolution(&un.location, &records[0].qualified_name);
+        } else if let Some(ctx) = context.as_deref().filter(|c| is_function_type_str(c)) {
+          let matching = Self::matching_function_records(&records, ctx);
+          match matching.as_slice() {
+            [record] => self
+              .symbols
+              .record_pointer_resolution(&un.location, &record.qualified_name),
+            [] => self.add_error(
+              format!(
+                "No overload of '{}' matches function type '{}'; candidates: {}",
+                operand_name,
+                ctx,
+                Self::candidate_signatures(&records)
+              ),
+              &un.location,
+            ),
+            _ => self.add_error(
+              format!(
+                "Ambiguous function pointer to overloaded '{}' for type '{}'; candidates: {}",
+                operand_name,
+                ctx,
+                Self::candidate_signatures(&records)
+              ),
+              &un.location,
+            ),
+          }
+        } else {
+          self.add_error(
+            format!(
+              "overloaded function '{}' requires an explicit function pointer type annotation \
+               (`var cb as fn (...) returns ... = pointer to {}`); candidates: {}",
+              operand_name,
+              operand_name,
+              Self::candidate_signatures(&records)
+            ),
+            &un.location,
+          );
+        }
+      } else {
+        // Pointer-to operator: creates a pointer from an lvalue
+        // Any expression can be made into a pointer (though const values are tricky)
+        //
+        // Taking a variable's address makes it mutable through that pointer, so it
+        // can no longer be treated as a compile-time constant for div-zero analysis.
+        if let Some(name) = lvalue_root_name(&un.operand) {
+          self.symbols.mark_variable_shared(&name);
+          self.block_stack_lowering(&name);
+          // Writes through the pointer mutate the origin, so it is no longer a
+          // compile-time constant seed (LDP-0003 §2.1.6).
+          self.mutated_array_globals.insert(name);
+        }
+        self.visit_expr(&un.operand);
       }
-      self.visit_expr(&un.operand);
     } else if matches!(un.operator, UnaryOp::RefTo) {
       // `ref to x`: an explicit reference from addressable stored storage, or a
       // pure static text/binary literal (LDP-0012 §3.2, LDP-0013 §3.1.4).
@@ -11784,16 +12299,18 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       // Full module path checking will be implemented with extended symbol tables
       if !self.symbols.is_variable_defined(name) {
         // Check if this is a zero-argument function (e.g., enum variant via Shape -> Point)
-        if let Some(fn_info) = self.symbols.lookup_function(name) {
-          if fn_info.parameters.is_empty() {
-            // Valid: zero-argument function call (enum variant constructor).
-          } else {
-            self.add_error(
-              format!("Symbol '{}' not found", id.full_path()),
-              &id.location,
-            );
-          }
-        } else {
+        let zero_arg = match self.symbols.lookup_function_record(name) {
+          Ok(record) => record.is_some_and(|record| record.parameters.is_empty()),
+          Err(e) => ice!(
+            "visit_identifier: lookup_function_record('{}') failed: {}",
+            name,
+            e
+          ),
+        } || self
+          .symbols
+          .lookup_function(name)
+          .is_some_and(|info| info.parameters.is_empty());
+        if !zero_arg {
           self.add_error(
             format!("Symbol '{}' not found", id.full_path()),
             &id.location,
@@ -11821,14 +12338,19 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       if !self.symbols.is_variable_defined(name) {
         // Check if this is a zero-argument function (e.g., enum variant constructor
         // or a suite function referenced as an identifier).
-        if let Some(fn_info) = self.symbols.lookup_function(&self.resolve_fn_name(name)) {
-          if fn_info.parameters.is_empty() {
-            // Valid: zero-argument function call (enum variant constructor).
-            // The IR generator will emit a function call.
-          } else {
-            self.add_error(format!("Undefined variable '{}'", name), &id.location);
-          }
-        } else {
+        let resolved = self.resolve_fn_name(name);
+        let zero_arg = match self.symbols.lookup_function_record(&resolved) {
+          Ok(record) => record.is_some_and(|record| record.parameters.is_empty()),
+          Err(e) => ice!(
+            "visit_identifier: lookup_function_record('{}') failed: {}",
+            resolved,
+            e
+          ),
+        } || self
+          .symbols
+          .lookup_function(&resolved)
+          .is_some_and(|info| info.parameters.is_empty());
+        if !zero_arg {
           self.add_error(format!("Undefined variable '{}'", name), &id.location);
         }
       } else {
@@ -11909,8 +12431,19 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
   /// Analyze all array elements.
   fn visit_array_literal(&mut self, lit: &ArrayLiteral) {
+    let element_context = self
+      .current_assignment_type
+      .as_deref()
+      .and_then(TypeInference::dynamic_array_element_type)
+      .filter(|element| is_function_type_str(element))
+      .map(str::to_string);
     for elem in &lit.elements {
+      let old_context = self.current_assignment_type.take();
+      if let Some(context) = &element_context {
+        self.current_assignment_type = Some(context.clone());
+      }
       self.visit_expr(elem);
+      self.current_assignment_type = old_context;
     }
     if let Some(fill) = &lit.fill {
       self.visit_expr(fill);
@@ -12038,6 +12571,16 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     self.visit_expr(expr);
   }
 
+  /// Analyze an indirect call statement: `call cb(args)`.
+  fn visit_indirect_call_stmt(&mut self, call: &IndirectCall) {
+    self.visit_indirect_call(call);
+  }
+
+  /// Analyze an indirect call expression: `call cb(args)`.
+  fn visit_indirect_call_expr(&mut self, call: &IndirectCall) {
+    self.visit_indirect_call(call);
+  }
+
   /// Analyze function call arguments and check parameter units.
   fn visit_fn_call_expr(&mut self, fn_call: &FnCall) {
     // A user call may mutate a lexicon through a `ref` parameter or a global,
@@ -12119,6 +12662,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             }
           }
         }
+        "abs" if self.is_builtin_abs() => self.validate_builtin_abs_call(fn_call),
         "determinant" | "inverse" => {
           // Built-in array operations (LDP-0003 §3.7): one square rank-2
           // matrix with floating-point elements.
@@ -12201,9 +12745,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
     }
 
-    for arg in &fn_call.arguments {
-      self.visit_expr(arg);
-    }
+    self.visit_fn_call_arguments(fn_call);
     self.check_fn_call_param_units(fn_call);
     self.check_inline_field_constructor_args(fn_call);
     self.record_call_reference_replacements(fn_call);
@@ -12558,6 +13100,21 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// rank-1 array whose element carries its own descriptor and buffer, so it is
   /// accepted as well (LDP-0003).
   fn visit_type_name(&mut self, type_name: &TypeName) {
+    if let Some(signature) = &type_name.function_signature {
+      if type_name.optional_depth > 0 {
+        self.add_error(
+          "a function pointer type cannot be optional",
+          &type_name.location,
+        );
+      }
+      for param in &signature.parameters {
+        self.visit_type_name(&param.type_name);
+      }
+      if let ReturnTypeKind::Type(ret) = &signature.return_type.kind {
+        self.visit_type_name(ret);
+      }
+      return;
+    }
     // Ownership wrappers (LDP-0003 §3.1.4). `view of T` stays deferred; a
     // reference is accepted when its source is a count-carrying type.
     match type_name.ownership {
@@ -12897,6 +13454,25 @@ fn check_binary_type_compatibility(
     }
   }
 
+  // A function pointer has no operators: it can be stored, passed, returned,
+  // and invoked with `call`, but it is not ordered, compared, or used in
+  // arithmetic (T-023). Reject here so the error is structural instead of an
+  // interpreter/runtime operand-type failure.
+  if is_function_type_str(left_type) || is_function_type_str(right_type) {
+    analyzer.add_error(
+      format!(
+        "{} is not defined for a function pointer ('{}' and '{}'); function pointers can be \
+         stored, passed, returned, and invoked with `call`, but not compared or used with \
+         operators",
+        TypeChecker::operator_name(&bin.operator),
+        left_type,
+        right_type
+      ),
+      &bin.location,
+    );
+    return;
+  }
+
   // `⊘` is the array element-wise division. Two scalars use `/`.
   if bin.operator == BinaryOp::HadamardDiv
     && TypeInference::dynamic_array_rank(left_type).is_none()
@@ -13071,7 +13647,7 @@ fn check_binary_type_compatibility(
   if !is_unsigned_sub
     && matches!(
       bin.operator,
-      BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Dot
+      BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Dot | BinaryOp::Pow
     )
   {
     analyzer.check_integer_overflow(&Expr::Binary(bin.clone()), left_type, &bin.location);
@@ -15637,17 +16213,31 @@ impl<'a> SemanticAnalyzer<'a> {
     }
 
     // Load signatures from stdlib and its dependencies
-    self.load_stdlib_signatures_recursive(&stdlib_path);
+    let mut visited = std::collections::HashSet::new();
+    self.load_stdlib_signatures_recursive(&stdlib_path, &mut visited);
   }
 
   /// Recursively load function signatures from a stdlib file and its dependencies
-  fn load_stdlib_signatures_recursive(&mut self, stdlib_path: &std::path::Path) {
+  fn load_stdlib_signatures_recursive(
+    &mut self,
+    stdlib_path: &std::path::Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+  ) {
     use std::fs;
 
     // A missing file is a broken stdlib installation or an unresolved module
     // dependency, not something to skip silently.
     if !stdlib_path.exists() {
       ice!("stdlib file '{}' not found", stdlib_path.display());
+    }
+
+    // A module reached through two dependency paths is loaded once: its
+    // definitions are already registered (T-007 duplicate-signature checks).
+    let canonical = stdlib_path
+      .canonicalize()
+      .unwrap_or_else(|_| stdlib_path.to_path_buf());
+    if !visited.insert(canonical) {
+      return;
     }
 
     // Read and parse stdlib
@@ -15680,7 +16270,7 @@ impl<'a> SemanticAnalyzer<'a> {
                   drop(resolver_ref);
 
                   // Recursively load signatures from the dependency
-                  self.load_stdlib_signatures_recursive(&target_path);
+                  self.load_stdlib_signatures_recursive(&target_path, visited);
                 } else {
                   ice!(
                     "cannot resolve stdlib dependency '{}' from '{}': \
@@ -16613,6 +17203,7 @@ mod tests {
         array_element: None,
         lexicon_key: None,
         lexicon_value: None,
+        function_signature: None,
         rank: 0,
         array_dimensions: Vec::new(),
         fill_value: None,

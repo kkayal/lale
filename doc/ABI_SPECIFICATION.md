@@ -1,7 +1,7 @@
 # Lale Runtime ABI Specification
 
 **Status:** Authoritative reference for the Lale runtime ABI and FFI boundary
-**ABI version:** 3.0 (vector types removed; supersedes 2.0)
+**ABI version:** 4.0 (function pointers and callback boundary; supersedes 3.0)
 **Snapshot:** Lale v0.3.1
 
 This document freezes the runtime contract shared by the interpreter and future
@@ -22,6 +22,7 @@ requires a major-version bump with a changelog entry.
 
 | Version | Date       | Summary                                                                                                                                                                                                                                                                                                                                                                  |
 | ------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 4.0     | 2026-12-28 | Typed function pointers (T-023): `fn (...) returns T` is one 8-byte code pointer in the internal ABI, distinct from `pointer`; callbacks crossing the C boundary use a C-ABI thunk model (AOT emits trampolines for address-taken Lale functions).                                                                                                                       |
 | 3.0     | 2026-11-19 | The specialised vector types are removed: `vec2<T>`, `vec3<T>`, and `vec4<T>` no longer exist, so their three layout rows are gone. A rank-1 array is the vector representation and a rank-2 rectangular array the matrix representation (LDP-0003 §3.7). Breaking for any consumer that stored or exchanged a vector value.                                             |
 | 2.0     | 2026-11-13 | Dynamic-array descriptors replace the fixed-size array type: `array of T` (rank 1, 32 bytes) and `rD array of T` (rank `r > 1`, `8 * (2 + r)` bytes); `inline` fields keep a contiguous fixed layout. Breaking: the array layout row is replaced and the legacy `T[n]` array type spelling is superseded by `array of T` / `inline array of T of n elements` (LDP-0003). |
 | 1.0     | 2026-08-16 | First authoritative freeze: AAPCS64 internal ABI + platform C ABI FFI. Supersedes the provisional conservative layout.                                                                                                                                                                                                                                                   |
@@ -55,6 +56,7 @@ Lale-to-Lale code. It is fixed and deterministic.
 | `i64` / `u64` / `f64`               | 8 bytes, 8-byte aligned                                                                                                      |
 | `char`                              | 4 bytes, 4-byte aligned                                                                                                      |
 | `pointer`                           | 8 bytes, 8-byte aligned                                                                                                      |
+| `fn (...) returns T`                | 8 bytes, 8-byte aligned code pointer (not a data pointer, not dereferenceable)                                               |
 | `ref of T` / `readonly ref of T`    | 8 bytes, 8-byte aligned: pointer to a descriptor copy (count-carrying target) or to the origin storage slot (storage target) |
 | `f128` (future)                     | 16 bytes, 16-byte aligned                                                                                                    |
 | `lexicon of K to V` (internal only) | 56-byte descriptor (LDP-0005 §3.7), 8-byte aligned; no C layout                                                              |
@@ -238,6 +240,13 @@ its parameters).
 
 - Integer/float args and returns map directly to their C equivalents.
 - `pointer` maps to a C pointer.
+- `fn (...) returns T` (a typed function pointer) maps to a C function pointer
+  with the compatible signature. A Lale function's address passed to C is
+  always called through a **C-ABI thunk**: the AOT backend emits a trampoline
+  adapting the private Lale ABI to the platform C ABI, so a function's ABI
+  never depends on how it is used. The interpreter can emulate only a fixed
+  allowlist of callback-taking externs; an extern outside that allowlist is
+  rejected explicitly rather than silently.
 - Boolean `bool` maps to a C `_Bool`-compatible 1-byte value.
 - `text` is marshaled (it has no C representation).
 - `T?` and other Lale-only types are marshaled to C-compatible forms.

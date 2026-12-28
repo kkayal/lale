@@ -565,6 +565,8 @@ impl Module {
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
+      // A function pointer is one code-pointer word (T-023).
+      IrType::Fn { .. } => 8,
       // A reference is an 8-byte pointer: it points at a descriptor copy for
       // count-carrying targets or at the origin storage slot for storage targets
       // (LDP-0003 §3.1.4, LDP-0013 §3.1.4).
@@ -591,6 +593,7 @@ impl Module {
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
+      IrType::Fn { .. } => 8,
       IrType::Reference { .. } => 8,
       IrType::Optional(inner) => self.type_align_inner(inner, stack)?,
       IrType::DynamicArray { .. } => 8,

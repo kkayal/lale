@@ -146,23 +146,24 @@ positions in `params` whose runtime values provide the result's extents.
 
 `type` matches the `IrType` `Display` form:
 
-| Form                          | Meaning                      |
-| ----------------------------- | ---------------------------- |
-| `void`                        | `Void`                       |
-| `bool`                        | `Bool`                       |
-| `i8` `i16` `i32` `i64`        | signed integers              |
-| `u8` `u16` `u32` `u64`        | unsigned integers            |
-| `f16` `f32` `f64`             | IEEE-754 floats              |
-| `char`                        | Unicode scalar               |
-| `ptr`                         | opaque pointer (`Ptr(Void)`) |
-| `ptr<T>`                      | typed pointer                |
-| `array<T>`                    | dynamic array, rank 1        |
-| `2D array<T>` … `ND array<T>` | dynamic array, rank N        |
-| `[N x T]`                     | inline fixed array (field)   |
-| `lexicon<K, V>`               | lexicon descriptor           |
-| `%Name`                       | struct reference             |
-| `T?`                          | optional                     |
-| `ref<T>`                      | non-owning reference value   |
+| Form                          | Meaning                        |
+| ----------------------------- | ------------------------------ |
+| `void`                        | `Void`                         |
+| `bool`                        | `Bool`                         |
+| `i8` `i16` `i32` `i64`        | signed integers                |
+| `u8` `u16` `u32` `u64`        | unsigned integers              |
+| `f16` `f32` `f64`             | IEEE-754 floats                |
+| `char`                        | Unicode scalar                 |
+| `ptr`                         | opaque pointer (`Ptr(Void)`)   |
+| `ptr<T>`                      | typed pointer                  |
+| `array<T>`                    | dynamic array, rank 1          |
+| `2D array<T>` … `ND array<T>` | dynamic array, rank N          |
+| `[N x T]`                     | inline fixed array (field)     |
+| `lexicon<K, V>`               | lexicon descriptor             |
+| `%Name`                       | struct reference               |
+| `T?`                          | optional                       |
+| `ref<T>`                      | non-owning reference value     |
+| `fn<T1, T2> returns R`        | typed function pointer (T-023) |
 
 `array<T>` carries the element type and the rank only. Extents are values, not
 part of the type: `array of i32 of 5 elements` and `array of i32` are the same
@@ -183,6 +184,12 @@ LDP-0005 §3.7 on the 64-bit hosts 1.0.0 supports.
 
 Nested pointer and array types use nested angle brackets, e.g.
 `ptr<ptr<i32>>`, `2D array<f64>`.
+
+`fn<T1, T2> returns R` is a typed **code** pointer (T-023): one 8-byte word,
+8-byte aligned, distinct from `ptr<T>`. It is not dereferenceable through
+`value at`. The parameter and return types are part of the type identity and
+carry the call contract for `callindirect`; units are source-level information
+and are not part of the IR type.
 
 ---
 
@@ -212,20 +219,21 @@ instructions have no destination. Terminators end a block.
 
 ### Arithmetic, bitwise
 
-| Opcode                                    | Form                                       |
-| ----------------------------------------- | ------------------------------------------ |
-| `add` `sub` `mul` `div` `rem`             | `%d = op %l, %r`                           |
-| `neg`                                     | `%d = neg %s`                              |
-| `ptrdiff`                                 | `%d = ptrdiff %l, %r`                      |
-| `pow`                                     | `%d = pow %base, %exp`                     |
-| `dot`                                     | `%d = dot %l, %r` (scalar product)         |
-| `determinant`                             | `%d = determinant %descriptor, T`          |
-| `inverse`                                 | `%d = inverse %descriptor, T`              |
-| `checked_add` `checked_sub` `checked_mul` | `%d = op T %l, %r at "file" line col`      |
-| `checked_neg`                             | `%d = checked_neg T %s at "file" line col` |
-| `bitand` `bitor` `bitxor`                 | `%d = op %l, %r`                           |
-| `bitnot`                                  | `%d = bitnot %s`                           |
-| `shl` `shr` `ushr`                        | `%d = op %l, %r`                           |
+| Opcode                                                  | Form                                       |
+| ------------------------------------------------------- | ------------------------------------------ |
+| `add` `sub` `mul` `div` `rem`                           | `%d = op %l, %r`                           |
+| `neg`                                                   | `%d = neg %s`                              |
+| `ptrdiff`                                               | `%d = ptrdiff %l, %r`                      |
+| `pow`                                                   | `%d = pow %base, %exp`                     |
+| `dot`                                                   | `%d = dot %l, %r` (scalar product)         |
+| `determinant`                                           | `%d = determinant %descriptor, T`          |
+| `inverse`                                               | `%d = inverse %descriptor, T`              |
+| `checked_add` `checked_sub` `checked_mul` `checked_pow` | `%d = op T %l, %r at "file" line col`      |
+| `checked_neg`                                           | `%d = checked_neg T %s at "file" line col` |
+| `abs`                                                   | `%d = abs T %s at "file" line col`         |
+| `bitand` `bitor` `bitxor`                               | `%d = op %l, %r`                           |
+| `bitnot`                                                | `%d = bitnot %s`                           |
+| `shl` `shr` `ushr`                                      | `%d = op %l, %r`                           |
 
 `determinant` and `inverse` take the **address** of a rank-2 descriptor and its
 element type. `determinant` yields a scalar; `inverse` yields the optional form
@@ -279,13 +287,17 @@ contract every backend must reproduce (ARCHITECTURE.md §4.7.10).
 
 ### Calls
 
-| Opcode        | Form                                            |
-| ------------- | ----------------------------------------------- |
-| `call`        | `%d = call @func(%a, ...) [at "file" line col]` |
-| `call` (void) | `call @func(%a, ...) [at "file" line col]`      |
+| Opcode         | Form                                                   |
+| -------------- | ------------------------------------------------------ |
+| `call`         | `%d = call @func(%a, ...) [at "file" line col]`        |
+| `call` (void)  | `call @func(%a, ...) [at "file" line col]`             |
+| `fnaddr`       | `%d = fnaddr @func`                                    |
+| `callindirect` | `%d = callindirect %ptr(%a, ...) [at "file" line col]` |
 
 `@func` resolves to an internal function if the module defines it, otherwise to
-an external function.
+an external function. `fnaddr` materialises a function address as a value of
+`fn<...> returns ...` type; `callindirect` invokes the function whose address is
+held in `%ptr`, whose type supplies the parameter and return types.
 
 ### Type conversions
 

@@ -161,6 +161,8 @@ pub enum Stmt {
   FnSignature(FnSignatureStmt),
   /// Function call as statement: `foo()`
   FnCall(FnCall),
+  /// Indirect call through a function pointer: `call cb(args)`
+  IndirectCall(IndirectCall),
   /// If statement: `if ... end if`
   If(IfStmt),
   /// Switch statement: exhaustive pattern matching over enums
@@ -731,6 +733,23 @@ pub struct FnCall {
   /// Optional unit annotation (e.g., `sample(1, 2)<m>`).
   pub unit: Option<Unit>,
   /// Location spanning the entire function call.
+  pub location: SourceLocation,
+  /// Comments attached to this statement.
+  pub comments: AttachedComments,
+  /// Inline comments (for pretty printing).
+  pub inline_comments: Vec<AttachedComment>,
+}
+
+/// Indirect call through a typed function pointer: `call cb(args)` (T-023).
+#[derive(Debug, Clone)]
+pub struct IndirectCall {
+  /// The expression yielding the function pointer (`cb`, `obj.field`, `(expr)`).
+  pub target: Box<Expr>,
+  /// Call arguments.
+  pub arguments: Vec<Expr>,
+  /// Optional unit annotation (`call cb(x)<m>`).
+  pub unit: Option<Unit>,
+  /// Location spanning the entire indirect call.
   pub location: SourceLocation,
   /// Comments attached to this statement.
   pub comments: AttachedComments,
@@ -1370,6 +1389,9 @@ pub enum TypeOwnership {
 pub struct TypeName {
   /// The base type.
   pub base_type: BaseType,
+  /// For a function type `fn (params) returns ret` (T-023) — the signature.
+  /// `None` for every other spelling.
+  pub function_signature: Option<Box<FunctionType>>,
   /// For a dynamic array written `array of T` / `ND array of T` — the element type. `None` for
   /// every other spelling. The grammar also accepts a nested element type (`array of array of T`),
   /// which is the explicit **jagged** form (LDP-0003 §4.2.12).
@@ -1409,6 +1431,11 @@ pub struct TypeName {
 }
 
 impl TypeName {
+  /// True for a function pointer type (`fn (params) returns ret`).
+  pub fn is_function(&self) -> bool {
+    self.function_signature.is_some()
+  }
+
   /// Returns true if this is a pointer type.
   pub fn is_pointer(&self) -> bool {
     matches!(self.base_type, BaseType::Pointer)
@@ -1504,8 +1531,35 @@ pub enum BaseType {
   /// Raw pointer type.
   /// Pointer type.
   Pointer,
+  /// Typed code pointer: `fn (params) returns ret` (T-023). The parameter and
+  /// return types live in `TypeName::function_signature`.
+  Function,
   /// User-defined type name.
   Custom(String),
+}
+
+/// A function type parameter: a type with an optional physical unit.
+#[derive(Debug, Clone)]
+pub struct FunctionTypeParameter {
+  /// Parameter type.
+  pub type_name: TypeName,
+  /// Optional physical unit (`f64 in <m>`).
+  pub unit: Option<Unit>,
+  /// Location of the parameter type.
+  pub location: SourceLocation,
+}
+
+/// The signature of a function pointer type `fn (params) returns ret in <u>` (T-023).
+#[derive(Debug, Clone)]
+pub struct FunctionType {
+  /// Parameter types and units.
+  pub parameters: Vec<FunctionTypeParameter>,
+  /// Return type (`returns nothing` or `returns T`).
+  pub return_type: ReturnType,
+  /// Optional unit of the return value (`returns f64 in <s>`).
+  pub return_unit: Option<Unit>,
+  /// Location of the signature.
+  pub location: SourceLocation,
 }
 
 /// Physical unit annotation.
@@ -1778,6 +1832,8 @@ pub enum Expr {
   Exists(Box<Expr>),
   /// Function call as expression
   FnCallExpr(FnCall),
+  /// Indirect call through a function pointer: `call cb(args)`
+  IndirectCall(IndirectCall),
   /// Member access: `obj.field`
   MemberAccess(MemberAccess),
   /// Array indexing: `arr[i]`

@@ -196,6 +196,14 @@ fn walk_type_name<F: for<'a> FnMut(WalkItem<'a>)>(type_name: &TypeName, visit: &
   if let Some(value) = &type_name.lexicon_value {
     walk_type_name(value, visit);
   }
+  if let Some(signature) = &type_name.function_signature {
+    for param in &signature.parameters {
+      walk_type_name(&param.type_name, visit);
+    }
+    if let ReturnTypeKind::Type(ret) = &signature.return_type.kind {
+      walk_type_name(ret, visit);
+    }
+  }
 }
 
 fn walk_expr<F: for<'a> FnMut(WalkItem<'a>)>(expr: &Expr, visit: &mut F) {
@@ -248,6 +256,12 @@ fn walk_expr<F: for<'a> FnMut(WalkItem<'a>)>(expr: &Expr, visit: &mut F) {
     | Expr::TryPropagate(inner) => walk_expr(inner, visit),
     Expr::FnCallExpr(fc) => {
       for arg in &fc.arguments {
+        walk_expr(arg, visit);
+      }
+    }
+    Expr::IndirectCall(call) => {
+      walk_expr(&call.target, visit);
+      for arg in &call.arguments {
         walk_expr(arg, visit);
       }
     }
@@ -373,6 +387,12 @@ fn walk_stmt<F: for<'a> FnMut(WalkItem<'a>)>(stmt: &Stmt, visit: &mut F) {
     }
     Stmt::FnCall(fc) => {
       for arg in &fc.arguments {
+        walk_expr(arg, visit);
+      }
+    }
+    Stmt::IndirectCall(call) => {
+      walk_expr(&call.target, visit);
+      for arg in &call.arguments {
         walk_expr(arg, visit);
       }
     }

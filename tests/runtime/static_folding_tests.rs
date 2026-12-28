@@ -788,22 +788,26 @@ check()
   );
 }
 
-/// An integer `^` is not folded: the interpreter's `Pow` converts to `f64` while
-/// the instruction keeps the integer result type, so folding would bake a
-/// representation the runtime does not produce. The initialiser is rejected.
+/// An integer `^` folds to an integer (T-005): the interpreter performs integer
+/// exponentiation for an integer base, so the folded value agrees with runtime.
 #[test]
-fn integer_power_initialiser_is_rejected() {
+fn integer_power_initialiser_folds() {
   let code = r#"
 var p as i32 = 2 ^ 3
+
+fn check() returns nothing
+    write p
+end fn
+
+check()
 "#;
-  let (stdout, stderr, success) = run_lale_with_args(&["run", "--no-color", "-"], code);
-  assert!(
-    !success,
-    "an integer `^` must stay on the runtime path; stdout: {stdout}"
-  );
-  assert!(
-    stderr.contains("compile-time constant initialiser"),
-    "expected the constant-requirement diagnostic, got: {stderr}"
+  let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
+  assert!(success, "program failed: {ir}");
+  assert_eq!(stdout.trim(), "8", "IR:\n{ir}");
+  assert_eq!(
+    global_line(&ir, "p").unwrap_or_default().trim(),
+    "@p: i32 = 8",
+    "integer power must fold to an integer constant; IR:\n{ir}"
   );
 }
 

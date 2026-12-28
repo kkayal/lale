@@ -572,6 +572,32 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
     });
   }
 
+  fn visit_indirect_call_stmt(&mut self, call: &IndirectCall) {
+    self.print_node("IndirectCall", &call.location);
+
+    self.with_indent(|printer| {
+      printer.print_attached_comments(&call.comments);
+      for comment in &call.inline_comments {
+        match comment {
+          AttachedComment::Doc(doc) => {
+            printer.print_leaf("inline_doc", &doc.content, &doc.location);
+          }
+          AttachedComment::Comment(c) => {
+            printer.print_leaf("inline_comment", &c.content, &c.location);
+          }
+        }
+      }
+      printer.print_node("target", &call.location);
+      printer.with_indent(|p| p.visit_expr(&call.target));
+      printer.print_label("arguments");
+      printer.with_indent(|p| {
+        for arg in &call.arguments {
+          p.visit_expr(arg);
+        }
+      });
+    });
+  }
+
   fn visit_if(&mut self, if_stmt: &IfStmt) {
     self.print_node("If", &if_stmt.location);
 
@@ -1117,6 +1143,32 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
     });
   }
 
+  fn visit_indirect_call_expr(&mut self, call: &IndirectCall) {
+    self.print_node("IndirectCallExpr", &call.location);
+
+    self.with_indent(|printer| {
+      printer.print_attached_comments(&call.comments);
+      for comment in &call.inline_comments {
+        match comment {
+          AttachedComment::Doc(doc) => {
+            printer.print_leaf("inline_doc", &doc.content, &doc.location);
+          }
+          AttachedComment::Comment(c) => {
+            printer.print_leaf("inline_comment", &c.content, &c.location);
+          }
+        }
+      }
+      printer.print_node("target", &call.location);
+      printer.with_indent(|p| p.visit_expr(&call.target));
+      printer.print_label("arguments");
+      printer.with_indent(|p| {
+        for arg in &call.arguments {
+          p.visit_expr(arg);
+        }
+      });
+    });
+  }
+
   fn visit_member_access(&mut self, acc: &MemberAccess) {
     self.print_node(
       &format!("MemberAccess(.{})", acc.member.node),
@@ -1181,7 +1233,15 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
   }
 
   fn visit_type_name(&mut self, type_name: &TypeName) {
-    let mut desc = format!("{:?}", type_name.base_type);
+    let mut desc = match &type_name.function_signature {
+      Some(signature) => format!(
+        "Function({})",
+        crate::semantic_analysis::type_compatibility::TypeInference::render_function_type(
+          signature
+        )
+      ),
+      None => format!("{:?}", type_name.base_type),
+    };
     if let (Some(key), Some(value)) = (&type_name.lexicon_key, &type_name.lexicon_value) {
       let key =
         crate::semantic_analysis::type_compatibility::TypeInference::type_name_to_string(key);

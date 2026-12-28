@@ -102,6 +102,8 @@ enum Value {
     is_some: bool,
     value: Box<Value>,
   },
+  /// A typed function pointer (T-023): the identity of the code it names.
+  FnPtr(FuncRef),
 }
 
 impl Value {
@@ -470,6 +472,10 @@ impl MemoryManager {
       IrType::Reference { .. } => {
         // A reference value is an 8-byte pointer to a descriptor copy
         // (LDP-0003 §3.1.4); it owns no buffer.
+        8
+      }
+      IrType::Fn { .. } => {
+        // A function pointer is one code-pointer word (T-023).
         8
       }
       IrType::Lexicon { .. } => {
@@ -1271,6 +1277,7 @@ fn extract_value_string(val: &Value, mm: &MemoryManager) -> String {
       }
     }
     Value::Null => "null".to_string(),
+    Value::FnPtr(_) => "<function pointer>".to_string(),
     Value::Struct(name, fields) if name == "text" && fields.len() >= 3 => {
       // text struct: {ptr, bytes, chars}
       let ptr_val = &fields[0];
@@ -6079,6 +6086,7 @@ enum CheckedArithOp {
   Sub,
   Mul,
   Neg,
+  Pow,
 }
 
 /// Compute a checked signed-integer operation against the declared `ty` width.
@@ -6103,6 +6111,15 @@ fn checked_signed_arith(ty: &IrType, lhs: i64, rhs: i64, op: CheckedArithOp) -> 
     CheckedArithOp::Sub => l - r,
     CheckedArithOp::Mul => l * r,
     CheckedArithOp::Neg => -l,
+    CheckedArithOp::Pow => {
+      if r < 0 {
+        return Err(());
+      }
+      match checked_pow_i128(l, r as u128, min, max) {
+        Some(v) => v,
+        None => return Err(()),
+      }
+    }
   };
 
   if result < min || result > max {
@@ -6137,6 +6154,10 @@ fn checked_unsigned_arith(ty: &IrType, lhs: u64, rhs: u64, op: CheckedArithOp) -
     CheckedArithOp::Neg => {
       unreachable!("unsigned negation is not a valid Lale operation")
     }
+    CheckedArithOp::Pow => match checked_pow_u128(l, r, max) {
+      Some(v) => v,
+      None => return Err(()),
+    },
   };
 
   if result > max {
@@ -6200,6 +6221,102 @@ fn checked_binary(ty: &IrType, lhs: &Value, rhs: &Value, op: CheckedArithOp) -> 
   }
 }
 
+/// Integer exponentiation by squaring within the inclusive `[min, max]`
+/// range, returning `None` on overflow/underflow.
+fn checked_pow_i128(mut base: i128, mut exp: u128, min: i128, max: i128) -> Option<i128> {
+  let mut acc: i128 = 1;
+  while exp > 0 {
+    if exp & 1 == 1 {
+      acc = acc.checked_mul(base)?;
+      if acc < min || acc > max {
+        return None;
+      }
+    }
+    exp >>= 1;
+    if exp > 0 {
+      base = base.checked_mul(base)?;
+      if base < min || base > max {
+        return None;
+      }
+    }
+  }
+  Some(acc)
+}
+
+/// Unsigned integer exponentiation by squaring within `[0, max]`, returning
+/// `None` on overflow.
+fn checked_pow_u128(mut base: u128, mut exp: u128, max: u128) -> Option<u128> {
+  let mut acc: u128 = 1;
+  while exp > 0 {
+    if exp & 1 == 1 {
+      acc = acc.checked_mul(base)?;
+      if acc > max {
+        return None;
+      }
+    }
+    exp >>= 1;
+    if exp > 0 {
+      base = base.checked_mul(base)?;
+      if base > max {
+        return None;
+      }
+    }
+  }
+  Some(acc)
+}
+
+/// Wrapping signed integer exponentiation (`--unchecked-overflow`).
+fn wrapping_pow_i64(mut base: i64, mut exp: u64) -> i64 {
+  let mut acc: i64 = 1;
+  while exp > 0 {
+    if exp & 1 == 1 {
+      acc = acc.wrapping_mul(base);
+    }
+    exp >>= 1;
+    if exp > 0 {
+      base = base.wrapping_mul(base);
+    }
+  }
+  acc
+}
+
+/// Wrapping unsigned integer exponentiation (`--unchecked-overflow`).
+fn wrapping_pow_u64(mut base: u64, mut exp: u64) -> u64 {
+  let mut acc: u64 = 1;
+  while exp > 0 {
+    if exp & 1 == 1 {
+      acc = acc.wrapping_mul(base);
+    }
+    exp >>= 1;
+    if exp > 0 {
+      base = base.wrapping_mul(base);
+    }
+  }
+  acc
+}
+
+/// Absolute value of a numeric scalar. A signed minimum has no positive
+/// representation in the same type, so it traps (`Err(())`).
+fn abs_value(ty: &IrType, src: &Value) -> Result<Value, ()> {
+  if ty.is_signed_int() {
+    let i = value_as_signed(src).ok_or(())?;
+    if i < 0 {
+      checked_signed_arith(ty, 0, i, CheckedArithOp::Sub).map(Value::Int)
+    } else {
+      Ok(Value::Int(i))
+    }
+  } else if ty.is_unsigned_int() {
+    value_as_unsigned(src).map(Value::Uint).ok_or(())
+  } else if matches!(ty, IrType::F16 | IrType::F32 | IrType::F64) {
+    match src {
+      Value::Float(f) if f.is_finite() => Ok(Value::Float(f.abs())),
+      _ => Err(()),
+    }
+  } else {
+    Err(())
+  }
+}
+
 /// Perform a checked negation, interpreting the operand as the signed `ty`.
 fn checked_neg_value(ty: &IrType, src: &Value) -> Result<Value, ()> {
   if ty.is_signed_int() {
@@ -6210,6 +6327,54 @@ fn checked_neg_value(ty: &IrType, src: &Value) -> Result<Value, ()> {
     checked_signed_arith(ty, i, 0, CheckedArithOp::Neg).map(Value::Int)
   } else {
     unreachable!("checked negation applied to non-signed-integer type {}", ty)
+  }
+}
+
+/// Execute a resolved function reference: an extern via the FFI dispatcher or
+/// an internal IR function via the normal call path (T-023).
+#[allow(clippy::too_many_arguments)]
+fn invoke_call_target(
+  func: &FuncRef,
+  args: &[ValueId],
+  values: &mut HashMap<ValueId, Value>,
+  mem_manager: &mut MemoryManager,
+  ir_module: &Module,
+  error_stack: &mut Vec<String>,
+  struct_field_counts: &HashMap<String, usize>,
+  source_file: Option<&str>,
+  source_line: Option<i64>,
+) -> Result<Option<Value>, Box<dyn Error>> {
+  match func {
+    FuncRef::External(name) => call_extern(
+      name,
+      args,
+      values,
+      mem_manager,
+      ir_module,
+      error_stack,
+      struct_field_counts,
+      source_file,
+      source_line,
+    ),
+    FuncRef::Id(func_id) => {
+      let called_func = ir_module
+        .functions
+        .iter()
+        .find(|f| f.id == *func_id)
+        .ok_or_else(|| format!("call: function id {} not found", func_id.0))?;
+      let result = execute_function_with_args(
+        ir_module,
+        called_func,
+        args,
+        values,
+        mem_manager,
+        struct_field_counts,
+        error_stack,
+        source_file,
+        source_line,
+      )?;
+      Ok(Some(result))
+    }
   }
 }
 
@@ -7319,25 +7484,53 @@ fn execute_instruction_with_memory(
       Ok(())
     }
     Instruction::Pow { dst, base, exp } => {
-      let base_val = match values.get(base) {
-        Some(Value::Float(f)) => *f,
-        Some(Value::Int(i)) => *i as f64,
-        Some(Value::Uint(u)) => *u as f64,
-        _ => 0.0,
-      };
-      let exp_val = match values.get(exp) {
-        Some(Value::Float(f)) => *f,
-        Some(Value::Int(i)) => *i as f64,
-        Some(Value::Uint(u)) => *u as f64,
-        _ => 0.0,
-      };
-      let result = base_val.powf(exp_val);
-      let result = reject_non_finite(
-        result,
-        "power",
-        unwind_cleanup(mem_manager, ir_module, struct_field_counts),
-      );
-      values.insert(*dst, Value::Float(result));
+      match (values.get(base), values.get(exp)) {
+        (Some(Value::Int(b)), Some(Value::Int(e))) => {
+          if *e < 0 {
+            return Err(format!("Pow: negative exponent {} for integer base", e).into());
+          }
+          let result = wrapping_pow_i64(*b, *e as u64);
+          values.insert(*dst, Value::Int(result));
+        }
+        (Some(Value::Uint(b)), Some(Value::Uint(e))) => {
+          let result = wrapping_pow_u64(*b, *e);
+          values.insert(*dst, Value::Uint(result));
+        }
+        (Some(Value::Float(b)), Some(Value::Float(e))) => {
+          let result = reject_non_finite(
+            b.powf(*e),
+            "power",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          values.insert(*dst, Value::Float(result));
+        }
+        (Some(Value::Float(b)), Some(Value::Int(e))) => {
+          let result = reject_non_finite(
+            b.powf(*e as f64),
+            "power",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          values.insert(*dst, Value::Float(result));
+        }
+        (Some(Value::Float(b)), Some(Value::Uint(e))) => {
+          let result = reject_non_finite(
+            b.powf(*e as f64),
+            "power",
+            unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+          );
+          values.insert(*dst, Value::Float(result));
+        }
+        _ => {
+          return Err(
+            format!(
+              "Pow: operand type mismatch. Got {:?} ^ {:?}",
+              values.get(base).map(|v| format!("{:?}", v)),
+              values.get(exp).map(|v| format!("{:?}", v))
+            )
+            .into(),
+          );
+        }
+      }
       Ok(())
     }
     Instruction::Rem { dst, lhs, rhs } => {
@@ -7475,6 +7668,47 @@ fn execute_instruction_with_memory(
       let result = match values.get(src) {
         Some(s) => checked_neg_value(ty, s),
         None => return Err("CheckedNeg: missing operand".into()),
+      };
+      match result {
+        Ok(v) => values.insert(*dst, v),
+        Err(_) => render_parts_and_abort(
+          parts,
+          values,
+          unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+        ),
+      };
+      Ok(())
+    }
+    Instruction::CheckedPow {
+      dst,
+      base,
+      exp,
+      ty,
+      parts,
+    } => {
+      let result = match (values.get(base), values.get(exp)) {
+        (Some(l), Some(r)) => checked_binary(ty, l, r, CheckedArithOp::Pow),
+        _ => return Err("CheckedPow: missing operands".into()),
+      };
+      match result {
+        Ok(v) => values.insert(*dst, v),
+        Err(_) => render_parts_and_abort(
+          parts,
+          values,
+          unwind_cleanup(mem_manager, ir_module, struct_field_counts),
+        ),
+      };
+      Ok(())
+    }
+    Instruction::Abs {
+      dst,
+      src,
+      ty,
+      parts,
+    } => {
+      let result = match values.get(src) {
+        Some(s) => abs_value(ty, s),
+        None => return Err("Abs: missing operand".into()),
       };
       match result {
         Ok(v) => values.insert(*dst, v),
@@ -8258,6 +8492,15 @@ fn execute_instruction_with_memory(
       values.insert(*dst, Value::Pointer(addr as u64));
       Ok(())
     }
+    Instruction::FnAddr { dst, func } => {
+      if let FuncRef::Id(id) = func
+        && ir_module.function(*id).is_none()
+      {
+        return Err(format!("FnAddr: function id {} not found", id.0).into());
+      }
+      values.insert(*dst, Value::FnPtr(func.clone()));
+      Ok(())
+    }
 
     // Unit assertions
     Instruction::AssertUnit {
@@ -8303,46 +8546,56 @@ fn execute_instruction_with_memory(
       source_line,
       source_col: _,
     } => {
-      match func {
-        FuncRef::External(name) => {
-          let result = call_extern(
-            name,
-            args,
-            values,
-            mem_manager,
-            ir_module,
-            error_stack,
-            struct_field_counts,
-            source_file.as_deref(),
-            *source_line,
-          )?;
-          if let Some(val) = result {
-            values.insert(*dst, val);
-          }
-          Ok(())
-        }
-        FuncRef::Id(func_id) => {
-          // Look up the function and execute it
-          if let Some(called_func) = ir_module.functions.iter().find(|f| f.id == *func_id) {
-            // Execute the function with the provided arguments
-            let result = execute_function_with_args(
-              ir_module,
-              called_func,
-              args,
-              values,
-              mem_manager,
-              struct_field_counts,
-              error_stack,
-              source_file.as_deref(),
-              *source_line,
-            )?;
-            values.insert(*dst, result);
-          } else {
-            values.insert(*dst, Value::Float(0.0));
-          }
-          Ok(())
-        }
+      if let Some(val) = invoke_call_target(
+        func,
+        args,
+        values,
+        mem_manager,
+        ir_module,
+        error_stack,
+        struct_field_counts,
+        source_file.as_deref(),
+        *source_line,
+      )? {
+        values.insert(*dst, val);
       }
+      Ok(())
+    }
+
+    Instruction::CallIndirect {
+      dst,
+      func_ptr,
+      args,
+      source_file,
+      source_line,
+      source_col: _,
+    } => {
+      let target = match values.get(func_ptr) {
+        Some(Value::FnPtr(target)) => target.clone(),
+        other => {
+          return Err(
+            format!(
+              "CallIndirect: function pointer operand is not a function pointer, got {:?}",
+              other
+            )
+            .into(),
+          );
+        }
+      };
+      if let Some(val) = invoke_call_target(
+        &target,
+        args,
+        values,
+        mem_manager,
+        ir_module,
+        error_stack,
+        struct_field_counts,
+        source_file.as_deref(),
+        *source_line,
+      )? {
+        values.insert(*dst, val);
+      }
+      Ok(())
     }
 
     // ========== Struct Operations ==========

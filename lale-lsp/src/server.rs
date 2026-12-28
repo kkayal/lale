@@ -564,6 +564,21 @@ fn collect_stmt(stmt: &Stmt, doc: &DocState, out: &mut Vec<SpanEntry>) {
         );
       }
     }
+    Stmt::IndirectCall(call) => {
+      collect_expr(&call.target, doc, out);
+      for arg in &call.arguments {
+        collect_expr(arg, doc, out);
+      }
+      if let Some(ref u) = call.unit {
+        add_label(
+          SpanKind::Unit,
+          &u.location,
+          "Unit expression".into(),
+          doc,
+          out,
+        );
+      }
+    }
     Stmt::If(s) => {
       collect_expr(&s.condition.expr, doc, out);
       for stmt in &s.then_branch {
@@ -743,6 +758,21 @@ fn collect_expr(expr: &Expr, doc: &DocState, out: &mut Vec<SpanEntry>) {
         );
       }
     }
+    Expr::IndirectCall(call) => {
+      collect_expr(&call.target, doc, out);
+      for arg in &call.arguments {
+        collect_expr(arg, doc, out);
+      }
+      if let Some(ref u) = call.unit {
+        add_label(
+          SpanKind::Unit,
+          &u.location,
+          "Unit expression".into(),
+          doc,
+          out,
+        );
+      }
+    }
     Expr::StringLiteral(lit) => {
       for part in &lit.parts {
         if let StringPart::EmbeddedValue(inner_expr) = part {
@@ -789,7 +819,37 @@ fn collect_expr(expr: &Expr, doc: &DocState, out: &mut Vec<SpanEntry>) {
 }
 
 fn collect_type(ty: &ast::TypeName, doc: &DocState, out: &mut Vec<SpanEntry>) {
-  let type_str = format!("{:?}", ty.base_type).to_lowercase();
+  let type_str = match &ty.function_signature {
+    Some(signature) => format!(
+      "fn ({}) returns {}",
+      signature
+        .parameters
+        .iter()
+        .map(|param| {
+          let ty = lale::semantic_analysis::type_compatibility::TypeInference::type_name_to_string(
+            &param.type_name,
+          );
+          match &param.unit {
+            Some(unit) => format!("{ty} in {}", unit.raw),
+            None => ty,
+          }
+        })
+        .collect::<Vec<_>>()
+        .join(", "),
+      match &signature.return_type.kind {
+        ast::ReturnTypeKind::Nothing => "nothing".to_string(),
+        ast::ReturnTypeKind::Type(ret) => {
+          let ty =
+            lale::semantic_analysis::type_compatibility::TypeInference::type_name_to_string(ret);
+          match &signature.return_unit {
+            Some(unit) => format!("{ty} in {}", unit.raw),
+            None => ty,
+          }
+        }
+      }
+    ),
+    None => format!("{:?}", ty.base_type).to_lowercase(),
+  };
   add_label(
     SpanKind::TypeName,
     &ty.location,
@@ -1570,6 +1630,12 @@ fn extract_defs_from_expr(
       extract_defs_from_expr(inner, defs);
     }
     Expr::FnCallExpr(call) => {
+      for arg in &call.arguments {
+        extract_defs_from_expr(arg, defs);
+      }
+    }
+    Expr::IndirectCall(call) => {
+      extract_defs_from_expr(&call.target, defs);
       for arg in &call.arguments {
         extract_defs_from_expr(arg, defs);
       }

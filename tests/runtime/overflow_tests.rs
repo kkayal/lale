@@ -190,3 +190,160 @@ write "{rem(-5, 3)} {rem(5, -3)} {rem(5, 3)} {rem(-5, -3)}"
   let output = run_default(code).expect("remainder must not trap");
   assert!(output.contains("1 2 2 1"), "got: {}", output);
 }
+
+// ==================== Integer exponentiation (T-005) ====================
+
+#[test]
+fn test_integer_power_runtime_is_integer() {
+  let code = r#"
+fn power(base as i32, exp as i32) returns i32
+    return base ^ exp
+end fn
+
+write "{power(2, 3)}"
+"#;
+  let output = run_default(code).expect("integer power must not trap");
+  assert_eq!(output.trim(), "8");
+}
+
+#[test]
+fn test_integer_power_negative_exponent_traps() {
+  let code = r#"
+fn power(base as i32, exp as i32) returns i32
+    return base ^ exp
+end fn
+
+write "{power(2, -1)}"
+"#;
+  let err = run_default(code).expect_err("negative exponent for an integer base must trap");
+  assert!(err.contains("integer exponentiation"), "got: {}", err);
+}
+
+#[test]
+fn test_integer_power_overflow_traps() {
+  let code = r#"
+fn power(base as i64, exp as i64) returns i64
+    return base ^ exp
+end fn
+
+write "{power(2, 63)}"
+"#;
+  let err = run_default(code).expect_err("integer power overflow must trap");
+  assert!(err.contains("integer exponentiation"), "got: {}", err);
+}
+
+#[test]
+fn test_integer_power_constant_overflow_is_compile_error() {
+  let code = r#"
+var p as i64 = 2 ^ 63
+write "{p}"
+"#;
+  let err = run_default(code).expect_err("constant integer power overflow must be a compile error");
+  assert!(err.contains("integer overflow"), "got: {}", err);
+}
+
+#[test]
+fn test_integer_power_unchecked_wraps() {
+  let code = r#"
+fn power(base as i64, exp as i64) returns i64
+    return base ^ exp
+end fn
+
+write "{power(2, 63)}"
+"#;
+  let output = run_unchecked(code).expect("unchecked integer power must wrap");
+  assert_eq!(output.trim(), "-9223372036854775808");
+}
+
+#[test]
+fn test_float_power_with_integer_exponent_is_float() {
+  let code = r#"
+fn power(base as f64, exp as i32) returns f64
+    return base ^ exp
+end fn
+
+var f as f64 = 0.0
+f = power(2.0, 3)
+write "{f}"
+"#;
+  let output = run_default(code).expect("float power must not trap");
+  assert_eq!(output.trim(), "8");
+}
+
+// ==================== Built-in absolute value (T-006) ====================
+
+#[test]
+fn test_abs_builtin_signed_and_unsigned_and_float() {
+  let code = r#"
+fn abs_i8(x as i8) returns i8
+    return abs(x)
+end fn
+
+fn abs_i64(x as i64) returns i64
+    return abs(x)
+end fn
+
+fn abs_u8(x as u8) returns u8
+    return abs(x)
+end fn
+
+fn abs_f64(x as f64) returns f64
+    return abs(x)
+end fn
+
+write "{abs_i8(-5)} {abs_i64(-7)} {abs_u8(255)} {abs_f64(-2.5)}"
+"#;
+  let output = run_default(code).expect("abs must not trap on ordinary values");
+  assert_eq!(output.trim(), "5 7 255 2.5");
+}
+
+#[test]
+fn test_abs_i8_min_traps() {
+  let code = r#"
+fn abs_i8(x as i8) returns i8
+    return abs(x)
+end fn
+
+write "{abs_i8(-128)}"
+"#;
+  let err = run_default(code).expect_err("abs(i8::MIN) must trap");
+  assert!(
+    err.contains("integer overflow in signed absolute value (i8)"),
+    "got: {}",
+    err
+  );
+}
+
+#[test]
+fn test_abs_i64_min_traps() {
+  let code = r#"
+fn abs_i64(x as i64) returns i64
+    return abs(x)
+end fn
+
+write "{abs_i64(-9223372036854775808)}"
+"#;
+  let err = run_default(code).expect_err("abs(i64::MIN) must trap");
+  assert!(
+    err.contains("integer overflow in signed absolute value (i64)"),
+    "got: {}",
+    err
+  );
+}
+
+#[test]
+fn test_abs_i8_min_traps_even_unchecked() {
+  let code = r#"
+fn abs_i8(x as i8) returns i8
+    return abs(x)
+end fn
+
+write "{abs_i8(-128)}"
+"#;
+  let err = run_unchecked(code).expect_err("abs(i8::MIN) must still trap in unchecked mode");
+  assert!(
+    err.contains("integer overflow in signed absolute value (i8)"),
+    "got: {}",
+    err
+  );
+}

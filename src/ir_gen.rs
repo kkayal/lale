@@ -222,6 +222,7 @@ pub fn base_type_to_ir_type_free(base_type: &BaseType) -> IrType {
     BaseType::Byte => IrType::Byte,
     BaseType::Char => IrType::U32,
     BaseType::Pointer => IrType::raw_ptr(),
+    BaseType::Function => IrType::fn_type(Vec::new(), IrType::Void),
     BaseType::Custom(name) => IrType::struct_ref(name),
   }
 }
@@ -234,7 +235,18 @@ pub fn base_type_to_ir_type_free(base_type: &BaseType) -> IrType {
 /// §2.1.10, §2.1.12). The fixed `[N x T]` IR type survives only for `inline`
 /// struct fields, which `inline_field_ir_type` builds.
 pub fn type_name_to_ir_type_free(type_name: &TypeName) -> IrType {
-  let mut ty = if let Some(element) = &type_name.array_element {
+  let mut ty = if let Some(signature) = &type_name.function_signature {
+    let params = signature
+      .parameters
+      .iter()
+      .map(|param| type_name_to_ir_type_free(&param.type_name))
+      .collect();
+    let ret = match &signature.return_type.kind {
+      ReturnTypeKind::Nothing => IrType::Void,
+      ReturnTypeKind::Type(ret) => type_name_to_ir_type_free(ret),
+    };
+    IrType::fn_type(params, ret)
+  } else if let Some(element) = &type_name.array_element {
     // Rank is part of the type; the count is not.
     let element_ir = type_name_to_ir_type_free(element);
     IrType::dynamic_array(element_ir, type_name.rank.max(1))
@@ -2271,12 +2283,56 @@ impl<'a> IrGenerator<'a> {
     if let Some(prefix) = &self.suite_scope_name {
       let qualified = format!("{}{}", prefix, name);
       if let Some(manager) = self.symbol_manager
-        && manager.lookup_function(&qualified).is_some()
+        && manager.function_name_exists(&qualified)
       {
         return qualified;
       }
     }
     name.to_string()
+  }
+
+  /// Whether `abs` resolves to the compiler built-in (no user-defined or
+  /// imported function named `abs` shadows it).
+  fn is_builtin_abs(&self) -> bool {
+    let resolved = self.resolve_suite_fn_name("abs");
+    !self
+      .symbol_manager
+      .is_some_and(|sm| sm.function_name_exists(&resolved))
+  }
+
+  /// The rendered Lale function type string of a resolved function record (T-023).
+  fn function_record_type_string(record: &crate::semantic_analysis::FunctionRecord) -> String {
+    let parameters = record
+      .parameters
+      .iter()
+      .map(|param| {
+        let ty = crate::semantic_analysis::type_compatibility::TypeInference::type_name_to_string(
+          &param.type_annotation,
+        );
+        match &param.unit {
+          Some(unit) => format!("{ty} in {}", unit.raw),
+          None => ty,
+        }
+      })
+      .collect::<Vec<_>>()
+      .join(", ");
+    let ret = match &record.return_unit {
+      Some(unit) => format!("{} in {}", record.return_type, unit.raw),
+      None => record.return_type.clone(),
+    };
+    format!("fn ({parameters}) returns {ret}")
+  }
+
+  /// The IR callee name for a resolved function record: plain for imported C
+  /// symbols and C-ABI exports (except `__lale_` stdlib stubs), full-signature
+  /// mangled otherwise.
+  fn call_target_name(fn_name: &str, record: &crate::semantic_analysis::FunctionRecord) -> String {
+    let linkage = record.linkage.to_lowercase();
+    if (linkage == "import" || linkage == "export_c") && !fn_name.starts_with("__lale_") {
+      fn_name.to_string()
+    } else {
+      record.qualified_name.clone()
+    }
   }
 
   /// Enter a control-flow construct: open a sibling-defined set for its branches.
@@ -2982,6 +3038,28 @@ impl<'a> IrGenerator<'a> {
       }
       return "unknown".to_string();
     }
+    // The built-in `abs` returns its argument's type.
+    if let Expr::FnCallExpr(fc) = expr
+      && fc.target.node.last().is_some_and(|name| name == "abs")
+      && self.is_builtin_abs()
+    {
+      return match fc.arguments.first() {
+        Some(argument) => self.lookup_expr_type(argument),
+        None => "unknown".to_string(),
+      };
+    }
+    if let Expr::IndirectCall(call) = expr {
+      let target_type = self.lookup_expr_type(&call.target);
+      if let Some(info) =
+        crate::semantic_analysis::type_compatibility::parse_function_type_info(&target_type)
+      {
+        return match info.return_type {
+          Some(return_type) => return_type,
+          None => "nothing".to_string(),
+        };
+      }
+      return "unknown".to_string();
+    }
     // Handle function calls: look up the function's return type
     if let Expr::FnCallExpr(fc) = expr
       && let Some(fn_name) = fc.target.node.first()
@@ -3078,7 +3156,15 @@ impl<'a> IrGenerator<'a> {
             "bool".to_string()
           };
         }
-        UnaryOp::PointerTo => return "pointer".to_string(),
+        UnaryOp::PointerTo => {
+          if let Some(manager) = self.symbol_manager
+            && let Some(qualified) = manager.pointer_resolution(&un.location)
+            && let Ok(Some(record)) = manager.lookup_function_record(&qualified)
+          {
+            return Self::function_record_type_string(&record);
+          }
+          return "pointer".to_string();
+        }
         UnaryOp::RefTo => {
           if Self::static_text_literal(&un.operand).is_some() {
             return "readonly ref of text".to_string();
@@ -3424,6 +3510,7 @@ impl<'a> IrGenerator<'a> {
           | Stmt::Log(_)
           | Stmt::Debug(_)
           | Stmt::FnCall(_)
+          | Stmt::IndirectCall(_)
           | Stmt::Return(_)
           | Stmt::ExitProgram(_)
           | Stmt::Stdin(_)
@@ -3560,6 +3647,7 @@ impl<'a> IrGenerator<'a> {
           | Stmt::Log(_)
           | Stmt::Debug(_)
           | Stmt::FnCall(_)
+          | Stmt::IndirectCall(_)
           | Stmt::Return(_)
           | Stmt::ExitProgram(_)
           | Stmt::Stdin(_)
@@ -4122,6 +4210,7 @@ impl<'a> IrGenerator<'a> {
         | Stmt::CompoundAssign(_)
         | Stmt::ValueAtAssign(_)
         | Stmt::FnCall(_)
+        | Stmt::IndirectCall(_)
         | Stmt::If(_)
         | Stmt::When(_)
         | Stmt::Match(_)
@@ -4400,6 +4489,12 @@ impl<'a> IrGenerator<'a> {
           let result = self.generate_fn_call_expr(fn_call, None);
           // An unused call result is an rvalue released at the end of its
           // statement (LDP-0003 §3.1.2).
+          self.register_owned_temp(result);
+        }
+      }
+      Stmt::IndirectCall(call) => {
+        if self.builder.get_current_func().is_some() || self.mode == "main" {
+          let result = self.generate_indirect_call_expr(call, None);
           self.register_owned_temp(result);
         }
       }
@@ -8708,20 +8803,14 @@ impl<'a> IrGenerator<'a> {
   fn try_generate_fn_def(&mut self, fn_def: &FnDefStmt) -> CompileResult<()> {
     let fn_name = fn_def.name.node.clone();
 
-    // Build qualified function name from parameters
-    let param_types: Vec<String> = fn_def
-      .parameters
-      .iter()
-      .map(|p| {
-        crate::semantic_analysis::type_compatibility::TypeInference::type_name_to_string(
-          &p.type_annotation,
-        )
-      })
-      .collect();
-    let param_texts: Vec<&str> = param_types.iter().map(|s| s.as_str()).collect();
-    // The symbol database keys a function's variables by the mangled qualified
-    // name, even for a C-ABI export whose IR symbol stays plain (LDP-0003 §3.3).
-    let db_fn_name = crate::semantic_analysis::QualifiedFunctionName::new(&fn_name, param_texts).0;
+    // The symbol database keys a function's variables by the full-signature
+    // mangled qualified name (types and units, T-007), even for a C-ABI export
+    // whose IR symbol stays plain (LDP-0003 §3.3).
+    let db_fn_name = crate::semantic_analysis::QualifiedFunctionName::from_parameters(
+      &fn_name,
+      &fn_def.parameters,
+    )
+    .0;
     // A C-ABI export keeps its plain name: that string is the C symbol the
     // linker must find, with no parameter suffix (LDP-0003 §3.3). Every other
     // function uses the mangled qualified name.
@@ -12378,6 +12467,11 @@ impl<'a> IrGenerator<'a> {
         self.register_owned_temp(value);
         value
       }
+      Expr::IndirectCall(call) => {
+        let value = self.generate_indirect_call_expr(call, type_hint);
+        self.register_owned_temp(value);
+        value
+      }
       Expr::MemberAccess(member_access) => {
         // Enum-variant access: `Shape.Point` where `Shape` is an enum type.
         if let Expr::Identifier(id) = &*member_access.object {
@@ -12865,6 +12959,33 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// Emit exponentiation. An integer base uses integer exponentiation (checked
+  /// when overflow checking is enabled); a floating-point base keeps `Pow`.
+  fn emit_int_pow(
+    &mut self,
+    base: ValueId,
+    exp: ValueId,
+    ty: IrType,
+    location: &SourceLocation,
+  ) -> ValueId {
+    if ty.is_integer() {
+      if self.checked_overflow {
+        self.builder.checked_pow(
+          base,
+          exp,
+          ty,
+          location.source_file.as_str(),
+          location.line as i64,
+          location.col as i64,
+        )
+      } else {
+        self.builder.pow(base, exp, ty)
+      }
+    } else {
+      self.builder.pow(base, exp, ty)
+    }
+  }
+
   /// Generate code for a binary operation.
   fn generate_binary_op(
     &mut self,
@@ -12916,7 +13037,7 @@ impl<'a> IrGenerator<'a> {
       BinaryOp::Mul => self.emit_int_mul(left, right, result_type, location),
       BinaryOp::Div => self.builder.div(left, right, result_type),
       BinaryOp::Mod => self.builder.rem(left, right, result_type),
-      BinaryOp::Pow => self.builder.pow(left, right, result_type),
+      BinaryOp::Pow => self.emit_int_pow(left, right, result_type, location),
       BinaryOp::Eq => self.builder.eq(left, right),
       BinaryOp::NotEq => self.builder.ne(left, right),
       BinaryOp::HadamardDiv => {
@@ -14381,6 +14502,17 @@ impl<'a> IrGenerator<'a> {
     Ok(result)
   }
 
+  /// The IR function-pointer type of a resolved function record (T-023).
+  fn function_record_ir_type(&self, record: &crate::semantic_analysis::FunctionRecord) -> IrType {
+    let params = record
+      .parameters
+      .iter()
+      .map(|param| self.type_name_to_ir_type(&param.type_annotation))
+      .collect();
+    let ret = self.type_string_to_ir_type(&record.return_type);
+    IrType::fn_type(params, ret)
+  }
+
   /// Generate code for a unary expression, handling type queries and pointer operations.
   fn generate_unary_expr(&mut self, unary: &UnaryExpr, resolved_type: Option<&IrType>) -> ValueId {
     match &unary.operator {
@@ -14416,6 +14548,27 @@ impl<'a> IrGenerator<'a> {
         self.builder.const_string(&unit_str)
       }
       UnaryOp::PointerTo => {
+        if let Some(qualified) = self
+          .symbol_manager
+          .and_then(|manager| manager.pointer_resolution(&unary.location))
+        {
+          let manager = match self.symbol_manager {
+            Some(manager) => manager,
+            None => ice!("pointer to function recorded without a symbol manager"),
+          };
+          let record = match manager.lookup_function_record(&qualified) {
+            Ok(Some(record)) => record,
+            _ => ice!("pointer to function '{}' has no function record", qualified),
+          };
+          let fn_ty = self.function_record_ir_type(&record);
+          let target_name = Self::call_target_name(&record.simple_name, &record);
+          let func_ref = if let Some(id) = self.builder.module().func_id(&target_name) {
+            crate::ir::instructions::FuncRef::Id(id)
+          } else {
+            crate::ir::instructions::FuncRef::External(target_name)
+          };
+          return self.builder.fn_addr(func_ref, fn_ty);
+        }
         // Pointer-to: &x
         // Returns the address of the operand (must be lvalue)
         self.generate_pointer_to(&unary.operand)
@@ -15872,6 +16025,154 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// Lower call arguments with ownership semantics (shared by direct and
+  /// indirect calls, T-007/T-023).
+  fn lower_call_arguments(
+    &mut self,
+    arguments: &[Expr],
+    pre_param_types: Option<&[IrType]>,
+    moves_arguments: bool,
+  ) -> Vec<ValueId> {
+    let mut arg_values = Vec::new();
+    // A constructor copies each owning place-argument, so a failure while
+    // copying a later argument must release the copies already made
+    // (LDP-0003 Annex B). Moved rvalues are the caller's temporaries and stay
+    // out of the chain.
+    let mut argument_frames: Vec<CopyCleanup> = Vec::new();
+    for (i, arg) in arguments.iter().enumerate() {
+      let resolved = pre_param_types.and_then(|pts| pts.get(i));
+      if let Some(IrType::Optional(inner)) = resolved
+        && matches!(inner.as_ref(), IrType::DynamicArray { .. })
+      {
+        let optional_type = IrType::Optional(inner.clone());
+        let value = Self::unwrap_or_panic(
+          self.build_optional_dynamic_array_value(&optional_type, inner, arg),
+          "optional-array argument",
+        );
+        self.take_statement_temp(value);
+        arg_values.push(value);
+      } else if let Some(
+        lex_type @ IrType::Lexicon {
+          value: lex_value_ty,
+          ..
+        },
+      ) = resolved
+      {
+        let arg_value = self.generate_expr_with_resolved_type(arg, Some(lex_type));
+        let owned = if Self::expr_is_lexicon_place(arg) {
+          let container = self.lexicon_container_pointer(arg_value, lex_type);
+          self
+            .builder
+            .lexicon_copy(container, (**lex_value_ty).clone())
+        } else {
+          self.take_statement_temp(arg_value);
+          if matches!(self.get_value_type(arg_value), IrType::Ptr(_)) {
+            self.builder.load(arg_value, lex_type.clone())
+          } else {
+            arg_value
+          }
+        };
+        arg_values.push(owned);
+      } else if let Some(IrType::Reference { target }) = resolved
+        && matches!(target.as_ref(), IrType::Struct { name } if name == "text")
+        && Self::static_text_literal(arg).is_some()
+      {
+        let value = Self::unwrap_or_panic(self.generate_ref_to(arg), "literal reference argument");
+        arg_values.push(value);
+      } else if let Some(dynamic_type @ IrType::DynamicArray { .. }) = resolved {
+        let arg_value = self.generate_expr_with_resolved_type(arg, resolved);
+        let arg_value = if matches!(self.get_value_type(arg_value), IrType::Ptr(_)) {
+          self.builder.load(arg_value, dynamic_type.clone())
+        } else {
+          arg_value
+        };
+        let arg_value = if self.is_dynamic_array_lvalue(arg) {
+          self.emit_dynamic_array_deep_copy(arg_value, dynamic_type)
+        } else {
+          self.take_statement_temp(arg_value);
+          arg_value
+        };
+        arg_values.push(arg_value);
+      } else {
+        let value = self.generate_expr_with_resolved_type(arg, resolved);
+        let value = if moves_arguments {
+          let owned_place = Self::expr_is_owned_place(arg);
+          let ty = self.get_value_type(value);
+          let value = self.move_into_constructor(value, arg, &argument_frames);
+          if owned_place && self.type_owns_heap_data(&ty) {
+            argument_frames.push(CopyCleanup::Value { value, ty });
+          }
+          value
+        } else {
+          value
+        };
+        arg_values.push(value);
+      }
+    }
+    arg_values
+  }
+
+  /// Convert call arguments to the declared parameter types (shared by direct
+  /// and indirect calls).
+  fn coerce_call_arguments(
+    &mut self,
+    arg_values: Vec<ValueId>,
+    param_types: Option<&[IrType]>,
+  ) -> Vec<ValueId> {
+    if let Some(param_types) = param_types {
+      arg_values
+        .into_iter()
+        .zip(param_types)
+        .map(|(arg, param_ty)| {
+          let arg_type = self.get_value_type(arg);
+          if arg_type != *param_ty {
+            if let (IrType::Struct { .. }, IrType::Ptr(inner)) = (&arg_type, param_ty)
+              && let IrType::Struct { .. } = inner.as_ref()
+            {
+              let tmp = self.builder.alloca(arg_type.clone());
+              self.builder.store(arg, tmp);
+              return tmp;
+            }
+            self.generate_type_conversion(arg, arg_type, param_ty.clone())
+          } else {
+            arg
+          }
+        })
+        .collect()
+    } else {
+      arg_values
+    }
+  }
+
+  /// Generate code for an indirect call `call cb(args)` (T-023).
+  fn generate_indirect_call_expr(
+    &mut self,
+    call: &crate::ast::IndirectCall,
+    _resolved_type: Option<&IrType>,
+  ) -> ValueId {
+    let func_value = self.generate_expr(&call.target);
+    let fn_ty = self.get_value_type(func_value);
+    let (params, ret) = match fn_ty {
+      IrType::Fn { params, ret } => (params, *ret),
+      other => {
+        return Self::unwrap_or_panic(
+          Err(format!("`call` target is not a function pointer (got '{other}')").into()),
+          "indirect call",
+        );
+      }
+    };
+    let arg_values = self.lower_call_arguments(&call.arguments, Some(&params), false);
+    let final_args = self.coerce_call_arguments(arg_values, Some(&params));
+    self.builder.call_indirect_at(
+      func_value,
+      final_args,
+      ret,
+      &call.location.source_file,
+      call.location.line as i64,
+      call.location.col as i64,
+    )
+  }
+
   /// Generate code for a function call.
   fn generate_fn_call_expr(&mut self, fn_call: &FnCall, resolved_type: Option<&IrType>) -> ValueId {
     // Enum-variant access (`Shape.Point`) and module-qualified access
@@ -15885,6 +16186,48 @@ impl<'a> IrGenerator<'a> {
     // Resolve suite-qualified function names so calls to suite helpers emit a
     // call to the mangled function the analyzer registered.
     let fn_name = self.resolve_suite_fn_name(&fn_name);
+
+    // `abs` is the built-in numeric absolute value when no user or imported
+    // function shadows it (T-006). A signed minimum traps.
+    if fn_name == "abs" && self.is_builtin_abs() {
+      let value = match fn_call.arguments.first() {
+        Some(argument) => self.generate_expr_with_resolved_type(argument, resolved_type),
+        None => {
+          return Self::unwrap_or_panic(
+            Err("abs expects 1 numeric argument but got 0".into()),
+            "`abs`",
+          );
+        }
+      };
+      let ty = self.get_value_type(value);
+      let supported = matches!(
+        ty,
+        IrType::I8
+          | IrType::I16
+          | IrType::I32
+          | IrType::I64
+          | IrType::U8
+          | IrType::U16
+          | IrType::U32
+          | IrType::U64
+          | IrType::F16
+          | IrType::F32
+          | IrType::F64
+      );
+      if !supported {
+        return Self::unwrap_or_panic(
+          Err(format!("abs requires a numeric scalar, got '{:?}'", ty).into()),
+          "`abs`",
+        );
+      }
+      return self.builder.abs(
+        value,
+        ty,
+        fn_call.location.source_file.as_str(),
+        fn_call.location.line as i64,
+        fn_call.location.col as i64,
+      );
+    }
 
     // `transpose` is a built-in array operation with no function symbol.
     if fn_name == "transpose" {
@@ -15903,17 +16246,42 @@ impl<'a> IrGenerator<'a> {
       return Self::unwrap_or_panic(self.try_generate_array_inverse(fn_call), "`inverse`");
     }
 
+    // The overload semantic analysis chose for this call site, when one was
+    // recorded (T-007). This carries the exact full-signature name, parameter
+    // types, and return type.
+    let recorded_record: Option<crate::semantic_analysis::FunctionRecord> =
+      self.symbol_manager.and_then(|manager| {
+        manager
+          .call_resolution(&fn_call.location)
+          .and_then(
+            |qualified| match manager.lookup_function_record(&qualified) {
+              Ok(record) => record,
+              Err(e) => ice!("lookup_function_record('{}') failed: {}", qualified, e),
+            },
+          )
+      });
+
     // Pre-lookup: try to find parameter types before generating arguments,
     // so that literal arguments get the correct resolved type.
-    // Priority: symbol_manager → resolved_type struct → fn_name type constructor
-    let pre_param_types: Option<Vec<IrType>> = self
-      .symbol_manager
-      .and_then(|sm| {
-        sm.lookup_function(&fn_name).map(|fi| {
-          fi.parameters
-            .iter()
-            .map(|p| self.type_name_to_ir_type(&p.type_annotation))
-            .collect()
+    // Priority: recorded overload → symbol_manager → resolved_type struct →
+    // fn_name type constructor
+    let pre_param_types: Option<Vec<IrType>> = recorded_record
+      .as_ref()
+      .map(|record| {
+        record
+          .parameters
+          .iter()
+          .map(|p| self.type_name_to_ir_type(&p.type_annotation))
+          .collect()
+      })
+      .or_else(|| {
+        self.symbol_manager.and_then(|sm| {
+          sm.lookup_function(&fn_name).map(|fi| {
+            fi.parameters
+              .iter()
+              .map(|p| self.type_name_to_ir_type(&p.type_annotation))
+              .collect()
+          })
         })
       })
       .or_else(|| {
@@ -15943,111 +16311,29 @@ impl<'a> IrGenerator<'a> {
     // type (`Shape__Named`).
     let moves_arguments =
       self.type_layouts.contains_key(&fn_name) || self.is_variant_constructor_name(&fn_name);
-    let mut arg_values = Vec::new();
-    // A constructor copies each owning place-argument, so a failure while
-    // copying a later argument must release the copies already made
-    // (LDP-0003 Annex B). Moved rvalues are the caller's temporaries and stay
-    // out of the chain.
-    let mut argument_frames: Vec<CopyCleanup> = Vec::new();
-    for (i, arg) in fn_call.arguments.iter().enumerate() {
-      let resolved = pre_param_types.as_ref().and_then(|pts| pts.get(i));
-      if let Some(IrType::Optional(inner)) = resolved
-        && matches!(inner.as_ref(), IrType::DynamicArray { .. })
-      {
-        // An optional-array parameter takes the descriptor inside the optional
-        // payload. Build that value under the same ownership rules as an
-        // `array of T?` binding: a literal is constructed in place, a stored
-        // value is copied, and an owned rvalue is moved (LDP-0003 §3.1.2).
-        let optional_type = IrType::Optional(inner.clone());
-        let value = Self::unwrap_or_panic(
-          self.build_optional_dynamic_array_value(&optional_type, inner, arg),
-          "optional-array argument",
-        );
-        // The callee owns the argument now; do not release it here.
-        self.take_statement_temp(value);
-        arg_values.push(value);
-      } else if let Some(
-        lex_type @ IrType::Lexicon {
-          value: lex_value_ty,
-          ..
-        },
-      ) = resolved
-      {
-        // By-value lexicon parameter: the caller delivers an owned descriptor
-        // (the callee adopts it and its frame cleanup releases it). A stored
-        // lexicon is copied with `LexiconCopy`; an rvalue (a literal or call
-        // result) moves (LDP-0005 §2.1, §3.1).
-        let arg_value = self.generate_expr_with_resolved_type(arg, Some(lex_type));
-        let owned = if Self::expr_is_lexicon_place(arg) {
-          let container = self.lexicon_container_pointer(arg_value, lex_type);
-          self
-            .builder
-            .lexicon_copy(container, (**lex_value_ty).clone())
-        } else {
-          self.take_statement_temp(arg_value);
-          if matches!(self.get_value_type(arg_value), IrType::Ptr(_)) {
-            self.builder.load(arg_value, lex_type.clone())
-          } else {
-            arg_value
-          }
-        };
-        arg_values.push(owned);
-      } else if let Some(IrType::Reference { target }) = resolved
-        && matches!(target.as_ref(), IrType::Struct { name } if name == "text")
-        && Self::static_text_literal(arg).is_some()
-      {
-        // A pure text literal passed directly to a `readonly ref of text`
-        // parameter has static storage (LDP-0012 §3.2.4, §3.6 rule 2); lower
-        // it to the same static reference `ref to "literal"` produces.
-        let value = Self::unwrap_or_panic(self.generate_ref_to(arg), "literal reference argument");
-        arg_values.push(value);
-      } else if let Some(dynamic_type @ IrType::DynamicArray { .. }) = resolved {
-        // By-value parameter: the callee takes ownership of the descriptor it
-        // receives (its frame cleanup releases it). An lvalue argument is
-        // deep-copied so the caller keeps its payload; an rvalue is moved, which
-        // is the one-allocation promise of LDP-0003 §3.1.2 ("Passing by value —
-        // rvalue moves, lvalue copies"). A variable argument yields the
-        // descriptor's address, so load it into a value here.
-        let arg_value = self.generate_expr_with_resolved_type(arg, resolved);
-        let arg_value = if matches!(self.get_value_type(arg_value), IrType::Ptr(_)) {
-          self.builder.load(arg_value, dynamic_type.clone())
-        } else {
-          arg_value
-        };
-        let arg_value = if self.is_dynamic_array_lvalue(arg) {
-          self.emit_dynamic_array_deep_copy(arg_value, dynamic_type)
-        } else {
-          // The callee owns the argument now; do not release it here.
-          self.take_statement_temp(arg_value);
-          arg_value
-        };
-        arg_values.push(arg_value);
-      } else {
-        let value = self.generate_expr_with_resolved_type(arg, resolved);
-        let value = if moves_arguments {
-          let owned_place = Self::expr_is_owned_place(arg);
-          let ty = self.get_value_type(value);
-          let value = self.move_into_constructor(value, arg, &argument_frames);
-          if owned_place && self.type_owns_heap_data(&ty) {
-            argument_frames.push(CopyCleanup::Value { value, ty });
-          }
-          value
-        } else {
-          value
-        };
-        arg_values.push(value);
-      }
-    }
+    let arg_values = self.lower_call_arguments(
+      &fn_call.arguments,
+      pre_param_types.as_deref(),
+      moves_arguments,
+    );
 
-    // Build qualified function name using available semantic context
-    // Priority: symbol_manager > IR module search
-    let qualified_fn_name = if let Some(manager) = self.symbol_manager {
-      // Query the symbol database directly for the qualified name and linkage
-      if let Ok(Some((qualified_name, linkage))) =
+    // Build qualified function name using available semantic context.
+    // Priority: recorded overload → argument-type resolver → symbol_manager.
+    let qualified_fn_name = if let Some(record) = &recorded_record {
+      Self::call_target_name(&fn_name, record)
+    } else if let Some(manager) = self.symbol_manager {
+      let multiple = manager
+        .lookup_functions_by_simple_name(&fn_name)
+        .map(|records| records.len() > 1)
+        .unwrap_or(false);
+      if multiple
+        && let Some(qualified_name) = self.find_qualified_function_by_args(&fn_name, &arg_values)
+      {
+        qualified_name
+      } else if let Ok(Some((qualified_name, linkage))) =
         manager.lookup_function_qualified_name_and_linkage(&fn_name)
       {
         // The database has the authoritative qualified name
-        // For imported functions, use simple name; otherwise use qualified name from database
         let linkage = linkage.to_lowercase();
         // An imported C symbol and a C-ABI export are both addressed by their
         // plain names in the IR: the export's DB key stays mangled because it
@@ -16060,6 +16346,10 @@ impl<'a> IrGenerator<'a> {
           // User-defined or stdlib function - use qualified name from database
           qualified_name
         }
+      } else if let Some(qualified_name) =
+        self.find_qualified_function_by_args(&fn_name, &arg_values)
+      {
+        qualified_name
       } else {
         // Not in symbol database — may be a type constructor or compiler-internal
         // function. These are resolved downstream from type_layouts or the IR module.
@@ -16077,6 +16367,16 @@ impl<'a> IrGenerator<'a> {
     {
       let param_types = func.params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>();
       (func.return_type.clone(), Some(param_types))
+    } else if let Some(record) = &recorded_record {
+      let return_type = self.type_string_to_ir_type(&record.return_type);
+      let param_types = Some(
+        record
+          .parameters
+          .iter()
+          .map(|p| self.type_name_to_ir_type(&p.type_annotation))
+          .collect(),
+      );
+      (return_type, param_types)
     } else {
       // Qualified name not in module - try symbol manager
       if let Some(manager) = self.symbol_manager {
@@ -16114,33 +16414,7 @@ impl<'a> IrGenerator<'a> {
     };
 
     // Convert arguments to match parameter types if needed
-    let final_args = if let Some(param_types) = param_types {
-      arg_values
-        .into_iter()
-        .zip(param_types)
-        .map(|(arg, param_ty)| {
-          let arg_type = self.get_value_type(arg);
-          if arg_type != param_ty {
-            // Special case: passing a struct by value where a pointer is expected
-            // (e.g., text field in a type constructor). Allocate stack space,
-            // store the struct, and pass the pointer.
-            if let (IrType::Struct { .. }, IrType::Ptr(inner)) = (&arg_type, &param_ty)
-              && let IrType::Struct { .. } = inner.as_ref()
-            {
-              let tmp = self.builder.alloca(arg_type.clone());
-              self.builder.store(arg, tmp);
-              return tmp;
-            }
-            // Normal type conversion
-            self.generate_type_conversion(arg, arg_type, param_ty)
-          } else {
-            arg
-          }
-        })
-        .collect()
-    } else {
-      arg_values
-    };
+    let final_args = self.coerce_call_arguments(arg_values, param_types.as_deref());
 
     // Special handling for text(ptr, bytes, chars) constructor
     if fn_name == "text" && fn_call.arguments.len() == 3 {
@@ -16627,6 +16901,17 @@ impl<'a> IrGenerator<'a> {
       IrType::Void => "void".to_string(),
       IrType::Struct { name } => name.clone(),
       IrType::Optional(inner) => format!("{}?", self.ir_type_to_type_name_string(inner)),
+      IrType::Fn { params, ret } => {
+        let params = params
+          .iter()
+          .map(|param| self.ir_type_to_type_name_string(param))
+          .collect::<Vec<_>>()
+          .join(", ");
+        format!(
+          "fn ({params}) returns {}",
+          self.ir_type_to_type_name_string(ret)
+        )
+      }
     }
   }
 
@@ -16738,6 +17023,7 @@ impl<'a> IrGenerator<'a> {
       IrType::I16 | IrType::U16 | IrType::F16 => 2,
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => 4,
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => 8,
+      IrType::Fn { .. } => 8,
       IrType::Reference { .. } => 8,
       IrType::Void => 0,
       IrType::Optional(_) => match self.builder.module().type_size(ty) {
@@ -16831,6 +17117,26 @@ impl<'a> IrGenerator<'a> {
       "byte" => IrType::Byte,
       "char" => IrType::U32,
       "ptr" | "pointer" => IrType::raw_ptr(),
+      other if other.trim().starts_with("fn (") => {
+        let info =
+          match crate::semantic_analysis::type_compatibility::parse_function_type_info(other) {
+            Some(info) => info,
+            None => ice!(
+              "type_string_to_ir_type: malformed function pointer type '{}'",
+              other
+            ),
+          };
+        let params = info
+          .parameters
+          .iter()
+          .map(|(ty, _unit)| self.type_string_to_ir_type(ty))
+          .collect();
+        let ret = match &info.return_type {
+          Some(ret) => self.type_string_to_ir_type(ret),
+          None => IrType::Void,
+        };
+        IrType::fn_type(params, ret)
+      }
       other => {
         // A reference type keeps its source spelling (`ref of array of i32`,
         // `readonly ref of ...`); the wrapper is part of the value's type
@@ -17346,22 +17652,17 @@ impl<'a> IrGenerator<'a> {
     for (disc_idx, variant) in enum_def.variants.iter().enumerate() {
       let variant_type_name = format!("{}__{}", enum_name, variant.name.node);
 
-      // Build the qualified constructor name (matching the name the analyzer
-      // registered in the symbol table: source spellings, sanitised by the shared
-      // mangler). An IR type name is not the symbol-table spelling — a
-      // `2D array of f64` field would render as `2D array<f64>` — so the source
-      // spelling has to come from the annotation itself.
-      let param_type_names: Vec<String> = variant
-        .fields
-        .iter()
-        .map(|f| TypeInference::type_name_to_string(&f.type_annotation))
-        .collect();
-      let qualified_ctor_name = if param_type_names.is_empty() {
-        variant_type_name.clone()
-      } else {
-        let param_refs: Vec<&str> = param_type_names.iter().map(String::as_str).collect();
-        crate::semantic_analysis::QualifiedFunctionName::new(&variant_type_name, param_refs).0
-      };
+      // Build the full-signature constructor name (matching the name the
+      // analyzer registered in the symbol table: source spellings plus units,
+      // sanitised by the shared mangler). An IR type name is not the
+      // symbol-table spelling — a `2D array of f64` field would render as
+      // `2D array<f64>` — so the source spelling has to come from the
+      // annotation itself.
+      let qualified_ctor_name = crate::semantic_analysis::QualifiedFunctionName::from_parameters(
+        &variant_type_name,
+        &variant.fields,
+      )
+      .0;
 
       // Build layout for variant fields (field 0 = __discriminant: i64)
       let mut field_names = Vec::new();
@@ -17474,17 +17775,11 @@ impl<'a> IrGenerator<'a> {
       {
         let simple_name = &variant.name.node;
         // Compute qualified name the same way define_function does
-        let simple_qname = if variant.fields.is_empty() {
-          simple_name.clone()
-        } else {
-          let param_names: Vec<String> = variant
-            .fields
-            .iter()
-            .map(|f| TypeInference::type_name_to_string(&f.type_annotation))
-            .collect();
-          let param_refs: Vec<&str> = param_names.iter().map(String::as_str).collect();
-          crate::semantic_analysis::QualifiedFunctionName::new(simple_name, param_refs).0
-        };
+        let simple_qname = crate::semantic_analysis::QualifiedFunctionName::from_parameters(
+          simple_name,
+          &variant.fields,
+        )
+        .0;
 
         let wrapper_prev_func = self.builder.get_current_func();
         let wrapper_prev_block = self.builder.get_current_block();

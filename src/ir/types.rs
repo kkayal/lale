@@ -43,6 +43,13 @@ pub enum IrType {
   /// Typed pointer (platform-sized) pointing to a value of the specified type.
   /// Use `IrType::ptr(ty)` to create, or `IrType::raw_ptr()` for opaque pointers.
   Ptr(Box<IrType>),
+  /// Typed function pointer (T-023): a code pointer carrying the signature it
+  /// may be called through. Pointer-sized, but not a data pointer: it does not
+  /// unify with `Ptr`, and `value at` will not dereference it.
+  Fn {
+    params: Vec<IrType>,
+    ret: Box<IrType>,
+  },
   /// Fixed-size array
   Array { element: Box<IrType>, size: u64 },
   /// Dynamic (runtime-sized) array descriptor (LDP-0003 §4.2.4 / §4.2.6). Rank 1
@@ -215,6 +222,11 @@ impl IrType {
     matches!(self, IrType::Ptr(_))
   }
 
+  /// Returns true if this is a typed function pointer type.
+  pub fn is_fn(&self) -> bool {
+    matches!(self, IrType::Fn { .. })
+  }
+
   /// Returns the pointee type if this is a pointer, None otherwise.
   pub fn pointee(&self) -> Option<&IrType> {
     match self {
@@ -231,6 +243,7 @@ impl IrType {
       IrType::I16 | IrType::U16 | IrType::F16 => Some(16),
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => Some(32),
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => Some(64),
+      IrType::Fn { .. } => Some(64),
       IrType::Reference { .. } => Some(64),
       IrType::Void => Some(0),
       IrType::Array { .. }
@@ -251,6 +264,7 @@ impl IrType {
       IrType::I16 | IrType::U16 | IrType::F16 => Some(2),
       IrType::I32 | IrType::U32 | IrType::F32 | IrType::Char => Some(4),
       IrType::I64 | IrType::U64 | IrType::F64 | IrType::Ptr(_) => Some(8),
+      IrType::Fn { .. } => Some(8),
       IrType::Reference { .. } => Some(8),
       IrType::Array { element, size } => element.size_bytes().map(|s| s * (*size as u32)),
       IrType::DynamicArray { rank, .. } => dynamic_array_descriptor_size(*rank),
@@ -266,6 +280,14 @@ impl IrType {
   /// Create a typed pointer to the given type.
   pub fn ptr(pointee: IrType) -> Self {
     IrType::Ptr(Box::new(pointee))
+  }
+
+  /// Create a typed function pointer type (T-023).
+  pub fn fn_type(params: Vec<IrType>, ret: IrType) -> Self {
+    IrType::Fn {
+      params,
+      ret: Box::new(ret),
+    }
   }
 
   /// Create a raw/opaque pointer (pointer to Void).
@@ -361,6 +383,14 @@ impl fmt::Display for IrType {
         } else {
           write!(f, "ptr<{}>", pointee)
         }
+      }
+      IrType::Fn { params, ret } => {
+        let params_str = params
+          .iter()
+          .map(|param| param.to_string())
+          .collect::<Vec<_>>()
+          .join(", ");
+        write!(f, "fn<{params_str}> returns {ret}")
       }
       IrType::Array { element, size } => write!(f, "[{} x {}]", size, element),
       IrType::DynamicArray { element, rank } => {

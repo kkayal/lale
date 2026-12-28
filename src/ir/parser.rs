@@ -518,6 +518,31 @@ fn parse_base_type(cursor: &mut Cursor) -> Result<IrType, String> {
       cursor.expect_punct('>')?;
       Ok(IrType::reference(target))
     }
+    "fn" => {
+      // Typed function pointer (T-023): `fn<T1, T2> returns R`.
+      cursor.expect_punct('<')?;
+      let mut params = Vec::new();
+      if !matches!(cursor.peek(), Some(Tok::Punct('>'))) {
+        loop {
+          params.push(parse_type(cursor)?);
+          if matches!(cursor.peek(), Some(Tok::Punct(','))) {
+            cursor.next();
+          } else {
+            break;
+          }
+        }
+      }
+      cursor.expect_punct('>')?;
+      let keyword = cursor.expect_ident()?;
+      if keyword != "returns" {
+        return Err(format!(
+          "expected 'returns' after function pointer parameters, found '{}'",
+          keyword
+        ));
+      }
+      let ret = parse_type(cursor)?;
+      Ok(IrType::fn_type(params, ret))
+    }
     _ if parse_rank_prefix(&ident).is_some() => {
       // Rank-prefixed dynamic array (LDP-0003 §4.2.6): `2D array<T>`.
       let rank = parse_rank_prefix(&ident).ok_or("invalid rank prefix")?;
@@ -1006,7 +1031,19 @@ fn parse_value_instruction(
       let src = parse_value_id(&cursor.expect_ident()?)?;
       Ok(unary_instruction(op, dst, src))
     }
-    "checked_add" | "checked_sub" | "checked_mul" | "checked_neg" => {
+    "abs" => {
+      let ty = parse_type(cursor)?;
+      let src = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct(',')?;
+      let parts = parse_parts(cursor)?;
+      Ok(Instruction::Abs {
+        dst,
+        src,
+        ty,
+        parts,
+      })
+    }
+    "checked_add" | "checked_sub" | "checked_mul" | "checked_neg" | "checked_pow" => {
       let ty = parse_type(cursor)?;
       if op == "checked_neg" {
         let src = parse_value_id(&cursor.expect_ident()?)?;
@@ -1043,6 +1080,13 @@ fn parse_value_instruction(
             dst,
             lhs,
             rhs,
+            ty,
+            parts,
+          }),
+          "checked_pow" => Ok(Instruction::CheckedPow {
+            dst,
+            base: lhs,
+            exp: rhs,
             ty,
             parts,
           }),
@@ -1109,6 +1153,25 @@ fn parse_value_instruction(
         .global_id(&name)
         .ok_or_else(|| format!("global '{}' not found", name))?;
       Ok(Instruction::GlobalAddr { dst, global })
+    }
+    "fnaddr" => {
+      let func = parse_func_ref(&cursor.expect_ident()?, module, func_names)?;
+      Ok(Instruction::FnAddr { dst, func })
+    }
+    "callindirect" => {
+      let func_ptr = parse_value_id(&cursor.expect_ident()?)?;
+      cursor.expect_punct('(')?;
+      let args = parse_arg_list(cursor)?;
+      cursor.expect_punct(')')?;
+      let (source_file, source_line, source_col) = parse_optional_source(cursor)?;
+      Ok(Instruction::CallIndirect {
+        dst,
+        func_ptr,
+        args,
+        source_file,
+        source_line,
+        source_col,
+      })
     }
     "concat" => {
       let lhs = parse_value_id(&cursor.expect_ident()?)?;

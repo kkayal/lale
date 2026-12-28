@@ -982,10 +982,16 @@ fn scan_call(ctx: &ScanContext, raw: &mut RawEffects, fn_call: &FnCall) {
   for arg in &fn_call.arguments {
     scan_expr(ctx, raw, arg);
   }
-  let Some(callee_name) = fn_call.target.node.last() else {
+  // Prefer the overload resolved for this call site (T-007); fall back to the
+  // simple name for calls analyzed before resolution was recorded.
+  let callee_name = ctx
+    .manager
+    .call_resolution(&fn_call.location)
+    .or_else(|| fn_call.target.node.last().cloned());
+  let Some(callee_name) = callee_name else {
     return;
   };
-  let Some(callee_info) = ctx.manager.lookup_function(callee_name) else {
+  let Some(callee_info) = ctx.manager.lookup_function(&callee_name) else {
     return;
   };
   let mut ref_args = Vec::new();
@@ -1007,7 +1013,7 @@ fn scan_call(ctx: &ScanContext, raw: &mut RawEffects, fn_call: &FnCall) {
     }
   }
   raw.call_edges.push(CallEdge {
-    callee: callee_name.clone(),
+    callee: callee_name,
     ref_args,
   });
 }

@@ -467,8 +467,8 @@ do_work()
     stderr
   );
   assert!(
-    stderr.contains("is allocated via allocate() but never released"),
-    "Expected 'never released' warning, got: {}",
+    stderr.contains("is allocated via allocate() but not released on every code path"),
+    "Expected missing-release warning, got: {}",
     stderr
   );
 }
@@ -486,8 +486,8 @@ do_work()
   let (_stdout, stderr, success) = run_lale(code);
   assert!(success, "Expected success");
   assert!(
-    !stderr.contains("is allocated via allocate() but never released"),
-    "Expected no 'never released' warning, but got: {}",
+    !stderr.contains("is allocated via allocate() but not released on every code path"),
+    "Expected no missing-release warning, but got: {}",
     stderr
   );
 }
@@ -505,8 +505,8 @@ do_work()
   let (_stdout, stderr, success) = run_lale(code);
   assert!(success, "Expected success");
   assert!(
-    !stderr.contains("is allocated via allocate() but never released"),
-    "Expected no 'never released' warning, but got: {}",
+    !stderr.contains("is allocated via allocate() but not released on every code path"),
+    "Expected no missing-release warning, but got: {}",
     stderr
   );
 }
@@ -562,8 +562,8 @@ do_work()
     stderr
   );
   assert!(
-    stderr.contains("is allocated via allocate() but never released"),
-    "Expected 'never released' warning for buf2, got: {}",
+    stderr.contains("is allocated via allocate() but not released on every code path"),
+    "Expected missing-release warning for buf2, got: {}",
     stderr
   );
 }
@@ -589,16 +589,27 @@ do_work()
 
 #[test]
 fn test_allocate_global_no_warn() {
-  // Allocate at global scope (outside any function).
-  // The lint only runs per-function, so global allocates should NOT warn.
+  // Allocate at global scope (outside any function), with a function present.
+  // The lint runs per function, so a module-level allocate must NOT be reported
+  // by a function body's missing-release check.
   let code = r#"
 var buf as pointer = allocate(1024 as u64)
+
+fn do_work() returns nothing
+    var x as u64 = 1
+    if x == 1 as u64
+        write "one"
+    else
+        write "other"
+    end if
+end fn
+do_work()
 "#;
   let (_stdout, stderr, success) = run_lale(code);
   assert!(success, "Expected success");
   assert!(
-    !stderr.contains("is allocated via allocate() but never released"),
-    "Expected no warning for global allocate, got: {}",
+    !stderr.contains("is allocated via allocate() but not released on every code path"),
+    "Expected no missing-release warning for global allocate, got: {}",
     stderr
   );
 }

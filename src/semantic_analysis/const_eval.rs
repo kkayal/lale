@@ -255,13 +255,10 @@ pub enum BitwiseOp {
   Xor,
 }
 
-/// Fold a constant power.
+/// Fold a constant floating-point power.
 ///
-/// The interpreter's `Pow` converts both operands to `f64` and rejects a
-/// non-finite result (including NaN). Only float-typed bases are folded: an
-/// integer `^` currently keeps the integer *result type* while the runtime
-/// value is the float bit pattern, so the analyzer leaves it on the runtime
-/// path rather than baking that representation into a global.
+/// The interpreter's `Pow` on floating-point operands rejects a non-finite
+/// result (including NaN).
 pub fn fold_pow(lhs: &ConstValue, rhs: &ConstValue) -> EvalResult {
   let (Some(base), Some(exp)) = (to_f64(lhs), to_f64(rhs)) else {
     return EvalResult::Unknown;
@@ -272,6 +269,115 @@ pub fn fold_pow(lhs: &ConstValue, rhs: &ConstValue) -> EvalResult {
   } else {
     EvalResult::Trap
   }
+}
+
+/// Fold a constant integer power.
+///
+/// A negative exponent traps (integer exponentiation has no representable
+/// fractional result). Overflow traps when `checked_overflow` is set and wraps
+/// modulo the declared width otherwise, matching the interpreter's
+/// `CheckedPow` and `Pow` instructions.
+pub fn fold_integer_pow(
+  info: &NumericTypeInfo,
+  checked_overflow: bool,
+  lhs: &ConstValue,
+  rhs: &ConstValue,
+) -> EvalResult {
+  if info.is_signed {
+    let (Some(l), Some(r)) = (to_i128(lhs), to_i128(rhs)) else {
+      return EvalResult::Unknown;
+    };
+    if r < 0 {
+      return EvalResult::Trap;
+    }
+    if checked_overflow {
+      let (min, max) = signed_range(info);
+      match checked_pow_i128(l, r as u128, min, max) {
+        Some(v) => EvalResult::Value(ConstValue::Int(v as i64)),
+        None => EvalResult::Trap,
+      }
+    } else {
+      let bits = wrap_pow_u128(l as u128, r as u128, info.bits);
+      EvalResult::Value(ConstValue::Int(wrap_signed(bits as i128, info.bits) as i64))
+    }
+  } else {
+    let (Some(l), Some(r)) = (to_u128(lhs), to_u128(rhs)) else {
+      return EvalResult::Unknown;
+    };
+    if checked_overflow {
+      let max = unsigned_max(info);
+      match checked_pow_u128(l, r, max) {
+        Some(v) => EvalResult::Value(ConstValue::Uint(v as u64)),
+        None => EvalResult::Trap,
+      }
+    } else {
+      let bits = wrap_pow_u128(l, r, info.bits);
+      EvalResult::Value(ConstValue::Uint(wrap_unsigned(bits, info.bits) as u64))
+    }
+  }
+}
+
+/// Integer exponentiation by squaring within the inclusive `[min, max]` range.
+fn checked_pow_i128(mut base: i128, mut exp: u128, min: i128, max: i128) -> Option<i128> {
+  let mut acc: i128 = 1;
+  while exp > 0 {
+    if exp & 1 == 1 {
+      acc = acc.checked_mul(base)?;
+      if acc < min || acc > max {
+        return None;
+      }
+    }
+    exp >>= 1;
+    if exp > 0 {
+      base = base.checked_mul(base)?;
+      if base < min || base > max {
+        return None;
+      }
+    }
+  }
+  Some(acc)
+}
+
+/// Unsigned integer exponentiation by squaring within `[0, max]`.
+fn checked_pow_u128(mut base: u128, mut exp: u128, max: u128) -> Option<u128> {
+  let mut acc: u128 = 1;
+  while exp > 0 {
+    if exp & 1 == 1 {
+      acc = acc.checked_mul(base)?;
+      if acc > max {
+        return None;
+      }
+    }
+    exp >>= 1;
+    if exp > 0 {
+      base = base.checked_mul(base)?;
+      if base > max {
+        return None;
+      }
+    }
+  }
+  Some(acc)
+}
+
+/// Wrapping exponentiation modulo `2^bits` (`--unchecked-overflow`).
+fn wrap_pow_u128(mut base: u128, mut exp: u128, bits: usize) -> u128 {
+  let mask = if bits >= 128 {
+    u128::MAX
+  } else {
+    (1u128 << bits) - 1
+  };
+  let mut acc: u128 = 1;
+  base &= mask;
+  while exp > 0 {
+    if exp & 1 == 1 {
+      acc = acc.wrapping_mul(base) & mask;
+    }
+    exp >>= 1;
+    if exp > 0 {
+      base = base.wrapping_mul(base) & mask;
+    }
+  }
+  acc
 }
 
 /// Fold a constant shift of declared type `info`.
@@ -402,7 +508,7 @@ pub enum OpFold {
   Shift(ShiftOp),
   /// `and` / `or` / `xor` on bit patterns.
   Bitwise(BitwiseOp),
-  /// `^` (floating-point operand types only).
+  /// `^` (integer exponentiation for integer operand types, `powf` for floats).
   Pow,
 }
 
@@ -426,10 +532,7 @@ pub fn operator_fold(op: BinaryOp) -> Option<OpFold> {
 
 /// Fold one binary operation of declared operand type `info`.
 ///
-/// `checked_overflow` applies to signed/unsigned `+`/`-`/`*` only. A power with
-/// an integer operand type folds to `Unknown`: the interpreter's `Pow` converts
-/// both operands to `f64` yet is emitted with the integer result type (see
-/// [`fold_pow`]), so its runtime value disagrees with that type.
+/// `checked_overflow` applies to signed/unsigned `+`/`-`/`*` and integer `^`.
 pub fn fold_binary_op(
   fold: OpFold,
   info: &NumericTypeInfo,
@@ -446,7 +549,7 @@ pub fn fold_binary_op(
       if info.is_float {
         fold_pow(lhs, rhs)
       } else {
-        EvalResult::Unknown
+        fold_integer_pow(info, checked_overflow, lhs, rhs)
       }
     }
   }

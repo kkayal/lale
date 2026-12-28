@@ -33,13 +33,30 @@ use super::type_compatibility::{ReferenceWrapperKind, TypeInference, parse_refer
 pub use crate::ast::{
   ExprUnit, Linkage, StorageClass, Symbol, SymbolKind, SymbolTable, Visibility,
 };
+use crate::types::NormalizedUnit;
 
 /// Function scope key used to identify function scopes in symbol tables.
 #[derive(Eq, PartialEq, Debug, Hash, Clone)]
 pub struct FnScopeKey {
   pub name: String,
   pub param_types: Vec<String>,
+  /// Parameter units, parallel to `param_types` (T-007: units are part of a
+  /// function's signature, so they distinguish overloads with the same types).
+  pub param_units: Vec<Option<String>>,
   pub return_type: String,
+}
+
+impl FnScopeKey {
+  /// The full-signature mangled name that keys this function's variables.
+  pub fn qualified_name(&self) -> String {
+    let params: Vec<(String, Option<String>)> = self
+      .param_types
+      .iter()
+      .enumerate()
+      .map(|(index, ty)| (ty.clone(), self.param_units.get(index).cloned().flatten()))
+      .collect();
+    super::qualified_names::QualifiedFunctionName::from_signature(&self.name, &params).0
+  }
 }
 
 /// Scope identifier for symbol table lookup.
@@ -119,6 +136,81 @@ pub struct FnInfo {
   pub body: Vec<Stmt>,
 }
 
+/// One call argument's type and unit, used for overload resolution (T-007).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallArgUnit {
+  /// The unit is not statically known (an unresolved operand).
+  Unknown,
+  /// The argument is a plain number with no unit.
+  Unitless,
+  /// The argument carries a physical unit; the spelling is normalized before
+  /// comparison.
+  Unit(String),
+}
+
+/// One call argument's signature for overload resolution (T-007).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallArgSignature {
+  pub type_name: String,
+  pub unit: CallArgUnit,
+  /// True for a `text`/`binary` literal, which has static storage and may be
+  /// passed directly to a `readonly ref` parameter (LDP-0012 §3.6 rule 2).
+  pub static_literal: bool,
+}
+
+/// A function definition row plus its reconstructed parameters.
+#[derive(Debug, Clone)]
+pub struct FunctionRecord {
+  pub qualified_name: String,
+  pub simple_name: String,
+  pub return_type: String,
+  pub return_unit: Option<Unit>,
+  pub linkage: String,
+  pub module_path: String,
+  pub parameters: Vec<Parameter>,
+  pub body: Vec<Stmt>,
+}
+
+impl FunctionRecord {
+  /// The `FnInfo` view of this record (parameters, return unit, body).
+  pub fn fn_info(&self) -> FnInfo {
+    FnInfo {
+      parameters: self.parameters.clone(),
+      return_unit: self.return_unit.clone(),
+      body: self.body.clone(),
+    }
+  }
+
+  /// A readable signature for diagnostics, e.g. `f(i32, f64 in <m>)`.
+  pub fn signature_display(&self) -> String {
+    let params: Vec<String> = self
+      .parameters
+      .iter()
+      .map(|param| {
+        let ty = TypeInference::type_name_to_string(&param.type_annotation);
+        match &param.unit {
+          Some(unit) => format!("{ty} in {}", unit.raw),
+          None => ty,
+        }
+      })
+      .collect();
+    format!("{}({})", self.simple_name, params.join(", "))
+  }
+}
+
+/// The outcome of overload resolution for a call (T-007).
+#[derive(Debug, Clone)]
+pub enum FunctionResolution {
+  /// Exactly one overload matches. The call site's resolved qualified name is
+  /// recorded so IR generation targets the same definition.
+  Found(Box<FunctionRecord>),
+  /// Several overloads match equally well; the call is ambiguous.
+  Ambiguous(Vec<FunctionRecord>),
+  /// No overload matches (the vector holds every candidate with that name, or
+  /// is empty when the name is not defined at all).
+  NotFound(Vec<FunctionRecord>),
+}
+
 /// A single field in a type definition: (name, type, optional-unit, is_private).
 pub type TypeFieldInfo = (String, String, Option<String>, bool, bool);
 
@@ -161,6 +253,16 @@ pub struct SqliteSymbolManager {
   /// `#unit of` operand once and records the text here; IR generation reads it
   /// instead of recomputing the unit (LDP-0003 §4.2.14).
   unit_of_folds: std::cell::RefCell<HashMap<(String, usize, usize), String>>,
+  /// Chosen overload per call site, keyed by source location (`(file, line, col)`).
+  ///
+  /// Semantic analysis resolves an overload by argument types and units and
+  /// records the selected qualified name here; IR generation has no unit
+  /// information of its own, so it reads the same choice back (T-007).
+  call_resolutions: std::cell::RefCell<HashMap<(String, usize, usize), String>>,
+  /// Chosen target of a `pointer to <function>` expression, keyed by source
+  /// location (`(file, line, col)`). Semantic analysis records the resolved
+  /// overload so IR generation emits `FnAddr` for the right function (T-023).
+  pointer_resolutions: std::cell::RefCell<HashMap<(String, usize, usize), String>>,
 }
 
 impl SqliteSymbolManager {
@@ -178,6 +280,8 @@ impl SqliteSymbolManager {
       root_file_path: None,
       fn_info_cache: HashMap::new(),
       unit_of_folds: std::cell::RefCell::new(HashMap::new()),
+      call_resolutions: std::cell::RefCell::new(HashMap::new()),
+      pointer_resolutions: std::cell::RefCell::new(HashMap::new()),
     };
 
     manager.init_schema();
@@ -249,7 +353,11 @@ CREATE TABLE IF NOT EXISTS modules (
 );
 
 -- Function definitions
--- qualified_name = simple_name + "_" + param_types.join("_") (C convention, NO return type)
+-- qualified_name = full signature mangling: simple_name + parameter types and units
+-- (T-007). The primary key is the signature; return type is not part of the
+-- identity (two functions with the same signature cannot differ only by return
+-- type). Overloads have distinct signatures, so no UNIQUE constraint over
+-- (module_path, simple_name, return_type) may exist.
 CREATE TABLE IF NOT EXISTS functions (
   qualified_name TEXT PRIMARY KEY,
   simple_name TEXT NOT NULL,
@@ -265,8 +373,7 @@ CREATE TABLE IF NOT EXISTS functions (
   visibility TEXT NOT NULL DEFAULT 'Private',
   storage_class TEXT NOT NULL DEFAULT 'Auto',
   is_definition BOOLEAN NOT NULL DEFAULT 1,
-  FOREIGN KEY (module_path) REFERENCES modules(path),
-  UNIQUE (module_path, simple_name, return_type)
+  FOREIGN KEY (module_path) REFERENCES modules(path)
 );
 
 -- Variables with composite key: (function_qualified_name, simple_name)
@@ -497,17 +604,6 @@ CREATE TABLE IF NOT EXISTS metadata (
     }
   }
 
-  /// Construct a qualified function name from simple name and parameter types.
-  /// Pattern: simple_name + "_" + param_types.join("_")
-  /// If no parameters, just returns simple_name.
-  ///
-  /// Every embedded type component goes through the shared sanitiser, so the
-  /// symbol table's key matches the IR definition and call target.
-  fn make_qualified_function_name(simple_name: &str, param_types: &[String]) -> String {
-    let refs: Vec<&str> = param_types.iter().map(String::as_str).collect();
-    crate::semantic_analysis::QualifiedFunctionName::new(simple_name, refs).0
-  }
-
   /// Returns all symbol tables (global + function scopes).
   /// Reconstructs HashMap structure for compatibility with existing API.
   pub fn get_all_symbol_tables(&self) -> Result<HashMap<VarScope, SymbolTable>, String> {
@@ -730,23 +826,17 @@ CREATE TABLE IF NOT EXISTS metadata (
       let symbols = self.get_symbols_for_scope(&qualified_name)?;
 
       if !symbols.is_empty() {
-        // Reconstruct parameter types from the qualified name suffix.
-        // Qualified names use _ as separator between name and param types,
-        // which is ambiguous for names containing underscores. We find the
-        // boundary by looking for the simple_name prefix.
-        let param_types: Vec<String> = if qualified_name.len() > simple_name.len() + 1 {
-          qualified_name[simple_name.len() + 1..]
-            .split('_')
-            .map(|s| s.to_string())
-            .collect()
-        } else {
-          Vec::new()
-        };
+        // Reconstruct parameter types and units from the function's parameter
+        // rows. The qualified name suffix is an ambiguous encoding (units and
+        // composite types introduce separators), so the database rows are the
+        // source of truth (T-007).
+        let (param_types, param_units) = self.parameter_signature(&qualified_name)?;
 
         let scope = VarScope::Function {
           scope_key: FnScopeKey {
             name: simple_name,
             param_types,
+            param_units,
             return_type,
           },
         };
@@ -987,9 +1077,7 @@ CREATE TABLE IF NOT EXISTS metadata (
   pub fn get_symbol_table(&self, scope: VarScope) -> SymbolTable {
     let key = match scope {
       VarScope::Global => String::new(),
-      VarScope::Function { scope_key } => {
-        Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types)
-      }
+      VarScope::Function { scope_key } => scope_key.qualified_name(),
       VarScope::Suite { suite_name } => suite_name,
     };
     match self.get_symbols_for_scope(&key) {
@@ -1392,8 +1480,7 @@ CREATE TABLE IF NOT EXISTS metadata (
         let function_qualified_name = match &scope {
           VarScope::Global => None,
           VarScope::Function { scope_key } => {
-            let qualified_name =
-              Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types);
+            let qualified_name = scope_key.qualified_name();
             Some(qualified_name)
           }
           VarScope::Suite { suite_name } => Some(suite_name.clone()),
@@ -1600,27 +1687,93 @@ CREATE TABLE IF NOT EXISTS metadata (
     fn_info: FnInfo,
     linkage: Linkage,
   ) -> Result<(), String> {
-    // Cache FnInfo (needed for body — Vec<Stmt> can't be persisted to SQLite.
-    // Parameters and return_unit are also persisted to the database and can be
-    // reconstructed on demand for cache misses.)
-    self.fn_info_cache.insert(name.to_string(), fn_info.clone());
-
-    // Build qualified name from function name and parameter types. The shared
-    // constructor sanitises each type component, so the stored key matches the
-    // IR definition and the call target.
+    // Build the full-signature qualified name from parameter types and units
+    // (T-007). The shared constructor sanitises each component, so the stored
+    // key matches the IR definition and the call target.
     //
     // A C-ABI export keeps this mangled key too: the key also scopes the
     // function's parameters (`variables.function_qualified_name` references it),
     // so it must not be the plain name. The *IR* function name is the plain one,
     // chosen by the generator (LDP-0003 §3.3).
-    let param_types: Vec<String> = fn_info
+    let signature_params: Vec<(String, Option<String>)> = fn_info
       .parameters
       .iter()
-      .map(|p| TypeInference::type_name_to_string(&p.type_annotation))
+      .map(|p| {
+        (
+          TypeInference::type_name_to_string(&p.type_annotation),
+          p.unit.as_ref().map(|u| u.raw.clone()),
+        )
+      })
       .collect();
-    let qualified_name = Self::make_qualified_function_name(name, &param_types);
+    let qualified_name =
+      crate::semantic_analysis::QualifiedFunctionName::from_signature(name, &signature_params).0;
 
-    // Insert into functions table directly with the qualified name
+    let existing: Option<(String, bool)> = {
+      let mut stmt = self
+        .conn
+        .prepare_cached("SELECT linkage, is_definition FROM functions WHERE qualified_name = ?1")
+        .map_err(|e| format!("Failed to check for existing function '{}': {}", name, e))?;
+      match stmt.query_row([&qualified_name], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+      }) {
+        Ok(row) => Some(row),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => {
+          return Err(format!(
+            "Failed to check for existing function '{}': {}",
+            name, e
+          ));
+        }
+      }
+    };
+
+    let replace_existing = match &existing {
+      None => false,
+      Some((existing_linkage, _)) => {
+        if matches!(linkage, Linkage::Import) {
+          // An imported signature declared repeatedly (for example the same C
+          // extern in several stdlib modules) is idempotent; keep the existing
+          // row instead of replacing it.
+          return Ok(());
+        }
+        if existing_linkage == "import" {
+          // A definition replaces a matching import declaration.
+          true
+        } else {
+          return Err(format!(
+            "Function '{}' with signature '{}' is already defined (line {}, column {})",
+            name, qualified_name, location.line, location.col
+          ));
+        }
+      }
+    };
+
+    // A C extern (`import fn`) has one flat, unmangled C name, so it has no
+    // overloading: another signature with the same extern name is an error.
+    if matches!(linkage, Linkage::Import) {
+      let mut stmt = self
+        .conn
+        .prepare_cached(
+          "SELECT qualified_name FROM functions
+           WHERE simple_name = ?1 AND qualified_name != ?2
+             AND linkage IN ('import', 'export_c') LIMIT 1",
+        )
+        .map_err(|e| format!("Failed to check C extern '{}': {}", name, e))?;
+      match stmt.query_row(params![name, &qualified_name], |row| {
+        row.get::<_, String>(0)
+      }) {
+        Ok(other) => {
+          return Err(format!(
+            "C extern '{}' cannot be overloaded: it is already declared as '{}'",
+            name, other
+          ));
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => {}
+        Err(e) => return Err(format!("Failed to check C extern '{}': {}", name, e)),
+      }
+    }
+
+    // Insert into functions table directly with the qualified name.
     let module_path = self.current_module_path.clone();
     if !self.module_exists(&module_path) {
       self.register_module(&module_path, "");
@@ -1629,12 +1782,18 @@ CREATE TABLE IF NOT EXISTS metadata (
     // Extract return_unit as string for storage
     let return_unit_str = fn_info.return_unit.as_ref().map(|u| u.raw.clone());
 
-    let mut stmt = match self.conn.prepare_cached(
+    let insert_sql = if replace_existing {
       "INSERT OR REPLACE INTO functions
        (qualified_name, simple_name, return_type, return_unit, module_path, line_number, col_number,
         start_pos, end_pos, linkage, visibility, storage_class, is_definition)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-    ) {
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+    } else {
+      "INSERT INTO functions
+       (qualified_name, simple_name, return_type, return_unit, module_path, line_number, col_number,
+        start_pos, end_pos, linkage, visibility, storage_class, is_definition)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+    };
+    let mut stmt = match self.conn.prepare_cached(insert_sql) {
       Ok(s) => s,
       Err(e) => {
         return Err(format!(
@@ -1663,6 +1822,16 @@ CREATE TABLE IF NOT EXISTS metadata (
         "Failed to insert function '{}' into SQLite database: {}",
         name, e
       ));
+    }
+
+    if replace_existing {
+      self
+        .conn
+        .execute(
+          "DELETE FROM variables WHERE function_qualified_name = ?1 AND is_parameter = 1",
+          params![&qualified_name],
+        )
+        .map_err(|e| format!("Failed to clear old parameters for '{}': {}", name, e))?;
     }
 
     // Persist function parameters to database
@@ -1714,6 +1883,11 @@ CREATE TABLE IF NOT EXISTS metadata (
       }
     }
 
+    // Cache FnInfo keyed by the full signature (needed for body — Vec<Stmt>
+    // cannot be persisted to SQLite. Parameters and return_unit are also
+    // persisted and reconstructed on demand for cache misses).
+    self.fn_info_cache.insert(qualified_name, fn_info.clone());
+
     Ok(())
   }
 
@@ -1730,7 +1904,10 @@ CREATE TABLE IF NOT EXISTS metadata (
     let mut stmt = self
       .conn
       .prepare_cached(
-        "SELECT qualified_name, linkage FROM functions WHERE simple_name = ?1 LIMIT 1",
+        "SELECT qualified_name, linkage FROM functions
+         WHERE qualified_name = ?1 OR simple_name = ?1
+         ORDER BY CASE WHEN qualified_name = ?1 THEN 0 ELSE 1 END, qualified_name
+         LIMIT 1",
       )
       .map_err(|e| format!("Failed to prepare qualified name lookup: {}", e))?;
 
@@ -1783,15 +1960,18 @@ CREATE TABLE IF NOT EXISTS metadata (
   }
 
   pub fn lookup_function(&self, name: &str) -> Option<FnInfo> {
-    // Check cache first (contains full FnInfo with return_unit and parameters)
+    // Cache keys are full signatures, but a zero-parameter function's
+    // qualified name is its simple name, so a direct hit covers both forms.
     if let Some(cached) = self.fn_info_cache.get(name) {
       return Some(cached.clone());
     }
-    // Query the functions table to verify the function exists
-    let mut stmt = match self
-      .conn
-      .prepare_cached("SELECT qualified_name FROM functions WHERE simple_name = ?1 LIMIT 1")
-    {
+    // Query the functions table by qualified name first, then by simple name.
+    let mut stmt = match self.conn.prepare_cached(
+      "SELECT qualified_name FROM functions
+       WHERE qualified_name = ?1 OR simple_name = ?1
+       ORDER BY CASE WHEN qualified_name = ?1 THEN 0 ELSE 1 END, qualified_name
+       LIMIT 1",
+    ) {
       Ok(s) => s,
       Err(e) => ice!("lookup_function prepare for '{}': {}", name, e),
     };
@@ -1802,121 +1982,324 @@ CREATE TABLE IF NOT EXISTS metadata (
       Err(e) => ice!("lookup_function query for '{}': {}", name, e),
     };
 
-    // Query return_unit from functions table
-    let return_unit = match self.conn.query_row(
-      "SELECT return_unit FROM functions WHERE qualified_name = ?1",
-      params![&qualified_name],
-      |row| row.get::<_, Option<String>>(0),
-    ) {
-      Ok(unit_str) => unit_str.map(|raw| Unit {
-        raw,
-        location: SourceLocation {
-          line: 0,
-          col: 0,
-          start_pos: 0,
-          end_pos: 0,
-          source_file: String::new(),
-        },
-      }),
-      Err(e) => ice!(
-        "lookup_function return_unit for '{}': {}",
-        qualified_name,
-        e
-      ),
-    };
-
-    // Query parameters for this function from the variables table
-    let mut param_stmt = match self.conn.prepare_cached(
-      "SELECT simple_name, var_type, physical_unit, pass_mode, param_index,
-              line_number, col_number
-       FROM variables
-       WHERE function_qualified_name = ?1 AND is_parameter = 1
-       ORDER BY param_index ASC",
-    ) {
-      Ok(s) => s,
-      Err(e) => ice!(
-        "lookup_function prepare parameters for '{}': {}",
-        qualified_name,
-        e
-      ),
-    };
-
-    let params_result = param_stmt.query_map([&qualified_name], |row| {
-      Ok((
-        row.get::<_, String>(0)?,         // simple_name
-        row.get::<_, String>(1)?,         // var_type
-        row.get::<_, Option<String>>(2)?, // physical_unit
-        row.get::<_, String>(3)?,         // pass_mode
-        row.get::<_, i64>(4)?,            // param_index
-        row.get::<_, i64>(5)?,            // line_number
-        row.get::<_, i64>(6)?,            // col_number
-      ))
-    });
-
-    let mut parameters = Vec::new();
-    match params_result {
-      Ok(rows) => {
-        for result in rows {
-          match result {
-            Ok((param_name, param_type, physical_unit, pass_mode, _param_idx, line, col)) => {
-              // Reconstruct Parameter from database
-              let type_annotation = Self::reconstruct_type_name(&param_type);
-              let unit = physical_unit.map(|u| Unit {
-                raw: u,
-                location: SourceLocation {
-                  line: 0,
-                  col: 0,
-                  start_pos: 0,
-                  end_pos: 0,
-                  source_file: String::new(),
-                },
-              });
-
-              let parameter = Parameter {
-                pass_mode: ParameterPassMode::from_db_str(&pass_mode),
-                name: Spanned {
-                  node: param_name,
-                  span: SourceLocation {
-                    line: line as usize,
-                    col: col as usize,
-                    start_pos: 0,
-                    end_pos: 0,
-                    source_file: String::new(),
-                  },
-                },
-                type_annotation,
-                unit,
-                location: SourceLocation {
-                  line: line as usize,
-                  col: col as usize,
-                  start_pos: 0,
-                  end_pos: 0,
-                  source_file: String::new(),
-                },
-              };
-              parameters.push(parameter);
-            }
-            Err(e) => ice!(
-              "lookup_function parameter row for '{}': {}",
-              qualified_name,
-              e
-            ),
-          }
-        }
-      }
-      Err(e) => ice!(
-        "lookup_function query parameters for '{}': {}",
-        qualified_name,
-        e
-      ),
+    // A cached entry under the resolved qualified name carries the body.
+    if let Some(cached) = self.fn_info_cache.get(&qualified_name) {
+      return Some(cached.clone());
     }
 
-    // Return FnInfo with reconstructed parameters and return_unit
-    // Note: body is empty since we don't persist AST to database
+    let record = match self.load_function_record(&qualified_name) {
+      Ok(Some(record)) => record,
+      Ok(None) => return None,
+      Err(e) => ice!("lookup_function record for '{}': {}", qualified_name, e),
+    };
+
     Some(FnInfo {
-      parameters,
-      return_unit,
+      parameters: record.parameters,
+      return_unit: record.return_unit,
       body: Vec::new(),
+    })
+  }
+
+  /// Look up a function row by its exact full-signature qualified name.
+  pub fn lookup_function_record(
+    &self,
+    qualified_name: &str,
+  ) -> Result<Option<FunctionRecord>, String> {
+    self.load_function_record(qualified_name)
+  }
+
+  /// All function rows whose simple name matches `simple_name`, in a stable
+  /// order. Overloads share the simple name and differ by signature.
+  pub fn lookup_functions_by_simple_name(
+    &self,
+    simple_name: &str,
+  ) -> Result<Vec<FunctionRecord>, String> {
+    let mut stmt = self
+      .conn
+      .prepare_cached(
+        "SELECT qualified_name FROM functions WHERE simple_name = ?1 ORDER BY qualified_name",
+      )
+      .map_err(|e| format!("Failed to query functions named '{}': {}", simple_name, e))?;
+    let qualified_names: Vec<String> = stmt
+      .query_map([simple_name], |row| row.get::<_, String>(0))
+      .map_err(|e| format!("Failed to query functions named '{}': {}", simple_name, e))?
+      .collect::<Result<Vec<_>, _>>()
+      .map_err(|e| format!("Failed to read functions named '{}': {}", simple_name, e))?;
+    let mut records = Vec::with_capacity(qualified_names.len());
+    for qualified_name in qualified_names {
+      if let Some(record) = self.load_function_record(&qualified_name)? {
+        records.push(record);
+      }
+    }
+    Ok(records)
+  }
+
+  /// Whether any function row has this simple name or qualified name.
+  pub fn function_name_exists(&self, name: &str) -> bool {
+    let mut stmt = match self.conn.prepare_cached(
+      "SELECT 1 FROM functions WHERE qualified_name = ?1 OR simple_name = ?1 LIMIT 1",
+    ) {
+      Ok(s) => s,
+      Err(e) => ice!("function_name_exists prepare for '{}': {}", name, e),
+    };
+    match stmt.query_row([name], |row| row.get::<_, i64>(0)) {
+      Ok(_) => true,
+      Err(rusqlite::Error::QueryReturnedNoRows) => false,
+      Err(e) => ice!("function_name_exists query for '{}': {}", name, e),
+    }
+  }
+
+  /// Resolve an overloaded call to the single matching signature (T-007).
+  ///
+  /// Ranking: exact type/unit matches beat compatible ones, which beat
+  /// literals (unknown type or unit) and numeric conversions. The best-ranked
+  /// candidate wins; a tie is reported as ambiguous, and no match reports the
+  /// candidate list so the caller can diagnose it.
+  pub fn resolve_function(
+    &self,
+    simple_name: &str,
+    args: &[CallArgSignature],
+  ) -> FunctionResolution {
+    let all = match self.lookup_functions_by_simple_name(simple_name) {
+      Ok(records) => records,
+      Err(e) => ice!("resolve_function('{}'): {}", simple_name, e),
+    };
+    if all.is_empty() {
+      return FunctionResolution::NotFound(Vec::new());
+    }
+    let mut scored: Vec<(u8, FunctionRecord)> = Vec::new();
+    for record in &all {
+      if let Some(rank) = Self::signature_match_rank(record, args) {
+        scored.push((rank, record.clone()));
+      }
+    }
+    if scored.is_empty() {
+      return FunctionResolution::NotFound(all);
+    }
+    let best_rank = scored.iter().map(|(rank, _)| *rank).min().unwrap_or(0);
+    let mut best: Vec<FunctionRecord> = scored
+      .into_iter()
+      .filter(|(rank, _)| *rank == best_rank)
+      .map(|(_, record)| record)
+      .collect();
+    if best.len() == 1 {
+      // The invariant `len() == 1` guarantees `pop` returns one record.
+      match best.pop() {
+        Some(record) => FunctionResolution::Found(Box::new(record)),
+        None => unreachable!("best candidate list reported length 1"),
+      }
+    } else {
+      FunctionResolution::Ambiguous(best)
+    }
+  }
+
+  /// The worst (largest) match rank across all parameters, or `None` when this
+  /// signature cannot accept the arguments.
+  fn signature_match_rank(record: &FunctionRecord, args: &[CallArgSignature]) -> Option<u8> {
+    if record.parameters.len() != args.len() {
+      return None;
+    }
+    let mut worst = 0u8;
+    for (param, arg) in record.parameters.iter().zip(args.iter()) {
+      let param_type = TypeInference::type_name_to_string(&param.type_annotation);
+      let type_rank = Self::call_arg_type_rank(&param_type, arg)?;
+      let param_unit = param.unit.as_ref().map(|unit| unit.raw.as_str());
+      let unit_rank = Self::call_arg_unit_rank(param_unit, &arg.unit)?;
+      worst = worst.max(type_rank).max(unit_rank);
+    }
+    Some(worst)
+  }
+
+  /// Match rank for one argument type: 0 exact, 1 compatible, 2 loose
+  /// (unresolved literal or numeric conversion), `None` incompatible.
+  fn call_arg_type_rank(param_type: &str, arg: &CallArgSignature) -> Option<u8> {
+    if arg.type_name == "unknown" {
+      return Some(2);
+    }
+    if param_type.eq_ignore_ascii_case(&arg.type_name) {
+      return Some(0);
+    }
+    if TypeInference::types_compatible(param_type, &arg.type_name) {
+      return Some(1);
+    }
+    if arg.static_literal
+      && let Some((true, target)) = TypeInference::strip_reference_prefix(param_type)
+      && target.eq_ignore_ascii_case(&arg.type_name)
+    {
+      return Some(1);
+    }
+    if TypeInference::is_numeric_type(param_type) && TypeInference::is_numeric_type(&arg.type_name)
+    {
+      return Some(2);
+    }
+    let byte_numeric = (param_type == "byte" && TypeInference::is_numeric_type(&arg.type_name))
+      || (arg.type_name == "byte" && TypeInference::is_numeric_type(param_type));
+    if byte_numeric {
+      return Some(2);
+    }
+    None
+  }
+
+  /// Match rank for one argument unit: 0 exact, 1 compatible, 2 loose (unknown
+  /// or a unit-bearing argument passed to a unitless parameter), `None`
+  /// incompatible.
+  fn call_arg_unit_rank(param_unit: Option<&str>, arg_unit: &CallArgUnit) -> Option<u8> {
+    let param_unit = param_unit
+      .map(NormalizedUnit::parse)
+      .filter(|unit| !unit.is_unitless());
+    match arg_unit {
+      CallArgUnit::Unknown => Some(2),
+      CallArgUnit::Unitless => match param_unit {
+        None => Some(0),
+        Some(_) => None,
+      },
+      CallArgUnit::Unit(raw) => {
+        let arg_unit = NormalizedUnit::parse(raw);
+        match &param_unit {
+          Some(param_unit) if *param_unit == arg_unit => Some(0),
+          Some(_) => None,
+          None => Some(2),
+        }
+      }
+    }
+  }
+
+  /// Parameter types and units for a function, from its parameter rows.
+  fn parameter_signature(
+    &self,
+    qualified_name: &str,
+  ) -> Result<(Vec<String>, Vec<Option<String>>), String> {
+    let mut stmt = self
+      .conn
+      .prepare_cached(
+        "SELECT var_type, physical_unit FROM variables
+         WHERE function_qualified_name = ?1 AND is_parameter = 1
+         ORDER BY param_index ASC",
+      )
+      .map_err(|e| format!("Failed to prepare parameter signature query: {}", e))?;
+    let rows = stmt
+      .query_map([qualified_name], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+      })
+      .map_err(|e| format!("Failed to query parameter signature: {}", e))?
+      .collect::<Result<Vec<_>, _>>()
+      .map_err(|e| format!("Failed to read parameter signature row: {}", e))?;
+    let (types, units): (Vec<String>, Vec<Option<String>>) = rows.into_iter().unzip();
+    Ok((types, units))
+  }
+
+  /// Reconstruct a function row from the database by qualified name.
+  fn load_function_record(&self, qualified_name: &str) -> Result<Option<FunctionRecord>, String> {
+    let row = self.conn.query_row(
+      "SELECT simple_name, return_type, return_unit, linkage, module_path
+       FROM functions WHERE qualified_name = ?1",
+      params![qualified_name],
+      |row| {
+        Ok((
+          row.get::<_, String>(0)?,
+          row.get::<_, String>(1)?,
+          row.get::<_, Option<String>>(2)?,
+          row.get::<_, String>(3)?,
+          row.get::<_, String>(4)?,
+        ))
+      },
+    );
+    let (simple_name, return_type, return_unit, linkage, module_path) = match row {
+      Ok(row) => row,
+      Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+      Err(e) => {
+        return Err(format!(
+          "Failed to load function record '{}': {}",
+          qualified_name, e
+        ));
+      }
+    };
+    let cached = self.fn_info_cache.get(qualified_name);
+    let parameters = match cached {
+      Some(cached) => cached.parameters.clone(),
+      None => self.load_parameters_from_db(qualified_name)?,
+    };
+    let body = cached.map(|info| info.body.clone()).unwrap_or_default();
+    Ok(Some(FunctionRecord {
+      qualified_name: qualified_name.to_string(),
+      simple_name,
+      return_type,
+      return_unit: Self::unit_from_raw(return_unit),
+      linkage,
+      module_path,
+      parameters,
+      body,
+    }))
+  }
+
+  /// Reconstruct a function's parameters from its `variables` rows.
+  fn load_parameters_from_db(&self, qualified_name: &str) -> Result<Vec<Parameter>, String> {
+    let mut stmt = self
+      .conn
+      .prepare_cached(
+        "SELECT simple_name, var_type, physical_unit, pass_mode, line_number, col_number
+         FROM variables
+         WHERE function_qualified_name = ?1 AND is_parameter = 1
+         ORDER BY param_index ASC",
+      )
+      .map_err(|e| {
+        format!(
+          "Failed to prepare parameters for '{}': {}",
+          qualified_name, e
+        )
+      })?;
+    let rows = stmt
+      .query_map([qualified_name], |row| {
+        Ok((
+          row.get::<_, String>(0)?,
+          row.get::<_, String>(1)?,
+          row.get::<_, Option<String>>(2)?,
+          row.get::<_, String>(3)?,
+          row.get::<_, i64>(4)?,
+          row.get::<_, i64>(5)?,
+        ))
+      })
+      .map_err(|e| format!("Failed to query parameters for '{}': {}", qualified_name, e))?;
+    let mut parameters = Vec::new();
+    for result in rows {
+      let (param_name, param_type, physical_unit, pass_mode, line, col) = result.map_err(|e| {
+        format!(
+          "Failed to read parameter row for '{}': {}",
+          qualified_name, e
+        )
+      })?;
+      let location = SourceLocation {
+        line: line as usize,
+        col: col as usize,
+        start_pos: 0,
+        end_pos: 0,
+        source_file: String::new(),
+      };
+      parameters.push(Parameter {
+        pass_mode: ParameterPassMode::from_db_str(&pass_mode),
+        name: Spanned {
+          node: param_name,
+          span: location.clone(),
+        },
+        type_annotation: Self::reconstruct_type_name(&param_type),
+        unit: Self::unit_from_raw(physical_unit),
+        location,
+      });
+    }
+    Ok(parameters)
+  }
+
+  /// Reconstruct a `Unit` from its stored raw spelling.
+  fn unit_from_raw(raw: Option<String>) -> Option<Unit> {
+    raw.map(|raw| Unit {
+      raw,
+      location: SourceLocation {
+        line: 0,
+        col: 0,
+        start_pos: 0,
+        end_pos: 0,
+        source_file: String::new(),
+      },
     })
   }
 
@@ -1925,7 +2308,12 @@ CREATE TABLE IF NOT EXISTS metadata (
   pub fn lookup_function_return_type(&self, simple_name: &str) -> Result<Option<String>, String> {
     let mut stmt = self
       .conn
-      .prepare_cached("SELECT return_type FROM functions WHERE simple_name = ?1 LIMIT 1")
+      .prepare_cached(
+        "SELECT return_type FROM functions
+         WHERE qualified_name = ?1 OR simple_name = ?1
+         ORDER BY CASE WHEN qualified_name = ?1 THEN 0 ELSE 1 END, qualified_name
+         LIMIT 1",
+      )
       .map_err(|e| format!("Failed to prepare lookup_function_return_type: {}", e))?;
     match stmt.query_row([simple_name], |row| row.get(0)) {
       Ok(t) => Ok(Some(t)),
@@ -1950,6 +2338,14 @@ CREATE TABLE IF NOT EXISTS metadata (
       end_pos: 0,
       source_file: String::new(),
     };
+
+    if type_str.trim().starts_with("fn (")
+      && let Some(mut fn_type) =
+        crate::semantic_analysis::type_compatibility::parse_function_type_name(type_str)
+    {
+      fn_type.location = location;
+      return fn_type;
+    }
 
     // Preserve the ownership wrapper chain (`ref of T`, `readonly view of T`,
     // and rejected nesting such as `ref of ref of T`) before reconstructing the
@@ -1979,6 +2375,7 @@ CREATE TABLE IF NOT EXISTS metadata (
         array_element: None,
         lexicon_key: Some(key),
         lexicon_value: Some(value),
+        function_signature: None,
         rank: 0,
         array_dimensions: Vec::new(),
         fill_value: None,
@@ -1998,6 +2395,7 @@ CREATE TABLE IF NOT EXISTS metadata (
         array_element: Some(element),
         lexicon_key: None,
         lexicon_value: None,
+        function_signature: None,
         rank,
         array_dimensions: Vec::new(),
         fill_value: None,
@@ -2034,6 +2432,7 @@ CREATE TABLE IF NOT EXISTS metadata (
       array_element: None,
       lexicon_key: None,
       lexicon_value: None,
+      function_signature: None,
       rank: 0,
       array_dimensions: Vec::new(),
       fill_value: None,
@@ -2298,8 +2697,7 @@ CREATE TABLE IF NOT EXISTS metadata (
         count > 0
       }
       VarScope::Function { scope_key } => {
-        let qualified_name =
-          Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types);
+        let qualified_name = scope_key.qualified_name();
 
         match &self.current_suite {
           Some(suite_name) => {
@@ -2473,8 +2871,7 @@ CREATE TABLE IF NOT EXISTS metadata (
         suite_name
       ),
       VarScope::Function { scope_key } => {
-        let qualified_name =
-          Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types);
+        let qualified_name = scope_key.qualified_name();
         match &self.current_suite {
           Some(suite_name) => {
             // Test case: fall back to the suite scope, not the global scope.
@@ -2546,8 +2943,7 @@ CREATE TABLE IF NOT EXISTS metadata (
         collect(&sql, vec![&name, suite_name])?;
       }
       VarScope::Function { scope_key } => {
-        let qualified_name =
-          Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types);
+        let qualified_name = scope_key.qualified_name();
         match &self.current_suite {
           Some(suite_name) => {
             let sql = format!(
@@ -2635,6 +3031,41 @@ CREATE TABLE IF NOT EXISTS metadata (
       .cloned()
   }
 
+  /// Record the chosen overload's full-signature name for a call site.
+  pub fn record_call_resolution(&self, location: &SourceLocation, qualified_name: &str) {
+    self.call_resolutions.borrow_mut().insert(
+      (location.source_file.clone(), location.line, location.col),
+      qualified_name.to_string(),
+    );
+  }
+
+  /// The chosen overload for the call at `location`, when semantic analysis
+  /// resolved one.
+  pub fn call_resolution(&self, location: &SourceLocation) -> Option<String> {
+    self
+      .call_resolutions
+      .borrow()
+      .get(&(location.source_file.clone(), location.line, location.col))
+      .cloned()
+  }
+
+  /// Record the chosen function for a `pointer to <function>` expression.
+  pub fn record_pointer_resolution(&self, location: &SourceLocation, qualified_name: &str) {
+    self.pointer_resolutions.borrow_mut().insert(
+      (location.source_file.clone(), location.line, location.col),
+      qualified_name.to_string(),
+    );
+  }
+
+  /// The chosen function for the `pointer to <function>` at `location`.
+  pub fn pointer_resolution(&self, location: &SourceLocation) -> Option<String> {
+    self
+      .pointer_resolutions
+      .borrow()
+      .get(&(location.source_file.clone(), location.line, location.col))
+      .cloned()
+  }
+
   // ==================== Constant-value tracking ====================
   //
   // A variable's compile-time constant value is persisted in the `variables`
@@ -2678,8 +3109,7 @@ CREATE TABLE IF NOT EXISTS metadata (
         suite_name
       ),
       VarScope::Function { scope_key } => {
-        let qualified_name =
-          Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types);
+        let qualified_name = scope_key.qualified_name();
         match &self.current_suite {
           Some(suite_name) => query_key!(
             "simple_name = ?1 AND function_qualified_name IN (?2, ?3) \
@@ -2922,6 +3352,11 @@ CREATE TABLE IF NOT EXISTS metadata (
         .iter()
         .map(|p| TypeInference::type_name_to_string(&p.type_annotation))
         .collect(),
+      param_units: fn_def
+        .parameters
+        .iter()
+        .map(|p| p.unit.as_ref().map(|u| u.raw.clone()))
+        .collect(),
       return_type: match &fn_def.return_type.kind {
         ReturnTypeKind::Nothing => "nothing".to_string(),
         ReturnTypeKind::Type(t) => TypeInference::type_name_to_string(t),
@@ -2988,8 +3423,7 @@ CREATE TABLE IF NOT EXISTS metadata (
     match &self.current_scope {
       VarScope::Global | VarScope::Suite { .. } => false,
       VarScope::Function { scope_key } => {
-        let qualified_name =
-          Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types);
+        let qualified_name = scope_key.qualified_name();
 
         let mut stmt = self.conn.prepare_cached(
           "SELECT COUNT(*) FROM variables WHERE simple_name = ?1 AND function_qualified_name = ?2 AND is_parameter = 0"
@@ -3010,8 +3444,7 @@ CREATE TABLE IF NOT EXISTS metadata (
     match &self.current_scope {
       VarScope::Global | VarScope::Suite { .. } => false,
       VarScope::Function { scope_key } => {
-        let qualified_name =
-          Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types);
+        let qualified_name = scope_key.qualified_name();
 
         let mut stmt = self.conn.prepare_cached(
           "SELECT COUNT(*) FROM variables WHERE simple_name = ?1 AND function_qualified_name = ?2 AND is_parameter = 1"
@@ -3060,8 +3493,7 @@ CREATE TABLE IF NOT EXISTS metadata (
       }
       VarScope::Function { scope_key } => {
         // Update function-local variable
-        let qualified_name =
-          Self::make_qualified_function_name(&scope_key.name, &scope_key.param_types);
+        let qualified_name = scope_key.qualified_name();
 
         let rows_updated = {
           let mut stmt = self
@@ -3263,6 +3695,7 @@ mod tests {
     let fn_scope_key = FnScopeKey {
       name: "test_fn".to_string(),
       param_types: vec!["i32".to_string()],
+      param_units: vec![None],
       return_type: "nothing".to_string(),
     };
 
@@ -3412,6 +3845,7 @@ mod tests {
         array_element: None,
         lexicon_key: None,
         lexicon_value: None,
+        function_signature: None,
         rank: 0,
         array_dimensions: vec![],
         fill_value: None,
@@ -3659,6 +4093,7 @@ mod tests {
       scope_key: FnScopeKey {
         name: "f".to_string(),
         param_types: vec!["i32".to_string()],
+        param_units: vec![None],
         return_type: "nothing".to_string(),
       },
     };

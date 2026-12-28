@@ -16,7 +16,7 @@ convenience only and may change.
 4. `abs` of a signed minimum — Small (~0.5–1 d)
 5. ✅ ~~Symbol table oddities (FK fix)~~ — Small (~0.5–1 d)
 6. ✅ ~~Multiple trailing comments~~ — Small (~0.5–1 d) — _after #2_
-7. Compile-time `allocate`/`release` pairing lint — Small (~1 d)
+7. ✅ ~~Compile-time `allocate`/`release` pairing lint~~ — Small (~1 d)
 8. LSP code actions — Small (~1–2 d)
 9. ✅ ~~Nested field-assignment target diagnostics~~ — Small (~0.5–1 d) — [T-048]
 10. ✅ ~~A failing `assert` aborts with an interpreter error instead of its message~~ — Small (~0.5 d) — [T-053]
@@ -252,11 +252,26 @@ None required — standalone via teaching `MemoryManager` to truncate.
    - Documented in `doc/lale.md` (Operators) and `doc/ARCHITECTURE.md` (§4.5.7a).
    - Tests: const-eval unit test `signed_rem_is_euclidean` and integration test `test_remainder_is_euclidean` cover `-5 % 3 == 1`, `5 % -3 == 2`, `5 % 3 == 2`, `-5 % -3 == 1`.
 
-5. **[T-005] Integer `^` stores a float value under an integer result type**
+5. **[T-005] Integer `^` stores a float value under an integer result type** ✅ Resolved
 
 #### Status
 
-🔴 Not started — correctness
+✅ Resolved (August 2026) — integer bases use integer exponentiation
+
+#### Done
+
+- Added the `CheckedPow` IR instruction (checked integer exponentiation by
+  squaring) with printer/parser/verifier support; `Pow` on integer operands now
+  performs wrapping exponentiation instead of producing a float bit pattern.
+- IR generation selects `CheckedPow` for integer result types when overflow
+  checking is on and `Pow` otherwise; floating-point bases keep `Pow`.
+- The interpreter traps on a negative exponent for an integer base and on
+  overflow (unless `--unchecked-overflow`).
+- Constant evaluation folds integer `^` (`fold_integer_pow`), so a module-level
+  `var p as i32 = 2 ^ 3` now folds to `8`; constant overflow is reported by
+  `check_integer_overflow`.
+- Tests in `tests/runtime/overflow_tests.rs` and
+  `tests/runtime/static_folding_tests.rs`.
 
 #### Problem
 
@@ -301,11 +316,26 @@ trap across IR, interpreter, and const-eval.
 None required. The const-eval `pow` fold ([T-019]) should mirror whichever
 option is chosen; option 1 also unblocks the integer-`^` initialiser.
 
-6. **[T-006] `abs` of a signed minimum must trap or widen**
+6. **[T-006] `abs` of a signed minimum must trap or widen** ✅ Resolved
 
 #### Status
 
-🔴 Not started — correctness
+✅ Resolved (August 2026) — built-in `abs` traps on a signed minimum
+
+#### Done
+
+- Added the built-in `abs(x)` call for one numeric scalar (`i8`–`i64`,
+  `u8`–`u64`, `f16`–`f64`); it preserves the argument's type and unit, and a
+  user-defined or imported `abs` shadows it.
+- Added the `Abs` IR instruction (printer/parser/verifier/round-trip coverage)
+  and interpreter support: a signed integer minimum traps, unsigned values pass
+  through, and a float has its sign cleared. The signed-minimum trap is
+  unconditional — `--unchecked-overflow` does not wrap it to a negative value.
+- Documented in `doc/lale.md`, `doc/ARCHITECTURE.md` §4.5.10, and
+  `doc/IR_SPECIFICATION.md`.
+- Tests in `tests/runtime/overflow_tests.rs` (`abs` values, `i8`/`i64` minimum
+  traps, unchecked still traps) and `tests/types/expr_unit_tests.rs` (unit/type
+  preservation, non-numeric argument, arity).
 
 #### Problem
 
@@ -330,11 +360,41 @@ Small (~0.5–1 day) — add an `abs` builtin that traps (or widens) on a signed
 
 None. Overlaps Additional stdlib functions [T-001].
 
-7. **[T-007] Function overloading — full-signature identity and mangling**
+7. **[T-007] Function overloading — full-signature identity and mangling** ✅ Resolved
 
    #### Status
 
-   🔴 Not started — tracked in `roadmap.md` §3.2 item 2
+   ✅ Resolved (August 2026) — tracked in `roadmap.md` §3.2 item 2
+
+   #### Done
+   - `QualifiedFunctionName::from_signature` mangles the full signature
+     (simple name + sanitized parameter types + canonical normalized units);
+     equivalent unit spellings share one name.
+   - Removed the conflicting `functions` `UNIQUE (module_path, simple_name,
+return_type)` constraint; duplicate full signatures are an explicit
+     `Function '…' with signature '…' is already defined` error.
+   - `fn_info_cache` is keyed by the full-signature name; `lookup_function*`
+     accepts the qualified name (and falls back to the simple name) and reads
+     parameters/units from the database. `FnScopeKey` carries `param_units` so
+     locals of unit-differing overloads have distinct scopes.
+   - Added overload resolution (`SqliteSymbolManager::resolve_function`): one
+     candidate keeps the previous single-function path; multiple candidates are
+     scored by argument types and units (exact > compatible > literal/numeric
+     conversion), with ambiguity and no-match diagnostics. Semantic analysis
+     records the chosen full-signature name per call site; IR generation reads
+     it back and uses `find_qualified_function_by_args` as the fallback.
+   - `import fn` C externs stay plain, unmangled names and cannot be overloaded;
+     `export C fn` keeps its plain name.
+   - Tests: `tests/declarations/function_overloading_tests.rs`, the
+     `qualified_names` mangling unit test, and the existing suite.
+
+   #### Follow-up (not blocking)
+   - Module qualification in the mangled name is not encoded yet. Same-signature
+     functions in two different modules now collide at the symbol-table primary
+     key and are reported as duplicate definitions instead of being silently
+     overwritten. Encoding the module requires the builtins/stdlib prelude loader
+     to analyze each file with its own module path (currently they are analyzed
+     as one merged program), so that is a separate change.
 
    #### Problem
 
@@ -361,11 +421,22 @@ None. Overlaps Additional stdlib functions [T-001].
 
    `roadmap.md` §3.2 item 1 (language semantics cleanup).
 
-8. **[T-008] Derived SI units (scale-1 aliasing)**
+8. **[T-008] Derived SI units (scale-1 aliasing)** ✅ Resolved
 
    #### Status
 
-   🔴 Not started — tracked in `roadmap.md` §3.2 item 10
+   ✅ Resolved (August 2026) — tracked in `roadmap.md` §3.2 item 10
+
+   #### Done
+   - Added the `DERIVED_SI_UNITS` name→base-vector table in `src/types/mod.rs`.
+   - `NormalizedUnit::parse_term` expands recognized derived unit names before
+     falling back to a base unit; display stays canonical and `rad` remains a
+     distinct angle dimension (`sr → rad²`).
+   - Unit tests cover the table and the non-aliased units; semantic tests in
+     `tests/types/expr_unit_tests.rs` cover `J ≡ kg⋅m²/s² ≡ N⋅m`, `W ≡ V⋅A`,
+     `Hz ≡ s⁻¹`, `sr ≡ rad²`, `rad` distinctness, and rejection of `L`, `°C`,
+     `eV`, `deg`, `arcmin`.
+   - Documented in `doc/lale.md` and `doc/ARCHITECTURE.md` §4.5.6.
 
    #### Problem
 
@@ -384,7 +455,7 @@ None. Overlaps Additional stdlib functions [T-001].
 
    #### Effort
 
-   To estimate.
+   Done.
 
    #### Depends on
 
@@ -671,7 +742,7 @@ See [Lale Programmer Silent Errors](Lale%20Programmer%20Silent%20Errors.md) for 
 
   - [x] **`allocate`/`release` keywords** — first-class language constructs for heap memory allocation and deallocation (`var buf as pointer = allocate 1024; release buf`).
   - [x] **`on exit` statement** — `on exit release buf` defers execution to scope exit. Compile-time expansion (like Zig's `defer`), zero runtime overhead.
-  - [ ] **Consider compile-time `allocate`/`release` pairing lint** — warn when `allocate` has no visible `release`/`on exit` in the same function. — Effort: Small (~1 day). — Depends on: none (allocate/release already exist).
+  - [x] **Compile-time `allocate`/`release` pairing lint** — implemented in the semantic analyzer (`doc/ARCHITECTURE.md` §4.5.7b): warns on unreleased allocations, overwritten allocations, double release, and use-after-release in functions and test cases, with branch-joined tracking. — Effort: Small (~1 day).
   - [ ] **Consider arena/region-based allocation** — `arena` blocks for batch-allocate/batch-free patterns. Follow-up optimization. — Effort: Medium–Large (~3–7 days). — Depends on: none; alternative follow-up to the existing allocate/release + on exit model.
   - [ ] **Consider resource types with destructors** — `type ... drop`. Only revisit if `on exit` boilerplate or future heap-allocating types justify it. — Effort: Large (~1–2 weeks). — Depends on: none; alternative to `on exit` and the arena idea above.
 
@@ -876,8 +947,8 @@ Not registered — basic indentation and spacing rules
      (duplicated in `SemanticAnalyzer` and `OwnedAnalyzer`) overlaps with
      `expr_const_value` and has not been merged.
 
-   Integer `^` is **not** an item here: it is blocked by the runtime
-   representation defect in [T-005], not by the folder.
+   Integer `^` is no longer blocked: it folds via `fold_integer_pow` after the
+   runtime representation fix in [T-005].
 
    #### Cross-reference
    - `doc/ARCHITECTURE.md` §4.5.7a (typed folding, "Type coverage", "Still to be wired up")
@@ -2356,6 +2427,42 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
 ### [T-023] Function pointers and indirect `call` — Design Proposal
 
+**Status:** ✅ Implemented (December 2026) — Design A; two follow-ups remain open
+
+**Implemented:**
+
+- Grammar and AST: structural `fn (params) returns ret` type (with parameter
+  and return units) and explicit `call cb(args)` indirect calls.
+- IR: `IrType::Fn { params, ret }`, `Instruction::FnAddr`, and
+  `Instruction::CallIndirect` (print/parse/verify/round-trip).
+- Semantic analysis: `pointer to <fn>` resolves a single function or, when
+  overloaded, the candidate matching the expected function type; indirect calls
+  check argument count, types, units, and return unit; bare `cb(args)` is
+  rejected with a hint.
+- IR generation and interpreter: `pointer to` emits `FnAddr`, `call` emits
+  `CallIndirect`, and `Value::FnPtr(FuncRef)` dispatches internal and external
+  targets. A function pointer works in variables, parameters, returns, struct
+  fields, globals, and arrays; `--roundtrip` preserves it.
+- Tests: `tests/declarations/function_pointer_tests.rs` and the IR round-trip
+  suite; docs updated in `lale.md`, `ARCHITECTURE.md` §5.14,
+  `IR_SPECIFICATION.md`, and `ABI_SPECIFICATION.md`.
+
+**Resolved open points:**
+
+1. **Extern parameter types** — `import fn signature` accepts `fn (...)`
+   parameters and the IR carries the function type. The interpreter rejects a
+   callback-taking extern it does not emulate explicitly (unknown extern
+   error); a fixed callback allowlist is still future work.
+2. **Overload interaction** — `pointer to f` resolves an overloaded `f` by the
+   expected function type (variable annotation, assignment, return type,
+   struct field, array element, or parameter type). Without a context, the
+   ambiguity is reported with the candidate list.
+
+**Remaining open point:** a non-import `fn signature` forward declaration is
+not registered by semantic analysis, so `pointer to <forward signature>` is not
+supported; define the function before taking its address, matching the existing
+forward-call rule.
+
 #### 2.1 Goals
 
 - Take the address (`pointer to`) of a **named top-level Lale function** or an **`import fn` extern**.
@@ -2955,12 +3062,19 @@ Three points are **decided for 1.0.0**:
    data pointer (`ptr<i32>`) is **not** adopted. This is the one deliberate exception to
    ARCHITECTURE §5.14 "raw pointers only", documented there and in `doc/lale.md`.
 
-Two points remain **open**:
+Both formerly open points are **resolved in the implementation** (December 2026):
 
-1. **Extern parameter types** — how a `fn (...)` parameter is declared in `import fn
-signature` and validated against the fixed interpreter allowlist.
-2. **Overload interaction** — `pointer to f` when `f` is overloaded (see [T-007], function
-   overloading); overload resolution must also resolve the pointer-to target by signature.
+1. **Extern parameter types** — `import fn signature` accepts a `fn (...)`
+   parameter and the IR extern carries the `IrType::Fn` type. The interpreter
+   rejects callback-taking externs it does not emulate instead of silently
+   accepting them.
+2. **Overload interaction** — `pointer to f` resolves an overloaded `f` from the
+   expected function type; an untyped ambiguous target is a compile-time error
+   listing the candidates.
+
+One follow-up remains: a non-import `fn signature` forward declaration is not
+registered, so `pointer to <forward signature>` requires the definition to
+precede the address-of expression.
 
 ---
 

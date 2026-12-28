@@ -1362,3 +1362,161 @@ end fn
     analyzer.get_errors()
   );
 }
+
+// ==================== DERIVED SI UNITS (T-008, T-033) ====================
+
+#[test]
+fn test_derived_joule_aliases_to_base_and_newton_metre() {
+  let code = r#"
+var a as f64 in <J> = 1.0 <kg*m^2/s^2>
+var b as f64 in <kg*m^2/s^2> = 1.0 <J>
+var c as f64 in <N*m> = 1.0 <J>
+var d as f64 in <J> = 1.0 <N*m>
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "J, kg*m^2/s^2 and N*m must be the same quantity: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_derived_watt_aliases_to_volt_ampere() {
+  let code = r#"
+var p as f64 in <W> = 1.0 <V*A>
+var q as f64 in <V*A> = 1.0 <W>
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "W and V*A must be the same quantity: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_derived_hertz_aliases_to_inverse_second() {
+  let code = r#"
+var period as f64 in <s> = 2.0
+var f as f64 in <Hz> = 1.0 / period
+var g as f64 in <s^-1> = f
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "Hz and s^-1 must be the same quantity: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_derived_steradian_aliases_to_square_radian() {
+  let code = r#"
+var a as f64 in <sr> = 1.0 <rad^2>
+var b as f64 in <rad^2> = 1.0 <sr>
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "sr and rad^2 must be the same quantity: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_radian_is_a_distinct_dimension() {
+  let code = r#"var a as f64 in <rad> = 1.0 <m>"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    !analyzer.is_valid(),
+    "rad must remain a distinct angle dimension"
+  );
+  assert!(has_error_containing(&analyzer, "Unit mismatch"));
+}
+
+#[test]
+fn test_non_scale_one_units_are_not_aliased() {
+  for (declared, value) in [
+    ("L", "m^3"),
+    ("°C", "K"),
+    ("eV", "J"),
+    ("deg", "rad"),
+    ("arcmin", "rad"),
+  ] {
+    let code = format!("var x as f64 in <{declared}> = 1.0 <{value}>");
+    let analyzer = analyze_code(&code);
+    assert!(
+      !analyzer.is_valid(),
+      "{declared} must not alias {value}: {:?}",
+      analyzer.get_errors()
+    );
+    assert!(
+      has_error_containing(&analyzer, "Unit mismatch"),
+      "expected a unit mismatch for {declared} vs {value}: {:?}",
+      analyzer.get_errors()
+    );
+  }
+}
+
+// ==================== BUILT-IN abs UNITS AND TYPES (T-006) ====================
+
+#[test]
+fn test_builtin_abs_preserves_unit() {
+  let code = r#"
+fn check() returns nothing
+    var x as f64 in <m> = -5.0
+    var y as f64 in <m> = abs(x)
+    write y
+end fn
+
+check()
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "abs must preserve its argument's unit: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_builtin_abs_preserves_type() {
+  let code = r#"
+fn check() returns nothing
+    var x as i8 = -5
+    var y as i8 = abs(x)
+    write y
+end fn
+
+check()
+"#;
+  let analyzer = analyze_code(code);
+  assert!(
+    analyzer.is_valid(),
+    "abs must preserve its argument's type: {:?}",
+    analyzer.get_errors()
+  );
+}
+
+#[test]
+fn test_builtin_abs_rejects_non_numeric_argument() {
+  let code = r#"var y as i32 = abs("hello")"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(has_error_containing(
+    &analyzer,
+    "abs requires a numeric scalar"
+  ));
+}
+
+#[test]
+fn test_builtin_abs_rejects_wrong_arity() {
+  let code = r#"var y as i32 = abs()"#;
+  let analyzer = analyze_code(code);
+  assert!(!analyzer.is_valid());
+  assert!(has_error_containing(
+    &analyzer,
+    "abs expects 1 numeric argument"
+  ));
+}

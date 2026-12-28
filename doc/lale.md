@@ -2071,13 +2071,42 @@ The `pointer to` operator creates a pointer to any variable. The `unsafe value a
 
 5. **FFI (foreign function interface) compatibility**: Raw pointers map directly to C's `void*`, simplifying calls into C without type-conversion boilerplate.
 
-Function pointers are the one _planned_ exception to "raw pointers only" — a design proposal in `roadmap.md` §2, not yet implemented. If adopted, a function pointer would use the typed `fn (...)` form, not the raw `pointer` type, because an indirect `call` needs the parameter types that an opaque pointer cannot carry. See [ARCHITECTURE.md §5.14](ARCHITECTURE.md#514-raw-pointers-only).
+Function pointers are the one deliberate exception to "raw pointers only": a function pointer uses the typed `fn (...)` form, not the raw `pointer` type, because an indirect `call` needs the parameter types that an opaque pointer cannot carry. See [Function Pointers](#function-pointers) and [ARCHITECTURE.md §5.14](ARCHITECTURE.md#514-raw-pointers-only).
 
 ##### Type Tracking
 
 While the grammar has only raw pointers, the compiler internally tracks the underlying type of each pointer for validation. The `unsafe bitcast` operator makes bit reinterpretation explicit while allowing compile-time verification of bit-width compatibility.
 
 For detailed design rationale, see [ARCHITECTURE.md § 5.14 Raw Pointers Only](ARCHITECTURE.md#514-raw-pointers-only).
+
+#### Function Pointers
+
+A **function type** is written `fn (params) returns ret` and names a typed,
+non-capturing code pointer. Parameter and return units are part of the type:
+`fn (f64 in <m>) returns f64 in <s>`.
+
+```lale
+fn compare(a as i32, b as i32) returns i32
+    return a - b
+end fn
+
+var cb as fn (i32, i32) returns i32 = pointer to compare
+var inferred = pointer to compare
+var result as i32 = call cb(30, 12)
+```
+
+`pointer to <name>` yields the typed function pointer instead of a raw `pointer`
+when `<name>` is a Lale function or an `import fn signature` extern. A function
+pointer can be stored in a variable, parameter, return value, struct field, or
+array, and is called through the explicit `call cb(args)` form. The bare
+`cb(args)` spelling is rejected — it would read like a direct call and hide the
+indirection. Closures and anonymous functions are not supported; only addresses
+of named functions can be taken.
+
+Function pointers are safe to store globally: code pointers do not point at a
+stack frame. A function type is a type, not a value, and cannot be dereferenced
+with `value at`. Function pointers can be stored, passed, returned, and called;
+they cannot be compared or used with operators.
 
 #### Pointer Arithmetic
 
@@ -2129,13 +2158,17 @@ release buf                                   // Free the allocation
 Both keywords compile directly to the `__lale_malloc_u64` / `__lale_free_pointer` FFI hooks. These hooks are distinct from the stdlib's `__lale_malloc` function, which wraps C `malloc` for use from Lale code.
 The `on exit` keyword defers execution of a statement until the current scope exits, enabling automatic cleanup of allocations.
 
-The compiler checks that every `allocate` in a function has a matching `release` or `on exit release`
-on all paths. A compile-time warning is emitted if an allocation is never released:
+The compiler checks that every `allocate` in a function (and in a `test case`, which is a
+function-like scope) has a matching `release` or `on exit release` on every path. Branches
+are joined conservatively, so a release that runs only in one branch of an
+`if`/`when`/`match`/`switch` — or only inside a loop body that may run zero times — does
+not count. Module-level allocations are outside this per-function check. A compile-time
+warning is emitted if an allocation is not released on every code path:
 
 ```lale
 fn leaky() returns nothing
     var buf as pointer = allocate(1024)
-    // ⚠️ warning: 'buf' is allocated via allocate() but never released
+    // ⚠️ warning: 'buf' is allocated via allocate() but not released on every code path
 end fn
 ```
 
@@ -2146,6 +2179,11 @@ allocation also produces a warning:
 buf = allocate(2048)
 // ⚠️ warning: reassignment overwrites a previous allocate() without releasing it first
 ```
+
+Releasing the same pointer variable twice (explicitly or via a combination of `release`
+and `on exit release`) and dereferencing a pointer after an explicit `release` in the same
+function also produce warnings. These apply to any pointer variable, including a function
+parameter that was not allocated in the same function.
 
 #### Memory Safety
 
@@ -2218,8 +2256,8 @@ end fn                           // after return, `leaked` dangles
 
 > Raw `allocate`/`release` pointers get a compile-time _warning_ for obvious
 > double-`release` and use-after-`release` dereference. This is a warning, not
-> a guarantee — it is flow-insensitive and does not catch aliased or
-> inter-procedural misuse.
+> a guarantee — it follows straight-line paths and joins branches conservatively,
+> but it does not track pointer aliases or inter-procedural misuse.
 >
 > The `unsafe` keyword is just a label that marks dangerous operations so you
 > can search for them in your code. It does not mean the rest of your code is
@@ -2357,6 +2395,18 @@ Lale normalizes units for comparison. These are considered equivalent:
 
 - `kg*m^2/s^2` and `<kg>*<m/s>^2` (both represent Joules)
 - `m*s` and `s*m` (multiplication is commutative)
+
+Scale-1 SI derived units are recognized by name and normalize to their base
+units: `N` (newton), `J` (joule), `W` (watt), `Pa` (pascal), `Hz` (hertz), `V`
+(volt), `Ω` (ohm), `C` (coulomb), `F` (farad), `S` (siemens), `Wb` (weber), `T`
+(tesla), `H` (henry), `lm` (lumen), `lx` (lux), `Bq` (becquerel), `Gy` (gray),
+`Sv` (sievert), `kat` (katal), and `sr` (steradian, equal to `rad²`). So `J`,
+`kg⋅m²/s²`, and `N⋅m` are the same quantity, and `W` equals `V⋅A`.
+
+Display stays canonical — Lale does not auto-shorten a unit back to a derived
+name (see T-033 for why). `rad` is a distinct angle dimension, not
+`dimensionless`. Units with a non-1 scale factor or an offset (`L`, `Å`, `eV`,
+`°C`, `deg`, …) are **not** aliased, because the unit model is dimension-only.
 
 #### Unit Inference and No Unit Stripping (Design Decision)
 
@@ -2541,6 +2591,12 @@ uses the **Euclidean remainder**, which is always non-negative. For example,
 `-5 % 3` is `1` and `5 % -3` is `2`. This follows the mathematical convention
 that a remainder is never negative (useful for number theory and cyclic logic).
 
+`^` is exponentiation. With an integer base the result is an integer:
+`2 ^ 3` is `8`. A negative exponent traps (the result is not an integer), and
+overflow follows the checked/unchecked integer rule. With a floating-point base
+the result is a floating-point value, and an integer exponent is allowed
+(`x ^ 2`).
+
 Operands are scalars, or arrays for the operations listed in
 [Array Operations](#array-operations).
 
@@ -2650,6 +2706,45 @@ end fn
 
 write add(1, 2,)                           // trailing comma in arguments
 ```
+
+#### Function Overloading
+
+Two functions may share a name when their **full signatures** differ — the
+parameter types, arities, or units. The return type alone does not distinguish
+overloads, and two definitions with the same signature are a compile error.
+
+```lale
+fn describe(x as i32) returns i32
+    return x + 1 as i32
+end fn
+
+fn describe(x as f64) returns f64
+    return x + 0.5 as f64
+end fn
+
+fn shift(x as f64 in <m>) returns f64 in <m>
+    return x + 1.0 <m>
+end fn
+
+fn shift(x as f64 in <s>) returns f64 in <s>
+    return x + 2.0 <s>
+end fn
+```
+
+A call selects the overload by its argument types and units. Equivalent unit
+spellings (`<J>` and `<kg⋅m²/s²>`) are the same signature. A call with no
+matching overload is a compile error, and a call whose bare literal cannot
+choose between overloads is an ambiguity error — add an explicit conversion
+(`5 as i32`). `import fn` C externs are never overloaded: they keep their plain
+C name.
+
+#### Built-in `abs`
+
+`abs(x)` returns the absolute value of a numeric scalar (any integer or
+floating-point type). It preserves the argument's type and unit, and it traps on
+a signed minimum (`i8::MIN` … `i64::MIN`), because the positive value cannot be
+represented in the same type. A user-defined or imported function named `abs`
+shadows the built-in.
 
 #### Parameter Passing
 
@@ -3534,7 +3629,10 @@ end fn
 ##### Limitations
 
 1. **Variadic functions** — Functions with variable argument lists are not supported
-2. **Function pointers** — Callbacks and function pointers require wrapper functions
+2. **Function pointers** — Named Lale functions and `import fn signature` externs can be
+   addressed with `pointer to` and called through `call`. Callback-taking C APIs need a
+   trampoline in the AOT backend; the interpreter emulates only a fixed allowlist and
+   rejects other callback-taking externs explicitly.
 3. **Type safety** — C function correctness is the programmer's responsibility; Lale cannot verify C types at compile time
 
 ##### No Hidden Dependencies
