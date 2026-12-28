@@ -1,9 +1,9 @@
 # Silent Errors — Deep Audit
 
-- **Version:** 0.2.0
-- **Audit date:** 2026-11-21
+- **Version:** 0.3.1
+- **Audit date:** 2026-12-28
 - **Scope:** `src/` — patterns not caught by the `lale-validate` text-scanner.
-- **Complements:** `cargo run --bin lale-validate` (0 HIGH / 1 MEDIUM / 138 LOW).
+- **Complements:** `cargo run --bin lale-validate` (0 HIGH / 1 MEDIUM / 148 LOW).
 
 This audit targets the _semantic_ fallbacks that a text-scanner misses: silent
 default type fallbacks, `unwrap_or_default()` / `Default::default()` that hide
@@ -13,32 +13,309 @@ classified by the consequence of the silent fallthrough, not merely by the
 surface pattern. Several of the scanner's MEDIUM sites are reclassified below,
 so the two result sets overlap and must not be added together.
 
+The previous audit covered v0.2.0 (2026-11-21). Its findings and resolutions are
+preserved below as history; the v0.3.1 audit found that the v0.2.0 HIGH and all
+v0.2.0 MEDIUM fixes are still in place, while the three v0.2.0 LOW findings
+remain.
+
 ## Summary
 
-| Source                                 | HIGH | MEDIUM | LOW | Total |
-| -------------------------------------- | ---- | ------ | --- | ----- |
-| `lale-validate` text scanner (current) | 0    | 1      | 138 | 139   |
-| Deep audit at audit time               | 1    | 8      | 3   | 12    |
-| Deep audit current                     | 0    | 0      | 3   | 3     |
+| Source                                        | HIGH | MEDIUM | LOW | Total |
+| --------------------------------------------- | ---- | ------ | --- | ----- |
+| `lale-validate` text scanner (current)        | 0    | 1      | 148 | 149   |
+| Deep audit at audit time (v0.2.0, historical) | 1    | 8      | 3   | 12    |
+| Deep audit after v0.2.0 fixes (historical)    | 0    | 0      | 3   | 3     |
+| Deep audit current (v0.3.1)                   | 0    | 9      | 16  | 25    |
 
 The scanner and deep-audit rows overlap and must not be added together. The
-single remaining scanner MEDIUM is `src/main.rs:721`, the compiler's warning
-printer — not a fallback.
+single remaining scanner MEDIUM is `src/main.rs:836`, the compiler's warning
+printer — not a fallback. "Deep audit current" counts the three pre-existing
+LOW findings plus the new v0.3.1 findings in
+[Findings at v0.3.1](#findings-at-v031-2026-12-28).
 
-**Pattern counts across `src/`** (context only; not findings):
+**Pattern counts across `src/`** (context only; not findings; greps include unit
+tests and comments where noted):
 
-| Pattern             | Occurrences |
-| ------------------- | ----------- |
-| `unwrap_or_default` | 45          |
-| `Default::default`  | 1           |
-| `Err(_)`            | 39          |
-| `let _ =`           | 37          |
-| `.ok()`             | 0 calls     |
-| `todo!`             | 0           |
-| `unimplemented!`    | 8           |
-| `unreachable!`      | 33          |
+| Pattern             | Occurrences                                         |
+| ------------------- | --------------------------------------------------- |
+| `unwrap_or_default` | 53                                                  |
+| `Default::default`  | 1                                                   |
+| `Err(_)`            | 54                                                  |
+| `let _ =`           | 37                                                  |
+| `.ok()`             | 0 calls (4 textual matches are comments/docs)       |
+| `todo!`             | 0                                                   |
+| `unimplemented!`    | 12                                                  |
+| `unreachable!`      | 39 calls (40 textual matches: 39 calls + 1 comment) |
 
-## HIGH
+## Findings at v0.3.1 (2026-12-28)
+
+**HIGH:** none.
+
+### MEDIUM
+
+#### M1. Database failures are still downgraded to “not found” or empty results
+
+`SqliteSymbolManager` now `ice!`s on database errors in the lookup paths fixed
+in v0.2.0 (`lookup_function`, `lookup_type`, `lookup_var_symbol`,
+`get_symbol_table`), but many auxiliary methods and callers still turn a
+`rusqlite` error into a normal-looking absence or default:
+
+- `is_variable_defined` (`sqlite_symbol_management.rs:2205`, `:2220`, `:2240`,
+  `:2255`), `is_local_variable` (`:2924`), `is_parameter_in_current_function`
+  (`:2946`), `module_exists` (`:3069`), `is_module_parsed` (`:3082`), and
+  `is_module_analyzed` (`:3094`) use `query_row(...).unwrap_or(0)` /
+  `unwrap_or(false)` or `Err(_) => return false`. A database error makes an
+  existing symbol or module look absent, or makes a parsed/analyzed module look
+  unparsed.
+- `update_symbol_unit` (`:3000`) uses `execute(...).unwrap_or(0)`; the error
+  makes `rows_updated == 0`, so the code falls through to the **global-scope**
+  `UPDATE` and can update a different symbol’s unit.
+- `define_function` (`:1375-1380`) and `define_variable` (`:1490-1496`) map any
+  `stmt.execute` error to “already defined in this scope”, hiding the real
+  database failure.
+- `init_schema` (`:386-392`) prints `ERROR: Failed to initialize SQLite schema`
+  with `eprintln!` and continues; subsequent queries then fail with unrelated
+  errors.
+- Callers discard the `Result` from the symbol manager: `analyzer.rs:1345`,
+  `:1384`, `:1493`, `:2410`, `:2418`, `:3079`, `:3297`, `:5373`, `:6517`,
+  `:6962`, `:7209`, `:7250`, `:10841`, `:11736`, `:11763`, `:11793`,
+  `:14655`, `:16069`; `ir_gen.rs:1765`, `:3190`; and
+  `lexicon_effects.rs:403-408` (`matches!` treats an `Err` as “not an import”).
+  The consequences range from false “undefined variable/function/type”
+  diagnostics to skipped constant checks, empty function-scope tables, and
+  missed private/export visibility; a corrupted or failing database is still
+  indistinguishable from missing data.
+
+**Consequence:** a real database failure continues compilation with missing
+symbols or wrong-scope updates instead of crashing. This is the same class as
+the fixed v0.2.0 MEDIUM #3, but at auxiliary lookups and callers. **Severity:
+MEDIUM.**
+
+#### M2. `GetFieldPtr` prints a DEBUG line and yields a null pointer on a missing field
+
+`src/interpreter.rs:6956-6973`. When `field_value_and_size` is `None` (base is
+not a struct, the field index is out of range, or `type_size` fails), the
+handler executes:
+
+```rust
+eprintln!(
+  "[DEBUG GetFieldPtr] Struct '{}': no field at byte_offset={}",
+  struct_name, byte_offset
+);
+values.insert(*dst, Value::Pointer(0));
+```
+
+The sibling arms in the same `match` use `ice!`. A null pointer is inserted and
+execution continues; later loads/stores through it operate on the wrong memory.
+This is also a leftover debug print in production. **Severity: MEDIUM.**
+
+#### M3. `__lale_read_line` turns a stdin read error into an empty line
+
+`src/interpreter.rs:2693-2697`:
+
+```rust
+let mut input = String::new();
+if std::io::stdin().read_line(&mut input).is_err() {
+  input = String::new();
+}
+```
+
+An I/O failure is indistinguishable from end-of-file or an empty input line;
+the program receives `""` and continues. The extern should return `Err` with
+the I/O message. **Severity: MEDIUM.**
+
+#### M4. Unwind cleanup reuses a stale value when the reload fails
+
+`src/interpreter.rs:2975-2984` (`run_unwind_cleanup`): for a dynamic-array or
+lexicon cleanup entry, `load_value_at(...)` is matched with
+`Err(_) => entry.value.clone()`. If the stored descriptor cannot be reloaded,
+the stale captured snapshot is destroyed instead of reporting the corrupt
+cleanup entry; this can double-free or leak memory while already unwinding.
+**Severity: MEDIUM.**
+
+#### M5. Unknown binary-operator spellings become a different operator
+
+`src/ast/expr_parser.rs:138`, `:145`, `:150`, `:159`. The operator group matches
+use catch-all arms (`_ => BinaryOp::Eq`, `BinaryOp::Lt`, `BinaryOp::Add`,
+`BinaryOp::Mul`) instead of returning an error. The grammar currently supplies
+only the handled spellings, but any grammar addition or tokenizer drift
+silently miscompiles an expression (for example an unknown comparison spelling
+becomes `<`). The outer match already returns
+`Err("Unknown binary operator ...")` at `:167`; the inner arms should do the
+same. **Severity: MEDIUM.**
+
+#### M6. The IR text parser silently accepts malformed input
+
+`src/ir/parser.rs`:
+
+- `parse_module` (`:69-74`) enforces only the `; ir-version:` header; a missing
+  `; Module:` header leaves `module_name` empty.
+- `ConstBool` parsing (`:1545-1548`) does `val == "true"`, so any other token
+  (`"false"`, `"tru"`, `"1"`) is accepted; `"tru"` becomes `false`.
+- `parse_func_ref` (`:1631-1644`) turns an unresolved `@name` into
+  `FuncRef::External(name)`; a missed internal function becomes an external
+  call instead of a parse error.
+- Unknown leading linkage/modifier words are ignored in `parse_global`
+  (`:695-707`) and `start_function` (`:770-781`), silently choosing internal
+  linkage.
+- Trailing tokens after a global/instruction line are not rejected in the
+  production path: the `assert!(cursor.at_end())` checks exist only in tests
+  (`:1782`, `:1803`), and production line parsing does not enforce them.
+
+The round-trip for compiler-generated text remains lossless, but a malformed
+external IR document can be accepted as a plausible module rather than rejected
+(the IR is the AOT branch’s contract). **Severity: MEDIUM.**
+
+#### M7. Missing struct definitions silently produce empty payload and cleanup sets
+
+`src/ir_gen.rs:1182-1192` (`enum_variant_payload_fields`) and `:1366-1379`
+(`collect_text_allocas`) use
+`self.builder.module().struct_def(...).map(...).unwrap_or_default()`. Every enum
+variant and struct is registered with a `StructDef` (variant structs at
+`:17286-17328`), so a missing definition is an invariant violation:
+
+- `enum_variant_payload_fields` returns an empty payload field list, silently
+  skipping destructor/ownership handling for the variant’s owned fields.
+- `collect_text_allocas` returns no text pointers, so frame cleanup frees
+  nothing for that struct’s text fields.
+
+Both should be `ice!` rather than defaulting to “no fields”. **Severity:
+MEDIUM.**
+
+#### M8. Module resolver still falls back to a non-canonical path
+
+`src/semantic_analysis/module_resolver.rs:520-522` and `:561-562`:
+
+```rust
+let canonical_path = root_path
+  .canonicalize()
+  .unwrap_or_else(|_| root_path.to_path_buf());
+...
+let canonical_target = target_path.canonicalize().unwrap_or(target_path.clone());
+```
+
+Module identity, duplicate-dependency suppression, and the dependency order
+depend on canonical paths. The v0.2.0 MEDIUM #5 fixed the analyzer’s `use`
+path, but the graph builder still keeps the raw path on a canonicalisation
+error, so a failure can produce two identities for one file or a stale edge
+instead of an internal error. **Severity: MEDIUM.**
+
+#### M9. Reference-origin tracking treats a missing declared type as an empty type
+
+`src/semantic_analysis/analyzer.rs:8454-8456`:
+
+```rust
+let declared = target_declared_type.clone().unwrap_or_default();
+self.track_reference_origin_from_value(target_name, &assign.value, &declared);
+```
+
+An empty type fails the `is_reference_typed_str` test inside
+`track_reference_origin_from_value` and clears the tracked origin, weakening
+reference-origin/freeze tracking for that assignment. The missing declared type
+should be an error/`ice!`, not an empty string. **Severity: MEDIUM.**
+
+### LOW (new in v0.3.1 — items 4–16)
+
+#### 4. Missing type layout renders `"?"` in output
+
+`src/ir_gen.rs:18608-18610` (`generate_struct_json`) and `:18792-18794`
+(composite value formatting) emit `const_string("?")` when
+`type_layouts`/`struct_def` does not contain the type. This is output/display
+only, but a wrong layout silently produces `?` instead of a diagnostic.
+
+#### 5. Exit-path walkers skip several constructs
+
+`src/exit_paths.rs:233`, `:261`, `:363`, `:448` use `_ => {}` and the statement
+list around `:535-560` treats constructs such as `Switch`, `UnsafeDecl`,
+`LexiconAssign`/`LexiconRemove`, `TestSuite`, and `Match` as empty. Transitive
+exit paths inside them are silently missed; the report is diagnostic-only but
+incomplete.
+
+#### 6. IR verifier ignores instructions outside its checked set
+
+`src/ir/verifier.rs:464-466` has a catch-all `_ => { /* Other instructions are
+ generally type-safe by construction */ }`. The verifier checks only a subset of
+instructions (and `Call` is not type-checked), so malformed IR for any other
+instruction silently passes verification.
+
+#### 7. AST builder silently drops extra range expressions and empty `then` branches
+
+`src/ast/builder.rs:2131-2134`: a fourth or later `expression` in `build_range`
+hits `_ => {}` and is discarded while `expr_count` increments. `:1579`:
+`branches.first().cloned().unwrap_or_default()` supplies an empty `then` branch
+when the condition list exists but the branch list is empty. Both hide malformed
+source shape instead of reporting a builder error.
+
+#### 8. Stored-constant parsing turns a corrupt row into “not constant”
+
+`src/semantic_analysis/const_value.rs:113-124` (`ConstValue::from_db`) returns
+`None` on an unknown tag or a failed numeric parse. A corrupted `const_value`
+row therefore looks like a perfectly ordinary “not constant” variable, losing
+constant folding and its safety checks.
+
+#### 9. A huge extent silently becomes an unknown unit
+
+`src/semantic_analysis/unit_computer.rs:484-487`: `i64::try_from(extent)` maps
+`Err(_)` to `ExprUnit::Unknown`. An extent larger than `i64::MAX` makes a
+computed unit silently disappear from diagnostics and `debug` output rather than
+being reported.
+
+#### 10. The `read` extern discards memory-store errors
+
+`src/interpreter.rs:2449` and `:2465` iterate over bytes read from stdin or a
+file handle and do `let _ = mem.store(...)`. If a store fails, the number of
+bytes read is still returned as if the buffer was filled. (`MemoryManager::store`
+normally creates regions, so this is defensive, but it hides a failed write.)
+
+#### 11. Lexicon insertion treats every copy/planning error as ordinary failure
+
+`src/interpreter.rs:4157`, `:4184`, `:4211`. The code maps all `Err`s from
+`lexicon_copy_value_typed`, `deep_copy_value`, and `planned_entries_capacity` to
+`Ok(false)`. LDP-0005 §2.2 specifies failed allocation as an ordinary insertion
+failure; other errors (invalid descriptor/type, arithmetic overflow) become
+indistinguishable from a normal “could not insert” result.
+
+#### 12. `LALE_LOG_LEVEL` treats a non-Unicode value as unset
+
+`src/interpreter.rs:2209`: `std::env::var("LALE_LOG_LEVEL").unwrap_or_default()`
+maps both “not set” and “set but not valid Unicode” to `""`, which selects the
+default `log` level. The function comment says anything else is an error.
+
+#### 13. The Mach clock ignores `mach_timebase_info` failure
+
+`src/interpreter.rs:2172-2175`: the return code of `mach_timebase_info(&mut
+info)` is ignored. If it fails, `numer` and `denom` stay zero, causing a
+division-by-zero panic in the `u128` expression instead of an `Err` (the
+interpreter extern path at `:2785` does check the return code).
+
+#### 14. Lexicon effect summaries default missing callees/roots to “no effects”
+
+`src/semantic_analysis/lexicon_effects.rs:470-479`: a call edge whose callee is
+neither in `summaries` nor an import is skipped (`continue`), and `:556` returns
+`summaries.get(root).cloned().unwrap_or_default()`. A missing summary is treated
+as no mutations/replacements instead of the conservative unknown summary,
+potentially missing frozen/traversal diagnostics.
+
+#### 15. Empty type-string defaults suppress downstream analyzer checks
+
+`src/semantic_analysis/analyzer.rs`: `effective_path_type(path).unwrap_or_default()`
+(`:3562`), `lookup_var_type(global).unwrap_or_default()` (`:3712`), similar
+defaults at `:4047`, `:8540`, `:12306`, and
+`dynamic_array_element_type(...).unwrap_or_default()` (`:13078-13079`). An empty
+string makes guards such as `!type.is_empty()` false and makes `lookup_type("")`
+return `None`; checks such as the private-field check at `:8540` and the
+traversal-write check at `:3562` are skipped instead of reporting the unresolved
+type.
+
+#### 16. Stdlib signature loading skips unreadable files
+
+`src/semantic_analysis/analyzer.rs:15543`:
+`if let Ok(stdlib_source) = fs::read_to_string(stdlib_path)` silently skips the
+file (and its dependency chain) on a read/permission error. This helper path
+(`analyze_ast_with_stdlib`) then analyzes user code without the expected stdlib
+signatures; a missing file is already skipped silently at `:15538` as well.
+
+## Historical HIGH finding (v0.2.0 — resolved)
 
 ### The interpreter downgraded instruction errors to warnings and continued (fixed)
 
@@ -118,9 +395,10 @@ Two further silent fallbacks in the same function have the same consequence:
 Recommendation: option 1, with option 2 as an interim if option 1 is too large
 for one change. Option 1 was chosen and implemented (see the resolution above).
 
-## MEDIUM
+## Historical MEDIUM findings (v0.2.0 — all resolved)
 
-**Resolution (2026-11-21).** All eight findings were fixed. The descriptions
+**Resolution (2026-11-21).** All eight findings were fixed. (Line numbers in
+this historical section refer to v0.2.0.) The descriptions
 below record the audit-time behaviour; each site now fails loudly instead of
 defaulting or continuing:
 
@@ -228,11 +506,11 @@ these arms are defensive; if one is ever reached, code generation silently
 builds a wrongly typed array instead of crashing. Under the project's
 “incomplete code crashes” rule they should be `ice!` / `unreachable!`.
 
-## LOW
+## Pre-existing LOW findings (v0.2.0 — items 1–3, still present)
 
 ### 1. `lookup_expr_unit` maps `Unknown` and `Unitless` to the same empty string
 
-`src/ir_gen.rs` `:2794`–`:2813`. The `match` returns a unit string for
+`src/ir_gen.rs` `:3368`–`:3372`. The `match` returns a unit string for
 `ExprUnit::Unit` and `String::new()` for both `Unitless` and `Unknown`. This is
 display-only (`debug` output) and the shape-map limitation is documented in the
 code, but the distinction between “no unit” and “unit could not be determined”
@@ -240,72 +518,89 @@ is lost.
 
 ### 2. `expr_to_string` drops unary operators other than `Neg` and `Not`
 
-`src/semantic_analysis/expression_analysis.rs` `:83`–`:88`. The operator prefix
+`src/semantic_analysis/expression_analysis.rs` `:84`–`:92`. The operator prefix
 is `""` for every other unary operator, so an expression written `ref to xs` is
 rendered as `xs` in diagnostics. Diagnostic text only; no semantic effect.
 
 ### 3. A future suite-level declaration kind would be skipped silently
 
-`src/ir_gen.rs` `:3895`–`:3912`. The suite-declaration loop handles `VarDef` and
-`FnDef` and ignores everything else with `_ => {}`. That is currently
-unreachable because the grammar admits only `var`/`fn` as suite declarations,
-but adding another declaration kind later would drop it without a diagnostic.
+`src/ir_gen.rs` `:4577`–`:4592` (`_ => {}` at `:4592`). The suite-declaration
+loop handles `VarDef` and `FnDef` and ignores everything else with `_ => {}`.
+That is currently unreachable because the grammar admits only `var`/`fn` as
+suite declarations, but adding another declaration kind later would drop it
+without a diagnostic.
 
 ## Intentional crashes (`todo!` / `unimplemented!` / `unreachable!`)
 
 These are LOUD by design and are listed only to show remaining incomplete work,
-**not** as silent errors. Total: **41** (0 `todo!`, 8 `unimplemented!`, 33
-`unreachable!`).
+**not** as silent errors. Total: **51** (0 `todo!`, 12 `unimplemented!`, 39
+`unreachable!` macro calls; 40 textual matches including one comment).
 
-### `unimplemented!` — 8 (all in `src/ast/visitor.rs`, default trait methods)
+### `unimplemented!` — 12 (all in `src/ast/visitor.rs`, default trait methods)
 
-- `src/ast/visitor.rs:223` — `visit_move_on`.
-- `src/ast/visitor.rs:228` — `visit_missing_code`.
-- `src/ast/visitor.rs:233` — `visit_release` — must return `T`.
-- `src/ast/visitor.rs:238` — `visit_on_exit` — must return `T`.
-- `src/ast/visitor.rs:250` — `visit_test_suite`.
-- `src/ast/visitor.rs:257` — `visit_test_case`.
-- `src/ast/visitor.rs:262` — `visit_allocate` — must return `T`.
-- `src/ast/visitor.rs:277` — `visit_match` — must return `T`.
+- `src/ast/visitor.rs:198` — `visit_lexicon_assign`.
+- `src/ast/visitor.rs:204` — `visit_lexicon_remove`.
+- `src/ast/visitor.rs:239` — `visit_move_on`.
+- `src/ast/visitor.rs:244` — `visit_missing_code`.
+- `src/ast/visitor.rs:249` — `visit_release` — must return `T`.
+- `src/ast/visitor.rs:254` — `visit_on_exit` — must return `T`.
+- `src/ast/visitor.rs:266` — `visit_test_suite`.
+- `src/ast/visitor.rs:273` — `visit_test_case`.
+- `src/ast/visitor.rs:278` — `visit_allocate` — must return `T`.
+- `src/ast/visitor.rs:293` — `visit_match` — must return `T`.
+- `src/ast/visitor.rs:407` — `visit_lexicon_literal`.
+- `src/ast/visitor.rs:413` — `visit_key_in`.
 
-### `unreachable!` — 33
+### `unreachable!` — 39 macro calls
 
-`src/interpreter.rs` (13):
+`src/interpreter.rs` (11):
 
-- `:208`, `:231` — `alloc_log` / `dealloc_log` — alignment 8 is always valid.
-- `:3698`, `:3727` — checked arithmetic — non-signed-integer type.
-- `:3743` — unsigned negation is not a valid Lale operation.
-- `:3786`, `:3790`, `:3796`, `:3800`, `:3804` — checked arithmetic — expected
-  integer operand / non-integer type.
-- `:3813`, `:3817` — checked negation — expected integer operand / non-signed
+- `:6051`, `:6080` — checked arithmetic — non-signed / non-unsigned integer
   type.
-- `:5470` — `CallVoid` with a non-external function.
+- `:6096` — unsigned negation is not a valid Lale operation.
+- `:6139`, `:6143`, `:6149`, `:6153`, `:6157` — checked arithmetic — expected
+  integer operand / non-integer type.
+- `:6166`, `:6170` — checked negation — expected integer operand / non-signed
+  type.
+- `:8252` — `CallVoid` with a non-external function.
 
 `src/ir/parser.rs` (4):
 
-- `:1005` — `parse_value_instruction` — unknown instruction tag.
-- `:1382`, `:1391`, `:1407` — binary / unary / conversion — unknown op.
+- `:1016` — `parse_value_instruction` — unknown instruction tag.
+- `:1503`, `:1512`, `:1528` — binary / unary / conversion — unknown op.
 
-`src/ir_gen.rs` (5):
+`src/lexicon.rs` (6):
 
-- `:1739` — `eval_const` — unknown boolean operator.
-- `:3062` — `load_stdlib_into_module` — `StdlibLevel::None` unexpected.
-- `:9252` — array introspection member checked above.
-- `:9796` — scalar cross product reached IR generation; semantic analysis gates
+- `:591` — indexed insertion must have an existing index when no rebuild is
+  planned.
+- `:621` — removed slot must exist in the index.
+- `:642` — a lexicon with `live > SMALL_LIMIT` must have an index.
+- `:776`, `:801`, `:820` — lexicon slot index exceeds the `u32` encoding.
+
+`src/ir_gen.rs` (6):
+
+- `:2000` — unknown boolean operator in `eval_const`.
+- `:3678` — `load_stdlib_into_module` — `StdlibLevel::None` unexpected.
+- `:12407` — array introspection member checked above.
+- `:12900` — `⊘` is array-only; semantic analysis gates scalar operands.
+- `:12937` — scalar cross product reached IR generation; semantic analysis gates
   it.
-- `:11518` — type-query / pointer ops handled by `generate_unary_expr`.
+- `:14696` — type-query / pointer ops handled by `generate_unary_expr`.
 
 `src/semantic_analysis/analyzer.rs` (8):
 
-- `:2084` — `validate_literal_range` — unknown unsigned type.
-- `:2572` — binary result-type selection — unhandled operator/type combination.
-- `:11906`, `:11918`, `:11929`, `:11945`, `:11969`, `:11980` — unevaluable
+- `:2452`, `:2949` — type/operator arm expected not to be reached.
+- `:16253`, `:16265`, `:16276`, `:16292`, `:16316`, `:16327` — unevaluable
   `#if` / `#when` / `#match` / `#switch` conditions reaching IR generation.
 
 `src/semantic_analysis/const_eval.rs` (3):
 
-- `:354`, `:365`, `:377` — only `Div` / `Rem` (or `Add` / `Sub` / `Mul`) reach
+- `:571`, `:582`, `:594` — only `Div` / `Rem` (or `Add` / `Sub` / `Mul`) reach
   these arms.
+
+`src/semantic_analysis/type_compatibility.rs` (1):
+
+- `:444` — a lexicon `TypeName` with a value type must carry a key type.
 
 ## `.unwrap()` / `.expect()` outside tests
 
@@ -313,58 +608,69 @@ These are LOUD by design and are listed only to show remaining incomplete work,
   `clippy::expect_used` in non-test code via `#![cfg_attr(not(test), deny(…))]`
   (`:13`–`:14`). Every non-test `.unwrap()` / `.expect()` in the library is
   covered by a scoped allow with a documented reason:
-  - `src/interpreter.rs` — `log.lock().expect("mutex poisoned")` (thread-local
-    mutex poisoning), inline-allowed at each site.
+  - `src/interpreter.rs` — `log.lock().expect("mutex poisoned")` / similar
+    thread-local mutex poisoning, inline-allowed at each site.
   - `src/ir/builder.rs`, `src/ir/function.rs` — “Invariant: …” `.expect()` on
     builder/function invariants.
-  - `src/ir_gen.rs:12606` — `.unwrap()` guarded by `len() == 1`, with
+  - `src/ir_gen.rs:15762` — `.unwrap()` guarded by `len() == 1`, with
     `#[allow(clippy::unwrap_used)]`.
+  - `src/semantic_analysis/module_resolver.rs:243` — `.unwrap()` guarded by
+    `position()` on a value already found in `rec_stack`.
   - `src/semantic_analysis/sqlite_symbol_management.rs` —
     `.prepare_cached(…).expect("Failed to prepare …")` and
     `.execute(…).expect("…")`, each method carrying
     `#[allow(clippy::expect_used)]` (“panic indicates corruption”).
 - **Binary crate** `src/main.rs` is a _separate_ crate not covered by the
   library's deny and contains two `.expect()` calls with no individual allow:
-  - `src/main.rs:581` — `compilation_order().expect("No cycles (already checked)")`.
-  - `src/main.rs:658` — `graph.get(module_id).expect("Module exists")`.
+  - `src/main.rs:661` — `compilation_order().expect("No cycles (already checked)")`.
+  - `src/main.rs:743` — `graph.get(module_id).expect("Module exists")`.
 
   Both crash loudly with a documented reason, so they are not silent fallbacks —
   but they sit outside the crate-wide deny scope, which is worth noting.
 
 ## Notes
 
-- The previous audit's only remaining finding — `define_symbol` discarding the
-  real database error — is **resolved**. `define_symbol` now propagates the
-  underlying error.
-- The two hex parses (`analyzer.rs`, `unit_analysis/mod.rs`) now spell the
-  `Option` out instead of using `.ok()`, with a scoped
-  `#[allow(clippy::manual_ok_err)]` explaining why. The parse cannot fail (the
-  grammar validates the literal), so `None` remains the documented contract.
-- At audit time, the scanner's 11 MEDIUM patterns reconciled as follows: one
-  silent `unwrap_or`, three `.ok()` discards, and seven `eprintln!` warnings
-  (one of which, `src/main.rs:721`, is the warning printer). All but the printer
-  have been removed.
-- The scanner's 138 LOW patterns are mostly informational: the parser builders'
-  `content_location.unwrap_or(fallback_location)` and similar lookups preserve
-  the contract that a fallback location is acceptable. They were reviewed by
-  category rather than individually.
-- The 37 `let _ =` sites are dominated by IR-builder calls whose value is
-  genuinely unused (for example `call_named("write", …)`), plus two intentional
-  database bootstrap discards documented in `sqlite_symbol_management.rs`.
-- The `if let Err(e) = self.symbols.define_function(…) { self.add_error(…) }`
-  sites throughout `analyzer.rs` were re-checked: every one reports before
-  continuing. No bare `return;` was found that skips a validation without a
-  prior `add_error`; the `return;` sites are guard clauses (built-ins handled
-  elsewhere, non-array types, non-literal values checked at run time,
-  non-shared storage) or follow a diagnostic.
-- The 149 wildcard `_ =>` arms were triaged. All but the ones listed above are
-  predicate contracts (`_ => None`, `_ => false`) or “nothing to do” arms in
-  destroy/clear/collect helpers, which are correct by definition.
-- No `todo!` macros remain in `src/`. Remaining incomplete work is expressed as
-  `unimplemented!` (visitor trait defaults) and `unreachable!` (defensive
-  invariants).
-- The HIGH finding and all eight MEDIUM findings were fixed in the same session.
-  The scanner baseline moved from 0 HIGH / 11 MEDIUM / 139 LOW to
-  0 HIGH / 1 MEDIUM / 138 LOW; the remaining MEDIUM is the compiler's warning
-  printer (`src/main.rs:721`), not a fallback. The deep-audit state is now
-  0 HIGH / 0 MEDIUM / 3 LOW.
+- **Previous findings:** the v0.2.0 HIGH finding and all eight v0.2.0 MEDIUM
+  findings remain fixed; their historical descriptions are retained above. The
+  three v0.2.0 LOW findings are still present (line numbers updated above) and
+  are included in the current LOW total.
+- **Scanner counts:** `lale-validate` reports 0 HIGH / 1 MEDIUM / 148 LOW. The
+  single MEDIUM is `src/main.rs:836` (the warning printer), not a fallback. LOW
+  rose from 138 to 148 (133 silent `unwrap_or` + 15 `let _ =`), reflecting new
+  code (lexicon, dynamic arrays, platform modules) rather than a regression in
+  the previously reviewed categories.
+- **`.ok()`:** 0 calls. The four textual matches are scanner
+  documentation/comments (`src/bin/validate.rs`) and the documented hex-parse
+  `Option` spellings (`src/unit_analysis/mod.rs:105`,
+  `src/semantic_analysis/analyzer.rs:530`).
+- **`unwrap_or_default()` (53):** reviewed by category. Benign fallbacks include
+  comment/doc-node content, fallback source locations, display column widths,
+  path/label fallbacks, and genuinely optional lookups. The non-benign sites
+  are covered by M1, M8, M9 and LOW #8–#9, #14–#15; the
+  `get_all_symbol_tables().unwrap_or_default()` callers are the most significant
+  group.
+- **`let _ =` (37; scanner flags 15):** dominated by IR-builder calls whose value
+  is genuinely unused (`call_named("write", …)`), diagnostic writes, and
+  documented best-effort database bootstrap/migrations
+  (`sqlite_symbol_management.rs:446-451`, `:2050`, `:2070`). The interpreter
+  `read` byte-store discards are LOW #10.
+- **Wildcard arms:** 566 `_ =>` occurrences across `src/` (grep count, includes
+  unit tests). They were triaged; the meaningful silent skips are covered by
+  M5–M8 and LOW #5–#7 and #14. The rest are predicate contracts (`_ => None`,
+  `_ => false`) or “nothing to do” arms in destroy/clear/collect helpers.
+- **Database bootstrap/migrations:** `sqlite_symbol_management.rs:446-451`
+  (`migrate_schema`) and `:2050`/`:2070` (type-field persistence) use
+  intentional best-effort discards documented in code; genuine migration
+  failures are not distinguished from the expected “duplicate column” errors.
+  This is noted here rather than counted as a separate finding.
+- **Stdlib cache:** `src/stdlib_cache.rs` deliberately treats every cache
+  read/parse/key failure as a cache miss and rebuilds the prelude (documented
+  optimisation at the file header); this is not a silent fallback.
+- **Round-trip:** `src/ir/printer.rs` is exhaustive over instructions, constants,
+  and types and uses `ice!`; `src/ir/parser.rs` returns `Err` for unknown
+  opcodes and malformed constants, but has the acceptance gaps in M6.
+- **`todo!`:** 0. Remaining incomplete work is expressed as `unimplemented!`
+  (12 visitor trait defaults) and `unreachable!` (39 defensive invariants).
+- **v0.2.0 history:** the HIGH finding and all eight MEDIUM findings were fixed
+  in the 2026-11-21 session; the scanner baseline then moved from
+  0 HIGH / 11 MEDIUM / 139 LOW to 0 HIGH / 1 MEDIUM / 138 LOW.
