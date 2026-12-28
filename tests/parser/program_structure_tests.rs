@@ -374,3 +374,16 @@ fn test_program_leading_newline() {
   let result = LaleParser::parse(Rule::program, code);
   assert!(result.is_ok());
 }
+
+#[test]
+fn test_use_import_list_allows_trailing_comma() {
+  for code in [
+    "use a, b, from local.math",
+    "use a, from local.math",
+    "use a, b from local.math",
+    "use all from std.full",
+  ] {
+    let result = LaleParser::parse(Rule::program, code);
+    assert!(result.is_ok(), "should parse: {code}");
+  }
+}

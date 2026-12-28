@@ -343,3 +343,45 @@ fn test_sqlite_module_path_distinct_across_imports() {
     let _ = &symbol.module_path; // Verify field exists
   }
 }
+
+#[test]
+fn test_redefining_type_with_fields_replaces_fields() {
+  // T-011: re-registering a type (e.g. `text`, pre-registered in Rust and
+  // defined again in builtins.lale) must keep the type row and replace its
+  // child rows, rather than leaving orphaned/stale fields behind.
+  use lale::ast::SourceLocation;
+  use lale::semantic_analysis::SqliteSymbolManager;
+
+  let mut manager = SqliteSymbolManager::new();
+  manager.register_module("test.lale", "");
+  manager.set_module_path("test.lale".to_string());
+  let location = SourceLocation {
+    line: 1,
+    col: 1,
+    start_pos: 0,
+    end_pos: 0,
+    source_file: "test.lale".to_string(),
+  };
+
+  manager.define_type_with_fields(
+    "Thing",
+    location.clone(),
+    vec![
+      ("a".to_string(), "i32".to_string(), None, false, false),
+      ("b".to_string(), "f64".to_string(), None, false, false),
+    ],
+  );
+  let first = manager.lookup_type("Thing").expect("type registered");
+  assert_eq!(first.fields.len(), 2);
+
+  manager.define_type_with_fields(
+    "Thing",
+    location,
+    vec![("c".to_string(), "u64".to_string(), None, false, false)],
+  );
+  let second = manager
+    .lookup_type("Thing")
+    .expect("type still present after re-registration");
+  assert_eq!(second.fields.len(), 1, "old fields must be removed");
+  assert_eq!(second.fields[0].0, "c");
+}

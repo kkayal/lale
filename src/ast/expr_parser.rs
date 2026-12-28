@@ -953,7 +953,7 @@ fn build_unit(pair: Pair<Rule>) -> Unit {
 pub fn build_fn_call(pair: Pair<Rule>) -> Result<FnCall, String> {
   let location = location_from_pair(&pair);
   let mut leading = Vec::new();
-  let mut trailing = None;
+  let mut trailing = Vec::new();
   let mut inline_comments = Vec::new();
   let mut target: Option<Spanned<Vec<String>>> = None;
   let mut arguments = Vec::new();
@@ -1032,10 +1032,14 @@ pub fn build_fn_call(pair: Pair<Rule>) -> Result<FnCall, String> {
 
   // The last inline comment (if any, and if it came after an expression) should be trailing
   if last_was_expr && !inline_comments.is_empty() {
-    trailing = inline_comments.pop();
+    if let Some(comment) = inline_comments.pop() {
+      trailing.push(comment);
+    }
   } else if !inline_comments.is_empty() {
     // Check if the very last item we processed was a comment - make it trailing
-    trailing = inline_comments.pop();
+    if let Some(comment) = inline_comments.pop() {
+      trailing.push(comment);
+    }
   }
 
   Ok(FnCall {

@@ -14,12 +14,12 @@ convenience only and may change.
 2. ✅ ~~Comment representation decision~~ — Small (~0.5 d)
 3. ✅ ~~Euclidean remainder for negative operands~~ — Small (~0.5 d)
 4. `abs` of a signed minimum — Small (~0.5–1 d)
-5. Symbol table oddities (FK fix) — Small (~0.5–1 d)
-6. Multiple trailing comments — Small (~0.5–1 d) — _after #2_
+5. ✅ ~~Symbol table oddities (FK fix)~~ — Small (~0.5–1 d)
+6. ✅ ~~Multiple trailing comments~~ — Small (~0.5–1 d) — _after #2_
 7. Compile-time `allocate`/`release` pairing lint — Small (~1 d)
 8. LSP code actions — Small (~1–2 d)
 9. ✅ ~~Nested field-assignment target diagnostics~~ — Small (~0.5–1 d) — [T-048]
-10. A failing `assert` aborts with an interpreter error instead of its message — Small (~0.5 d) — [T-053]
+10. ✅ ~~A failing `assert` aborts with an interpreter error instead of its message~~ — Small (~0.5 d) — [T-053]
 11. ✅ ~~An enum payload that is a struct with more than one `text` leaks all but the first~~ — Small (~0.5–1 d) — [T-054]
 12. ✅ ~~Struct-field assignment aliases a stored value and leaks the old field~~ — Small (~0.5–1 d) — [T-055]
 13. `pointer to` behind `unsafe` — Small–Medium (~1–2 d)
@@ -44,7 +44,7 @@ convenience only and may change.
 32. AOT materialises values in canonical little-endian — Small (~0.5–1 d) — _once AOT exists_
 33. Review error reporting pipeline — Large (~1–2 w)
 34. Resource types with destructors — Large (~1–2 w)
-35. Repeat deep silent-errors audit — Medium (~2–3 d) — _after #33 (soft)_
+35. ✅ ~~Repeat deep silent-errors audit~~ — Medium (~2–3 d) — _after #33 (soft)
 36. ✅ ~~Module-level constants: both array forms fold~~ — [T-050]
 37. ✅ ~~Stale bounds-check and implementation-status documentation~~ — Small (~0.5 d) — [T-051]
 38. ✅ ~~Assigning a non-optional value to an optional scalar silently clears it~~ — Small (~0.5–1 d) — [T-056] — **1.0.0 gate**
@@ -504,11 +504,11 @@ None. Overlaps Additional stdlib functions [T-001].
 
    None — foundational.
 
-2. **[T-011] Symbol table oddities** 🟡 Partial (reopened Aug 2026)
+2. **[T-011] Symbol table oddities** ✅ Resolved
 
    #### Status
 
-   🟡 Partial — 4 issues resolved; 1 new issue found during UTF-8 Phase 1.
+   ✅ Resolved — 5 issues resolved; the FK issue found during UTF-8 Phase 1 is fixed.
 
    #### Issues Resolved
    1. `text` now shows as `TypeDef` instead of `Function` with `→ __lale_type_def` sentinel. Added `SymbolKind::TypeDef` variant to properly separate type definitions from functions. Removed the `__lale_type_def` sentinel hack.
@@ -517,11 +517,11 @@ None. Overlaps Additional stdlib functions [T-001].
    4. Schema normalization reviewed — the `variables` table's denormalization (storing globals, locals, and parameters together) is acceptable technical debt for query simplicity.
 
    #### Remaining
-   - **`define_type_with_fields` `INSERT OR REPLACE` breaks the `type_defs` → `type_def_fields` foreign key.** Re-registering a type (e.g. `text`, pre-registered in Rust and again in `builtins.lale`) deletes the `type_defs` row while `type_def_fields` still references it, causing `lookup_type("text")` to intermittently return `None`. Worked around during UTF-8 Phase 1 with `text` special-cases in type/unit resolution; a proper fix (delete child rows first, or `ON DELETE CASCADE`) would let those special-cases be removed.
+   - **`define_type_with_fields` `INSERT OR REPLACE` broke the `type_defs` → `type_def_fields` foreign key.** Re-registering a type (e.g. `text`, pre-registered in Rust and again in `builtins.lale`) deleted the `type_defs` row while `type_def_fields` still referenced it, causing `lookup_type("text")` to intermittently return `None`. Fixed: `define_type_with_fields` now updates the existing `type_defs` row (`UPDATE`, else `INSERT`), deletes the previous `type_def_fields` rows explicitly, and inserts the new fields in order — no `INSERT OR REPLACE`, no upsert, and no `ON DELETE CASCADE`, matching LDP-0010's principle (§2.1, R2). The `text`/`binary` type/unit resolution special-cases are no longer needed and were removed.
 
    #### Effort
 
-   Small (~0.5–1 day) — delete child rows first (or `ON DELETE CASCADE`) and remove the `text` special-cases.
+   Done — explicit child-row replacement plus a regression test for re-registering a type with fields.
 
    #### Depends on
 
@@ -767,7 +767,7 @@ Not registered — basic indentation and spacing rules
 
    #### Status
 
-   🟡 Scheduled (August 2026) — follow-up to the statement/comment relationship work
+   ✅ Done — `AttachedComments.trailing` is now `Vec<AttachedComment>`.
 
    #### Problem
 
@@ -776,11 +776,13 @@ Not registered — basic indentation and spacing rules
    multiple trailing comments. Standalone comments are already preserved as
    first-class nodes; multiple _trailing_ comments are the remaining gap.
 
-   #### Proposed fix
+   #### Resolution
 
-   Change `trailing: Option<AttachedComment>` to `Vec<AttachedComment>`, update
-   `extract_comments` to collect all trailing comments in source order, and
-   update every `print_attached_comments` / consumer call site.
+   Changed `trailing` to `Vec<AttachedComment>`, updated `extract_comments` to
+   collect every trailing comment in source order, and updated the printer,
+   `build_fn_call`, and consumers. Covered by
+   `multiple_trailing_comments_preserve_source_order` in
+   `tests/parser/comment_attachment_tests.rs`.
 
    #### Effort
 
@@ -809,28 +811,28 @@ Not registered — basic indentation and spacing rules
    - Fixed the grammar so a leading comment before the _first_ top-level statement attaches as `leading` (the `program` rule's leading `os_ln` no longer swallows it) — `src/grammar/lale.pest`.
    - Added `tests/comment_attachment_tests.rs` covering leading, trailing, and standalone placement (including multiple leading comments and `///` docs).
 
-4. **[T-018] Repeat the deep silent-errors audit (current for 0.2.0)**
+4. **[T-018] Repeat the deep silent-errors audit (current for 0.3.1)**
 
    #### Status
 
-   🟡 Current for 0.2.0 — repeat at the next release boundary
+   ✅ Done (2026-12-28) — audited for 0.3.1; all findings fixed
 
    #### Source
 
-   `doc/silent_errors_audit.md` (version 0.2.0, audit date 2026-11-21) matches
-   `Cargo.toml` (`version = "0.2.0"`)
+   `doc/silent_errors_audit.md` (version 0.3.1, audit date 2026-12-28) matches
+   `Cargo.toml` (`version = "0.3.1"`)
 
    #### Problem
 
-   The text-scanner in `lale-validate` (currently **0 HIGH / 1 MEDIUM / 139 LOW**)
+   The text-scanner in `lale-validate` (currently **0 HIGH / 1 MEDIUM / 147 LOW**)
    catches syntactic patterns, but the _manual_ deep audit in
    `doc/silent_errors_audit.md` catches what the scanner misses: empty `catch`
    blocks, `unwrap_or_default`, bare `return` without `add_error()`, and semantic
-   match-arm fall-through. The audit was refreshed for version 0.2.0 (audit date
-   2026-11-21); its header now records the audited version, and its deep-audit
-   rows report 0 HIGH / 0 MEDIUM / 3 LOW. Its header and summary still quote
-   **138 LOW** for the scanner while the scanner now reports **139 LOW**; that
-   one-count discrepancy should be reconciled on the next pass.
+   match-arm fall-through. The audit was refreshed for version 0.3.1 (audit date
+   2026-12-28); its header records the audited version, and its deep-audit rows
+   report **0 HIGH / 0 MEDIUM / 0 LOW** after fixes. The single remaining scanner
+   MEDIUM is the warning printer in `src/main.rs:868` (not a fallback). The
+   v0.2.0 count discrepancy was reconciled in this pass.
 
    #### When to do it
 
@@ -917,16 +919,21 @@ Not registered — basic indentation and spacing rules
 
    #### Status
 
-   🔴 Not started — grammar gap
+   ✅ Done — grammar gap closed
 
    #### Problem
 
    Every other statement rule ends with `(info)?` (`info = { os ~ (doc | comment) }`) to
    consume an optional trailing `//` or `///` comment on the same line. Two rules in
-   `src/grammar/lale.pest` omit it: `error_push_stmt` (`add error "…"`) and
+   `src/grammar/lale.pest` omitted it: `error_push_stmt` (`add error "…"`) and
    `error_alert_stmt` (`alert error messages`). A trailing comment on those lines —
-   for example `add error "x" // note` — therefore fails to parse: after the expression
-   the parser expects the statement to continue and hits the `//`.
+   for example `add error "x" // note` — therefore failed to parse.
+
+   #### Resolution
+
+   Added `statement_comments ~` and `(info)?` to both rules and updated their
+   builders to extract attached comments; covered by
+   `add_error_and_alert_error_accept_trailing_comments`.
 
    #### Workaround
 
@@ -1106,7 +1113,14 @@ Not registered — basic indentation and spacing rules
 
     #### Status
 
-    🟢 Not started — pre-existing; unrelated to the dynamic-array work
+    ✅ Done — fixed by T-059; regression test added
+
+    #### Resolution
+
+    `generate_output` already has the struct rendering path from T-059; verified
+    `write f()` for a struct-returning call and `write people[1]` for an array of
+    structs end-to-end in
+    `write_of_struct_returning_call_and_array_element`.
 
     #### Source
 
@@ -1135,7 +1149,15 @@ Not registered — basic indentation and spacing rules
 
     #### Status
 
-    🟢 Not started — pre-existing; surfaced while testing structs with inline fields
+    ✅ Resolved — no longer reproduces; regression tests added
+
+    #### Resolution
+
+    The T-040/T-054/T-055 ownership fixes already make a field read borrow the
+    field's buffer and make the constructor own its parameter copy. Both repros
+    now print `hello` twice without a leak; pinned by
+    `repeated_text_field_reads_keep_the_buffer_owned` and
+    `text_parameter_stored_in_struct_survives_callee_frame`.
 
     #### Source
 
@@ -1171,8 +1193,19 @@ Not registered — basic indentation and spacing rules
 
     #### Status
 
-    🟢 Not started — pre-existing; surfaced while verifying the suite-scope escape
-    rule
+    ✅ Done — resolved from the IR scope map and initializer type
+
+    #### Resolution
+
+    Pointer definitions now refine their IR type from the `pointer to <variable>`
+    initializer (and the generated address type) before the symbol-DB fallback, so
+    `VarInfo.var_type` carries `ptr<T>` for function locals, case locals, and
+    suite globals. `resolve_value_at_type` / `try_resolve_value_at_type` consult
+    that scope map first and treat `pointer_to_type` as a variable name when they
+    fall back to the database. Covered by
+    `test_case_local_pointer_value_at_resolves`,
+    `test_suite_level_pointer_value_at_resolves`, and
+    `test_function_local_pointer_value_at_in_assert_resolves`.
 
     #### Source
 
@@ -1729,8 +1762,14 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Status
 
-    🟢 Not started — pre-existing; found while adding optional equality with
-    `nothing`, and independent of it
+    ✅ Done — `write` now receives the message's data pointer and byte length
+
+    #### Resolution
+
+    `generate_assert` uses `IrBuilder::const_string_ptr(msg)` and `msg.len()`
+    instead of passing the `text` struct to `write`. Covered by the updated
+    `test_assert_fails_in_debug` and
+    `test_failing_equality_assert_reports_message_in_normal_program`.
 
     #### Source
 
@@ -2221,8 +2260,18 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
 
     #### Status
 
-    🔴 Not started — discovered while implementing T-044 write-through bindings
-    (2026-12-21); pre-existing in the T-054 text cleanup pass.
+    ✅ Done (2026-12-28) — nested enums are modelled recursively at run time
+
+    #### Resolution
+
+    Replaced the static path walk with a recursive `text_leaf_count` /
+    `store_text_leaf_slots` traversal: each enum variant loads the active variant
+    and recurses into nested enum fields, writing leaf pointers into slots
+    reserved for the maximum leaf count. `collect_text_allocas` uses the same
+    traversal, so reassignment and scope exit stay symmetric. Covered by
+    `nested_enum_text_payload_releases_at_scope_exit`, the differing-count and
+    no-text tests, the switch-binding reassignment test, and a `--roundtrip`
+    variant (2026-12-28).
 
     #### Source
 
@@ -3351,30 +3400,30 @@ implemented and work, but whose _contract_ is not yet clear enough to freeze for
 is a named 1.0.0 clarification — not a missing feature, but a decision or a documentation
 obligation that must be resolved so a user's mental model matches the compiler's behavior:
 
-| #   | Open point                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Kind        | What's needed before 1.0.0                                                                                                                            |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | `not a and b` means `not (a and b)` in a condition but `(not a) and b` in an expression                                                                                                                                                                                                                                                                                                                                                                             | semantic    | Unify the two `not` mechanisms or document the difference                                                                                             |
-| 2   | `->` (paths/enum variants) vs `.` (fields) — the boundary is undocumented                                                                                                                                                                                                                                                                                                                                                                                           | syntax/docs | ✅ Resolved: `.` is now the single separator (see ARCHITECTURE.md §5.28)                                                                              |
-| 3   | ~~`[i32]` parses but is undocumented; `i32[]` is rejected~~                                                                                                                                                                                                                                                                                                                                                                                                         | syntax/docs | ✅ Resolved: both bracketed spellings were removed with the array implementation (LDP-0003 §4.2.15); `array of T` is the only form                    |
-| 4   | `x[i].field` can be read but not assigned                                                                                                                                                                                                                                                                                                                                                                                                                           | syntax      | Extend assignment targets to match expression postfix                                                                                                 |
-| 5   | Eight branching constructs; `when` has three meanings                                                                                                                                                                                                                                                                                                                                                                                                               | docs        | Decision flowchart / naming review                                                                                                                    |
-| 6   | No reserved keywords ⇒ soft-reserved statement-initial words                                                                                                                                                                                                                                                                                                                                                                                                        | docs        | Document the soft-reserved contract                                                                                                                   |
-| 7   | `invert` vs `bitwise and`/`or`/`xor`                                                                                                                                                                                                                                                                                                                                                                                                                                | naming      | Rename to `bitwise not` or document the asymmetry                                                                                                     |
-| 8   | `pointer` type vs `pointer to` operator                                                                                                                                                                                                                                                                                                                                                                                                                             | syntax      | Review the negative-lookahead disambiguation                                                                                                          |
-| 9   | `return x` and `read x` must be single-line                                                                                                                                                                                                                                                                                                                                                                                                                         | syntax      | Decide whether multi-line is allowed                                                                                                                  |
-| 10  | `use` import lists lack a trailing comma                                                                                                                                                                                                                                                                                                                                                                                                                            | syntax      | Add trailing-comma support (matches arrays/args/params)                                                                                               |
-| 11  | `rewind` name is opaque                                                                                                                                                                                                                                                                                                                                                                                                                                             | docs        | Document as "continue to next iteration"                                                                                                              |
-| 12  | `#` is overloaded (compile-time vs introspection vs constants); constant naming mixed (`#main` vs `#source_file`)                                                                                                                                                                                                                                                                                                                                                   | naming/docs | Document; pick one constant convention                                                                                                                |
-| 13  | Comment-attachment rules (blank line detaches, indentation tolerated) are invisible                                                                                                                                                                                                                                                                                                                                                                                 | docs        | Prominent documentation section                                                                                                                       |
-| 14  | Cosmetic: `kw_bitcast` alignment, keyword-as-literal vs `kw_*`, `to` vs `from`/`over`/`step`, `\u+XXXXXX` escapes, signed `exit program` code, `ms` vs `ms_ln`                                                                                                                                                                                                                                                                                                      | cleanup     | Batch cleanup                                                                                                                                         |
-| 15  | Alphabetic infix operators (`or`, `and`, `xor`, `dot`, `cross`) match without a word boundary and sit between optional spaces, so an identifier beginning with one is split — `a oranges` parses as `a or anges`                                                                                                                                                                                                                                                    | syntax      | Add a word-boundary lookahead (reject a following identifier character) after each alphabetic infix operator, mirroring `pointer`'s `!(ms_ln ~ "to")` |
-| 16  | ~~Array element types are a flat list (primitives + `pointer` + `single_identifier`) and `type_name` does not recurse, so `[vec3 of f32]` and `[[i32]]` are rejected~~                                                                                                                                                                                                                                                                                              | syntax      | ✅ Resolved: the array element type is a full `type_name`, so `array of array of f32` (jagged) and `2D array of f32` (rectangular) parse              |
-| 17  | `a.b.c()` parses as one `fn_call`; `a[0].b()` / `get_a().b()` parse as `member_access` wrapping a `fn_call`, and the `member_access` builder keeps only the member name and drops call arguments                                                                                                                                                                                                                                                                    | AST/syntax  | Unify qualified-call and postfix member-call into one AST shape that preserves arguments                                                              |
-| 18  | Runtime `when` parses a mock `else` for a clear error; `#when` (`ct_when`) has no mock `#else`, so a mistaken `#else` yields a cryptic parse error                                                                                                                                                                                                                                                                                                                  | syntax/UX   | Mirror `when_stmt`'s mock-`else` branch in `ct_when`                                                                                                  |
-| 19  | Grammar splits integer literals into `int` (`sign?`) and `u_int` (`"+"?`), but `build_number_literal` ignores which rule matched and re-derives `IntLiteral` vs `UintLiteral` from value and magnitude — grammar and builder disagree on what makes a literal signed vs unsigned                                                                                                                                                                                    | semantic    | Decide grammar-driven vs value-driven literal signedness, then align the grammar and builder                                                          |
-| 20  | Loop-header variables cannot carry a unit — the `range` rule (`loop var i as i32 …`) omits the `in <unit>` clause that `var` supports, so `loop var i as i32 in <s> from 1 to 40` is a parse error                                                                                                                                                                                                                                                                  | syntax/docs | Add `(kw_in ~ unit)?` to the `range` rule and thread the unit through the loop variable, or document that loop counters are always dimensionless      |
-| 21  | `read <target> as text` auto-defines its target without `var`; the target is now a single `single_identifier`, but the implicit definition (vs `loop var`) is still open                                                                                                                                                                                                                                                                                            | syntax/docs | Keep the implicit definition, or require an explicit declaration (`read var x as text` / `var x as text = read line`)                                 |
-| 22  | `import`/`export`/`use` module boundary and name mangling diverge from the documented design (mangled Lale↔Lale, plain-C FFI). `export C fn` now selects the pure-C name space (LDP-0003 `export C fn`), and LDP-0003 §3.3 settles the import side: `import fn signature` is already the C→Lale form, so it deliberately carries no `C` marker. What remains is aligning `import`/`export` (linker) with `use` (source) and completing the internal mangling scheme | syntax/docs | Align `import`/`export` (linker) with `use` (source); complete the mangling scheme (no `import C` marker: decided against in LDP-0003 §3.3)           |
+| #   | Open point                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Kind        | What's needed before 1.0.0                                                                                                                       |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | `not a and b` means `not (a and b)` in a condition but `(not a) and b` in an expression                                                                                                                                                                                                                                                                                                                                                                             | semantic    | Unify the two `not` mechanisms or document the difference                                                                                        |
+| 2   | `->` (paths/enum variants) vs `.` (fields) — the boundary is undocumented                                                                                                                                                                                                                                                                                                                                                                                           | syntax/docs | ✅ Resolved: `.` is now the single separator (see ARCHITECTURE.md §5.28)                                                                         |
+| 3   | ~~`[i32]` parses but is undocumented; `i32[]` is rejected~~                                                                                                                                                                                                                                                                                                                                                                                                         | syntax/docs | ✅ Resolved: both bracketed spellings were removed with the array implementation (LDP-0003 §4.2.15); `array of T` is the only form               |
+| 4   | `x[i].field` can be read but not assigned                                                                                                                                                                                                                                                                                                                                                                                                                           | syntax      | Extend assignment targets to match expression postfix                                                                                            |
+| 5   | Eight branching constructs; `when` has three meanings                                                                                                                                                                                                                                                                                                                                                                                                               | docs        | Decision flowchart / naming review                                                                                                               |
+| 6   | No reserved keywords ⇒ soft-reserved statement-initial words                                                                                                                                                                                                                                                                                                                                                                                                        | docs        | ✅ Resolved: soft-reserved statement-initial-word contract documented in `doc/lale.md`                                                           |
+| 7   | `invert` vs `bitwise and`/`or`/`xor`                                                                                                                                                                                                                                                                                                                                                                                                                                | naming      | Rename to `bitwise not` or document the asymmetry                                                                                                |
+| 8   | `pointer` type vs `pointer to` operator                                                                                                                                                                                                                                                                                                                                                                                                                             | syntax      | Review the negative-lookahead disambiguation                                                                                                     |
+| 9   | `return x` and `read x` must be single-line                                                                                                                                                                                                                                                                                                                                                                                                                         | syntax      | Decide whether multi-line is allowed                                                                                                             |
+| 10  | `use` import lists lack a trailing comma                                                                                                                                                                                                                                                                                                                                                                                                                            | syntax      | ✅ Resolved: `use_import_list` accepts a trailing comma (matches arrays/args/params)                                                             |
+| 11  | `rewind` name is opaque                                                                                                                                                                                                                                                                                                                                                                                                                                             | docs        | ✅ Resolved: documented as "continue to the next iteration" in `doc/lale.md`                                                                     |
+| 12  | `#` is overloaded (compile-time vs introspection vs constants); constant naming mixed (`#main` vs `#source_file`)                                                                                                                                                                                                                                                                                                                                                   | naming/docs | Document; pick one constant convention                                                                                                           |
+| 13  | Comment-attachment rules (blank line detaches, indentation tolerated) are invisible                                                                                                                                                                                                                                                                                                                                                                                 | docs        | ✅ Resolved: promoted to a documented section in `doc/lale.md` (blank-line detachment, indentation tolerance, new-line-after is standalone)      |
+| 14  | Cosmetic: `kw_bitcast` alignment, keyword-as-literal vs `kw_*`, `to` vs `from`/`over`/`step`, `\u+XXXXXX` escapes, signed `exit program` code, `ms` vs `ms_ln`                                                                                                                                                                                                                                                                                                      | cleanup     | Batch cleanup                                                                                                                                    |
+| 15  | Alphabetic infix operators (`or`, `and`, `xor`, `dot`, `cross`) match without a word boundary and sit between optional spaces, so an identifier beginning with one is split — `a oranges` parses as `a or anges`                                                                                                                                                                                                                                                    | syntax      | ✅ Resolved: word-boundary `!identifier_continue` lookahead added after every alphabetic infix operator (and compound-shift/or/xor word)         |
+| 16  | ~~Array element types are a flat list (primitives + `pointer` + `single_identifier`) and `type_name` does not recurse, so `[vec3 of f32]` and `[[i32]]` are rejected~~                                                                                                                                                                                                                                                                                              | syntax      | ✅ Resolved: the array element type is a full `type_name`, so `array of array of f32` (jagged) and `2D array of f32` (rectangular) parse         |
+| 17  | `a.b.c()` parses as one `fn_call`; `a[0].b()` / `get_a().b()` parse as `member_access` wrapping a `fn_call`, and the `member_access` builder keeps only the member name and drops call arguments                                                                                                                                                                                                                                                                    | AST/syntax  | Unify qualified-call and postfix member-call into one AST shape that preserves arguments                                                         |
+| 18  | Runtime `when` parses a mock `else` for a clear error; `#when` (`ct_when`) has no mock `#else`, so a mistaken `#else` yields a cryptic parse error                                                                                                                                                                                                                                                                                                                  | syntax/UX   | ✅ Resolved: `ct_when` accepts a mock `#else` and the analyzer reports a clear error (`#when` does not support an `#else` branch)                |
+| 19  | Grammar splits integer literals into `int` (`sign?`) and `u_int` (`"+"?`), but `build_number_literal` ignores which rule matched and re-derives `IntLiteral` vs `UintLiteral` from value and magnitude — grammar and builder disagree on what makes a literal signed vs unsigned                                                                                                                                                                                    | semantic    | Decide grammar-driven vs value-driven literal signedness, then align the grammar and builder                                                     |
+| 20  | Loop-header variables cannot carry a unit — the `range` rule (`loop var i as i32 …`) omits the `in <unit>` clause that `var` supports, so `loop var i as i32 in <s> from 1 to 40` is a parse error                                                                                                                                                                                                                                                                  | syntax/docs | Add `(kw_in ~ unit)?` to the `range` rule and thread the unit through the loop variable, or document that loop counters are always dimensionless |
+| 21  | `read <target> as text` auto-defines its target without `var`; the target is now a single `single_identifier`, but the implicit definition (vs `loop var`) is still open                                                                                                                                                                                                                                                                                            | syntax/docs | Keep the implicit definition, or require an explicit declaration (`read var x as text` / `var x as text = read line`)                            |
+| 22  | `import`/`export`/`use` module boundary and name mangling diverge from the documented design (mangled Lale↔Lale, plain-C FFI). `export C fn` now selects the pure-C name space (LDP-0003 `export C fn`), and LDP-0003 §3.3 settles the import side: `import fn signature` is already the C→Lale form, so it deliberately carries no `C` marker. What remains is aligning `import`/`export` (linker) with `use` (source) and completing the internal mangling scheme | syntax/docs | Align `import`/`export` (linker) with `use` (source); complete the mangling scheme (no `import C` marker: decided against in LDP-0003 §3.3)      |
 
 **Open point 19 — numeric-literal signedness, in detail.** The grammar expresses a
 two-way split: `int = @{ sign? ~ digit+ ~ !"." }` and `u_int = @{ "+"? ~ digit+ ~ !"." }`,

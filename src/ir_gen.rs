@@ -1216,99 +1216,93 @@ impl<'a> IrGenerator<'a> {
     matches!(ty, IrType::Struct { .. } | IrType::Optional(_))
   }
 
-  /// Append the field path of every `text` / `binary` leaf reachable from an
-  /// enum variant field. The path starts at the variant struct and then follows
-  /// nested structs and optionals, so a struct payload with several text fields
-  /// yields one path per buffer (review T-054).
-  fn collect_text_field_paths(&self, ty: &IrType, path: &mut Vec<u32>, out: &mut Vec<Vec<u32>>) {
+  /// Maximum number of `text` / `binary` leaves a value of `ty` can own.
+  ///
+  /// A nested enum contributes the maximum over its own variants, so the slot
+  /// budget is known before any branch is generated (T-060).
+  fn text_leaf_count(&self, ty: &IrType) -> usize {
     match ty {
-      IrType::Struct { name } if matches!(name.as_str(), "text" | "binary") => {
-        out.push(path.clone());
-      }
-      IrType::Struct { name } => {
-        if let Some(def) = self.builder.module().struct_def(name) {
-          for (index, (_, field_ty)) in def.fields.iter().enumerate() {
-            path.push(index as u32);
-            self.collect_text_field_paths(field_ty, path, out);
-            path.pop();
-          }
+      IrType::Struct { name } if matches!(name.as_str(), "text" | "binary") => 1,
+      IrType::Struct { name } if self.enum_variants.contains_key(name) => {
+        let variants = self.enum_variants.get(name).cloned().unwrap_or_default();
+        let mut max_leaves = 0usize;
+        for (variant, _) in &variants {
+          let variant_ty = format!("{name}__{variant}");
+          let count: usize = match self.builder.module().struct_def(&variant_ty) {
+            Some(def) => def
+              .fields
+              .iter()
+              .skip(1)
+              .map(|(_, field_ty)| self.text_leaf_count(field_ty))
+              .sum(),
+            None => ice!("text_leaf_count: missing variant struct '{}'", variant_ty),
+          };
+          max_leaves = max_leaves.max(count);
         }
+        max_leaves
       }
-      IrType::Optional(inner) => {
-        // The optional struct's payload is field 1.
-        path.push(1);
-        self.collect_text_field_paths(inner, path, out);
-        path.pop();
+      IrType::Struct { name } => match self.builder.module().struct_def(name) {
+        Some(def) => def
+          .fields
+          .iter()
+          .map(|(_, field_ty)| self.text_leaf_count(field_ty))
+          .sum(),
+        None => ice!("text_leaf_count: missing struct definition for '{}'", name),
+      },
+      IrType::Optional(inner) => self.text_leaf_count(inner),
+      IrType::Array { .. } => {
+        let element = Self::innermost_array_element(ty);
+        let count: i64 = Self::array_dimensions_from_ir_type(ty).iter().product();
+        self.text_leaf_count(&element) * count.max(0) as usize
       }
-      _ => {}
+      _ => 0,
     }
   }
 
-  /// Recursively collect the `.ptr` values of text data owned by an aggregate
-  /// value (a struct, enum, optional, or array). For a `str`, extracts
-  /// the `.ptr` field directly. Structs and optionals are in-register
-  /// values; arrays are pointer-like, so their `value` is a pointer.
-  fn collect_text_allocas(&mut self, value: ValueId, ty: &IrType, out: &mut Vec<ValueId>) {
+  /// Store the `text` / `binary` data pointers reachable from a value of `ty`
+  /// into `slots`, starting at `base`. Slots not reached by the active run-time
+  /// variant keep their null value.
+  fn store_text_leaf_slots(&mut self, value: ValueId, ty: &IrType, base: usize, slots: &[ValueId]) {
+    if self.text_leaf_count(ty) == 0 {
+      return;
+    }
     match ty {
       IrType::Struct { name } if matches!(name.as_str(), "text" | "binary") => {
         let ptr = self
           .builder
           .extract_field(value, name, 0, IrType::raw_ptr());
-        out.push(ptr);
+        self.builder.store(ptr, slots[base]);
       }
       IrType::Struct { name } if self.enum_variants.contains_key(name) => {
-        // An enum's active variant is known only at run time, so each text
-        // pointer is selected through its own slot, initialized to null.
-        // A variant may own several text buffers (directly or through a struct
-        // payload), so the slot count is the largest leaf count across variants
-        // (review T-054).
+        // An enum's active variant is known only at run time, so spill the
+        // value into its word slot and dispatch on the discriminant. Each case
+        // loads the slot as its variant struct and recurses into its payload
+        // fields, which may themselves be enums (T-060).
         let variants = self.enum_variants.get(name).cloned().unwrap_or_default();
-        // (variant name, discriminant, text-field paths from the variant struct)
-        type Case = (String, usize, Vec<Vec<u32>>);
-        let mut cases: Vec<Case> = Vec::new();
-        let mut max_leaves = 0;
-        for (variant, index) in &variants {
-          let variant_ty = format!("{name}__{variant}");
-          let Some(def) = self.builder.module().struct_def(&variant_ty) else {
-            ice!(
-              "collect_text_allocas: missing variant struct '{}'",
-              variant_ty
-            );
-          };
-          let mut leaves = Vec::new();
-          for (field_index, (_, field_ty)) in def.fields.iter().enumerate().skip(1) {
-            let mut path = vec![field_index as u32];
-            self.collect_text_field_paths(field_ty, &mut path, &mut leaves);
-          }
-          if !leaves.is_empty() {
-            max_leaves = max_leaves.max(leaves.len());
-            cases.push((variant.clone(), *index, leaves));
-          }
-        }
-        // No variant owns text: nothing to collect, and a null pointer must not
-        // enter the free list.
-        if cases.is_empty() {
-          return;
-        }
-        let slots: Vec<ValueId> = (0..max_leaves)
-          .map(|_| {
-            let slot = self.builder.alloca(IrType::raw_ptr());
-            let null = self.builder.const_null();
-            self.builder.store(null, slot);
-            slot
-          })
-          .collect();
-        // Read the payload through the **active variant** (T-044, T-054): the
-        // enum value is spilled into its word slot and each case loads the
-        // slot as its variant struct, then walks the variant-relative field
-        // indices. The flat slot cannot be indexed by the variant field index
-        // because a `text` payload spans three words.
         let enum_slot = self.builder.alloca(IrType::struct_ref(name));
         self.builder.store(value, enum_slot);
         let disc = self.builder.extract_field(value, name, 0, IrType::I64);
         let done = self.builder.create_block("enum.text.done");
-        for (variant, index, leaves) in cases {
+        for (variant, index) in variants {
           let variant_ty = format!("{name}__{variant}");
+          let variant_fields: Vec<(u32, IrType)> =
+            match self.builder.module().struct_def(&variant_ty) {
+              Some(def) => def
+                .fields
+                .iter()
+                .enumerate()
+                .skip(1)
+                .filter(|(_, (_, field_ty))| self.text_leaf_count(field_ty) > 0)
+                .map(|(position, (_, field_ty))| (position as u32, field_ty.clone()))
+                .collect(),
+              None => ice!(
+                "store_text_leaf_slots: missing variant struct '{}'",
+                variant_ty
+              ),
+            };
+          if variant_fields.is_empty() {
+            continue;
+          }
           let index_value = self.builder.const_int(IrType::I64, index as i64);
           let is_this = self.builder.eq(disc, index_value);
           let case = self.builder.create_block(format!("enum.text.{variant}"));
@@ -1320,69 +1314,46 @@ impl<'a> IrGenerator<'a> {
           let variant_value = self
             .builder
             .load(enum_slot, IrType::struct_ref(&variant_ty));
-          for (leaf_index, path) in leaves.iter().enumerate() {
-            let mut field = variant_value;
-            let mut field_ty = IrType::Struct {
-              name: variant_ty.clone(),
-            };
-            for &step in path {
-              let struct_name = match &field_ty {
-                IrType::Struct { name } => name.clone(),
-                IrType::Optional(inner) => crate::ir::optional_struct_name(inner),
-                other => ice!("enum text path crosses non-struct type '{other}'"),
-              };
-              let next_ty = self
+          let mut offset = base;
+          for (field_index, field_ty) in variant_fields {
+            let leaf_count = self.text_leaf_count(&field_ty);
+            let field =
+              self
                 .builder
-                .module()
-                .struct_def(&struct_name)
-                .and_then(|def| def.fields.get(step as usize).map(|(_, ty)| ty.clone()))
-                .unwrap_or_else(|| ice!("enum text path leaves '{struct_name}' at field {step}"));
-              field = self
-                .builder
-                .extract_field(field, &struct_name, step, next_ty.clone());
-              field_ty = next_ty;
-            }
-            let IrType::Struct { name: text_name } = &field_ty else {
-              ice!("enum text path ends at non-text type '{field_ty}'");
-            };
-            let ptr = self
-              .builder
-              .extract_field(field, text_name, 0, IrType::raw_ptr());
-            self.builder.store(ptr, slots[leaf_index]);
+                .extract_field(variant_value, &variant_ty, field_index, field_ty.clone());
+            self.store_text_leaf_slots(field, &field_ty, offset, slots);
+            offset += leaf_count;
           }
           self.builder.br(done);
           self.builder.position_at(next);
         }
         self.builder.br(done);
         self.builder.position_at(done);
-        for slot in &slots {
-          out.push(self.builder.load(*slot, IrType::raw_ptr()));
-        }
       }
       IrType::Struct { name } => {
         // Use the IR module's struct definition (not `type_layouts`) because it
-        // carries the correct field layout, including the discriminant field for
-        // enum variants.
+        // carries the correct field layout.
         let struct_fields: Vec<(u32, IrType)> = match self.builder.module().struct_def(name) {
           Some(def) => def
             .fields
             .iter()
             .enumerate()
-            .filter(|(_, (_, ft))| {
-              Self::collects_text_by_value(ft) || matches!(ft, IrType::Array { .. })
-            })
-            .map(|(i, (_, ft))| (i as u32, ft.clone()))
+            .filter(|(_, (_, field_ty))| self.text_leaf_count(field_ty) > 0)
+            .map(|(index, (_, field_ty))| (index as u32, field_ty.clone()))
             .collect(),
           None => ice!(
-            "collect_text_allocas: missing struct definition for '{}'",
+            "store_text_leaf_slots: missing struct definition for '{}'",
             name
           ),
         };
+        let mut offset = base;
         for (idx, field_ty) in struct_fields {
+          let leaf_count = self.text_leaf_count(&field_ty);
           let field_val = self
             .builder
             .extract_field(value, name, idx, field_ty.clone());
-          self.collect_text_allocas(field_val, &field_ty, out);
+          self.store_text_leaf_slots(field_val, &field_ty, offset, slots);
+          offset += leaf_count;
         }
       }
       IrType::Optional(inner) => {
@@ -1391,27 +1362,47 @@ impl<'a> IrGenerator<'a> {
         let inner_val = self
           .builder
           .extract_field(value, &struct_name, 1, (**inner).clone());
-        if Self::collects_text_by_value(inner.as_ref()) {
-          self.collect_text_allocas(inner_val, inner.as_ref(), out);
-        }
+        self.store_text_leaf_slots(inner_val, inner, base, slots);
       }
       IrType::Array { .. } => {
         // A fixed array's value is **flat** in row-major order (LDP-0003
         // §3.2.1), so walk the innermost element count and recurse with the
-        // innermost element type. 1.0.0 excludes heap-owning element types, but
-        // collecting each element keeps the aggregate free complete if that
-        // changes.
+        // innermost element type.
         let element = Self::innermost_array_element(ty);
         let count: i64 = Self::array_dimensions_from_ir_type(ty).iter().product();
+        let per_element = self.text_leaf_count(&element);
         for i in 0..count {
           let index = self.builder.const_int(IrType::I64, i);
           let elem_val = self
             .builder
             .extract_array_element(value, index, element.clone());
-          self.collect_text_allocas(elem_val, &element, out);
+          self.store_text_leaf_slots(elem_val, &element, base + (i as usize) * per_element, slots);
         }
       }
       _ => {}
+    }
+  }
+
+  /// Recursively collect the `.ptr` values of text data owned by an aggregate
+  /// value (a struct, enum, optional, or array). For a `str`, extracts
+  /// the `.ptr` field directly. Structs and optionals are in-register
+  /// values; arrays are pointer-like, so their `value` is a pointer.
+  fn collect_text_allocas(&mut self, value: ValueId, ty: &IrType, out: &mut Vec<ValueId>) {
+    let leaf_count = self.text_leaf_count(ty);
+    if leaf_count == 0 {
+      return;
+    }
+    let slots: Vec<ValueId> = (0..leaf_count)
+      .map(|_| {
+        let slot = self.builder.alloca(IrType::raw_ptr());
+        let null = self.builder.const_null();
+        self.builder.store(null, slot);
+        slot
+      })
+      .collect();
+    self.store_text_leaf_slots(value, ty, 0, &slots);
+    for slot in &slots {
+      out.push(self.builder.load(*slot, IrType::raw_ptr()));
     }
   }
 
@@ -2806,6 +2797,26 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// Target type of a `pointer to <variable>` initializer, resolved from the
+  /// IR scope map. Unlike the symbol-DB lookup this sees suite globals and
+  /// test-case locals, whose global address value is an untyped raw pointer.
+  fn pointer_target_type_from_initializer(&self, value_expr: &Expr) -> Option<IrType> {
+    let Expr::Unary(unary) = value_expr else {
+      return None;
+    };
+    if !matches!(unary.operator, UnaryOp::PointerTo) {
+      return None;
+    }
+    let Expr::Identifier(ident) = unary.operand.as_ref() else {
+      return None;
+    };
+    let name = ident.name();
+    if let Some(info) = self.lookup_var(name) {
+      return Some(info.var_type);
+    }
+    self.lookup_var_ir_type_from_symbols(name)
+  }
+
   /// Look up pointer type information from the semantic analyzer.
   /// If a pointer variable's target type is known, returns the IR type for that target.
   /// Otherwise returns None.
@@ -3121,24 +3132,6 @@ impl<'a> IrGenerator<'a> {
         Some((_readonly, inner)) => inner.to_string(),
         None => object_type,
       };
-      // `text` and `binary` fields are defined in builtins.lale and may not be
-      // resolvable through the type registry in every path, so resolve them
-      // directly (mirrors the analyzer).
-      if object_type == "text" {
-        return match acc.member.node.as_str() {
-          "ptr" => "pointer".to_string(),
-          "bytes" => "u64".to_string(),
-          "chars" => "u64".to_string(),
-          _ => "unknown".to_string(),
-        };
-      }
-      if object_type == "binary" {
-        return match acc.member.node.as_str() {
-          "ptr" => "pointer".to_string(),
-          "bytes" => "u64".to_string(),
-          _ => "unknown".to_string(),
-        };
-      }
       if is_array_type_str(&object_type) {
         return match acc.member.node.as_str() {
           "elements" => "u64".to_string(),
@@ -5085,10 +5078,20 @@ impl<'a> IrGenerator<'a> {
     // The semantic analyzer tracks pointer_to_type information for each pointer.
     // Note: many pointers are intentionally raw (e.g., `0 as pointer`) and
     // will not have a tracked target type — that's normal, not a bug.
-    if matches!(ir_type, IrType::Ptr(_))
-      && let Some(target_type) = self.get_pointer_target_type_from_semantic_analysis(&var_name)
-    {
-      ir_type = IrType::ptr(target_type);
+    if matches!(ir_type, IrType::Ptr(_)) {
+      if let Some(target_type) = self
+        .pointer_target_type_from_initializer(value_expr)
+        .or_else(|| self.get_pointer_target_type_from_semantic_analysis(&var_name))
+      {
+        ir_type = IrType::ptr(target_type);
+      } else if let Some(value) = pre_generated_value
+        && let IrType::Ptr(inner) = self.get_value_type(value)
+        && !matches!(inner.as_ref(), IrType::Void)
+      {
+        // The semantic DB lookup misses function/test-case locals; the address
+        // value already carries the pointee type in the IR.
+        ir_type = IrType::Ptr(inner);
+      }
     }
 
     // Global-scope definitions create IR globals (accessible from any function).
@@ -10172,11 +10175,13 @@ impl<'a> IrGenerator<'a> {
         cond_str, assert.location.source_file, assert.location.line
       );
       let msg_len_val = self.builder.const_int(IrType::I64, msg.len() as i64);
-      let msg_val = self.builder.const_string(msg);
+      // `write` takes the message's data pointer and byte length, not the `text`
+      // descriptor struct (T-053).
+      let msg_ptr = self.builder.const_string_ptr(msg);
       let fd = self.builder.const_int(IrType::I32, 2);
       self
         .builder
-        .call_named("write", vec![fd, msg_val, msg_len_val], IrType::I64);
+        .call_named("write", vec![fd, msg_ptr, msg_len_val], IrType::I64);
       let code = self.builder.const_int(IrType::I32, 1);
       self.builder.call_void_named("__lale_exit", vec![code]);
     }
@@ -15039,6 +15044,36 @@ impl<'a> IrGenerator<'a> {
     self.builder.load(pointer, target_type)
   }
 
+  /// Resolve a pointer variable's pointee type from the IR scope map or the
+  /// symbol database. `pointer_to_type` records the **name** of the variable the
+  /// pointer was created from, not a type spelling.
+  fn resolve_pointer_target_type(
+    manager: &crate::semantic_analysis::SqliteSymbolManager,
+    name: &str,
+    ir: &IrGenerator,
+  ) -> Option<IrType> {
+    // The IR scope map covers every pointer local, test-case local, suite
+    // global, and module global. A typed `ptr<T>` already carries the target.
+    if let Some(info) = ir.lookup_var(name)
+      && let IrType::Ptr(inner) = &info.var_type
+      && !matches!(inner.as_ref(), IrType::Void)
+    {
+      return Some(inner.as_ref().clone());
+    }
+    // Symbol database fallback (e.g. an imported global not in the scope map).
+    if let Ok(Some(symbol)) = manager.lookup_var_symbol(name)
+      && let Some(target_var_name) = &symbol.pointer_to_type
+    {
+      if let Some(target) = ir.lookup_var(target_var_name) {
+        return Some(target.var_type);
+      }
+      if let Ok(Some(target_symbol)) = manager.lookup_var_symbol(target_var_name) {
+        return Some(ir.type_string_to_ir_type(&target_symbol.data_type));
+      }
+    }
+    None
+  }
+
   /// Resolve the target type for value-at when no caller-provided type is available.
   fn resolve_value_at_type(
     manager: &crate::semantic_analysis::SqliteSymbolManager,
@@ -15057,10 +15092,12 @@ impl<'a> IrGenerator<'a> {
     };
 
     if let Expr::Identifier(id) = pointer_expr {
-      if let Ok(Some(symbol)) = manager.lookup_var_symbol(id.name()) {
-        if let Some(target_type_str) = &symbol.pointer_to_type {
-          return ir.type_string_to_ir_type(target_type_str);
-        }
+      if let Some(target) = Self::resolve_pointer_target_type(manager, id.name(), ir) {
+        return target;
+      }
+      let known = ir.lookup_var(id.name()).is_some()
+        || matches!(manager.lookup_var_symbol(id.name()), Ok(Some(_)));
+      if known {
         ice!(
           "value at '{}': pointer has no tracked target type",
           id.name()
@@ -15072,11 +15109,17 @@ impl<'a> IrGenerator<'a> {
       )
     }
     if let Expr::MemberAccess(member) = pointer_expr {
-      if let Expr::Identifier(obj) = &*member.object
-        && let Ok(Some(obj_symbol)) = manager.lookup_var_symbol(obj.name())
-      {
-        let obj_type = ir.type_string_to_ir_type(&obj_symbol.data_type);
-        if let IrType::Struct { name } = &obj_type
+      if let Expr::Identifier(obj) = &*member.object {
+        let obj_type =
+          ir.lookup_var(obj.name())
+            .map(|info| info.var_type)
+            .or_else(|| match manager.lookup_var_symbol(obj.name()) {
+              Ok(Some(symbol)) => Some(ir.type_string_to_ir_type(&symbol.data_type)),
+              Ok(None) => None,
+              Err(e) => ice!("value at '{}': symbol lookup failed: {}", obj.name(), e),
+            });
+        if let Some(obj_type) = obj_type
+          && let IrType::Struct { name } = &obj_type
           && let Some(layout) = ir.type_layouts.get(name)
           && let Some(field_idx) = layout
             .field_names
@@ -15107,7 +15150,7 @@ impl<'a> IrGenerator<'a> {
   }
 
   /// Non-panicking variant of `resolve_value_at_type`. Returns `None` when
-  /// the pointer type cannot be determined (local variables, raw pointers).
+  /// the pointer type cannot be determined (raw pointers).
   fn try_resolve_value_at_type(
     manager: &crate::semantic_analysis::SqliteSymbolManager,
     pointer_expr: &Expr,
@@ -15125,13 +15168,7 @@ impl<'a> IrGenerator<'a> {
     };
 
     if let Expr::Identifier(id) = pointer_expr {
-      if let Ok(Some(symbol)) = manager.lookup_var_symbol(id.name())
-        && let Some(target_type_str) = &symbol.pointer_to_type
-      {
-        return Some(ir.type_string_to_ir_type(target_type_str));
-      }
-      // Local variable or raw pointer: can't determine target type
-      return None;
+      return Self::resolve_pointer_target_type(manager, id.name(), ir);
     }
     None
   }

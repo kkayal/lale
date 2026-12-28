@@ -404,3 +404,167 @@ check()
     "the nested field must be copied and the old value released: {stderr}"
   );
 }
+
+/// A `text` payload of an enum nested inside another enum is freed at scope
+/// exit (T-060).
+#[test]
+fn nested_enum_text_payload_releases_at_scope_exit() {
+  let code = r#"
+enum Inner
+    Empty
+    Tag(text)
+end enum
+
+enum Outer
+    None
+    Wrap(Inner)
+end enum
+
+fn check() returns nothing
+    var o as Outer = Wrap(Inner.Tag("hello"))
+    write "done"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "done", "stderr: {stderr}");
+  assert_eq!(
+    heap_leak_count(&stderr),
+    0,
+    "the nested enum's text buffer must be released: {stderr}"
+  );
+}
+
+/// Nested variants carrying different numbers of `text` fields release every
+/// buffer exactly once (T-060).
+#[test]
+fn nested_enum_variants_with_different_text_counts_release_all() {
+  let code = r#"
+enum Inner
+    Empty
+    One(text)
+    Two(text, text)
+end enum
+
+enum Outer
+    None
+    Wrap(Inner)
+end enum
+
+fn check() returns nothing
+    var a as Outer = Wrap(Inner.One("a"))
+    var b as Outer = Wrap(Inner.Two("b", "c"))
+    var c as Outer = Wrap(Inner.Empty)
+    write "ok"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "ok", "stderr: {stderr}");
+  assert_eq!(
+    heap_leak_count(&stderr),
+    0,
+    "every text buffer in every variant must be released once: {stderr}"
+  );
+}
+
+/// A nested enum with no `text` variant keeps the null-slot path a no-op
+/// (T-060).
+#[test]
+fn nested_enum_without_text_is_a_noop() {
+  let code = r#"
+enum Inner
+    Empty
+    Count(i32)
+end enum
+
+enum Outer
+    None
+    Wrap(Inner)
+end enum
+
+fn check() returns nothing
+    var o as Outer = Wrap(Inner.Count(7))
+    write "ok"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "ok", "stderr: {stderr}");
+  assert_eq!(heap_leak_count(&stderr), 0, "stderr: {stderr}");
+}
+
+/// Reassigning a `text` inside a nested enum through a switch binding releases
+/// both the old and the new buffer at exit (T-060).
+#[test]
+fn nested_enum_text_reassignment_through_switch_binding() {
+  let code = r#"
+enum Inner
+    Empty
+    Tag(text)
+end enum
+
+enum Outer
+    None
+    Wrap(Inner)
+end enum
+
+fn check() returns nothing
+    var o as Outer = Wrap(Inner.Tag("old"))
+    switch o
+        case Wrap(inner):
+            switch inner
+                case Tag(t):
+                    t = "new"
+                    write t
+                case Empty: move on
+            end switch
+        case None: move on
+    end switch
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "new", "stderr: {stderr}");
+  assert_eq!(
+    heap_leak_count(&stderr),
+    0,
+    "reassignment must release the old buffer and exit must release the new one: {stderr}"
+  );
+}
+
+/// The nested-enum text cleanup survives the IR round-trip (T-060).
+#[test]
+fn nested_enum_text_releases_through_roundtrip() {
+  let code = r#"
+enum Inner
+    Empty
+    Tag(text)
+end enum
+
+enum Outer
+    None
+    Wrap(Inner)
+end enum
+
+fn check() returns nothing
+    var o as Outer = Wrap(Inner.Tag("hello"))
+    write "done"
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) =
+    run_lale_with_args(&["run", "--no-color", "--roundtrip", "-"], code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "done", "stderr: {stderr}");
+  assert_eq!(heap_leak_count(&stderr), 0, "stderr: {stderr}");
+}

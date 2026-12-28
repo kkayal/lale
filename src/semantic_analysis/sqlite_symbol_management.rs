@@ -2050,37 +2050,98 @@ CREATE TABLE IF NOT EXISTS metadata (
   }
 
   /// Register a type definition with field information.
+  ///
+  /// Re-registering a type (e.g. `text`, pre-registered in Rust and defined
+  /// again in `builtins.lale`) updates the existing `type_defs` row and replaces
+  /// its child rows explicitly. `INSERT OR REPLACE` on the parent is avoided:
+  /// it deletes the row while `type_def_fields` still references it (T-011;
+  /// LDP-0010 forbids `INSERT OR REPLACE` and foreign-key cascades).
   pub fn define_type_with_fields(
     &mut self,
     name: &str,
     location: SourceLocation,
     fields: Vec<TypeFieldInfo>,
   ) {
+    let exists = {
+      let mut stmt = match self
+        .conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM type_defs WHERE qualified_name = ?1)")
+      {
+        Ok(stmt) => stmt,
+        Err(e) => ice!(
+          "define_type_with_fields existence check for '{}': {}",
+          name,
+          e
+        ),
+      };
+      match stmt.query_row(params![name], |row| row.get::<_, bool>(0)) {
+        Ok(exists) => exists,
+        Err(e) => ice!(
+          "define_type_with_fields existence query for '{}': {}",
+          name,
+          e
+        ),
+      }
+    };
+
     // Persist to database (best-effort). During stdlib/builtin bootstrap a type
     // can be registered before its owning module row exists, which fails with a
     // FOREIGN KEY constraint. That is benign and the discard is intentional.
-    let _ = self.conn.execute(
-      "INSERT OR REPLACE INTO type_defs (qualified_name, module_path, line_number, col_number, start_pos, end_pos, is_export)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-      params![
-        name,
-        &self.current_module_path,
-        location.line as i64,
-        location.col as i64,
-        location.start_pos as i64,
-        location.end_pos as i64,
-        0, // is_export - types are not exported by default
-      ],
-    );
+    let _ = self.persist_type_definition(name, &location, &fields, exists);
+  }
 
-    // Insert type fields
+  /// Write a type row and replace its field rows. The caller discards database
+  /// errors for the documented best-effort bootstrap case.
+  fn persist_type_definition(
+    &self,
+    name: &str,
+    location: &SourceLocation,
+    fields: &[TypeFieldInfo],
+    exists: bool,
+  ) -> Result<(), rusqlite::Error> {
+    if exists {
+      self.conn.execute(
+        "UPDATE type_defs
+         SET module_path = ?2, line_number = ?3, col_number = ?4,
+             start_pos = ?5, end_pos = ?6, is_export = ?7
+         WHERE qualified_name = ?1",
+        params![
+          name,
+          &self.current_module_path,
+          location.line as i64,
+          location.col as i64,
+          location.start_pos as i64,
+          location.end_pos as i64,
+          0, // is_export - types are not exported by default
+        ],
+      )?;
+    } else {
+      self.conn.execute(
+        "INSERT INTO type_defs
+         (qualified_name, module_path, line_number, col_number, start_pos, end_pos, is_export)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+          name,
+          &self.current_module_path,
+          location.line as i64,
+          location.col as i64,
+          location.start_pos as i64,
+          location.end_pos as i64,
+          0, // is_export - types are not exported by default
+        ],
+      )?;
+    }
+    // Replace the field set without `INSERT OR REPLACE`: remove the previous
+    // children, then insert the new ones in order.
+    self.conn.execute(
+      "DELETE FROM type_def_fields WHERE type_def_qualified_name = ?1",
+      params![name],
+    )?;
     for (field_idx, (field_name, field_type, field_unit, field_is_private, field_is_inline)) in
       fields.iter().enumerate()
     {
-      // Best-effort: field persistence can fail for the same bootstrap reasons
-      // as the type-definition insert above. Intentional discard.
-      let _ = self.conn.execute(
-        "INSERT OR REPLACE INTO type_def_fields (type_def_qualified_name, field_index, field_name, field_type, physical_unit, is_private, is_inline)
+      self.conn.execute(
+        "INSERT INTO type_def_fields (type_def_qualified_name, field_index, field_name, field_type, physical_unit, is_private, is_inline)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
           name,
@@ -2091,8 +2152,9 @@ CREATE TABLE IF NOT EXISTS metadata (
           field_is_private,
           field_is_inline,
         ],
-      );
+      )?;
     }
+    Ok(())
   }
 
   /// Look up a type definition by name (queries database).

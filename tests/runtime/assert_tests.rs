@@ -62,11 +62,49 @@ fn test_assert_fails_in_debug() {
     .args(["run", f.to_str().unwrap()])
     .output()
     .unwrap();
-  assert!(!out.status.success());
+  assert_eq!(out.status.code(), Some(1));
   let stderr = String::from_utf8_lossy(&out.stderr);
-  assert!(stderr.contains("Assertion failed"), "stderr: {}", stderr);
+  assert!(
+    stderr.contains("Assertion failed: assert flag at"),
+    "stderr: {}",
+    stderr
+  );
+  assert!(
+    !stderr.contains("expected pointer or string"),
+    "the message must be written, not rejected as an operand: {}",
+    stderr
+  );
   let stdout = String::from_utf8_lossy(&out.stdout);
   assert!(!stdout.contains("unreachable"));
+}
+
+#[test]
+fn test_failing_equality_assert_reports_message_in_normal_program() {
+  // T-053: `assert a == b` outside a test case keeps the location-only message
+  // (expected/found is a test-mode feature) and exits with status 1.
+  let dir = tempfile::tempdir().unwrap();
+  let f = dir.path().join("test.lale");
+  let code =
+    "fn check() returns nothing\n    var x as i32 = 1\n    assert x == 2\nend fn\ncheck()\n";
+  fs::write(&f, code).unwrap();
+  let out = Command::new(env!("CARGO_BIN_EXE_lale"))
+    .args(["run", f.to_str().unwrap()])
+    .output()
+    .unwrap();
+  assert_eq!(out.status.code(), Some(1));
+  let stderr = String::from_utf8_lossy(&out.stderr);
+  assert!(
+    stderr.contains("Assertion failed: assert")
+      && stderr.contains("x == 2")
+      && stderr.contains(" at "),
+    "stderr: {}",
+    stderr
+  );
+  assert!(
+    !stderr.contains("expected pointer or string"),
+    "the message must be written, not rejected as an operand: {}",
+    stderr
+  );
 }
 
 #[test]

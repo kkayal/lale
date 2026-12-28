@@ -664,10 +664,21 @@ fn compile_and_execute(
   // Create a SINGLE shared symbol manager for all modules
   let mut shared_manager = SqliteSymbolManager::new();
 
-  // Register str as a pre-defined type
+  // Register the `text` descriptor before any module is analyzed. `builtins.lale`
+  // owns the definition, so its module row must exist first for the type's
+  // `module_path` foreign key (and re-registering it later updates the row).
+  shared_manager.register_module("builtins.lale", "");
+  shared_manager.set_module_path("builtins.lale".to_string());
+  let text_location = SourceLocation {
+    line: 9,
+    col: 1,
+    start_pos: 0,
+    end_pos: 0,
+    source_file: "builtins.lale".to_string(),
+  };
   shared_manager.define_type_with_fields(
     "text",
-    SourceLocation::dummy(),
+    text_location,
     vec![
       ("ptr".to_string(), "pointer".to_string(), None, false, false),
       (
@@ -681,6 +692,27 @@ fn compile_and_execute(
         "chars".to_string(),
         "u64".to_string(),
         Some("<chars>".to_string()),
+        false,
+        false,
+      ),
+    ],
+  );
+  let binary_location = SourceLocation {
+    line: 17,
+    col: 1,
+    start_pos: 0,
+    end_pos: 0,
+    source_file: "builtins.lale".to_string(),
+  };
+  shared_manager.define_type_with_fields(
+    "binary",
+    binary_location,
+    vec![
+      ("ptr".to_string(), "pointer".to_string(), None, false, false),
+      (
+        "bytes".to_string(),
+        "u64".to_string(),
+        Some("<bytes>".to_string()),
         false,
         false,
       ),

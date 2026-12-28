@@ -3,7 +3,7 @@
 - **Version:** 0.3.1
 - **Audit date:** 2026-12-28
 - **Scope:** `src/` — patterns not caught by the `lale-validate` text-scanner.
-- **Complements:** `cargo run --bin lale-validate` (0 HIGH / 1 MEDIUM / 148 LOW).
+- **Complements:** `cargo run --bin lale-validate` (0 HIGH / 1 MEDIUM / 147 LOW).
 
 This audit targets the _semantic_ fallbacks that a text-scanner misses: silent
 default type fallbacks, `unwrap_or_default()` / `Default::default()` that hide
@@ -22,14 +22,14 @@ remain.
 
 | Source                                           | HIGH | MEDIUM | LOW | Total |
 | ------------------------------------------------ | ---- | ------ | --- | ----- |
-| `lale-validate` text scanner (current, post-fix) | 0    | 1      | 149 | 150   |
+| `lale-validate` text scanner (current, post-fix) | 0    | 1      | 147 | 148   |
 | Deep audit at audit time (v0.2.0, historical)    | 1    | 8      | 3   | 12    |
 | Deep audit after v0.2.0 fixes (historical)       | 0    | 0      | 3   | 3     |
 | Deep audit at v0.3.1 audit time (before fixes)   | 0    | 9      | 16  | 25    |
 | Deep audit current (v0.3.1, after fixes)         | 0    | 0      | 0   | 0     |
 
 The scanner and deep-audit rows overlap and must not be added together. The
-single remaining scanner MEDIUM is `src/main.rs:836`, the compiler's warning
+single remaining scanner MEDIUM is `src/main.rs:868`, the compiler's warning
 printer — not a fallback. The current deep audit has no remaining findings: all
 v0.3.1 findings (and the three pre-existing v0.2.0 LOW findings) were fixed on
 2026-12-28. The descriptions in
@@ -681,10 +681,11 @@ These are LOUD by design and are listed only to show remaining incomplete work,
   were fixed on 2026-12-28 (see the v0.3.1 resolution summary above). The
   historical descriptions and audit-time line numbers are retained.
 - **Scanner counts (post-fix):** `lale-validate` reports 0 HIGH / 1 MEDIUM /
-  149 LOW. The single MEDIUM is `src/main.rs:836` (the warning printer), not a
-  fallback. LOW is 136 silent `unwrap_or` + 13 `let _ =`; the scanner classifies
-  the new `unwrap_or_else(|e| ice!(...))` guards as informational LOW, and two
-  interpreter `let _ =` read-store discards were removed (15 → 13).
+  147 LOW. The single MEDIUM is `src/main.rs:868` (the warning printer), not a
+  fallback. LOW is 135 silent `unwrap_or` + 12 `let _ =`; the scanner classifies
+  the new `unwrap_or_else(|e| ice!(...))` guards as informational LOW, and the
+  T-011 type-persistence refactor merged the two bootstrap discards into one
+  (`15 → 12`).
 - **`.ok()`:** 0 calls. The four textual matches are scanner
   documentation/comments (`src/bin/validate.rs`) and the documented hex-parse
   `Option` spellings (`src/unit_analysis/mod.rs:105`,
@@ -695,7 +696,7 @@ These are LOUD by design and are listed only to show remaining incomplete work,
   non-benign audit sites (M1, M8, M9 and LOW #8–#9, #14–#15) were replaced with
   `Option` handling or `ice!`; no
   `get_all_symbol_tables().unwrap_or_default()` callers remain.
-- **`let _ =` (35; scanner flags 13):** dominated by IR-builder calls whose value
+- **`let _ =` (35; scanner flags 12):** dominated by IR-builder calls whose value
   is genuinely unused (`call_named("write", …)`), diagnostic writes, and
   documented best-effort database bootstrap/migrations. The interpreter `read`
   byte-store discards (LOW #10) now propagate errors.
@@ -721,5 +722,5 @@ These are LOUD by design and are listed only to show remaining incomplete work,
   in the 2026-11-21 session; the scanner baseline then moved from
   0 HIGH / 11 MEDIUM / 139 LOW to 0 HIGH / 1 MEDIUM / 138 LOW. **v0.3.1
   history:** all 25 deep-audit findings were fixed on 2026-12-28; the post-fix
-  scanner baseline is 0 HIGH / 1 MEDIUM / 149 LOW and the deep-audit state is
+  scanner baseline is 0 HIGH / 1 MEDIUM / 147 LOW and the deep-audit state is
   0 HIGH / 0 MEDIUM / 0 LOW.

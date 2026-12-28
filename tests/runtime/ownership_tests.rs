@@ -166,3 +166,58 @@ check()
     "each transferred text is released once by its caller, got: {stderr}"
   );
 }
+
+/// Reading a `text` struct field repeatedly does not free the field (T-042).
+#[test]
+fn repeated_text_field_reads_keep_the_buffer_owned() {
+  let code = r#"
+type P
+    name as text
+end type
+
+fn check() returns nothing
+    var p as P = P("hello")
+    write p.name
+    write p.name
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "hello\nhello", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the field's buffer stays owned until scope exit, got: {stderr}"
+  );
+}
+
+/// A `text` parameter stored into a struct through its constructor is owned by
+/// the returned struct, not the callee frame (T-042).
+#[test]
+fn text_parameter_stored_in_struct_survives_callee_frame() {
+  let code = r#"
+type P
+    name as text
+end type
+
+fn make(copy label as text) returns P
+    return P(label)
+end fn
+
+fn check() returns nothing
+    var p as P = make("hello")
+    write p.name
+    write p.name
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(stdout.trim(), "hello\nhello", "stderr: {stderr}");
+  assert!(
+    !stderr.contains("HEAP LEAK"),
+    "the constructed field owns the parameter copy; got: {stderr}"
+  );
+}

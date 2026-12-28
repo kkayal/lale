@@ -135,7 +135,7 @@ impl<'a> AstPrinter<'a> {
         }
       }
     }
-    if let Some(trailing) = &comments.trailing {
+    for trailing in &comments.trailing {
       match trailing {
         AttachedComment::Doc(doc) => {
           self.print_leaf("trailing_doc", &doc.content, &doc.location);
@@ -891,6 +891,15 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
           p.visit_stmt(stmt);
         }
       });
+
+      if let Some(else_body) = &ct_when.else_branch {
+        printer.print_label("else (error — #when has no #else)");
+        printer.with_indent(|p| {
+          for stmt in else_body {
+            p.visit_stmt(stmt);
+          }
+        });
+      }
     });
   }
 

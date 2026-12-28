@@ -1538,3 +1538,54 @@ end test suite
   assert!(!stderr.contains("HEAP LEAK"), "stderr: {}", stderr);
   assert!(stderr.contains("Pass: S / C"), "stderr: {}", stderr);
 }
+
+// ==================== `value at` on pointers in test code (T-043) ====================
+
+#[test]
+fn test_case_local_pointer_value_at_resolves() {
+  let code = r#"
+test suite S
+    var origin as i32 = 7
+
+    test case Read
+        var p as pointer = pointer to origin
+        assert unsafe value at p == 7
+    end test case
+end test suite
+"#;
+  let (_stdout, stderr, status) = run_lale_test_full(code, &[]);
+  assert!(status.success(), "stderr: {}", stderr);
+  assert!(stderr.contains("Pass: S / Read"), "stderr: {}", stderr);
+}
+
+#[test]
+fn test_suite_level_pointer_value_at_resolves() {
+  let code = r#"
+test suite S
+    var origin as i32 = 7
+    var p as pointer = pointer to origin
+
+    test case Read
+        assert unsafe value at p == 7
+    end test case
+end test suite
+"#;
+  let (_stdout, stderr, status) = run_lale_test_full(code, &[]);
+  assert!(status.success(), "stderr: {}", stderr);
+  assert!(stderr.contains("Pass: S / Read"), "stderr: {}", stderr);
+}
+
+#[test]
+fn test_function_local_pointer_value_at_in_assert_resolves() {
+  let code = r#"
+fn check() returns nothing
+    var origin as i32 = 7
+    var p as pointer = pointer to origin
+    assert unsafe value at p == 7
+end fn
+check()
+"#;
+  let (_stdout, stderr, status) = run_lale_full(code, &[]);
+  assert!(status.success(), "stderr: {}", stderr);
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {}", stderr);
+}

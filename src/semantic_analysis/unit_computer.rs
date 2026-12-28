@@ -130,17 +130,6 @@ impl<'a> UnitComputer<'a> {
             _ => ExprUnit::Unitless,
           };
         }
-        // `text.bytes` / `text.chars` and `binary.bytes` carry their units
-        // (defined in builtins.lale). Resolve them directly, since these types
-        // may not be resolvable through the type registry in every analysis
-        // path.
-        if obj_type == "text" || obj_type == "binary" {
-          return match acc.member.node.as_str() {
-            "bytes" => ExprUnit::from_string("bytes"),
-            "chars" if obj_type == "text" => ExprUnit::from_string("chars"),
-            _ => ExprUnit::Unitless, // ptr (pointer) has no unit
-          };
-        }
         // Look up the field's unit from the type definition
         if let Some(type_info) = self.symbols.lookup_type(&obj_type) {
           for (field_name, _, field_unit, _, _) in &type_info.fields {

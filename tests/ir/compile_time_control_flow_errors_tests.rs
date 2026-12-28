@@ -265,6 +265,20 @@ fn test_runtime_match_duplicate_arm_is_error() {
 }
 
 #[test]
+fn test_ct_when_rejects_else_branch() {
+  // T-032 row 18: `#when` mirrors `when` by accepting a mock `#else` so the
+  // semantic analyzer can report a clear error instead of a cryptic parse error.
+  assert_error(
+    "#when true\n  write \"x\"\n#else\n  write \"y\"\n#end when\n",
+    "`#when` does not support an `#else` branch",
+  );
+  assert_error(
+    "#when false\n  write \"x\"\n#else\n  write \"y\"\n#end when\n",
+    "`#when` does not support an `#else` branch",
+  );
+}
+
+#[test]
 fn test_runtime_switch_duplicate_variant_is_error() {
   let code = "enum Color\n  Red\n  Green\n  Blue\nend enum\nvar c as Color = Red\nswitch c\n  case Red:\n    write \"r\"\n  case Red:\n    write \"r2\"\n  case Green:\n    write \"g\"\n  case Blue:\n    write \"b\"\nend switch\n";
   let (_stdout, stderr, success) = run_lale(code);

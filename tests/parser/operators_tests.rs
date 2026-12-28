@@ -1702,3 +1702,47 @@ write b
     );
   }
 }
+
+/// Does `src` parse **in full** as `rule`?
+fn parses_fully(rule: Rule, src: &str) -> bool {
+  match LaleParser::parse(rule, src) {
+    Ok(mut pairs) => pairs
+      .next()
+      .map(|pair| pair.as_str() == src)
+      .unwrap_or(false),
+    Err(_) => false,
+  }
+}
+
+#[test]
+fn test_alphabetic_infix_operators_require_word_boundary() {
+  // T-032 row 15: an identifier beginning with an operator word must not be
+  // split — `a oranges` is not `a or anges`.
+  assert!(!parses_fully(Rule::expression, "a oranges"));
+  assert!(!parses_fully(Rule::expression, "a andrew"));
+  assert!(!parses_fully(Rule::expression, "a xorbit"));
+  assert!(!parses_fully(Rule::expression, "a dotnet"));
+  assert!(!parses_fully(Rule::expression, "a crossing"));
+}
+
+#[test]
+fn test_alphabetic_infix_operators_still_parse_with_boundaries() {
+  assert!(parses_fully(Rule::expression, "a or b"));
+  assert!(parses_fully(Rule::expression, "a and b"));
+  assert!(parses_fully(Rule::expression, "a xor b"));
+  assert!(parses_fully(Rule::expression, "a dot b"));
+  assert!(parses_fully(Rule::expression, "a cross b"));
+  assert!(parses_fully(Rule::expression, "a bitwise and b"));
+  assert!(parses_fully(Rule::expression, "a bitwise or b"));
+  assert!(parses_fully(Rule::expression, "a bitwise xor b"));
+  assert!(parses_fully(Rule::expression, "a unsigned left shift b"));
+  assert!(parses_fully(Rule::expression, "a signed right shift b"));
+}
+
+#[test]
+fn test_operator_word_identifiers_remain_valid() {
+  for word in ["oranges", "andrew", "xorbit", "dotnet", "crossing"] {
+    let result = LaleParser::parse(Rule::single_identifier, word);
+    assert!(result.is_ok(), "identifier should parse: {word}");
+  }
+}

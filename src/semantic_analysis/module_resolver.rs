@@ -492,7 +492,12 @@ pub(crate) fn collect_use_statements(stmts: &[Stmt], out: &mut Vec<UseStmt>) {
           collect_use_statements(else_branch, out);
         }
       }
-      Stmt::CtWhen(ct_when) => collect_use_statements(&ct_when.body, out),
+      Stmt::CtWhen(ct_when) => {
+        collect_use_statements(&ct_when.body, out);
+        if let Some(else_branch) = &ct_when.else_branch {
+          collect_use_statements(else_branch, out);
+        }
+      }
       Stmt::CtMatch(ct_match) => {
         for arm in &ct_match.arms {
           collect_use_statements(&arm.body, out);

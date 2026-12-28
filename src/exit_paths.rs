@@ -441,6 +441,9 @@ fn walk_stmt<F: for<'a> FnMut(WalkItem<'a>)>(stmt: &Stmt, visit: &mut F) {
     Stmt::CtWhen(ct) => {
       walk_expr(&ct.condition.expr, visit);
       walk_stmts(&ct.body, visit);
+      if let Some(else_body) = &ct.else_branch {
+        walk_stmts(else_body, visit);
+      }
     }
     Stmt::CtMatch(ct) => {
       for arm in &ct.arms {

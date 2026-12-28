@@ -361,20 +361,20 @@ neg_op = { minus ~ !digit ~ os }
 // Binary operator tokens. The order here only disambiguates which operator is
 // recognized at a given position (e.g. `>=` before `>`); it does NOT encode
 // precedence or associativity.
-logical_or = { "or" }
-logical_and = { "and" }
-logical_xor = { "xor" | "⊻" }
-bitwise_and = { "bitwise" ~ ms_ln ~ "and" }
-bitwise_or = { "bitwise" ~ ms_ln ~ "or" }
-bitwise_xor = { "bitwise" ~ ms_ln ~ "xor" }
-unsigned_left_shift = { "unsigned" ~ ms_ln ~ "left" ~ ms_ln ~ "shift" }
-unsigned_right_shift = { "unsigned" ~ ms_ln ~ "right" ~ ms_ln ~ "shift" }
-signed_left_shift = { "signed" ~ ms_ln ~ "left" ~ ms_ln ~ "shift" }
-signed_right_shift = { "signed" ~ ms_ln ~ "right" ~ ms_ln ~ "shift" }
+logical_or = { "or" ~ !identifier_continue }
+logical_and = { "and" ~ !identifier_continue }
+logical_xor = { ("xor" ~ !identifier_continue) | "⊻" }
+bitwise_and = { "bitwise" ~ !identifier_continue ~ ms_ln ~ "and" ~ !identifier_continue }
+bitwise_or = { "bitwise" ~ !identifier_continue ~ ms_ln ~ "or" ~ !identifier_continue }
+bitwise_xor = { "bitwise" ~ !identifier_continue ~ ms_ln ~ "xor" ~ !identifier_continue }
+unsigned_left_shift = { "unsigned" ~ !identifier_continue ~ ms_ln ~ "left" ~ !identifier_continue ~ ms_ln ~ "shift" ~ !identifier_continue }
+unsigned_right_shift = { "unsigned" ~ !identifier_continue ~ ms_ln ~ "right" ~ !identifier_continue ~ ms_ln ~ "shift" ~ !identifier_continue }
+signed_left_shift = { "signed" ~ !identifier_continue ~ ms_ln ~ "left" ~ !identifier_continue ~ ms_ln ~ "shift" ~ !identifier_continue }
+signed_right_shift = { "signed" ~ !identifier_continue ~ ms_ln ~ "right" ~ !identifier_continue ~ ms_ln ~ "shift" ~ !identifier_continue }
 equality = { "==" | "!=" | "≠" }
 comparison = { ">=" | "<=" | "≥" | "≤" | ">" | "<" }
 addition = { "+" | "-" }
-multiplication = { "*" | "/" | "⊘" | "%" | "÷" | "⨯" | "cross" | "⋅" | "dot" }
+multiplication = { "*" | "/" | "⊘" | "%" | "÷" | "⨯" | ("cross" ~ !identifier_continue) | "⋅" | ("dot" ~ !identifier_continue) }
 power = { "^" }
 append = { "~" }
 
@@ -787,6 +787,7 @@ ct_if = {
 ct_when = {
   statement_comments ~
   "#when" ~ ms_ln ~ condition ~ ms_ln ~ stmt_block ~
+  (ms_ln ~ "#else" ~ (ms_ln ~ stmt_block)?)? ~
   ms_ln ~ "#end when" ~
   (info)?
 }
@@ -838,14 +839,19 @@ ct_switch = {
 origin = { "std" | "local" }
 
 // List of imported symbols: `sin, cos` for specific imports
-use_import_list = { single_identifier ~ (os_ln ~ "," ~ os_ln ~ single_identifier)* }
+// The chunk that introduces the path is also the delimiter of the list, so a
+// symbol named `from` is only read as an item when it is not the clause
+// (`use from, b from local.x`). This lets a trailing comma sit directly before
+// `from` (`use a, b, from local.math`).
+use_origin_clause = _{ kw_from ~ ms_ln ~ origin }
+use_import_list = { single_identifier ~ (os_ln ~ "," ~ os_ln ~ !use_origin_clause ~ single_identifier)* ~ (os_ln ~ ",")? }
 
 // Use statement: `use all from std.math` (all symbols) or `use sin, cos from local.math` (specific symbols)
 use_stmt = {
   statement_comments ~
   kw_use ~ ms_ln ~
-  (kw_all | use_import_list) ~ ms_ln ~ kw_from ~ ms_ln ~
-  origin ~ os_ln ~ "." ~ os_ln ~ qualified_identifier ~
+  (kw_all | use_import_list) ~ ms_ln ~
+  use_origin_clause ~ os_ln ~ "." ~ os_ln ~ qualified_identifier ~
   (info)?
 }
 
@@ -922,8 +928,8 @@ shrink_stmt = {
 
 
 // Error stack statements (write/warn placed before generic stdout/stderr via ordered choice)
-error_push_stmt   = { "add error" ~ ms ~ expression }
-error_alert_stmt  = { "alert error messages" }
+error_push_stmt   = { statement_comments ~ "add error" ~ ms ~ expression ~ (info)? }
+error_alert_stmt  = { statement_comments ~ alert ~ ms ~ "error messages" ~ (info)? }
 error_statement = _{ error_push_stmt | error_alert_stmt | alert_stmt }
 
 // Test suite: a named group of test cases (must be the last top-level statement).

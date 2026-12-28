@@ -3369,23 +3369,7 @@ impl<'a> SemanticAnalyzer<'a> {
         // A reference is read through for its target's members: `r.bytes` on a
         // `ref of text` is the text's `bytes` word (LDP-0003 §3.1.4).
         let object_type = Self::effective_type_through_reference(&object_type_raw);
-        // Special case for `text`: its `ptr`/`bytes`/`chars` fields are defined
-        // in builtins.lale and may not be resolvable through the type registry
-        // in every analysis path, so resolve them directly.
-        if object_type == "text" {
-          match acc.member.node.as_str() {
-            "ptr" => "pointer".to_string(),
-            "bytes" => "u64".to_string(),
-            "chars" => "u64".to_string(),
-            _ => "unknown".to_string(),
-          }
-        } else if object_type == "binary" {
-          match acc.member.node.as_str() {
-            "ptr" => "pointer".to_string(),
-            "bytes" => "u64".to_string(),
-            _ => "unknown".to_string(),
-          }
-        } else if is_array_type_str(&object_type) {
+        if is_array_type_str(&object_type) {
           // Array introspection (LDP-0003 §2.1.3, §4.2.14): the total element
           // count, the per-dimension extents, the rank, the payload address, and
           // (rank 1 only) the spare capacity. The descriptor retains `count` and
@@ -11030,6 +11014,21 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
   /// Analyze a compile-time when statement.
   fn visit_ct_when(&mut self, ct_when: &CtWhenStmt) {
+    // Reject an erroneous `#else` branch with a helpful error message. The
+    // grammar accepts it solely to prevent a cryptic parser error; the semantic
+    // analyzer provides the user-facing message.
+    if let Some(else_body) = &ct_when.else_branch {
+      self.add_error(
+        "`#when` does not support an `#else` branch. \
+         Either use `#if` instead of `#when` to handle both paths, \
+         or remove the `#else`.",
+        &ct_when.location,
+      );
+      // Still analyze the else body so any type errors within it are reported.
+      for stmt in else_body {
+        self.visit_stmt(stmt);
+      }
+    }
     match self.eval_const_condition(&ct_when.condition) {
       Some(true) => {
         for stmt in &ct_when.body {

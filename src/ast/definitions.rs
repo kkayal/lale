@@ -1240,6 +1240,9 @@ pub struct CtWhenStmt {
   pub condition: Condition,
   /// Statements in the body.
   pub body: Vec<Stmt>,
+  /// Erroneous `#else` branch — rejected by the semantic analyzer with a helpful
+  /// message, mirroring `WhenStmt.else_branch`.
+  pub else_branch: Option<Vec<Stmt>>,
   /// Location spanning the entire when statement.
   pub location: SourceLocation,
   /// Comments attached to this statement.
@@ -1308,8 +1311,8 @@ pub struct CommentStmt {
 pub struct AttachedComments {
   /// Leading comments (before the node).
   pub leading: Vec<AttachedComment>,
-  /// Trailing comment (after the node, on the same or next line).
-  pub trailing: Option<AttachedComment>,
+  /// Trailing comments (after the node, on the same line), in source order.
+  pub trailing: Vec<AttachedComment>,
 }
 
 /// A single attached comment (either doc or regular).

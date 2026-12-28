@@ -71,6 +71,8 @@ Identifiers can include:
 
 Lale has **no reserved keywords** — words like `var`, `fn`, `type`, `if`, `loop`, and `return` are valid identifiers. The grammar uses PEG ordered choice to distinguish statement keywords from identifiers: `type()` is a function call, `type Point … end type` is a type definition. The one exception is the built-in constant `π`, which is reserved (see [The Constant π](#the-constant-π)).
 
+Because there are no reserved keywords, statement-starting words are **soft-reserved at the start of a statement**. The grammar matches statement forms first, so a line beginning with `write`, `alert`, `debug`, `loop`, `when`, or `type` is parsed as that statement whenever the keyword form matches — `write x` is output, not a call to a variable named `write`. The same words remain ordinary identifiers everywhere else (`var write as i32 = 1`, `type()`, function parameters, field names), and `write()` still parses as a function call because the output statement requires a space after `write`. Avoid using a statement-starting word as a value or function call at the very start of a statement.
+
 ### Subscript Digits: A Unique Feature
 
 Most programming languages forbid subscript digits in identifiers. Lale allows them, enabling code that reads like mathematics:
@@ -3979,6 +3981,11 @@ loop
 end loop
 ```
 
+`rewind` is Lale's "continue to the next iteration" statement. It skips the rest
+of the current pass and re-enters the loop header: a range loop advances its
+counter and re-checks its condition as usual. It does not jump to an arbitrary
+already-executed line — the loop's own step and exit condition still run.
+
 ```lale
 exit program 0   // exit the program with code
 ```
@@ -4990,10 +4997,18 @@ end fn
 ```
 
 - A comment or `///` doc **directly above** a statement (no blank line) becomes
-  that statement's leading comment.
-- An **inline** comment after a statement becomes its trailing comment.
+  that statement's leading comment. Multiple comment lines attach in source
+  order.
+- An **inline** comment on the **same line** after a statement becomes its
+  trailing comment.
 - A comment **separated by a blank line** is a standalone comment node,
   preserved in source order.
+- A comment on a **new line after** a statement is standalone even without a
+  blank line — only a same-line comment is trailing. The next statement's leading
+  comment is the one directly above it.
+- **Indentation is tolerated** on comment lines and on the statement, so the same
+  rules apply inside functions, loops, and test cases as at module scope.
+- `///` documentation comments follow exactly the same placement rules as `//`.
 
 Test suites and test cases follow these same rules: a comment directly above a
 `test case` attaches to that case, while a standalone comment between cases (or

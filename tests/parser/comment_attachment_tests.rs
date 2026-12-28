@@ -43,8 +43,9 @@ fn leading_and_trailing_attach_after_statement_is_first_class() {
         AttachedComment::Comment(c) => assert_eq!(c.content, "Comment 1"),
         other => panic!("expected a leading Comment, got {:?}", other),
       }
-      match &var.comments.trailing {
-        Some(AttachedComment::Comment(c)) => assert_eq!(c.content, "Comment 2"),
+      assert_eq!(var.comments.trailing.len(), 1);
+      match &var.comments.trailing[0] {
+        AttachedComment::Comment(c) => assert_eq!(c.content, "Comment 2"),
         other => panic!("expected a trailing Comment, got {:?}", other),
       }
     }
@@ -116,8 +117,9 @@ fn comment_between_statements_is_leading_of_following() {
         AttachedComment::Comment(c) => assert_eq!(c.content, "comment 1"),
         other => panic!("expected leading Comment, got {:?}", other),
       }
-      match &var.comments.trailing {
-        Some(AttachedComment::Comment(c)) => assert_eq!(c.content, "comment 2"),
+      assert_eq!(var.comments.trailing.len(), 1);
+      match &var.comments.trailing[0] {
+        AttachedComment::Comment(c) => assert_eq!(c.content, "comment 2"),
         other => panic!("expected trailing Comment, got {:?}", other),
       }
     }
@@ -132,8 +134,9 @@ fn comment_between_statements_is_leading_of_following() {
         AttachedComment::Comment(c) => assert_eq!(c.content, "comment 3"),
         other => panic!("expected leading Comment, got {:?}", other),
       }
-      match &var.comments.trailing {
-        Some(AttachedComment::Comment(c)) => assert_eq!(c.content, "comment 2"),
+      assert_eq!(var.comments.trailing.len(), 1);
+      match &var.comments.trailing[0] {
+        AttachedComment::Comment(c) => assert_eq!(c.content, "comment 2"),
         other => panic!("expected trailing Comment, got {:?}", other),
       }
     }
@@ -162,8 +165,9 @@ fn blank_line_separated_comments_are_standalone() {
         AttachedComment::Comment(c) => assert_eq!(c.content, "Comment 2"),
         other => panic!("expected leading Comment, got {:?}", other),
       }
-      match &var.comments.trailing {
-        Some(AttachedComment::Comment(c)) => assert_eq!(c.content, "comment 3"),
+      assert_eq!(var.comments.trailing.len(), 1);
+      match &var.comments.trailing[0] {
+        AttachedComment::Comment(c) => assert_eq!(c.content, "comment 3"),
         other => panic!("expected trailing Comment, got {:?}", other),
       }
     }
@@ -184,12 +188,69 @@ fn blank_line_separated_comments_are_standalone() {
         AttachedComment::Comment(c) => assert_eq!(c.content, "Comment 5"),
         other => panic!("expected leading Comment, got {:?}", other),
       }
-      match &var.comments.trailing {
-        Some(AttachedComment::Comment(c)) => assert_eq!(c.content, "comment 6"),
+      assert_eq!(var.comments.trailing.len(), 1);
+      match &var.comments.trailing[0] {
+        AttachedComment::Comment(c) => assert_eq!(c.content, "comment 6"),
         other => panic!("expected trailing Comment, got {:?}", other),
       }
     }
     other => panic!("expected VarDef, got {:?}", other),
+  }
+}
+
+#[test]
+fn multiple_trailing_comments_preserve_source_order() {
+  // A comment between the `=` and the initializer plus a comment after the
+  // initializer both land in `trailing`, in source order (T-016).
+  let source = "var x as i32 = // between\n 1 // after\n";
+  let program = build(source);
+
+  assert_eq!(program.statements.len(), 1);
+  match &program.statements[0] {
+    Stmt::VarDef(var) => {
+      assert_eq!(var.comments.trailing.len(), 2);
+      let contents: Vec<&str> = var
+        .comments
+        .trailing
+        .iter()
+        .map(|c| match c {
+          AttachedComment::Comment(c) => c.content.as_str(),
+          other => panic!("expected Comment, got {:?}", other),
+        })
+        .collect();
+      assert_eq!(contents, vec!["between", "after"]);
+    }
+    other => panic!("expected VarDef, got {:?}", other),
+  }
+}
+
+#[test]
+fn add_error_and_alert_error_accept_trailing_comments() {
+  // T-021: `add error` and `alert error messages` end with `(info)?` like
+  // every other statement, and the comments attach to the statement node.
+  let source = "add error \"boom\" // note\nalert error messages // notify\n";
+  let program = build(source);
+
+  assert_eq!(program.statements.len(), 2);
+  match &program.statements[0] {
+    Stmt::AddError(add) => {
+      assert_eq!(add.comments.trailing.len(), 1);
+      match &add.comments.trailing[0] {
+        AttachedComment::Comment(c) => assert_eq!(c.content, "note"),
+        other => panic!("expected trailing Comment, got {:?}", other),
+      }
+    }
+    other => panic!("expected AddError, got {:?}", other),
+  }
+  match &program.statements[1] {
+    Stmt::AlertErrors(alert) => {
+      assert_eq!(alert.comments.trailing.len(), 1);
+      match &alert.comments.trailing[0] {
+        AttachedComment::Comment(c) => assert_eq!(c.content, "notify"),
+        other => panic!("expected trailing Comment, got {:?}", other),
+      }
+    }
+    other => panic!("expected AlertErrors, got {:?}", other),
   }
 }
 

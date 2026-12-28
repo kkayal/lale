@@ -90,7 +90,7 @@ fn extract_comments(
   pair: Pair<Rule>,
 ) -> (AttachedComments, Vec<Pair<Rule>>, Option<SourceLocation>) {
   let mut leading = Vec::new();
-  let mut trailing = None;
+  let mut trailing = Vec::new();
   let mut remaining = Vec::new();
   let mut in_leading = true;
   let mut content_location = None;
@@ -115,7 +115,7 @@ fn extract_comments(
                   location: location_from_pair(&info_child),
                 }));
               } else {
-                trailing = Some(AttachedComment::Doc(DocStmt {
+                trailing.push(AttachedComment::Doc(DocStmt {
                   content: content_text,
                   location: location_from_pair(&info_child),
                 }));
@@ -135,7 +135,7 @@ fn extract_comments(
                   location: location_from_pair(&info_child),
                 }));
               } else {
-                trailing = Some(AttachedComment::Comment(CommentStmt {
+                trailing.push(AttachedComment::Comment(CommentStmt {
                   content: content_text,
                   location: location_from_pair(&info_child),
                 }));
@@ -182,7 +182,7 @@ fn extract_comments(
         let content_text = content_pair
           .map(|p| p.as_str().to_string())
           .unwrap_or_default();
-        trailing = Some(AttachedComment::Doc(DocStmt {
+        trailing.push(AttachedComment::Doc(DocStmt {
           content: content_text,
           location: location_from_pair(&inner),
         }));
@@ -195,7 +195,7 @@ fn extract_comments(
         let content_text = content_pair
           .map(|p| p.as_str().to_string())
           .unwrap_or_default();
-        trailing = Some(AttachedComment::Comment(CommentStmt {
+        trailing.push(AttachedComment::Comment(CommentStmt {
           content: content_text,
           location: location_from_pair(&inner),
         }));
@@ -469,22 +469,27 @@ fn build_statement(pair: Pair<Rule>) -> Result<Vec<Stmt>, String> {
     Rule::EOI => Ok(vec![]),
     Rule::error_push_stmt => {
       let location = location_from_pair(&pair);
+      let (comments, remaining, _content_location) = extract_comments(pair);
       let value = expr_parser::build_expression(
-        pair
-          .into_inner()
+        remaining
+          .into_iter()
           .find(|p| p.as_rule() == Rule::expression)
           .ok_or("error_push_stmt requires an expression")?,
       )?;
       Ok(vec![Stmt::AddError(AddErrorStmt {
         value,
         location,
-        comments: AttachedComments::default(),
+        comments,
       })])
     }
-    Rule::error_alert_stmt => Ok(vec![Stmt::AlertErrors(AlertErrorsStmt {
-      location: location_from_pair(&pair),
-      comments: AttachedComments::default(),
-    })]),
+    Rule::error_alert_stmt => {
+      let location = location_from_pair(&pair);
+      let (comments, _remaining, _content_location) = extract_comments(pair);
+      Ok(vec![Stmt::AlertErrors(AlertErrorsStmt {
+        location,
+        comments,
+      })])
+    }
     Rule::alert_stmt => {
       let location = location_from_pair(&pair);
       let (comments, remaining, _content_location) = extract_comments(pair);
@@ -1808,7 +1813,7 @@ fn build_test_suite(pair: Pair<Rule>) -> Result<TestSuiteStmt, String> {
     location,
     comments: AttachedComments {
       leading,
-      trailing: None,
+      trailing: Vec::new(),
     },
   })
 }
@@ -2392,6 +2397,8 @@ fn build_ct_when(pair: Pair<Rule>) -> Result<CtWhenStmt, String> {
   let (comments, remaining, _content_location) = extract_comments(pair);
   let mut condition_opt: Option<Condition> = None;
   let mut body = Vec::new();
+  let mut else_branch: Option<Vec<Stmt>> = None;
+  let mut seen_first_body = false;
 
   for inner in remaining {
     match inner.as_rule() {
@@ -2399,10 +2406,17 @@ fn build_ct_when(pair: Pair<Rule>) -> Result<CtWhenStmt, String> {
         condition_opt = Some(build_condition(inner)?);
       }
       Rule::stmt_block => {
+        let mut stmts = Vec::new();
         for stmt_pair in inner.into_inner() {
           for stmt in build_statement(stmt_pair)? {
-            body.push(stmt);
+            stmts.push(stmt);
           }
+        }
+        if !seen_first_body {
+          body = stmts;
+          seen_first_body = true;
+        } else {
+          else_branch = Some(stmts);
         }
       }
       _ => {
@@ -2416,6 +2430,7 @@ fn build_ct_when(pair: Pair<Rule>) -> Result<CtWhenStmt, String> {
   Ok(CtWhenStmt {
     condition: condition_opt.ok_or("Compile-time when requires a condition")?,
     body,
+    else_branch,
     location,
     comments,
   })

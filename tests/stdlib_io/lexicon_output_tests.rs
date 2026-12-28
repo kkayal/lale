@@ -311,3 +311,39 @@ check()
     "unexpected heap leak: {stderr}"
   );
 }
+
+#[test]
+fn write_of_struct_returning_call_and_array_element() {
+  // T-041: `write` of a struct value produced by a call or read from an array
+  // uses the same single-brace rendering as a variable.
+  let code = r#"
+type Point
+    x as i32
+    y as i32
+end type
+
+type Person
+    name as text
+end type
+
+fn origin() returns Point
+    return Point(1, 2)
+end fn
+
+fn check() returns nothing
+    write origin()
+    var people as array of Person = [Person("Ada"), Person("Grace")]
+    write people[1]
+end fn
+
+check()
+"#;
+  let (stdout, stderr, success) = run_lale(code);
+  assert!(success, "program failed: {stderr}");
+  assert_eq!(
+    stdout.trim(),
+    "{\"Point\": {\"x\": 1, \"y\": 2}}\n{\"Person\": {\"name\": \"Ada\"}}",
+    "stderr: {stderr}"
+  );
+  assert!(!stderr.contains("HEAP LEAK"), "stderr: {stderr}");
+}
