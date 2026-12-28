@@ -383,13 +383,7 @@ CREATE TABLE IF NOT EXISTS metadata (
 );
     "#,
       )
-      .unwrap_or_else(|e| {
-        eprintln!(
-          "ERROR: Failed to initialize SQLite schema: {}. \
-           This may indicate database corruption or permission issues.",
-          e
-        );
-      });
+      .unwrap_or_else(|e| ice!("Failed to initialize SQLite schema: {}", e));
   }
 
   /// Convert VarScope to SQLite key components.
@@ -1361,7 +1355,7 @@ CREATE TABLE IF NOT EXISTS metadata (
           }
         };
 
-        if let Err(_e) = stmt.execute(params![
+        if let Err(e) = stmt.execute(params![
           name,                                               // qualified_name
           name,                      // simple_name (for now, full qualified_name as simple_name)
           data_type,                 // return_type
@@ -1375,10 +1369,19 @@ CREATE TABLE IF NOT EXISTS metadata (
           Self::storage_class_to_str(&StorageClass::Default), // storage_class
           is_definition,             // is_definition
         ]) {
-          return Err(format!(
-            "Function '{}' is already defined in this scope (line {}, column {})",
-            name, location.line, location.col
-          ));
+          // Only a primary-key collision means "already defined"; any other
+          // database failure is a corruption/internal error.
+          match e {
+            rusqlite::Error::SqliteFailure(err, _)
+              if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+              return Err(format!(
+                "Function '{}' is already defined in this scope (line {}, column {})",
+                name, location.line, location.col
+              ));
+            }
+            other => ice!("define_function insert failed for '{}': {}", name, other),
+          }
         }
         Ok(())
       }
@@ -1470,7 +1473,7 @@ CREATE TABLE IF NOT EXISTS metadata (
           }
         };
 
-        if let Err(_e) = stmt.execute(params![
+        if let Err(e) = stmt.execute(params![
           function_qualified_name,                            // function_qualified_name
           name,                                               // simple_name
           data_type,                                          // var_type
@@ -1491,10 +1494,19 @@ CREATE TABLE IF NOT EXISTS metadata (
           is_initialized, // is_initialized
           pointer_to_type, // pointer_to_type
         ]) {
-          return Err(format!(
-            "Variable '{}' is already defined in this scope (line {}, column {})",
-            name, location.line, location.col
-          ));
+          // Only a primary-key collision means "already defined"; any other
+          // database failure is a corruption/internal error.
+          match e {
+            rusqlite::Error::SqliteFailure(err, _)
+              if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+              return Err(format!(
+                "Variable '{}' is already defined in this scope (line {}, column {})",
+                name, location.line, location.col
+              ));
+            }
+            other => ice!("define_variable insert failed for '{}': {}", name, other),
+          }
         }
         Ok(())
       }
@@ -2202,7 +2214,9 @@ CREATE TABLE IF NOT EXISTS metadata (
           .prepare_cached("SELECT COUNT(*) FROM variables WHERE simple_name = ?1 AND is_global = 1")
           .expect("Failed to prepare is_variable_defined query");
 
-        let count: i32 = stmt.query_row(params![name], |row| row.get(0)).unwrap_or(0);
+        let count: i32 = stmt
+          .query_row(params![name], |row| row.get(0))
+          .unwrap_or_else(|e| ice!("is_variable_defined (global) query failed: {}", e));
 
         count > 0
       }
@@ -2217,7 +2231,7 @@ CREATE TABLE IF NOT EXISTS metadata (
 
         let count: i32 = stmt
           .query_row(params![name, suite_name], |row| row.get(0))
-          .unwrap_or(0);
+          .unwrap_or_else(|e| ice!("is_variable_defined (suite) query failed: {}", e));
 
         count > 0
       }
@@ -2237,7 +2251,7 @@ CREATE TABLE IF NOT EXISTS metadata (
 
             let count: i32 = stmt
               .query_row(params![name, &qualified_name, suite_name], |row| row.get(0))
-              .unwrap_or(0);
+              .unwrap_or_else(|e| ice!("is_variable_defined (test case) query failed: {}", e));
 
             count > 0
           }
@@ -2252,7 +2266,7 @@ CREATE TABLE IF NOT EXISTS metadata (
 
             let count: i32 = stmt
               .query_row(params![name, &qualified_name], |row| row.get(0))
-              .unwrap_or(0);
+              .unwrap_or_else(|e| ice!("is_variable_defined (function) query failed: {}", e));
 
             count > 0
           }
@@ -2921,7 +2935,7 @@ CREATE TABLE IF NOT EXISTS metadata (
 
         let count: i32 = stmt
           .query_row(params![name, &qualified_name], |row| row.get(0))
-          .unwrap_or(0);
+          .unwrap_or_else(|e| ice!("is_local_variable query failed: {}", e));
 
         count > 0
       }
@@ -2943,7 +2957,7 @@ CREATE TABLE IF NOT EXISTS metadata (
 
         let count: i32 = match stmt.query_row(params![name, &qualified_name], |row| row.get(0)) {
           Ok(count) => count,
-          Err(_) => return false,
+          Err(e) => ice!("is_parameter_in_current_function query failed: {}", e),
         };
 
         count > 0
@@ -2997,7 +3011,7 @@ CREATE TABLE IF NOT EXISTS metadata (
             .expect("Failed to prepare update_symbol_unit query");
           stmt
             .execute(params![unit, name, &qualified_name])
-            .unwrap_or(0)
+            .unwrap_or_else(|e| ice!("update_symbol_unit (function) failed: {}", e))
         };
 
         // If not found in function scope, try global scope
@@ -3066,7 +3080,9 @@ CREATE TABLE IF NOT EXISTS metadata (
       .conn
       .prepare_cached("SELECT COUNT(*) FROM modules WHERE path = ?1")
       .expect("Failed to prepare module_exists query");
-    let count: i32 = stmt.query_row(params![path], |row| row.get(0)).unwrap_or(0);
+    let count: i32 = stmt
+      .query_row(params![path], |row| row.get(0))
+      .unwrap_or_else(|e| ice!("module_exists query failed: {}", e));
     count > 0
   }
 
@@ -3077,9 +3093,12 @@ CREATE TABLE IF NOT EXISTS metadata (
       .conn
       .prepare_cached("SELECT is_parsed FROM modules WHERE path = ?1")
       .expect("Failed to prepare is_module_parsed query");
-    stmt
-      .query_row(params![path], |row| row.get(0))
-      .unwrap_or(false)
+    match stmt.query_row(params![path], |row| row.get(0)) {
+      Ok(v) => v,
+      // A missing row means the module is absent/unparsed.
+      Err(rusqlite::Error::QueryReturnedNoRows) => false,
+      Err(e) => ice!("is_module_parsed query failed: {}", e),
+    }
   }
 
   /// Check if a module has been analyzed.
@@ -3089,9 +3108,12 @@ CREATE TABLE IF NOT EXISTS metadata (
       .conn
       .prepare_cached("SELECT is_analyzed FROM modules WHERE path = ?1")
       .expect("Failed to prepare is_module_analyzed query");
-    stmt
-      .query_row(params![path], |row| row.get(0))
-      .unwrap_or(false)
+    match stmt.query_row(params![path], |row| row.get(0)) {
+      Ok(v) => v,
+      // A missing row means the module is absent/unanalyzed.
+      Err(rusqlite::Error::QueryReturnedNoRows) => false,
+      Err(e) => ice!("is_module_analyzed query failed: {}", e),
+    }
   }
 
   /// Store a metadata key-value pair. Used for analyzer state that must not

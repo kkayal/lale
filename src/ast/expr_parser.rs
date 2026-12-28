@@ -135,19 +135,19 @@ pub fn build_expression(pair: Pair<Rule>) -> Result<Expr, String> {
         Rule::equality => match op.as_str() {
           "==" => BinaryOp::Eq,
           "!=" | "≠" => BinaryOp::NotEq,
-          _ => BinaryOp::Eq,
+          other => return Err(format!("Unknown equality operator: {:?}", other)),
         },
         Rule::comparison => match op.as_str() {
           "<" => BinaryOp::Lt,
           ">" => BinaryOp::Gt,
           "<=" | "≤" => BinaryOp::LtEq,
           ">=" | "≥" => BinaryOp::GtEq,
-          _ => BinaryOp::Lt,
+          other => return Err(format!("Unknown comparison operator: {:?}", other)),
         },
         Rule::addition => match op.as_str() {
           "+" => BinaryOp::Add,
           "-" => BinaryOp::Sub,
-          _ => BinaryOp::Add,
+          other => return Err(format!("Unknown addition operator: {:?}", other)),
         },
         Rule::multiplication => match op.as_str() {
           "*" => BinaryOp::Mul,
@@ -156,7 +156,7 @@ pub fn build_expression(pair: Pair<Rule>) -> Result<Expr, String> {
           "%" => BinaryOp::Mod,
           "⋅" | "dot" => BinaryOp::Dot,
           "⨯" | "cross" => BinaryOp::Cross,
-          _ => BinaryOp::Mul,
+          other => return Err(format!("Unknown multiplication operator: {:?}", other)),
         },
         Rule::unsigned_left_shift => BinaryOp::UnsignedLeftShift,
         Rule::unsigned_right_shift => BinaryOp::UnsignedRightShift,

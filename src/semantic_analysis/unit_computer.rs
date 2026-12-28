@@ -483,7 +483,16 @@ impl<'a> UnitComputer<'a> {
         ExprUnit::Unit(_) => match self.static_square_extent(argument) {
           Some(extent) => match i64::try_from(extent) {
             Ok(exponent) => ExprUnit::power(&unit, Rational::from_int(exponent)),
-            Err(_) => ExprUnit::Unknown,
+            Err(_) => {
+              self.add_error(
+                format!(
+                  "Matrix extent {extent} is too large to compute the \
+                   determinant's unit exponent"
+                ),
+                &fn_call.location,
+              );
+              ExprUnit::Unknown
+            }
           },
           None => ExprUnit::Unknown,
         },

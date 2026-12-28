@@ -32,6 +32,7 @@ pub fn parse_module(text: &str) -> Result<Module, String> {
   let mut idx = 0usize;
 
   let mut version_seen = false;
+  let mut module_seen = false;
   let mut module_name = String::new();
   while idx < lines.len() {
     let line = lines[idx].trim();
@@ -60,6 +61,7 @@ pub fn parse_module(text: &str) -> Result<Module, String> {
     }
     if let Some(rest) = line.strip_prefix("; Module:") {
       module_name = rest.trim().to_string();
+      module_seen = true;
       break;
     }
     if line.starts_with(';') {
@@ -70,6 +72,9 @@ pub fn parse_module(text: &str) -> Result<Module, String> {
 
   if !version_seen {
     return Err("missing '; ir-version:' header".to_string());
+  }
+  if !module_seen {
+    return Err("missing '; Module:' header".to_string());
   }
 
   let mut module = Module::new_empty(module_name);
@@ -393,6 +398,28 @@ impl<'a> Cursor<'a> {
   }
 }
 
+fn render_token(tok: &Tok) -> String {
+  match tok {
+    Tok::Ident(s) => s.clone(),
+    Tok::Str(s) => format!("\"{}\"", s.escape_default()),
+    Tok::Punct(c) => c.to_string(),
+  }
+}
+
+/// Reject any unconsumed tokens left on a line after parsing its declaration or
+/// instruction.
+fn ensure_line_consumed(cursor: &Cursor, tokens: &[Tok], context: &str) -> Result<(), String> {
+  if cursor.at_end() {
+    return Ok(());
+  }
+  let remaining: Vec<String> = tokens[cursor.pos..].iter().map(render_token).collect();
+  Err(format!(
+    "unexpected trailing tokens after {}: {}",
+    context,
+    remaining.join(" ")
+  ))
+}
+
 // ---------------------------------------------------------------------------
 // Type parsing
 // ---------------------------------------------------------------------------
@@ -609,6 +636,7 @@ fn parse_struct(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
     }
   }
   cursor.expect_punct('}')?;
+  ensure_line_consumed(&cursor, tokens, "struct definition")?;
   module.add_struct(def);
   Ok(())
 }
@@ -679,6 +707,8 @@ fn parse_extern(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
     None
   };
 
+  ensure_line_consumed(&cursor, tokens, "extern declaration")?;
+
   module.add_extern_func(ExternFunc {
     name,
     params,
@@ -721,6 +751,7 @@ fn parse_global(module: &mut Module, tokens: &[Tok]) -> Result<(), String> {
     cursor.next();
     init = Some(parse_constant(&mut cursor)?);
   }
+  ensure_line_consumed(&cursor, tokens, "global declaration")?;
 
   let id = module.add_global(name, ty, linkage);
   if let Some(global) = module.global_mut(id) {
@@ -814,6 +845,7 @@ fn start_function(
   let return_type = parse_type(&mut cursor)?;
   let return_unit = parse_optional_unit(&mut cursor)?;
   cursor.expect_punct('{')?;
+  ensure_line_consumed(&cursor, tokens, "function header")?;
 
   let func_id = module.add_function(name.clone(), return_type.clone(), linkage);
 
@@ -900,6 +932,7 @@ fn parse_instruction_line(
   let tokens = tokenize(code)?;
   let mut cursor = Cursor::new(&tokens);
   let instruction = parse_instruction(&mut cursor, module, func_names, builder)?;
+  ensure_line_consumed(&cursor, &tokens, "instruction")?;
   let annotation = comment
     .and_then(|text| text.strip_prefix("var: "))
     .map(|name| name.trim().to_string());
@@ -1543,10 +1576,12 @@ fn parse_const(dst: ValueId, cursor: &mut Cursor) -> Result<Instruction, String>
   let ty = parse_type(cursor)?;
   if matches!(ty, IrType::Bool) {
     let val = cursor.expect_ident()?;
-    return Ok(Instruction::ConstBool {
-      dst,
-      val: val == "true",
-    });
+    let val = match val.as_str() {
+      "true" => true,
+      "false" => false,
+      other => return Err(format!("expected 'true' or 'false', found '{}'", other)),
+    };
+    return Ok(Instruction::ConstBool { dst, val });
   }
   if matches!(cursor.peek(), Some(Tok::Ident(s)) if s == "null") {
     cursor.next();
@@ -1639,6 +1674,8 @@ fn parse_func_ref(
   } else if let Some(id) = module.func_id(&name) {
     Ok(FuncRef::Id(id))
   } else {
+    // Per the IR specification, `@func` resolves to an internal function when
+    // the module defines it and otherwise to an external function.
     Ok(FuncRef::External(name))
   }
 }
@@ -1805,6 +1842,14 @@ mod tests {
     }
   }
 
+  fn header() -> String {
+    format!(
+      "; ir-version: {}.{}\n; Module: test\n",
+      crate::ir::IR_FORMAT_MAJOR,
+      crate::ir::IR_FORMAT_MINOR
+    )
+  }
+
   #[test]
   fn round_trip_simple_module() {
     let mut builder = IrBuilder::new("test");
@@ -1819,5 +1864,74 @@ mod tests {
     let parsed = parse_module(&text).expect("parse printed module");
     let text2 = print_module(&parsed);
     assert_eq!(text, text2);
+  }
+
+  #[test]
+  fn rejects_missing_module_header() {
+    let text = format!(
+      "; ir-version: {}.{}\n",
+      crate::ir::IR_FORMAT_MAJOR,
+      crate::ir::IR_FORMAT_MINOR
+    );
+    let err = parse_module(&text).expect_err("missing Module header must be rejected");
+    assert!(err.contains("missing '; Module:' header"), "err: {err}");
+  }
+
+  #[test]
+  fn rejects_invalid_bool_constant() {
+    let text = format!(
+      "{}func @f() -> bool {{\nentry:\n  %0 = const bool yes\n  ret %0\n}}\n",
+      header()
+    );
+    let err = parse_module(&text).expect_err("invalid bool constant must be rejected");
+    assert!(
+      err.contains("expected 'true' or 'false', found 'yes'"),
+      "err: {err}"
+    );
+  }
+
+  #[test]
+  fn unresolved_function_reference_parses_as_external() {
+    let text = format!(
+      "{}func @f() -> void {{\nentry:\n  call @unknown_fn()\n  ret void\n}}\n",
+      header()
+    );
+    let module = parse_module(&text)
+      .expect("unresolved @name must parse as an external function per the IR spec");
+    assert!(module.function_by_name("f").is_some());
+  }
+
+  #[test]
+  fn rejects_trailing_tokens_after_global() {
+    let text = format!("{}@x: i64 extra\n", header());
+    let err = parse_module(&text).expect_err("trailing tokens on a global must be rejected");
+    assert!(
+      err.contains("unexpected trailing tokens after global declaration"),
+      "err: {err}"
+    );
+  }
+
+  #[test]
+  fn rejects_trailing_tokens_after_instruction() {
+    let text = format!(
+      "{}func @f() -> i64 {{\nentry:\n  %0 = const i64 1 extra\n  ret %0\n}}\n",
+      header()
+    );
+    let err = parse_module(&text).expect_err("trailing tokens on an instruction must be rejected");
+    assert!(
+      err.contains("unexpected trailing tokens after instruction"),
+      "err: {err}"
+    );
+  }
+
+  #[test]
+  fn rejects_unknown_leading_modifier() {
+    let global_text = format!("{}bogus @x: i64\n", header());
+    let err = parse_module(&global_text).expect_err("unknown modifier must be rejected");
+    assert!(err.contains("expected global name"), "err: {err}");
+
+    let function_text = format!("{}bogus func @f() -> void {{\n}}\n", header());
+    let err = parse_module(&function_text).expect_err("unknown modifier must be rejected");
+    assert!(err.contains("expected 'func'"), "err: {err}");
   }
 }

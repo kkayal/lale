@@ -98,6 +98,12 @@ pub enum ModuleError {
   },
   /// Failed to parse module.
   ParseError { module: ModuleId, message: String },
+  /// Failed to canonicalise a module path.
+  PathCanonicalizationFailed {
+    path: PathBuf,
+    message: String,
+    location: Option<SourceLocation>,
+  },
 }
 
 impl std::fmt::Display for ModuleError {
@@ -156,6 +162,14 @@ impl std::fmt::Display for ModuleError {
       }
       ModuleError::ParseError { module, message } => {
         write!(f, "Failed to parse module '{}': {}", module, message)
+      }
+      ModuleError::PathCanonicalizationFailed { path, message, .. } => {
+        write!(
+          f,
+          "Failed to canonicalize module path '{}': {}",
+          path.display(),
+          message
+        )
       }
     }
   }
@@ -517,9 +531,25 @@ impl ModuleResolver {
     root_path: &Path,
     root_program: Program,
   ) -> Result<ModuleId, ModuleError> {
-    let canonical_path = root_path
-      .canonicalize()
-      .unwrap_or_else(|_| root_path.to_path_buf());
+    let canonical_path = match root_path.canonicalize() {
+      Ok(path) => path,
+      Err(e) => {
+        // `<stdin>` is a synthetic source path: the program was already read
+        // from stdin, so there is no filesystem entry to canonicalise. `main`
+        // passes it as an absolute `cwd/<stdin>` path, which is stable enough
+        // for module identity. Every other root must canonicalise.
+        let is_pseudo_stdin = root_path.file_name().is_some_and(|name| name == "<stdin>");
+        if is_pseudo_stdin {
+          root_path.to_path_buf()
+        } else {
+          return Err(ModuleError::PathCanonicalizationFailed {
+            path: root_path.to_path_buf(),
+            message: e.to_string(),
+            location: None,
+          });
+        }
+      }
+    };
     let root_id = ModuleId::new(canonical_path);
     self.discover_module(root_id.clone(), root_program)?;
     Ok(root_id)
@@ -560,7 +590,16 @@ impl ModuleResolver {
         });
       }
 
-      let canonical_target = target_path.canonicalize().unwrap_or(target_path.clone());
+      // Existence is checked above so a missing module reports ModuleNotFound
+      // or BareDirectory rather than a canonicalisation failure.
+      let canonical_target =
+        target_path
+          .canonicalize()
+          .map_err(|e| ModuleError::PathCanonicalizationFailed {
+            path: target_path.clone(),
+            message: e.to_string(),
+            location: Some(use_stmt.location.clone()),
+          })?;
       let target_id = ModuleId::new(canonical_target);
       // One dependency edge per module, however many `use` statements name it.
       // The topological sort counts edges and decrements once per dependent, so
@@ -862,6 +901,36 @@ mod tests {
       b_pos < a_pos,
       "b.lale should come before a.lale (dependency first)"
     );
+  }
+
+  #[test]
+  fn test_build_graph_from_root_missing_path_canonicalization_error() {
+    let mut resolver = ModuleResolver::new(PathBuf::from("."));
+    let program = Program {
+      statements: vec![],
+      location: SourceLocation::dummy(),
+      global_symbol_table: std::cell::RefCell::new(None),
+    };
+    let missing = PathBuf::from("/lale-module-resolver-test/missing-root.lale");
+    let result = resolver.build_graph_from_root(&missing, program);
+    match result {
+      Err(ModuleError::PathCanonicalizationFailed { path, .. }) => {
+        assert_eq!(path, missing);
+      }
+      other => panic!("expected PathCanonicalizationFailed, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn test_path_canonicalization_failed_error_message() {
+    let error = ModuleError::PathCanonicalizationFailed {
+      path: PathBuf::from("/project/broken.lale"),
+      message: "permission denied".to_string(),
+      location: None,
+    };
+    let msg = format!("{}", error);
+    assert!(msg.contains("/project/broken.lale"));
+    assert!(msg.contains("permission denied"));
   }
 
   #[test]

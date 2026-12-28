@@ -1576,7 +1576,10 @@ fn build_if(pair: Pair<Rule>) -> Result<IfStmt, String> {
     None
   };
 
-  let then_branch = branches.first().cloned().unwrap_or_default();
+  let then_branch = branches
+    .first()
+    .cloned()
+    .ok_or("If statement requires a then branch")?;
 
   // Extract the first condition for the main if, remaining conditions for else-if branches
   let first_condition = conditions
@@ -2139,7 +2142,13 @@ fn build_range(pair: Pair<Rule>) -> Result<Range, String> {
           0 => from = Some(expr),
           1 => to = Some(expr),
           2 => step = Some(expr),
-          _ => {}
+          _ => {
+            return Err(format!(
+              "Range accepts at most three expressions (from, to, step); \
+               unexpected extra expression at {}:{}:{}",
+              location.source_file, location.line, location.col
+            ));
+          }
         }
         expr_count += 1;
       }

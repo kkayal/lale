@@ -7,7 +7,7 @@
 //! - Control flow destinations are blocks
 
 use crate::ir::function::Function;
-use crate::ir::instructions::Instruction;
+use crate::ir::instructions::{FuncRef, Instruction};
 use crate::ir::module::Module;
 use crate::ir::types::IrType;
 use crate::ir::values::ValueId;
@@ -40,7 +40,7 @@ impl Verifier {
 
     // Verify each function
     for func in &module.functions {
-      if let Err(mut func_errors) = Self::verify_function(func) {
+      if let Err(mut func_errors) = Self::verify_function(func, module) {
         errors.append(&mut func_errors);
       }
     }
@@ -53,7 +53,7 @@ impl Verifier {
   }
 
   /// Verify a single function
-  fn verify_function(func: &Function) -> Result<(), Vec<VerifyError>> {
+  fn verify_function(func: &Function, module: &Module) -> Result<(), Vec<VerifyError>> {
     let mut errors = Vec::new();
 
     // Build a map of value types
@@ -76,7 +76,8 @@ impl Verifier {
     // Verify instructions in each block
     for block in &func.blocks {
       for (idx, instr) in block.instructions.iter().enumerate() {
-        if let Err(mut instr_errors) = Self::verify_instruction(instr, &value_types, &defined, idx)
+        if let Err(mut instr_errors) =
+          Self::verify_instruction(instr, &value_types, &defined, module, idx)
         {
           errors.append(&mut instr_errors);
         } else {
@@ -84,7 +85,7 @@ impl Verifier {
           if let Some(dst) = instr.dest() {
             defined.insert(dst);
           }
-          Self::update_value_types(instr, &mut value_types);
+          Self::update_value_types(instr, &mut value_types, module);
         }
       }
     }
@@ -101,9 +102,60 @@ impl Verifier {
     instr: &Instruction,
     value_types: &HashMap<ValueId, IrType>,
     defined: &HashSet<ValueId>,
+    module: &Module,
     idx: usize,
   ) -> Result<(), Vec<VerifyError>> {
     let mut errors = Vec::new();
+    let debug = format!("{:?}", instr);
+    let opcode = match debug.split([' ', '{']).next() {
+      Some(name) if !name.is_empty() => name,
+      _ => "instruction",
+    };
+
+    // Generic invariant: every operand must already be defined. Instructions
+    // with role-specific diagnostics check their operands in their match arm.
+    if !Self::has_role_specific_operand_checks(instr) {
+      for operand in instr.operands() {
+        if !defined.contains(&operand) {
+          errors.push(Self::lexicon_error(
+            idx,
+            format!(
+              "{}: operand {} is not defined in this scope",
+              opcode, operand.0
+            ),
+          ));
+        }
+      }
+    }
+
+    // Generic destination invariant: when the result type is determinable from
+    // the instruction (or the module), it must agree with the recorded type.
+    if let Some(dst) = instr.dest() {
+      if let Some(expected) = Self::expected_result_type(instr, value_types, module) {
+        if let Some(actual) = value_types.get(&dst)
+          && *actual != expected
+        {
+          errors.push(Self::lexicon_error(
+            idx,
+            format!(
+              "{}: destination {} has type {:?}, expected {:?}",
+              opcode, dst.0, actual, expected
+            ),
+          ));
+        }
+      } else if Self::result_is_pointer(instr)
+        && let Some(actual) = value_types.get(&dst)
+        && !matches!(actual, IrType::Ptr(_) | IrType::Reference { .. })
+      {
+        errors.push(Self::lexicon_error(
+          idx,
+          format!(
+            "{}: destination {} must be a pointer type (got {:?})",
+            opcode, dst.0, actual
+          ),
+        ));
+      }
+    }
 
     match instr {
       Instruction::Load { dst: _, ptr, .. } => {
@@ -143,7 +195,21 @@ impl Verifier {
       Instruction::Add { lhs, rhs, .. }
       | Instruction::Sub { lhs, rhs, .. }
       | Instruction::Mul { lhs, rhs, .. }
-      | Instruction::Div { lhs, rhs, .. } => {
+      | Instruction::Div { lhs, rhs, .. }
+      | Instruction::Rem { lhs, rhs, .. }
+      | Instruction::CheckedAdd { lhs, rhs, .. }
+      | Instruction::CheckedSub { lhs, rhs, .. }
+      | Instruction::CheckedMul { lhs, rhs, .. }
+      | Instruction::Pow {
+        base: lhs, exp: rhs, ..
+      }
+      | Instruction::Dot { lhs, rhs, .. }
+      | Instruction::BitAnd { lhs, rhs, .. }
+      | Instruction::BitOr { lhs, rhs, .. }
+      | Instruction::BitXor { lhs, rhs, .. }
+      | Instruction::Shl { lhs, rhs, .. }
+      | Instruction::Shr { lhs, rhs, .. }
+      | Instruction::UShr { lhs, rhs, .. } => {
         // Both operands must have the same type
         if let (Some(lhs_type), Some(rhs_type)) = (value_types.get(lhs), value_types.get(rhs))
           && lhs_type != rhs_type
@@ -178,8 +244,50 @@ impl Verifier {
         }
       }
 
-      Instruction::Call { .. } => {
-        // Could verify parameter types here with more context
+      Instruction::And { lhs, rhs, .. }
+      | Instruction::Or { lhs, rhs, .. }
+      | Instruction::Xor { lhs, rhs, .. } => {
+        for (role, operand) in [("lhs", *lhs), ("rhs", *rhs)] {
+          if let Some(ty) = value_types.get(&operand)
+            && *ty != IrType::Bool
+          {
+            errors.push(Self::lexicon_error(
+              idx,
+              format!(
+                "Logical operation: {} operand {} must be bool (got {:?})",
+                role, operand.0, ty
+              ),
+            ));
+          }
+        }
+      }
+
+      Instruction::Not { src, .. } => {
+        if let Some(ty) = value_types.get(src)
+          && *ty != IrType::Bool
+        {
+          errors.push(Self::lexicon_error(
+            idx,
+            format!(
+              "Logical operation: operand {} must be bool (got {:?})",
+              src.0, ty
+            ),
+          ));
+        }
+      }
+
+      Instruction::Call { func, .. } | Instruction::CallVoid { func, .. } => {
+        if let FuncRef::Id(id) = func
+          && module.function(*id).is_none()
+        {
+          errors.push(Self::lexicon_error(
+            idx,
+            format!(
+              "Call: function id {} does not exist in the module",
+              id.0
+            ),
+          ));
+        }
       }
 
       Instruction::Some { value, .. }
@@ -193,6 +301,32 @@ impl Verifier {
             instruction_index: Some(idx),
           });
         }
+
+      Instruction::None { dst } => {
+        if let Some(dst_ty) = value_types.get(dst)
+          && !matches!(dst_ty, IrType::Optional(_))
+        {
+          errors.push(Self::lexicon_error(
+            idx,
+            format!(
+              "None: destination {} must have an optional type (got {:?})",
+              dst.0, dst_ty
+            ),
+          ));
+        }
+      }
+
+      Instruction::GlobalAddr { global, .. } => {
+        if module.global(*global).is_none() {
+          errors.push(Self::lexicon_error(
+            idx,
+            format!(
+              "GlobalAddr: global id {} does not exist in the module",
+              global.0
+            ),
+          ));
+        }
+      }
 
       Instruction::LexiconInit { dst } => {
         // The destination is the empty descriptor value (not a slot pointer).
@@ -461,9 +595,64 @@ impl Verifier {
         );
       }
 
-      _ => {
-        // Other instructions are generally type-safe by construction
-      }
+      // Instructions whose invariants are fully enforced by the generic
+      // operand-existence and destination-type checks above.
+      Instruction::Neg { .. }
+      | Instruction::CheckedNeg { .. }
+      | Instruction::PtrDiff { .. }
+      | Instruction::Determinant { .. }
+      | Instruction::Inverse { .. }
+      | Instruction::ExtractArrayElement { .. }
+      | Instruction::BitNot { .. }
+      | Instruction::Alloca { .. }
+      | Instruction::GetElementPtr { .. }
+      | Instruction::GetFieldPtr { .. }
+      | Instruction::PtrToInt { .. }
+      | Instruction::IntToPtr { .. }
+      | Instruction::BoundsCheck { .. }
+      | Instruction::ZeroCheck { .. }
+      | Instruction::FailUnless { .. }
+      | Instruction::TestBegin { .. }
+      | Instruction::TestFail { .. }
+      | Instruction::TestEnd
+      | Instruction::Br { .. }
+      | Instruction::CondBr { .. }
+      | Instruction::Ret { .. }
+      | Instruction::RetVoid
+      | Instruction::Trunc { .. }
+      | Instruction::SExt { .. }
+      | Instruction::ZExt { .. }
+      | Instruction::FpToSi { .. }
+      | Instruction::FpToUi { .. }
+      | Instruction::SiToFp { .. }
+      | Instruction::UiToFp { .. }
+      | Instruction::FpTrunc { .. }
+      | Instruction::FpExt { .. }
+      | Instruction::Bitcast { .. }
+      | Instruction::ConstInt { .. }
+      | Instruction::ConstUint { .. }
+      | Instruction::ConstFloat { .. }
+      | Instruction::ConstBool { .. }
+      | Instruction::ConstString { .. }
+      | Instruction::ConstNull { .. }
+      | Instruction::AssertUnit { .. }
+      | Instruction::Concat { .. }
+      | Instruction::TextCopy { .. }
+      | Instruction::DeepCopy { .. }
+      | Instruction::Move { .. }
+      | Instruction::Destroy { .. }
+      | Instruction::CleanupRegister { .. }
+      | Instruction::CleanupRelease { .. }
+      | Instruction::BuildStruct { .. }
+      | Instruction::ExtractField { .. }
+      | Instruction::InsertField { .. }
+      | Instruction::StructFieldPtr { .. }
+      | Instruction::Some { .. }
+      | Instruction::UnwrapOptional { .. }
+      | Instruction::PushError { .. }
+      | Instruction::PopError { .. }
+      | Instruction::ErrorCount { .. }
+      | Instruction::DrainErrors { .. } => {}
     }
 
     if errors.is_empty() {
@@ -636,33 +825,192 @@ impl Verifier {
     }
   }
 
-  /// Update the value types map after processing an instruction
-  fn update_value_types(instr: &Instruction, value_types: &mut HashMap<ValueId, IrType>) {
+  /// Whether an instruction's match arm already reports undefined operands
+  /// with role-specific diagnostics.
+  fn has_role_specific_operand_checks(instr: &Instruction) -> bool {
+    matches!(
+      instr,
+      Instruction::Some { .. }
+        | Instruction::LexiconGet { .. }
+        | Instruction::LexiconExists { .. }
+        | Instruction::LexiconSet { .. }
+        | Instruction::LexiconRemove { .. }
+        | Instruction::LexiconElements { .. }
+        | Instruction::LexiconSlotCount { .. }
+        | Instruction::LexiconEntryAt { .. }
+        | Instruction::LexiconCopy { .. }
+        | Instruction::LexiconEqual { .. }
+    )
+  }
+
+  /// The result type implied by an instruction, when it can be determined
+  /// without executing the program. `None` means the instruction carries no
+  /// destination or its result type is only available from value metadata.
+  fn expected_result_type(
+    instr: &Instruction,
+    value_types: &HashMap<ValueId, IrType>,
+    module: &Module,
+  ) -> Option<IrType> {
     match instr {
-      Instruction::Alloca { dst, ty } => {
-        value_types.insert(*dst, IrType::ptr(ty.clone()));
+      Instruction::Add { lhs, rhs, .. }
+      | Instruction::Sub { lhs, rhs, .. }
+      | Instruction::Mul { lhs, rhs, .. }
+      | Instruction::Div { lhs, rhs, .. }
+      | Instruction::Rem { lhs, rhs, .. }
+      | Instruction::Pow {
+        base: lhs,
+        exp: rhs,
+        ..
       }
-      Instruction::LexiconGet { dst, value_ty, .. } => {
-        value_types.insert(*dst, IrType::optional(value_ty.clone()));
+      | Instruction::Dot { lhs, rhs, .. }
+      | Instruction::BitAnd { lhs, rhs, .. }
+      | Instruction::BitOr { lhs, rhs, .. }
+      | Instruction::BitXor { lhs, rhs, .. }
+      | Instruction::Shl { lhs, rhs, .. }
+      | Instruction::Shr { lhs, rhs, .. }
+      | Instruction::UShr { lhs, rhs, .. } => value_types
+        .get(lhs)
+        .or_else(|| value_types.get(rhs))
+        .cloned(),
+      Instruction::Neg { src, .. }
+      | Instruction::BitNot { src, .. }
+      | Instruction::DeepCopy { src, .. }
+      | Instruction::Move { src, .. } => value_types.get(src).cloned(),
+      Instruction::CheckedAdd { ty, .. }
+      | Instruction::CheckedSub { ty, .. }
+      | Instruction::CheckedMul { ty, .. }
+      | Instruction::CheckedNeg { ty, .. } => Some(ty.clone()),
+      Instruction::PtrDiff { .. } => Some(IrType::I64),
+      Instruction::Determinant { element, .. } => Some(element.clone()),
+      Instruction::Inverse { element, .. } => {
+        Some(IrType::optional(IrType::dynamic_array(element.clone(), 2)))
       }
-      Instruction::LexiconExists { dst, .. }
-      | Instruction::LexiconSet { dst, .. }
-      | Instruction::LexiconRemove { dst, .. }
-      | Instruction::LexiconEqual { dst, .. } => {
-        value_types.insert(*dst, IrType::Bool);
+      Instruction::ExtractArrayElement { element_ty, .. } => Some(element_ty.clone()),
+      Instruction::Eq { .. }
+      | Instruction::Ne { .. }
+      | Instruction::Lt { .. }
+      | Instruction::Le { .. }
+      | Instruction::Gt { .. }
+      | Instruction::Ge { .. }
+      | Instruction::And { .. }
+      | Instruction::Or { .. }
+      | Instruction::Xor { .. }
+      | Instruction::Not { .. }
+      | Instruction::ConstBool { .. }
+      | Instruction::LexiconExists { .. }
+      | Instruction::LexiconSet { .. }
+      | Instruction::LexiconRemove { .. }
+      | Instruction::LexiconEqual { .. } => Some(IrType::Bool),
+      Instruction::Alloca { ty, .. } => Some(IrType::ptr(ty.clone())),
+      Instruction::Load { ty, .. } => Some(ty.clone()),
+      Instruction::PtrToInt { .. } => Some(IrType::I64),
+      Instruction::Call { func, .. } => match func {
+        FuncRef::Id(id) => module.function(*id).map(|f| f.return_type.clone()),
+        FuncRef::External(name) => module.extern_func(name).map(|f| f.return_type.clone()),
+      },
+      Instruction::Trunc { to_ty, .. }
+      | Instruction::SExt { to_ty, .. }
+      | Instruction::ZExt { to_ty, .. }
+      | Instruction::FpToSi { to_ty, .. }
+      | Instruction::FpToUi { to_ty, .. }
+      | Instruction::SiToFp { to_ty, .. }
+      | Instruction::UiToFp { to_ty, .. }
+      | Instruction::FpTrunc { to_ty, .. }
+      | Instruction::FpExt { to_ty, .. }
+      | Instruction::Bitcast { to_ty, .. } => Some(to_ty.clone()),
+      Instruction::ConstInt { ty, .. }
+      | Instruction::ConstUint { ty, .. }
+      | Instruction::ConstFloat { ty, .. } => Some(ty.clone()),
+      Instruction::ConstString { .. } => Some(IrType::ptr(IrType::I8)),
+      Instruction::ConstNull { .. } => Some(IrType::raw_ptr()),
+      Instruction::Concat { .. } | Instruction::TextCopy { .. } | Instruction::PopError { .. } => {
+        Some(IrType::struct_ref("text"))
       }
-      Instruction::LexiconElements { dst, .. } | Instruction::LexiconSlotCount { dst, .. } => {
-        value_types.insert(*dst, IrType::U64);
+      Instruction::LexiconGet { value_ty, .. } => Some(IrType::optional(value_ty.clone())),
+      Instruction::LexiconElements { .. } | Instruction::LexiconSlotCount { .. } => {
+        Some(IrType::U64)
       }
-      Instruction::LexiconEntryAt { dst, .. } => {
-        value_types.insert(*dst, IrType::struct_ref("lexicon_entry"));
+      Instruction::LexiconEntryAt { .. } => Some(IrType::struct_ref("lexicon_entry")),
+      Instruction::LexiconCopy { value_ty, .. } => Some(IrType::text_lexicon(value_ty.clone())),
+      Instruction::BuildStruct { struct_name, .. } => {
+        // Dynamic-array descriptors are built through `BuildStruct` too, with
+        // the descriptor's rendered type as the struct name; that name is not
+        // a struct definition, so only ordinary structs are inferred here.
+        if !struct_name.contains('<') && module.struct_def(struct_name).is_some() {
+          Some(IrType::struct_ref(struct_name.clone()))
+        } else {
+          None
+        }
       }
-      Instruction::LexiconCopy { dst, value_ty, .. } => {
-        value_types.insert(*dst, IrType::text_lexicon(value_ty.clone()));
-      }
-      // LexiconInit carries no value type in the instruction; value metadata
-      // (when present) supplies the destination type.
-      _ => {}
+      Instruction::ExtractField {
+        struct_name,
+        field_index,
+        ..
+      } => module
+        .struct_def(struct_name)
+        .and_then(|def| def.fields.get(*field_index as usize))
+        .map(|field| field.1.clone()),
+      Instruction::InsertField { struct_name, .. } => Some(IrType::struct_ref(struct_name.clone())),
+      Instruction::Some { value, .. } => value_types.get(value).cloned().map(IrType::optional),
+      Instruction::UnwrapOptional { src, .. } => match value_types.get(src) {
+        Some(IrType::Optional(inner)) => Some((**inner).clone()),
+        _ => None,
+      },
+      Instruction::ErrorCount { .. } => Some(IrType::I64),
+      Instruction::Store { .. }
+      | Instruction::GetElementPtr { .. }
+      | Instruction::GetFieldPtr { .. }
+      | Instruction::IntToPtr { .. }
+      | Instruction::BoundsCheck { .. }
+      | Instruction::ZeroCheck { .. }
+      | Instruction::FailUnless { .. }
+      | Instruction::TestBegin { .. }
+      | Instruction::TestFail { .. }
+      | Instruction::TestEnd
+      | Instruction::Br { .. }
+      | Instruction::CondBr { .. }
+      | Instruction::Ret { .. }
+      | Instruction::RetVoid
+      | Instruction::CallVoid { .. }
+      | Instruction::GlobalAddr { .. }
+      | Instruction::AssertUnit { .. }
+      | Instruction::Destroy { .. }
+      | Instruction::CleanupRegister { .. }
+      | Instruction::CleanupRelease { .. }
+      | Instruction::LexiconInit { .. }
+      | Instruction::None { .. }
+      | Instruction::StructFieldPtr { .. }
+      | Instruction::PushError { .. }
+      | Instruction::DrainErrors { .. } => None,
+    }
+  }
+
+  /// Result families whose exact pointee type is not encoded in the
+  /// instruction, but whose destination must still be pointer-shaped.
+  fn result_is_pointer(instr: &Instruction) -> bool {
+    matches!(
+      instr,
+      Instruction::GetElementPtr { .. }
+        | Instruction::GetFieldPtr { .. }
+        | Instruction::IntToPtr { .. }
+        | Instruction::GlobalAddr { .. }
+        | Instruction::StructFieldPtr { .. }
+    )
+  }
+
+  /// Update the value types map after processing an instruction.
+  fn update_value_types(
+    instr: &Instruction,
+    value_types: &mut HashMap<ValueId, IrType>,
+    module: &Module,
+  ) {
+    let Some(dst) = instr.dest() else {
+      return;
+    };
+    if let Some(expected) = Self::expected_result_type(instr, value_types, module) {
+      value_types.insert(dst, expected);
+    } else if Self::result_is_pointer(instr) {
+      value_types.entry(dst).or_insert_with(IrType::raw_ptr);
     }
   }
 }

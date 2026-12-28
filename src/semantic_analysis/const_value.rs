@@ -100,30 +100,47 @@ impl ConstValue {
     }
   }
 
-  /// Deserialize from the SQLite storage format. Returns `None` on any malformed
-  /// or unknown input (the constant is then treated as absent).
-  pub fn from_db(s: &str) -> Option<ConstValue> {
-    let (tag, rest) = s.split_once(':')?;
+  /// Strictly deserialize from the SQLite storage format.
+  ///
+  /// Returns `Err` with a description of the malformed input when the tag is
+  /// unknown or the payload fails to parse, so a corrupt database row is
+  /// reported instead of silently looking like "no constant".
+  pub fn from_db_strict(s: &str) -> Result<ConstValue, String> {
+    let (tag, rest) = s
+      .split_once(':')
+      .ok_or_else(|| format!("malformed constant value (missing tag separator): {s:?}"))?;
     match tag {
       "b" => match rest {
-        "true" => Some(ConstValue::Bool(true)),
-        "false" => Some(ConstValue::Bool(false)),
-        _ => None,
+        "true" => Ok(ConstValue::Bool(true)),
+        "false" => Ok(ConstValue::Bool(false)),
+        _ => Err(format!("invalid boolean constant value: {s:?}")),
       },
-      "i" => match rest.parse::<i64>() {
-        Ok(v) => Some(ConstValue::Int(v)),
-        Err(_) => None,
-      },
-      "u" => match rest.parse::<u64>() {
-        Ok(v) => Some(ConstValue::Uint(v)),
-        Err(_) => None,
-      },
-      "f" => match rest.parse::<u64>() {
-        Ok(bits) => Some(ConstValue::Float(bits)),
-        Err(_) => None,
-      },
-      "s" => Some(ConstValue::Text(rest.to_string())),
-      _ => None,
+      "i" => rest
+        .parse::<i64>()
+        .map(ConstValue::Int)
+        .map_err(|e| format!("invalid integer constant value {s:?}: {e}")),
+      "u" => rest
+        .parse::<u64>()
+        .map(ConstValue::Uint)
+        .map_err(|e| format!("invalid unsigned constant value {s:?}: {e}")),
+      "f" => rest
+        .parse::<u64>()
+        .map(ConstValue::Float)
+        .map_err(|e| format!("invalid float constant bits {s:?}: {e}")),
+      "s" => Ok(ConstValue::Text(rest.to_string())),
+      _ => Err(format!("unknown constant value tag {tag:?} in {s:?}")),
+    }
+  }
+
+  /// Deserialize from the SQLite storage format.
+  ///
+  /// A malformed or unknown stored value is an internal invariant violation: it
+  /// aborts through `ice!` rather than being treated as an absent constant.
+  /// Use [`ConstValue::from_db_strict`] when a fallible result is needed.
+  pub fn from_db(s: &str) -> Option<ConstValue> {
+    match Self::from_db_strict(s) {
+      Ok(value) => Some(value),
+      Err(message) => crate::ice!("{}", message),
     }
   }
 }
@@ -214,7 +231,9 @@ mod tests {
         "round-trip failed for {s:?}"
       );
     }
-    assert!(ConstValue::from_db("garbage").is_none());
-    assert!(ConstValue::from_db("i:notanint").is_none());
+    assert!(ConstValue::from_db_strict("garbage").is_err());
+    assert!(ConstValue::from_db_strict("i:notanint").is_err());
+    assert!(ConstValue::from_db_strict("x:1").is_err());
+    assert!(ConstValue::from_db_strict("b:maybe").is_err());
   }
 }

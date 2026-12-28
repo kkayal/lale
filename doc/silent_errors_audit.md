@@ -20,28 +20,31 @@ remain.
 
 ## Summary
 
-| Source                                        | HIGH | MEDIUM | LOW | Total |
-| --------------------------------------------- | ---- | ------ | --- | ----- |
-| `lale-validate` text scanner (current)        | 0    | 1      | 148 | 149   |
-| Deep audit at audit time (v0.2.0, historical) | 1    | 8      | 3   | 12    |
-| Deep audit after v0.2.0 fixes (historical)    | 0    | 0      | 3   | 3     |
-| Deep audit current (v0.3.1)                   | 0    | 9      | 16  | 25    |
+| Source                                           | HIGH | MEDIUM | LOW | Total |
+| ------------------------------------------------ | ---- | ------ | --- | ----- |
+| `lale-validate` text scanner (current, post-fix) | 0    | 1      | 149 | 150   |
+| Deep audit at audit time (v0.2.0, historical)    | 1    | 8      | 3   | 12    |
+| Deep audit after v0.2.0 fixes (historical)       | 0    | 0      | 3   | 3     |
+| Deep audit at v0.3.1 audit time (before fixes)   | 0    | 9      | 16  | 25    |
+| Deep audit current (v0.3.1, after fixes)         | 0    | 0      | 0   | 0     |
 
 The scanner and deep-audit rows overlap and must not be added together. The
 single remaining scanner MEDIUM is `src/main.rs:836`, the compiler's warning
-printer — not a fallback. "Deep audit current" counts the three pre-existing
-LOW findings plus the new v0.3.1 findings in
-[Findings at v0.3.1](#findings-at-v031-2026-12-28).
+printer — not a fallback. The current deep audit has no remaining findings: all
+v0.3.1 findings (and the three pre-existing v0.2.0 LOW findings) were fixed on
+2026-12-28. The descriptions in
+[Findings at v0.3.1](#findings-at-v031-2026-12-28) are retained as history and
+their line numbers refer to the audit-time tree before those fixes.
 
 **Pattern counts across `src/`** (context only; not findings; greps include unit
 tests and comments where noted):
 
 | Pattern             | Occurrences                                         |
 | ------------------- | --------------------------------------------------- |
-| `unwrap_or_default` | 53                                                  |
+| `unwrap_or_default` | 34                                                  |
 | `Default::default`  | 1                                                   |
-| `Err(_)`            | 54                                                  |
-| `let _ =`           | 37                                                  |
+| `Err(_)`            | 42                                                  |
+| `let _ =`           | 35                                                  |
 | `.ok()`             | 0 calls (4 textual matches are comments/docs)       |
 | `todo!`             | 0                                                   |
 | `unimplemented!`    | 12                                                  |
@@ -50,6 +53,11 @@ tests and comments where noted):
 ## Findings at v0.3.1 (2026-12-28)
 
 **HIGH:** none.
+
+**Resolution (2026-12-28):** all 9 MEDIUM and 16 LOW findings below (including
+the three pre-existing v0.2.0 LOWs) were fixed in the same session. The
+descriptions preserve the audit-time behaviour; line numbers refer to the
+pre-fix tree. A summary of the fixes is at the end of this section.
 
 ### MEDIUM
 
@@ -315,6 +323,43 @@ file (and its dependency chain) on a read/permission error. This helper path
 (`analyze_ast_with_stdlib`) then analyzes user code without the expected stdlib
 signatures; a missing file is already skipped silently at `:15538` as well.
 
+### v0.3.1 resolution summary (2026-12-28)
+
+- **M1** — SQLite query/execute errors now `ice!` in the auxiliary methods and
+  callers; `QueryReturnedNoRows` remains legitimate “absent”, unique-constraint
+  violations are distinguished from other DB errors, and schema initialisation
+  fails loudly. Analyzer/IR-generation callers no longer swallow `Result`s.
+- **M2–M4** — `GetFieldPtr` now `ice!`s on a missing field and the debug print
+  is removed; `__lale_read_line` propagates stdin I/O errors; unwind cleanup
+  `ice!`s if a cleanup entry cannot be reloaded.
+- **M5** — the expression parser rejects unknown operator spellings in each
+  operator group.
+- **M6** — the IR parser now requires the `; Module:` header, validates
+  `ConstBool` tokens, and rejects trailing tokens on globals, instructions,
+  structs, externs, and function headers. (`@name` unresolved to an external
+  function is specified IR behaviour, and unknown modifiers already errored;
+  those two audit subclaims were corrected rather than changed.)
+- **M7** — missing enum-variant/struct definitions in IR generation now `ice!`
+  instead of defaulting to empty payload/cleanup sets.
+- **M8** — module graph construction returns `PathCanonicalizationFailed` on a
+  canonicalisation error; the synthetic `<stdin>` root is the only allowed
+  non-filesystem path.
+- **M9** — reference-origin tracking skips the update when the target has no
+  declared type instead of passing an empty type that clears the origin.
+- **LOW 1–3** — `lookup_expr_unit` returns `Option<String>` to distinguish
+  unknown from unitless; `expr_to_string` renders every `UnaryOp`; the
+  suite-declaration loop `ice!`s on an unexpected declaration kind.
+- **LOW 4–16** — missing layouts/unsupported composites `ice!` (with a new
+  `Reference` formatting arm); exit-path walking covers all AST constructs;
+  the IR verifier handles every instruction with generic operand/destination
+  checks; malformed range/if shapes are builder errors; stored constants are
+  parsed strictly; huge units record a diagnostic; read-byte stores propagate
+  errors; lexicon insertion distinguishes allocation failure from other errors;
+  `LALE_LOG_LEVEL` rejects non-Unicode values; the Mach timebase failure is
+  checked; lexicon effect summaries treat unknown callees conservatively and
+  `is_import` crashes on DB errors; empty type-string defaults were replaced
+  with `Option` handling; unreadable stdlib files fail loudly.
+
 ## Historical HIGH finding (v0.2.0 — resolved)
 
 ### The interpreter downgraded instruction errors to warnings and continued (fixed)
@@ -506,7 +551,7 @@ these arms are defensive; if one is ever reached, code generation silently
 builds a wrongly typed array instead of crashing. Under the project's
 “incomplete code crashes” rule they should be `ice!` / `unreachable!`.
 
-## Pre-existing LOW findings (v0.2.0 — items 1–3, still present)
+## Pre-existing LOW findings (v0.2.0 — items 1–3, fixed at v0.3.1)
 
 ### 1. `lookup_expr_unit` maps `Unknown` and `Unitless` to the same empty string
 
@@ -555,19 +600,19 @@ These are LOUD by design and are listed only to show remaining incomplete work,
 
 `src/interpreter.rs` (11):
 
-- `:6051`, `:6080` — checked arithmetic — non-signed / non-unsigned integer
+- `:6093`, `:6122` — checked arithmetic — non-signed / non-unsigned integer
   type.
-- `:6096` — unsigned negation is not a valid Lale operation.
-- `:6139`, `:6143`, `:6149`, `:6153`, `:6157` — checked arithmetic — expected
+- `:6138` — unsigned negation is not a valid Lale operation.
+- `:6181`, `:6185`, `:6191`, `:6195`, `:6199` — checked arithmetic — expected
   integer operand / non-integer type.
-- `:6166`, `:6170` — checked negation — expected integer operand / non-signed
+- `:6208`, `:6212` — checked negation — expected integer operand / non-signed
   type.
-- `:8252` — `CallVoid` with a non-external function.
+- `:8294` — `CallVoid` with a non-external function.
 
 `src/ir/parser.rs` (4):
 
-- `:1016` — `parse_value_instruction` — unknown instruction tag.
-- `:1503`, `:1512`, `:1528` — binary / unary / conversion — unknown op.
+- `:1049` — `parse_value_instruction` — unknown instruction tag.
+- `:1536`, `:1545`, `:1561` — binary / unary / conversion — unknown op.
 
 `src/lexicon.rs` (6):
 
@@ -579,18 +624,18 @@ These are LOUD by design and are listed only to show remaining incomplete work,
 
 `src/ir_gen.rs` (6):
 
-- `:2000` — unknown boolean operator in `eval_const`.
-- `:3678` — `load_stdlib_into_module` — `StdlibLevel::None` unexpected.
-- `:12407` — array introspection member checked above.
-- `:12900` — `⊘` is array-only; semantic analysis gates scalar operands.
-- `:12937` — scalar cross product reached IR generation; semantic analysis gates
+- `:1998` — unknown boolean operator in `eval_const`.
+- `:3683` — `load_stdlib_into_module` — `StdlibLevel::None` unexpected.
+- `:12422` — array introspection member checked above.
+- `:12915` — `⊘` is array-only; semantic analysis gates scalar operands.
+- `:12952` — scalar cross product reached IR generation; semantic analysis gates
   it.
-- `:14696` — type-query / pointer ops handled by `generate_unary_expr`.
+- `:14714` — type-query / pointer ops handled by `generate_unary_expr`.
 
 `src/semantic_analysis/analyzer.rs` (8):
 
-- `:2452`, `:2949` — type/operator arm expected not to be reached.
-- `:16253`, `:16265`, `:16276`, `:16292`, `:16316`, `:16327` — unevaluable
+- `:2489`, `:2986` — type/operator arm expected not to be reached.
+- `:16385`, `:16397`, `:16408`, `:16424`, `:16448`, `:16459` — unevaluable
   `#if` / `#when` / `#match` / `#switch` conditions reaching IR generation.
 
 `src/semantic_analysis/const_eval.rs` (3):
@@ -612,9 +657,9 @@ These are LOUD by design and are listed only to show remaining incomplete work,
     thread-local mutex poisoning, inline-allowed at each site.
   - `src/ir/builder.rs`, `src/ir/function.rs` — “Invariant: …” `.expect()` on
     builder/function invariants.
-  - `src/ir_gen.rs:15762` — `.unwrap()` guarded by `len() == 1`, with
+  - `src/ir_gen.rs:15783` — `.unwrap()` guarded by `len() == 1`, with
     `#[allow(clippy::unwrap_used)]`.
-  - `src/semantic_analysis/module_resolver.rs:243` — `.unwrap()` guarded by
+  - `src/semantic_analysis/module_resolver.rs:257` — `.unwrap()` guarded by
     `position()` on a value already found in `rec_stack`.
   - `src/semantic_analysis/sqlite_symbol_management.rs` —
     `.prepare_cached(…).expect("Failed to prepare …")` and
@@ -630,47 +675,51 @@ These are LOUD by design and are listed only to show remaining incomplete work,
 
 ## Notes
 
-- **Previous findings:** the v0.2.0 HIGH finding and all eight v0.2.0 MEDIUM
-  findings remain fixed; their historical descriptions are retained above. The
-  three v0.2.0 LOW findings are still present (line numbers updated above) and
-  are included in the current LOW total.
-- **Scanner counts:** `lale-validate` reports 0 HIGH / 1 MEDIUM / 148 LOW. The
-  single MEDIUM is `src/main.rs:836` (the warning printer), not a fallback. LOW
-  rose from 138 to 148 (133 silent `unwrap_or` + 15 `let _ =`), reflecting new
-  code (lexicon, dynamic arrays, platform modules) rather than a regression in
-  the previously reviewed categories.
+- **Previous findings:** all previous findings are resolved. The v0.2.0 HIGH
+  and eight v0.2.0 MEDIUM findings remained fixed during the v0.3.1 audit; the
+  three v0.2.0 LOW findings and all 9 v0.3.1 MEDIUM and 13 v0.3.1 LOW findings
+  were fixed on 2026-12-28 (see the v0.3.1 resolution summary above). The
+  historical descriptions and audit-time line numbers are retained.
+- **Scanner counts (post-fix):** `lale-validate` reports 0 HIGH / 1 MEDIUM /
+  149 LOW. The single MEDIUM is `src/main.rs:836` (the warning printer), not a
+  fallback. LOW is 136 silent `unwrap_or` + 13 `let _ =`; the scanner classifies
+  the new `unwrap_or_else(|e| ice!(...))` guards as informational LOW, and two
+  interpreter `let _ =` read-store discards were removed (15 → 13).
 - **`.ok()`:** 0 calls. The four textual matches are scanner
   documentation/comments (`src/bin/validate.rs`) and the documented hex-parse
   `Option` spellings (`src/unit_analysis/mod.rs:105`,
   `src/semantic_analysis/analyzer.rs:530`).
-- **`unwrap_or_default()` (53):** reviewed by category. Benign fallbacks include
-  comment/doc-node content, fallback source locations, display column widths,
-  path/label fallbacks, and genuinely optional lookups. The non-benign sites
-  are covered by M1, M8, M9 and LOW #8–#9, #14–#15; the
-  `get_all_symbol_tables().unwrap_or_default()` callers are the most significant
-  group.
-- **`let _ =` (37; scanner flags 15):** dominated by IR-builder calls whose value
+- **`unwrap_or_default()` (34):** remaining occurrences were reviewed by
+  category: comment/doc-node content, fallback source locations, display column
+  widths, path/label fallbacks, and genuinely optional lookups are benign. The
+  non-benign audit sites (M1, M8, M9 and LOW #8–#9, #14–#15) were replaced with
+  `Option` handling or `ice!`; no
+  `get_all_symbol_tables().unwrap_or_default()` callers remain.
+- **`let _ =` (35; scanner flags 13):** dominated by IR-builder calls whose value
   is genuinely unused (`call_named("write", …)`), diagnostic writes, and
-  documented best-effort database bootstrap/migrations
-  (`sqlite_symbol_management.rs:446-451`, `:2050`, `:2070`). The interpreter
-  `read` byte-store discards are LOW #10.
-- **Wildcard arms:** 566 `_ =>` occurrences across `src/` (grep count, includes
-  unit tests). They were triaged; the meaningful silent skips are covered by
-  M5–M8 and LOW #5–#7 and #14. The rest are predicate contracts (`_ => None`,
+  documented best-effort database bootstrap/migrations. The interpreter `read`
+  byte-store discards (LOW #10) now propagate errors.
+- **Wildcard arms:** 559 `_ =>` occurrences across `src/` (grep count, includes
+  unit tests). They were triaged; the meaningful silent skips found by the
+  v0.3.1 audit were fixed. The rest are predicate contracts (`_ => None`,
   `_ => false`) or “nothing to do” arms in destroy/clear/collect helpers.
-- **Database bootstrap/migrations:** `sqlite_symbol_management.rs:446-451`
-  (`migrate_schema`) and `:2050`/`:2070` (type-field persistence) use
-  intentional best-effort discards documented in code; genuine migration
-  failures are not distinguished from the expected “duplicate column” errors.
-  This is noted here rather than counted as a separate finding.
+- **Database bootstrap/migrations:** `sqlite_symbol_management.rs` uses
+  documented best-effort discards for idempotent schema migrations and
+  type-field persistence; genuine migration failures are not distinguished from
+  the expected “duplicate column” errors. This is noted here rather than counted
+  as a separate finding.
 - **Stdlib cache:** `src/stdlib_cache.rs` deliberately treats every cache
   read/parse/key failure as a cache miss and rebuilds the prelude (documented
   optimisation at the file header); this is not a silent fallback.
 - **Round-trip:** `src/ir/printer.rs` is exhaustive over instructions, constants,
   and types and uses `ice!`; `src/ir/parser.rs` returns `Err` for unknown
-  opcodes and malformed constants, but has the acceptance gaps in M6.
+  opcodes, malformed constants, missing module headers, and trailing tokens. An
+  unresolved `@name` remains `FuncRef::External` per the IR specification.
 - **`todo!`:** 0. Remaining incomplete work is expressed as `unimplemented!`
   (12 visitor trait defaults) and `unreachable!` (39 defensive invariants).
 - **v0.2.0 history:** the HIGH finding and all eight MEDIUM findings were fixed
   in the 2026-11-21 session; the scanner baseline then moved from
-  0 HIGH / 11 MEDIUM / 139 LOW to 0 HIGH / 1 MEDIUM / 138 LOW.
+  0 HIGH / 11 MEDIUM / 139 LOW to 0 HIGH / 1 MEDIUM / 138 LOW. **v0.3.1
+  history:** all 25 deep-audit findings were fixed on 2026-12-28; the post-fix
+  scanner baseline is 0 HIGH / 1 MEDIUM / 149 LOW and the deep-audit state is
+  0 HIGH / 0 MEDIUM / 0 LOW.

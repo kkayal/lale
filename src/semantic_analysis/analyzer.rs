@@ -1342,7 +1342,10 @@ impl<'a> SemanticAnalyzer<'a> {
 
   /// Returns all symbol tables (global + function scopes).
   pub fn get_all_symbol_tables(&self) -> HashMap<VarScope, SymbolTable> {
-    self.symbols.get_all_symbol_tables().unwrap_or_default()
+    self
+      .symbols
+      .get_all_symbol_tables()
+      .unwrap_or_else(|e| ice!("get_all_symbol_tables failed: {}", e))
   }
 
   /// Returns the symbol table for a specific scope.
@@ -1381,7 +1384,10 @@ impl<'a> SemanticAnalyzer<'a> {
   /// Look up a variable symbol from the symbol table.
   /// Returns the complete Symbol including pointer_to_type information.
   pub fn lookup_var_symbol(&self, name: &str) -> Option<crate::ast::Symbol> {
-    self.symbols.lookup_var_symbol(name).unwrap_or(None)
+    self
+      .symbols
+      .lookup_var_symbol(name)
+      .unwrap_or_else(|e| ice!("lookup_var_symbol('{}') failed: {}", name, e))
   }
 
   pub fn lookup_function(&self, name: &str) -> Option<FnInfo> {
@@ -1490,7 +1496,11 @@ impl<'a> SemanticAnalyzer<'a> {
     let module_filename = format!("{}.lale", module_name);
     let exports = match self.symbols.get_exports(&module_filename) {
       Ok(e) => e,
-      Err(_) => return None,
+      Err(e) => ice!(
+        "module_export_type: get_exports('{}') failed: {}",
+        module_filename,
+        e
+      ),
     };
     exports.get(member).map(|s| s.data_type.clone())
   }
@@ -1514,28 +1524,33 @@ impl<'a> SemanticAnalyzer<'a> {
   fn get_std_submodules_from_db(&self) -> Vec<(String, String)> {
     let prefix = format!("std_submod:{}:", self.symbols.get_module_path());
     // Scan the metadata table for keys with this module's std_submod prefix.
-    if let Ok(mut stmt) = self
+    let mut stmt = match self
       .symbols
       .conn()
       .prepare("SELECT key, value FROM metadata WHERE key LIKE ?1")
     {
-      let pattern = format!("{}%", prefix);
-      let rows = stmt.query_map(rusqlite::params![pattern], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-      });
-      if let Ok(rows) = rows {
-        let mut result = Vec::new();
-        for r in rows {
-          if let Ok((key, value)) = r
-            && let Some(submod) = key.strip_prefix(&prefix)
-          {
+      Ok(stmt) => stmt,
+      Err(e) => ice!("get_std_submodules_from_db: prepare failed: {}", e),
+    };
+    let pattern = format!("{}%", prefix);
+    let rows = match stmt.query_map(rusqlite::params![pattern], |row| {
+      Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) {
+      Ok(rows) => rows,
+      Err(e) => ice!("get_std_submodules_from_db: query failed: {}", e),
+    };
+    let mut result = Vec::new();
+    for r in rows {
+      match r {
+        Ok((key, value)) => {
+          if let Some(submod) = key.strip_prefix(&prefix) {
             result.push((submod.to_string(), value));
           }
         }
-        return result;
+        Err(e) => ice!("get_std_submodules_from_db: row read failed: {}", e),
       }
     }
-    Vec::new()
+    result
   }
 
   /// Extract a source location from any expression.
@@ -1595,8 +1610,18 @@ impl<'a> SemanticAnalyzer<'a> {
           return false;
         }
         let name = id.name();
-        self.symbols.is_variable_defined(name)
-          || matches!(self.symbols.lookup_var_symbol(name), Ok(Some(_)))
+        if self.symbols.is_variable_defined(name) {
+          return true;
+        }
+        match self.symbols.lookup_var_symbol(name) {
+          Ok(Some(_)) => true,
+          Ok(None) => false,
+          Err(e) => ice!(
+            "is_referenceable_storage: lookup_var_symbol('{}') failed: {}",
+            name,
+            e
+          ),
+        }
       }
       // A module-qualified imported global (`math.values`) is stored for the
       // whole run; its module alias is not a variable, so recognize it
@@ -2407,7 +2432,13 @@ impl<'a> SemanticAnalyzer<'a> {
       if let Some(ptr_symbol) = self
         .symbols
         .lookup_var_symbol(ptr_ident.name())
-        .unwrap_or(None)
+        .unwrap_or_else(|e| {
+          ice!(
+            "infer_value_at_type: lookup_var_symbol('{}') failed: {}",
+            ptr_ident.name(),
+            e
+          )
+        })
       {
         // Check if we know what type this pointer points to
         if let Some(source_var_name) = &ptr_symbol.pointer_to_type {
@@ -2415,7 +2446,13 @@ impl<'a> SemanticAnalyzer<'a> {
           if let Some(source_symbol) = self
             .symbols
             .lookup_var_symbol(source_var_name)
-            .unwrap_or(None)
+            .unwrap_or_else(|e| {
+              ice!(
+                "infer_value_at_type: lookup_var_symbol('{}') failed: {}",
+                source_var_name,
+                e
+              )
+            })
           {
             return source_symbol.data_type.clone();
           }
@@ -3076,7 +3113,13 @@ impl<'a> SemanticAnalyzer<'a> {
                 self
                   .symbols
                   .lookup_function_return_type(&resolved)
-                  .unwrap_or(None)
+                  .unwrap_or_else(|e| {
+                    ice!(
+                      "expr_type_with_context: lookup_function_return_type('{}') failed: {}",
+                      resolved,
+                      e
+                    )
+                  })
               } else {
                 None
               }
@@ -3294,7 +3337,7 @@ impl<'a> SemanticAnalyzer<'a> {
         self
           .symbols
           .get_all_symbol_tables()
-          .unwrap_or_default()
+          .unwrap_or_else(|e| ice!("get_all_symbol_tables failed: {}", e))
           .get(&VarScope::Global)
           .and_then(|t| t.get(&resolved_fn_name))
           .map(|sym| sym.data_type.clone())
@@ -3559,7 +3602,7 @@ impl<'a> SemanticAnalyzer<'a> {
       return;
     }
     let candidates = self.resolve_path_candidates(path);
-    let target_type = self.effective_path_type(path).unwrap_or_default();
+    let target_type = self.effective_path_type(path);
     let root_unknown_ref = self.path_has_unknown_reference_projection(path);
     let mut matched: Option<(String, SourceLocation)> = None;
     for active in &self.active_traversals {
@@ -3571,8 +3614,7 @@ impl<'a> SemanticAnalyzer<'a> {
       });
       if !hit
         && active.unknown_origin
-        && !target_type.is_empty()
-        && target_type == active.lexicon_type
+        && target_type.as_deref() == Some(active.lexicon_type.as_str())
       {
         let touches_global = candidates
           .iter()
@@ -3709,8 +3751,9 @@ impl<'a> SemanticAnalyzer<'a> {
       }
       if active.unknown_origin {
         for global in &summary.mutated_globals {
-          let global_type = self.symbols.lookup_var_type(global).unwrap_or_default();
-          if global_type == active.lexicon_type {
+          if let Some(global_type) = self.symbols.lookup_var_type(global)
+            && global_type == active.lexicon_type
+          {
             reasons.push(format!(
               "'{resolved}' can mutate a global lexicon of the traversed lexicon's type \
                '{0}' through the global namespace",
@@ -4041,12 +4084,9 @@ impl<'a> SemanticAnalyzer<'a> {
             root: replaced.root.clone(),
             steps: replaced.steps.clone(),
           };
-          let global_type = self
-            .symbols
-            .lookup_var_type(&replaced.root)
-            .unwrap_or_default();
+          let global_type = self.symbols.lookup_var_type(&replaced.root);
           for unknown in &context.unknown_origins {
-            if !global_type.is_empty() && unknown.target_type == global_type {
+            if global_type.as_deref() == Some(unknown.target_type.as_str()) {
               violation = Some((
                 format!(
                   "'{resolved}' can replace the global '{}' whose target type matches the \
@@ -4071,7 +4111,7 @@ impl<'a> SemanticAnalyzer<'a> {
               && frozen
                 .target_type
                 .as_deref()
-                .is_some_and(|target| target == global_type);
+                .is_some_and(|target| global_type.as_deref().is_some_and(|gt| target == gt));
             if direct || aliased {
               violation = Some((
                 format!("'{resolved}' can replace the global '{}'", replaced.root),
@@ -5370,7 +5410,11 @@ impl<'a> SemanticAnalyzer<'a> {
             .lookup_variable_const_value(id.name())
             .is_some(),
           Ok(None) => true,
-          Err(_) => false,
+          Err(e) => ice!(
+            "is_constant_initializer: lookup_var_symbol('{}') failed: {}",
+            id.name(),
+            e
+          ),
         }
       }
       // A conversion of a constant is constant. This also admits an enum
@@ -6514,7 +6558,10 @@ impl<'a> AnalyzerResults for SemanticAnalyzer<'a> {
   }
 
   fn get_all_symbol_tables(&self) -> HashMap<VarScope, SymbolTable> {
-    self.symbols.get_all_symbol_tables().unwrap_or_default()
+    self
+      .symbols
+      .get_all_symbol_tables()
+      .unwrap_or_else(|e| ice!("get_all_symbol_tables failed: {}", e))
   }
 
   fn get_defined_symbols(
@@ -6959,7 +7006,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     if let Some(global_table) = self
       .symbols
       .get_all_symbol_tables()
-      .unwrap_or_default()
+      .unwrap_or_else(|e| ice!("get_all_symbol_tables failed: {}", e))
       .get(&VarScope::Global)
     {
       *program.global_symbol_table.borrow_mut() = Some(global_table.clone());
@@ -7206,7 +7253,12 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     {
       // For stdlib, the symbols should be pre-loaded via load_stdlib_signatures()
       let key = format!("use_std_seen:{}", self.symbols.get_module_path());
-      if self.symbols.get_metadata(&key).unwrap_or(None).is_some() {
+      if self
+        .symbols
+        .get_metadata(&key)
+        .unwrap_or_else(|e| ice!("get_metadata('{}') failed: {}", key, e))
+        .is_some()
+      {
         self.add_warning(
           "Redundant 'use all from std.full': stdlib symbols are already available",
           &use_stmt.location,
@@ -7247,7 +7299,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       if self
         .symbols
         .get_metadata(&use_std_key)
-        .unwrap_or(None)
+        .unwrap_or_else(|e| ice!("get_metadata('{}') failed: {}", use_std_key, e))
         .is_some()
       {
         let symbols = use_stmt.imports.names().join(", ");
@@ -8303,8 +8355,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       || self.var_is_reference_typed(target_name)
     {
       self.mark_symbol_used(target_name);
-      if let Ok(Some(symbol)) = self.symbols.lookup_var_symbol(target_name) {
-        self.mark_symbol_location_used(&symbol.source_location);
+      match self.symbols.lookup_var_symbol(target_name) {
+        Ok(Some(symbol)) => self.mark_symbol_location_used(&symbol.source_location),
+        Ok(None) => {}
+        Err(e) => ice!(
+          "visit_assign: lookup_var_symbol('{}') failed: {}",
+          target_name,
+          e
+        ),
       }
     }
 
@@ -8451,9 +8509,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // Track reference-variable origins: rebinding a reference variable points
     // it at the new origin; a whole assignment to a non-reference variable
     // clears any stale entry (shadowing).
-    if assign.indices.is_empty() && assign.target.node.len() == 1 {
-      let declared = target_declared_type.clone().unwrap_or_default();
-      self.track_reference_origin_from_value(target_name, &assign.value, &declared);
+    // If the target's declared type is unresolved (a prior user error), skip
+    // tracking rather than clearing a stale origin with an empty type string.
+    if assign.indices.is_empty()
+      && assign.target.node.len() == 1
+      && let Some(declared) = target_declared_type.as_deref()
+    {
+      self.track_reference_origin_from_value(target_name, &assign.value, declared);
     }
 
     // Update constant tracking: reassignment sets the variable's constant value
@@ -8528,35 +8590,35 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       return;
     }
 
-    // Check private field access: obj.private_field = value from outside the defining module
-    if assign.target.node.len() >= 2 {
+    // Check private field access: obj.private_field = value from outside the defining module.
+    // An unresolved variable type (a prior user error) skips the check rather than
+    // looking up the empty type name.
+    if assign.target.node.len() >= 2
+      && let Some(var_type) = self.symbols.lookup_var_type(target_name)
+      && let Some(type_info) = self.symbols.lookup_type(&var_type)
+    {
       let field_name = assign.target.node.last().map_or("", |s| s.as_str());
-      if let Some(type_info) = self.symbols.lookup_type(
-        &self
-          .symbols
-          .lookup_var_type(target_name)
-          // Empty string indicates unresolved type — downstream checks will handle
-          // or a prior error already reported.
-          .unwrap_or_default(),
-      ) {
-        for (tf_name, _tf_type, _tf_unit, is_private, _is_inline) in &type_info.fields {
-          if tf_name == field_name && *is_private {
-            let current_module = self
-              .current_module_path
-              .as_ref()
-              .and_then(|p| p.file_name())
-              .map(|f| f.to_string_lossy().to_string())
-              // When module path has no file stem, treat as non-matching for private access.
-              .unwrap_or_default();
-            if current_module != type_info.module_path {
-              self.add_error(
-                format!(
-                  "Cannot assign to private field '{}' of type '{}' from outside its defining module '{}'",
-                  field_name, target_name, type_info.module_path
-                ),
-                &assign.location,
-              );
-            }
+      for (tf_name, _tf_type, _tf_unit, is_private, _is_inline) in &type_info.fields {
+        if tf_name == field_name && *is_private {
+          // With no module file stem, only the anonymous default module ("")
+          // matches; a named module counts as outside.
+          let same_module = match self
+            .current_module_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|f| f.to_string_lossy().to_string())
+          {
+            Some(module) => module == type_info.module_path,
+            None => type_info.module_path.is_empty(),
+          };
+          if !same_module {
+            self.add_error(
+              format!(
+                "Cannot assign to private field '{}' of type '{}' from outside its defining module '{}'",
+                field_name, target_name, type_info.module_path
+              ),
+              &assign.location,
+            );
           }
         }
       }
@@ -10838,7 +10900,17 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // `read` reinitialises the target, so a previous move no longer applies
     // (LDP-0003 §3.1.2).
     self.flow.moved.remove(&var_name);
-    if let Some(symbol) = self.symbols.lookup_var_symbol(&var_name).unwrap_or(None) {
+    if let Some(symbol) = self
+      .symbols
+      .lookup_var_symbol(&var_name)
+      .unwrap_or_else(|e| {
+        ice!(
+          "visit_stdin: lookup_var_symbol('{}') failed: {}",
+          var_name,
+          e
+        )
+      })
+    {
       if symbol.data_type != "text" {
         self.add_error(
           format!(
@@ -11733,7 +11805,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         let symbol_location = self
           .symbols
           .lookup_var_symbol(name)
-          .unwrap_or(None)
+          .unwrap_or_else(|e| {
+            ice!(
+              "visit_identifier: lookup_var_symbol('{}') failed: {}",
+              name,
+              e
+            )
+          })
           .map(|s| s.source_location.clone());
         if let Some(location) = symbol_location {
           self.mark_symbol_location_used(&location);
@@ -11760,7 +11838,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
         let all_symbols = self
           .symbols
           .lookup_all_var_symbols(name)
-          .unwrap_or_default();
+          .unwrap_or_else(|e| {
+            ice!(
+              "visit_identifier: lookup_all_var_symbols('{}') failed: {}",
+              name,
+              e
+            )
+          });
 
         // Filter to only imported symbols from different modules
         let mut imported_modules = std::collections::HashSet::new();
@@ -11790,7 +11874,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
           let symbol_location = self
             .symbols
             .lookup_var_symbol(name)
-            .unwrap_or(None)
+            .unwrap_or_else(|e| {
+              ice!(
+                "visit_identifier: lookup_var_symbol('{}') failed: {}",
+                name,
+                e
+              )
+            })
             .map(|s| s.source_location.clone());
           if let Some(location) = symbol_location {
             self.mark_symbol_location_used(&location);
@@ -12263,7 +12353,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     // (LDP-0003 §2.1.11, "no reserved words"). `rank`, `capacity`, and `ptr`
     // are likewise ordinary field names; only an undeclared one is a property
     // misuse.
-    if effective_type != "unknown" {
+    if !matches!(effective_type, "" | "unknown") {
       let member = acc.member.node.as_str();
       let declared = match effective_type {
         "text" => matches!(member, "ptr" | "bytes" | "chars"),
@@ -12291,20 +12381,23 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
       }
     }
 
-    if effective_type != "text"
-      && effective_type != "unknown"
+    if !matches!(effective_type, "" | "text" | "unknown")
       && let Some(type_info) = self.symbols.lookup_type(effective_type)
     {
       for (tf_name, _tf_type, _tf_unit, is_private, _is_inline) in &type_info.fields {
         if tf_name == &acc.member.node && *is_private {
-          let current_module = self
+          // With no module file stem, only the anonymous default module ("")
+          // matches; a named module counts as outside.
+          let same_module = match self
             .current_module_path
             .as_ref()
             .and_then(|p| p.file_name())
             .map(|f| f.to_string_lossy().to_string())
-            // When module path has no file stem, treat as non-matching for private access.
-            .unwrap_or_default();
-          if current_module != type_info.module_path {
+          {
+            Some(module) => module == type_info.module_path,
+            None => type_info.module_path.is_empty(),
+          };
+          if !same_module {
             self.add_error(
               format!(
                 "Cannot access private field '{}' of type '{}' from outside its defining module '{}'",
@@ -13075,8 +13168,18 @@ fn check_array_binary_operation(
     return Ok(());
   };
 
-  let left_element = TypeInference::dynamic_array_element_type(left_type).unwrap_or_default();
-  let right_element = TypeInference::dynamic_array_element_type(right_type).unwrap_or_default();
+  let Some(left_element) = TypeInference::dynamic_array_element_type(left_type) else {
+    ice!(
+      "array binary op: rank-{left_rank} array type '{left_type}' has no element type — \
+       split_dynamic_array is inconsistent"
+    );
+  };
+  let Some(right_element) = TypeInference::dynamic_array_element_type(right_type) else {
+    ice!(
+      "array binary op: rank-{right_rank} array type '{right_type}' has no element type — \
+       split_dynamic_array is inconsistent"
+    );
+  };
 
   // A jagged array is a rank-1 array of arrays: its outer shape is not a
   // rectangular shape, so it never satisfies a rectangular operand contract
@@ -14652,7 +14755,11 @@ impl<'a> SemanticAnalyzer<'a> {
       Ok(exports) => exports
         .get(member)
         .is_some_and(|symbol| matches!(symbol.kind, SymbolKind::Variable)),
-      Err(_) => false,
+      Err(e) => ice!(
+        "is_module_imported_variable: get_exports('{}') failed: {}",
+        module_filename,
+        e
+      ),
     }
   }
 
@@ -15523,7 +15630,11 @@ impl<'a> SemanticAnalyzer<'a> {
     let stdlib_path = stdlib_dir.join("full.lale");
 
     if !stdlib_path.exists() {
-      return; // Silently skip if stdlib doesn't exist
+      ice!(
+        "stdlib entry point '{}' not found; check LALE_HOME or the installed \
+         standard library location",
+        stdlib_path.display()
+      );
     }
 
     // Load signatures from stdlib and its dependencies
@@ -15534,48 +15645,66 @@ impl<'a> SemanticAnalyzer<'a> {
   fn load_stdlib_signatures_recursive(&mut self, stdlib_path: &std::path::Path) {
     use std::fs;
 
-    // Check if file exists
+    // A missing file is a broken stdlib installation or an unresolved module
+    // dependency, not something to skip silently.
     if !stdlib_path.exists() {
-      return;
+      ice!("stdlib file '{}' not found", stdlib_path.display());
     }
 
     // Read and parse stdlib
-    if let Ok(stdlib_source) = fs::read_to_string(stdlib_path) {
-      use crate::{LaleParser, Rule};
-      use pest::Parser;
+    let stdlib_source = match fs::read_to_string(stdlib_path) {
+      Ok(source) => source,
+      Err(e) => ice!(
+        "failed to read stdlib file '{}': {}",
+        stdlib_path.display(),
+        e
+      ),
+    };
+    use crate::{LaleParser, Rule};
+    use pest::Parser;
 
-      match LaleParser::parse(Rule::program, &stdlib_source) {
-        Ok(pairs) => {
-          match crate::ast::builder::build_program(pairs, stdlib_path.to_str().unwrap_or("stdlib"))
-          {
-            Ok(stdlib_program) => {
-              // Process `use` statements first to load dependencies
-              for stmt in &stdlib_program.statements {
-                if let Stmt::Use(use_stmt) = stmt {
-                  // Resolve the module path
-                  if let Some(resolver) = &self.module_resolver {
-                    let resolver_ref = resolver.borrow();
-                    let target_path = resolver_ref.resolve_module_path(
-                      use_stmt.origin.node,
-                      &use_stmt.path,
-                      stdlib_path,
-                    );
-                    drop(resolver_ref);
+    match LaleParser::parse(Rule::program, &stdlib_source) {
+      Ok(pairs) => {
+        match crate::ast::builder::build_program(pairs, stdlib_path.to_str().unwrap_or("stdlib")) {
+          Ok(stdlib_program) => {
+            // Process `use` statements first to load dependencies
+            for stmt in &stdlib_program.statements {
+              if let Stmt::Use(use_stmt) = stmt {
+                // Resolve the module path
+                if let Some(resolver) = &self.module_resolver {
+                  let resolver_ref = resolver.borrow();
+                  let target_path = resolver_ref.resolve_module_path(
+                    use_stmt.origin.node,
+                    &use_stmt.path,
+                    stdlib_path,
+                  );
+                  drop(resolver_ref);
 
-                    // Recursively load signatures from the dependency
-                    self.load_stdlib_signatures_recursive(&target_path);
-                  }
+                  // Recursively load signatures from the dependency
+                  self.load_stdlib_signatures_recursive(&target_path);
+                } else {
+                  ice!(
+                    "cannot resolve stdlib dependency '{}' from '{}': \
+                     module resolver is not configured",
+                    use_stmt
+                      .path
+                      .iter()
+                      .map(|segment| segment.node.as_str())
+                      .collect::<Vec<_>>()
+                      .join("."),
+                    stdlib_path.display()
+                  );
                 }
               }
-
-              // Now extract function signatures
-              self.extract_fn_signatures_from_statements(&stdlib_program.statements);
             }
-            Err(e) => ice!("AST building error in stdlib: {}", e),
+
+            // Now extract function signatures
+            self.extract_fn_signatures_from_statements(&stdlib_program.statements);
           }
+          Err(e) => ice!("AST building error in stdlib: {}", e),
         }
-        Err(e) => ice!("Parse error in stdlib: {}", e),
       }
+      Err(e) => ice!("Parse error in stdlib: {}", e),
     }
   }
 
@@ -16066,7 +16195,10 @@ impl AnalyzerResults for OwnedAnalyzer {
   }
 
   fn get_all_symbol_tables(&self) -> HashMap<VarScope, SymbolTable> {
-    self.manager.get_all_symbol_tables().unwrap_or_default()
+    self
+      .manager
+      .get_all_symbol_tables()
+      .unwrap_or_else(|e| ice!("get_all_symbol_tables failed: {}", e))
   }
 
   fn get_defined_symbols(

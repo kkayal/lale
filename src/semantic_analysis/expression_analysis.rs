@@ -85,7 +85,17 @@ impl ExpressionAnalyzer {
         let op_str = match un.operator {
           UnaryOp::Neg => "-",
           UnaryOp::Not => "not ",
-          _ => "",
+          UnaryOp::Invert => "invert ",
+          UnaryOp::TypeOf => "type of ",
+          UnaryOp::SizeOf => "size of ",
+          UnaryOp::UnitOf => "unit of ",
+          UnaryOp::PointerTo => "pointer to ",
+          UnaryOp::RefTo => "ref to ",
+          UnaryOp::CopyOf => "copy of ",
+          UnaryOp::ValueAt => "value at ",
+          UnaryOp::UnsafeValueAt => "unsafe value at ",
+          UnaryOp::UnsafeBitcast => "unsafe bitcast value at ",
+          UnaryOp::ValueOf => "value of ",
         };
         format!("{}{}", op_str, Self::expr_to_string(&un.operand))
       }

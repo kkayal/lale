@@ -2170,8 +2170,21 @@ fn read_clock(clock_id: i32) -> Result<(i64, i64), Box<dyn Error>> {
     // SAFETY: plain C FFI calls with no aliasing or lifetime hazards.
     let ticks = unsafe { mach2::mach_time::mach_continuous_time() };
     let mut info = mach2::mach_time::mach_timebase_info_data_t { numer: 0, denom: 0 };
-    unsafe {
-      mach2::mach_time::mach_timebase_info(&mut info);
+    // SAFETY: `info` is a valid, writable out-parameter of the correct size.
+    let kr = unsafe { mach2::mach_time::mach_timebase_info(&mut info) };
+    if kr != 0 {
+      return Err(
+        format!("mach_timebase_info failed: kern_return_t {kr} (KERN_SUCCESS = 0)").into(),
+      );
+    }
+    if info.numer == 0 || info.denom == 0 {
+      return Err(
+        format!(
+          "mach_timebase_info returned a zero timebase: numer={}, denom={}",
+          info.numer, info.denom
+        )
+        .into(),
+      );
     }
     let nanos = (ticks as u128) * (info.numer as u128) / (info.denom as u128);
     Ok((
@@ -2206,7 +2219,16 @@ fn log_level_from_env() -> Result<i32, String> {
   static CACHE: std::sync::OnceLock<Result<i32, String>> = std::sync::OnceLock::new();
   CACHE
     .get_or_init(|| {
-      let raw = std::env::var("LALE_LOG_LEVEL").unwrap_or_default();
+      let raw = match std::env::var("LALE_LOG_LEVEL") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(3),
+        Err(std::env::VarError::NotUnicode(value)) => {
+          return Err(format!(
+            "invalid LALE_LOG_LEVEL value '{}'; expected one of: log, warn, alert, off",
+            value.to_string_lossy()
+          ));
+        }
+      };
       match raw.trim() {
         "" | "log" => Ok(3),
         "warn" => Ok(2),
@@ -2446,14 +2468,14 @@ fn call_extern(
         match std::io::stdin().read(&mut buf) {
           Ok(n) => {
             for (i, &b) in buf[..n].iter().enumerate() {
-              let _ = mem.store(buf_base + buf_off + i as i64, Value::Int(b as i64));
+              mem.store(buf_base + buf_off + i as i64, Value::Int(b as i64))?;
             }
             n as i64
           }
           Err(_) => -1,
         }
       } else if fd >= 3 {
-        FILE_HANDLES.with(|h| {
+        FILE_HANDLES.with(|h| -> Result<i64, Box<dyn Error>> {
           #[allow(clippy::unwrap_used, clippy::expect_used)]
           let mut handles = h.lock().expect("mutex poisoned");
           if let Some(file) = handles.get_mut(&fd) {
@@ -2462,16 +2484,16 @@ fn call_extern(
             match file.read(&mut buf) {
               Ok(n) => {
                 for (i, &b) in buf[..n].iter().enumerate() {
-                  let _ = mem.store(buf_base + buf_off + i as i64, Value::Int(b as i64));
+                  mem.store(buf_base + buf_off + i as i64, Value::Int(b as i64))?;
                 }
-                n as i64
+                Ok(n as i64)
               }
-              Err(_) => -1,
+              Err(_) => Ok(-1),
             }
           } else {
-            -1
+            Ok(-1)
           }
-        })
+        })?
       } else {
         -1 // stdin/stdout/stderr not supported via 'read' extern
       };
@@ -2692,8 +2714,8 @@ fn call_extern(
     // the linker dead-code-eliminate the handler.
     "__lale_read_line" => {
       let mut input = String::new();
-      if std::io::stdin().read_line(&mut input).is_err() {
-        input = String::new();
+      if let Err(e) = std::io::stdin().read_line(&mut input) {
+        return Err(format!("__lale_read_line: failed to read stdin: {e}").into());
       }
       let input = input.trim_end_matches(['\n', '\r']);
       let size = input.len() + 1;
@@ -2980,7 +3002,7 @@ fn run_unwind_cleanup(
           ir_module,
         ) {
           Ok(loaded) => loaded,
-          Err(_) => entry.value.clone(),
+          Err(err) => ice!("run_unwind_cleanup: failed to reload cleanup entry: {err}"),
         }
       }
       _ => entry.value.clone(),
@@ -4118,6 +4140,17 @@ fn lexicon_destroy_value_typed(
   }
 }
 
+/// True when a lexicon copy error is an allocation failure, which LDP-0005 §2.2
+/// turns into an ordinary insertion failure. Other errors (malformed
+/// descriptors, size overflows, capacity violations, load/store faults) are
+/// real failures and must propagate instead of masquerading as `Ok(false)`.
+fn is_allocation_failure(err: &(dyn Error + 'static)) -> bool {
+  matches!(
+    err.downcast_ref::<crate::lexicon::LexiconError>(),
+    Some(crate::lexicon::LexiconError::AllocationFailed)
+  ) || err.to_string().starts_with("allocation failed")
+}
+
 /// Insert or overwrite `key` with `value` on the lexicon descriptor at
 /// `descriptor_address`. Returns `false` when an allocation fails (the
 /// descriptor and buffers are left observably intact; LDP-0005 §3.7.2).
@@ -4153,8 +4186,10 @@ fn lexicon_insert_or_assign(
       match lexicon_copy_value_typed(mem, ir_module, struct_field_counts, value, value_ty) {
         Ok(copied) => copied,
         // A failed allocation is an ordinary insertion failure: the stored value
-        // (and every key) is unchanged (LDP-0005 §2.2, criterion 21).
-        Err(_) => return Ok(false),
+        // (and every key) is unchanged (LDP-0005 §2.2, criterion 21). Other
+        // copy errors are real faults and must not look like insertion failure.
+        Err(err) if is_allocation_failure(err.as_ref()) => return Ok(false),
+        Err(err) => return Err(err),
       };
     lexicon_destroy_at_typed(
       mem,
@@ -4179,6 +4214,8 @@ fn lexicon_insert_or_assign(
     return Ok(false);
   }
   let new_entries_capacity = if grow_buffer {
+    // `planned_entries_capacity` only returns `LexiconError::AllocationFailed`
+    // (the capacity bound is an ordinary insertion failure, LDP-0005 §3.7.2).
     match crate::lexicon::planned_entries_capacity(state.entries_capacity) {
       Ok(capacity) => capacity,
       Err(_) => return Ok(false),
@@ -4208,14 +4245,19 @@ fn lexicon_insert_or_assign(
   // leave the table as it was (LDP-0005 §2.2, criterion 21).
   let key_copy = match deep_copy_value(key_value, mem) {
     Ok(copied) => copied,
-    Err(_) => return Ok(false),
+    Err(err) if is_allocation_failure(err.as_ref()) => return Ok(false),
+    Err(err) => return Err(err),
   };
   let value_copy =
     match lexicon_copy_value_typed(mem, ir_module, struct_field_counts, value, value_ty) {
       Ok(copied) => copied,
-      Err(_) => {
+      Err(err) if is_allocation_failure(err.as_ref()) => {
         destroy_value(&key_copy, mem);
         return Ok(false);
+      }
+      Err(err) => {
+        destroy_value(&key_copy, mem);
+        return Err(err);
       }
     };
   let prepared_failed = |mem: &mut MemoryManager,
@@ -6964,11 +7006,11 @@ fn execute_instruction_with_memory(
               values.insert(*dst, Value::Pointer(field_addr as u64));
             }
             None => {
-              eprintln!(
-                "[DEBUG GetFieldPtr] Struct '{}': no field at byte_offset={}",
-                struct_name, byte_offset
-              );
-              values.insert(*dst, Value::Pointer(0));
+              ice!(
+                "GetFieldPtr: struct '{}' has no field at byte_offset={}",
+                struct_name,
+                byte_offset
+              )
             }
           }
           Ok(())

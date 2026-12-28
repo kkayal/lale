@@ -366,22 +366,9 @@ pub(crate) fn summarize_function(
   Some(solve_fixed_point(manager, function_name, &raw_map))
 }
 
-/// Summary of an imported/extern function: its body is unavailable, so every
-/// `ref` parameter may be mutated and the global effect is unknown.
-fn import_summary(info: &crate::semantic_analysis::FnInfo) -> FunctionSummary {
-  let writable_ref_params: HashSet<usize> = info
-    .parameters
-    .iter()
-    .enumerate()
-    .filter(|(_, param)| {
-      let type_str = TypeInference::type_name_to_string(&param.type_annotation);
-      matches!(
-        TypeInference::strip_reference_prefix(&type_str),
-        Some((false, _))
-      )
-    })
-    .map(|(index, _)| index)
-    .collect();
+/// Summary of a call whose body cannot be inspected: every writable `ref`
+/// parameter may be mutated or replaced and the global effect is unknown.
+fn opaque_summary(writable_ref_params: HashSet<usize>) -> FunctionSummary {
   let mutated_ref_params = writable_ref_params.clone();
   let replaced_ref_params = writable_ref_params
     .iter()
@@ -400,11 +387,44 @@ fn import_summary(info: &crate::semantic_analysis::FnInfo) -> FunctionSummary {
   }
 }
 
+/// Summary of an imported/extern function: its body is unavailable, so every
+/// `ref` parameter may be mutated and the global effect is unknown.
+fn import_summary(info: &crate::semantic_analysis::FnInfo) -> FunctionSummary {
+  let writable_ref_params: HashSet<usize> = info
+    .parameters
+    .iter()
+    .enumerate()
+    .filter(|(_, param)| {
+      let type_str = TypeInference::type_name_to_string(&param.type_annotation);
+      matches!(
+        TypeInference::strip_reference_prefix(&type_str),
+        Some((false, _))
+      )
+    })
+    .map(|(index, _)| index)
+    .collect();
+  opaque_summary(writable_ref_params)
+}
+
+/// Summary for a call edge whose callee has neither a solved summary nor a
+/// function record. Every reference argument it receives may be mutated or
+/// replaced and its global effect is unknown; treating it as effect-free would
+/// let a traversal through an unresolvable call pass unchecked.
+fn unknown_callee_summary(ref_args: &[(usize, ArgRoot)]) -> FunctionSummary {
+  let writable_ref_params: HashSet<usize> = ref_args.iter().map(|(index, _)| *index).collect();
+  opaque_summary(writable_ref_params)
+}
+
 fn is_import(manager: &SqliteSymbolManager, name: &str) -> bool {
-  matches!(
-    manager.lookup_function_qualified_name_and_linkage(name),
-    Ok(Some((_, linkage))) if linkage == "import"
-  )
+  match manager.lookup_function_qualified_name_and_linkage(name) {
+    Ok(Some((_, linkage))) => linkage == "import",
+    Ok(None) => false,
+    Err(e) => ice!(
+      "lexicon effects: linkage lookup failed for '{}': {}",
+      name,
+      e
+    ),
+  }
 }
 
 fn collect_reachable(
@@ -466,16 +486,16 @@ fn solve_fixed_point(
 
       for edge in &raw.call_edges {
         let callee_summary = if let Some(existing) = summaries.get(&edge.callee) {
-          Some(existing.clone())
+          existing.clone()
         } else if is_import(manager, &edge.callee) {
-          manager
-            .lookup_function(&edge.callee)
-            .map(|info| import_summary(&info))
+          match manager.lookup_function(&edge.callee) {
+            Some(info) => import_summary(&info),
+            None => unknown_callee_summary(&edge.ref_args),
+          }
         } else {
-          None
-        };
-        let Some(callee_summary) = callee_summary else {
-          continue;
+          // No summary and not an import: the callee's effects cannot be
+          // proven safe, so propagate unknown effects instead of skipping it.
+          unknown_callee_summary(&edge.ref_args)
         };
 
         if callee_summary.opaque_global {
@@ -553,7 +573,14 @@ fn solve_fixed_point(
     }
   }
 
-  summaries.get(root).cloned().unwrap_or_default()
+  let Some(summary) = summaries.get(root) else {
+    ice!(
+      "lexicon effects: summary missing for root function '{}' after \
+       collect_reachable inserted every non-import reachable function",
+      root
+    );
+  };
+  summary.clone()
 }
 
 /// Insert a replacement write unless an equal one is already present.

@@ -1176,20 +1176,19 @@ impl<'a> IrGenerator<'a> {
       .into_iter()
       .map(|(variant, index)| {
         let variant_ty = format!("{enum_name}__{variant}");
-        let fields = self
-          .builder
-          .module()
-          .struct_def(&variant_ty)
-          .map(|def| {
-            def
-              .fields
-              .iter()
-              .enumerate()
-              .skip(1)
-              .map(|(position, (_, field_ty))| (position as u32, field_ty.clone()))
-              .collect()
-          })
-          .unwrap_or_default();
+        let fields = match self.builder.module().struct_def(&variant_ty) {
+          Some(def) => def
+            .fields
+            .iter()
+            .enumerate()
+            .skip(1)
+            .map(|(position, (_, field_ty))| (position as u32, field_ty.clone()))
+            .collect(),
+          None => ice!(
+            "enum_variant_payload_fields: missing variant struct '{}'",
+            variant_ty
+          ),
+        };
         (variant, index, fields)
       })
       .collect()
@@ -1271,7 +1270,10 @@ impl<'a> IrGenerator<'a> {
         for (variant, index) in &variants {
           let variant_ty = format!("{name}__{variant}");
           let Some(def) = self.builder.module().struct_def(&variant_ty) else {
-            continue;
+            ice!(
+              "collect_text_allocas: missing variant struct '{}'",
+              variant_ty
+            );
           };
           let mut leaves = Vec::new();
           for (field_index, (_, field_ty)) in def.fields.iter().enumerate().skip(1) {
@@ -1361,22 +1363,21 @@ impl<'a> IrGenerator<'a> {
         // Use the IR module's struct definition (not `type_layouts`) because it
         // carries the correct field layout, including the discriminant field for
         // enum variants.
-        let struct_fields: Vec<(u32, IrType)> = self
-          .builder
-          .module()
-          .struct_def(name)
-          .map(|def| {
-            def
-              .fields
-              .iter()
-              .enumerate()
-              .filter(|(_, (_, ft))| {
-                Self::collects_text_by_value(ft) || matches!(ft, IrType::Array { .. })
-              })
-              .map(|(i, (_, ft))| (i as u32, ft.clone()))
-              .collect()
-          })
-          .unwrap_or_default();
+        let struct_fields: Vec<(u32, IrType)> = match self.builder.module().struct_def(name) {
+          Some(def) => def
+            .fields
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, ft))| {
+              Self::collects_text_by_value(ft) || matches!(ft, IrType::Array { .. })
+            })
+            .map(|(i, (_, ft))| (i as u32, ft.clone()))
+            .collect(),
+          None => ice!(
+            "collect_text_allocas: missing struct definition for '{}'",
+            name
+          ),
+        };
         for (idx, field_ty) in struct_fields {
           let field_val = self
             .builder
@@ -1762,7 +1763,7 @@ impl<'a> IrGenerator<'a> {
     let module_filename = format!("{}.lale", module_name);
     let exports = match manager.get_exports(&module_filename) {
       Ok(e) => e,
-      Err(_) => return None,
+      Err(e) => ice!("get_exports failed for '{}': {e}", module_filename),
     };
     let symbol = exports.get(member)?;
     let ir_ty = self.type_string_to_ir_type(&symbol.data_type);
@@ -3187,7 +3188,9 @@ impl<'a> IrGenerator<'a> {
       return Some(symbol.clone());
     }
     // Search all function scopes
-    let all_tables = manager.get_all_symbol_tables().unwrap_or_default();
+    let all_tables = manager
+      .get_all_symbol_tables()
+      .unwrap_or_else(|e| ice!("get_all_symbol_tables failed: {e}"));
     for (scope, table) in &all_tables {
       if matches!(scope, VarScope::Function { .. })
         && let Some(symbol) = table.get(name)
@@ -3334,7 +3337,11 @@ impl<'a> IrGenerator<'a> {
   }
 
   /// Look up the physical unit of an expression.
-  fn lookup_expr_unit(&self, expr: &Expr) -> String {
+  ///
+  /// Returns `Some("")` for a unitless expression and `None` when the unit is
+  /// unknown (no shape map for a shape-dependent unit, or no symbol to resolve),
+  /// so callers can tell "no unit" apart from "unit not determined".
+  fn lookup_expr_unit(&self, expr: &Expr) -> Option<String> {
     // The symbol manager's current scope is global during IR generation, so a
     // local array is not resolvable through `UnitComputer`'s identifier path.
     // Resolve the introspection unit from the IR's own type information first:
@@ -3349,7 +3356,7 @@ impl<'a> IrGenerator<'a> {
         &self.lookup_expr_type(&acc.object),
       ))
     {
-      return "elements".to_string();
+      return Some("elements".to_string());
     }
 
     // Use UnitComputer for full expression unit analysis (handles `v^2`, `m * v`, etc.)
@@ -3367,8 +3374,9 @@ impl<'a> IrGenerator<'a> {
       let mut computer = UnitComputer::new(manager, &no_extents, &mut errors);
       let unit = computer.expr_unit(expr);
       return match unit {
-        crate::ast::definitions::ExprUnit::Unit(u) => u.to_string(),
-        _ => String::new(),
+        crate::ast::definitions::ExprUnit::Unit(u) => Some(u.to_string()),
+        crate::ast::definitions::ExprUnit::Unitless => Some(String::new()),
+        crate::ast::definitions::ExprUnit::Unknown => None,
       };
     }
     // Fallback: simple identifier lookup via symbol_manager
@@ -3377,9 +3385,9 @@ impl<'a> IrGenerator<'a> {
       && let Ok(Some(symbol)) = manager.lookup_var_symbol(&name)
     {
       // Physical unit may legitimately be None for unitless variables.
-      return symbol.physical_unit.clone().unwrap_or_default();
+      return Some(symbol.physical_unit.clone().unwrap_or_default());
     }
-    String::new()
+    None
   }
 
   /// Generate IR for a program, returning Result instead of panicking.
@@ -4589,7 +4597,11 @@ impl<'a> IrGenerator<'a> {
               mangled.name.node = format!("{}{}", suite_prefix, fn_def.name.node);
               self.try_generate_fn_def(&mangled)?;
             }
-            _ => {}
+            _ => ice!(
+              "unexpected suite-level declaration in test suite '{}': {:?}",
+              suite.name,
+              decl
+            ),
           }
         }
 
@@ -11389,7 +11401,10 @@ impl<'a> IrGenerator<'a> {
     // Compute the expression type and unit at compile time
     let expr_type = self.lookup_expr_type(&debug.value);
     let expr_unit = self.lookup_expr_unit(&debug.value);
-    let bare_unit = Self::bare_unit_text(&expr_unit);
+    let bare_unit = expr_unit
+      .as_deref()
+      .map(Self::bare_unit_text)
+      .unwrap_or_default();
     let type_label = if bare_unit.is_empty() {
       expr_type.clone()
     } else {
@@ -11625,7 +11640,10 @@ impl<'a> IrGenerator<'a> {
         "lexicon output receiver",
       );
       let key_ty = IrType::struct_ref("text");
-      let unit = Self::bare_unit_text(&self.lookup_expr_unit(expr));
+      let unit = self
+        .lookup_expr_unit(expr)
+        .map(|u| Self::bare_unit_text(&u))
+        .unwrap_or_default();
       let text = self.format_lexicon_value(container, &key_ty, &value_ty, &unit, false);
       let text = self.as_text_value(text);
       self.generate_output_text(text, inline, dest);
@@ -14385,7 +14403,10 @@ impl<'a> IrGenerator<'a> {
           Some(text) => text,
           // No fold is recorded when the analyzer did not visit this node;
           // fall back to the expression's recorded unit.
-          None => Self::bare_unit_text(&self.lookup_expr_unit(&unary.operand)),
+          None => self
+            .lookup_expr_unit(&unary.operand)
+            .map(|u| Self::bare_unit_text(&u))
+            .unwrap_or_default(),
         };
         self.builder.const_string(&unit_str)
       }
@@ -15650,7 +15671,10 @@ impl<'a> IrGenerator<'a> {
               "lexicon embedded receiver",
             );
             let key_ty = IrType::struct_ref("text");
-            let unit = Self::bare_unit_text(&self.lookup_expr_unit(expr));
+            let unit = self
+              .lookup_expr_unit(expr)
+              .map(|u| Self::bare_unit_text(&u))
+              .unwrap_or_default();
             let lex_str = self.format_lexicon_value(container, &key_ty, &value_ty, &unit, false);
             parts_values.push(self.as_text_value(lex_str));
             continue;
@@ -18606,7 +18630,10 @@ impl<'a> IrGenerator<'a> {
   ) -> ValueId {
     let layout = match self.type_layouts.get(type_name) {
       Some(l) => l.clone(),
-      None => return self.builder.const_string("?"),
+      None => ice!(
+        "generate_struct_json: missing type layout for '{}'",
+        type_name
+      ),
     };
 
     // Correct documented shape: `{"TypeName": {"field": value, ...}}` for
@@ -18781,6 +18808,12 @@ impl<'a> IrGenerator<'a> {
           .builder
           .call_named(&dispatch_name, vec![enum_alloc], IrType::struct_ref("text"))
       }
+      // A reference renders as its target. An enum variant field may hold a
+      // reference, and the variant formatter passes the field type here
+      // directly; `format_value_piece` owns the reference read-through.
+      IrType::Reference { .. } => {
+        self.format_value_piece(value, value_type, "", include_types, false)
+      }
       _ => {
         // Composite type: generate JSON representation
         if let IrType::Struct { name } = value_type
@@ -18789,10 +18822,10 @@ impl<'a> IrGenerator<'a> {
         {
           return self.generate_struct_json(value, name, include_types);
         }
-        let empty = self.builder.const_string("?");
-        let alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(empty, alloc);
-        alloc
+        ice!(
+          "unsupported composite value type in formatting: {:?}",
+          value_type
+        )
       }
     }
   }
