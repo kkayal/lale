@@ -217,6 +217,10 @@ impl IrPrinter {
       Constant::Float(v) => format!("{:?}", v),
       Constant::Bool(v) => format!("{}", v),
       Constant::String(s) => format!("\"{}\"", s.escape_default()),
+      Constant::Binary(bytes) => {
+        let encoded: String = bytes.iter().map(|byte| format!("{:02X}", byte)).collect();
+        format!("binary \"{}\"", encoded)
+      }
       Constant::Null => "null".to_string(),
       Constant::Zero => "zeroinit".to_string(),
       Constant::Array(elems) => {

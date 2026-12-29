@@ -150,7 +150,7 @@ fn f() returns nothing
   var rn as ref of i32 = ref to n
   var flag as bool = true
   var rf as ref of bool = ref to flag
-  var by as byte = 0x01
+  var by as byte = 0x[01]
   var rby as ref of byte = ref to by
   var ch as char = 'a'
   var rch as ref of char = ref to ch

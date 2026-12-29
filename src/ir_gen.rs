@@ -50,14 +50,14 @@
 use crate::ast::Spanned;
 use crate::ast::definitions::{
   AddErrorStmt, AlertStmt, AllocateExpr, ArrayIndex, ArrayLiteral, AssertStmt, AssignStmt,
-  AttachedComments, BaseType, BinaryExpr, BinaryOp, BoolLiteral, CharLiteral, CompilerConstKind,
-  CompoundAssignStmt, CompoundOp, DebugStmt, EnumDefStmt, ExitProgramStmt, Expr, FloatLiteral,
-  FnCall, FnDefStmt, FnSignatureStmt, GrowStmt, HexLiteral, IdentifierExpr, IfStmt, IntLiteral,
-  LexiconAssignStmt, LexiconLiteral, LexiconRemoveStmt, LogStmt, LoopStmt, MatchStmt, MemberAccess,
-  MissingCodeStmt, Program, ReleaseStmt, ReturnStmt, ReturnTypeKind, ShrinkStmt, SourceLocation,
-  StderrStmt, StdinStmt, StdoutStmt, Stmt, StringLiteral, StringPart, SwitchCase, SwitchPattern,
-  SwitchPatternField, SwitchStmt, TypeDefStmt, TypeName, TypeOwnership, UintLiteral, UnaryExpr,
-  UnaryOp, ValueAtAssignStmt, VarDefStmt, WhenStmt,
+  AttachedComments, BaseType, BinaryExpr, BinaryLiteral, BinaryOp, BoolLiteral, CharLiteral,
+  CompilerConstKind, CompoundAssignStmt, CompoundOp, DebugStmt, EnumDefStmt, ExitProgramStmt, Expr,
+  FloatLiteral, FnCall, FnDefStmt, FnSignatureStmt, GrowStmt, HexLiteral, IdentifierExpr, IfStmt,
+  IntLiteral, LexiconAssignStmt, LexiconLiteral, LexiconRemoveStmt, LogStmt, LoopStmt, MatchStmt,
+  MemberAccess, MissingCodeStmt, Program, ReleaseStmt, ReturnStmt, ReturnTypeKind, ShrinkStmt,
+  SourceLocation, StderrStmt, StdinStmt, StdoutStmt, Stmt, StringLiteral, StringPart, SwitchCase,
+  SwitchPattern, SwitchPatternField, SwitchStmt, TypeDefStmt, TypeName, TypeOwnership, UintLiteral,
+  UnaryExpr, UnaryOp, ValueAtAssignStmt, VarDefStmt, WhenStmt,
 };
 use crate::error::{CompileError, CompileResult, IrGenError};
 use crate::semantic_analysis::ConstValue;
@@ -1850,6 +1850,11 @@ impl<'a> IrGenerator<'a> {
         }
         _ => None,
       },
+      ConstValue::Binary(bytes) => match ty {
+        IrType::Struct { name } if name == "binary" => Some(Constant::Binary(bytes.clone())),
+        IrType::Byte if bytes.len() == 1 => Some(Constant::Uint(bytes[0] as u64)),
+        _ => None,
+      },
     }
   }
 
@@ -1905,6 +1910,7 @@ impl<'a> IrGenerator<'a> {
           Err(_) => EvalResult::Unknown,
         }
       }
+      Expr::BinaryLiteral(lit) => EvalResult::Value(ConstValue::Binary(lit.bytes.clone())),
       Expr::Identifier(id) => {
         // Mirror `emit_const_value`: only fold effectively-constant
         // module-globals; function-locals and suite-scoped variables are
@@ -2227,6 +2233,7 @@ impl<'a> IrGenerator<'a> {
     if content_type == "text" || content_type == "binary" {
       return match self.constant_aggregate(operand)? {
         Constant::String(bytes) => Some(bytes.len() as u64),
+        Constant::Binary(bytes) => Some(bytes.len() as u64),
         _ => None,
       };
     }
@@ -3018,6 +3025,14 @@ impl<'a> IrGenerator<'a> {
     // A string literal is `text`, whether or not it embeds values.
     if matches!(expr, Expr::StringLiteral(_)) {
       return "text".to_string();
+    }
+    // A raw-bytes literal is `byte` for a single byte and `binary` otherwise.
+    if let Expr::BinaryLiteral(lit) = expr {
+      return if lit.bytes.len() == 1 {
+        "byte".to_string()
+      } else {
+        "binary".to_string()
+      };
     }
     // `transpose` is a built-in array operation: a rank-2 operand gives a rank-2
     // result of the same element type (LDP-0003 §3.7).
@@ -4879,6 +4894,7 @@ impl<'a> IrGenerator<'a> {
         }
         crate::ast::definitions::StringPart::Text(_) => false,
       }),
+      Expr::BinaryLiteral(_) => false,
       Expr::ArrayLiteral(lit) => {
         lit.elements.iter().any(Self::expr_contains_call)
           || lit.fill.as_deref().is_some_and(Self::expr_contains_call)
@@ -5617,6 +5633,16 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// The bytes of a pure static binary literal, or `None` when the expression
+  /// is not one (a variable, a call, or any computed value).
+  fn static_binary_literal(expr: &Expr) -> Option<Vec<u8>> {
+    let expr = Self::ungrouped_expr(expr);
+    match expr {
+      Expr::BinaryLiteral(literal) => Some(literal.bytes.clone()),
+      _ => None,
+    }
+  }
+
   /// The bytes of a pure static text literal, or `None` when the expression is
   /// not one (an interpolated string, a variable, or a computed value).
   fn static_text_literal(expr: &Expr) -> Option<String> {
@@ -5653,6 +5679,157 @@ impl<'a> IrGenerator<'a> {
       IrType::Reference { .. } => self.builder.bitcast(value, IrType::raw_ptr()),
       IrType::Ptr(_) => value,
       other => ice!("a reference value must be pointer-shaped, got '{other}'"),
+    }
+  }
+
+  /// Add a hidden internal global holding static `binary` bytes for a raw-bytes
+  /// literal. The interpreter materialises the initializer in static storage,
+  /// so the descriptor and its bytes live for the whole program and are never
+  /// released as heap buffers.
+  fn add_static_binary_literal_global(&mut self, bytes: &[u8]) -> GlobalId {
+    let mut qualifier = String::new();
+    if let Some(suite) = &self.suite_scope_name {
+      qualifier.push_str(suite);
+    }
+    if let Some(module) = &self.module_qualifier {
+      if !qualifier.is_empty() {
+        qualifier.push('_');
+      }
+      qualifier.push_str(module);
+    }
+    let qualifier: String = qualifier
+      .chars()
+      .map(|character| {
+        if character.is_ascii_alphanumeric() {
+          character
+        } else {
+          '_'
+        }
+      })
+      .collect();
+    let mut index = 0u64;
+    loop {
+      let candidate = if qualifier.is_empty() {
+        format!("__lale_bin_literal_{index}")
+      } else {
+        format!("__lale_bin_literal_{qualifier}_{index}")
+      };
+      let exists = self.builder.module().global_id(&candidate).is_some()
+        || self
+          .builder
+          .module()
+          .globals
+          .iter()
+          .any(|global| global.name == candidate);
+      if !exists {
+        let gid =
+          self
+            .builder
+            .add_global(&candidate, IrType::struct_ref("binary"), Linkage::Internal);
+        self
+          .builder
+          .set_global_init(gid, Constant::Binary(bytes.to_vec()));
+        return gid;
+      }
+      index += 1;
+    }
+  }
+
+  /// A reference to a static raw-bytes literal, at the parameter's target type
+  /// (`binary` for any literal accepted there, `byte` for a single byte).
+  fn generate_static_binary_reference(
+    &mut self,
+    operand: &Expr,
+    target: &IrType,
+  ) -> CompileResult<ValueId> {
+    let bytes = match Self::static_binary_literal(operand) {
+      Some(bytes) => bytes,
+      None => {
+        return Err(CompileError::Generic(
+          "expected a static binary literal for a literal reference argument".to_string(),
+        ));
+      }
+    };
+    match target {
+      IrType::Struct { name } if name == "binary" => {
+        let gid = self.add_static_binary_literal_global(&bytes);
+        let address = self.builder.global_addr(gid);
+        Ok(
+          self
+            .builder
+            .bitcast(address, IrType::reference(IrType::struct_ref("binary"))),
+        )
+      }
+      IrType::Byte => {
+        let byte = match bytes.as_slice() {
+          [byte] => *byte,
+          _ => {
+            return Err(CompileError::Generic(
+              "a `readonly ref of byte` requires a one-byte literal (0x[NN])".to_string(),
+            ));
+          }
+        };
+        let gid = self.add_static_byte_literal_global(byte);
+        let address = self.builder.global_addr(gid);
+        Ok(
+          self
+            .builder
+            .bitcast(address, IrType::reference(IrType::Byte)),
+        )
+      }
+      other => Err(CompileError::Generic(format!(
+        "a static binary literal cannot be a reference to '{other}'"
+      ))),
+    }
+  }
+
+  /// Add a hidden internal global holding a single static `byte` for the byte
+  /// literal `0x[50]` when it is used as a reference target.
+  fn add_static_byte_literal_global(&mut self, byte: u8) -> GlobalId {
+    let mut qualifier = String::new();
+    if let Some(suite) = &self.suite_scope_name {
+      qualifier.push_str(suite);
+    }
+    if let Some(module) = &self.module_qualifier {
+      if !qualifier.is_empty() {
+        qualifier.push('_');
+      }
+      qualifier.push_str(module);
+    }
+    let qualifier: String = qualifier
+      .chars()
+      .map(|character| {
+        if character.is_ascii_alphanumeric() {
+          character
+        } else {
+          '_'
+        }
+      })
+      .collect();
+    let mut index = 0u64;
+    loop {
+      let candidate = if qualifier.is_empty() {
+        format!("__lale_byte_literal_{index}")
+      } else {
+        format!("__lale_byte_literal_{qualifier}_{index}")
+      };
+      let exists = self.builder.module().global_id(&candidate).is_some()
+        || self
+          .builder
+          .module()
+          .globals
+          .iter()
+          .any(|global| global.name == candidate);
+      if !exists {
+        let gid = self
+          .builder
+          .add_global(&candidate, IrType::Byte, Linkage::Internal);
+        self
+          .builder
+          .set_global_init(gid, Constant::Uint(byte as u64));
+        return gid;
+      }
+      index += 1;
     }
   }
 
@@ -12363,6 +12540,7 @@ impl<'a> IrGenerator<'a> {
       Expr::UintLiteral(uint_lit) => self.generate_uint_literal(uint_lit, type_hint),
       Expr::FloatLiteral(float_lit) => self.generate_float_literal(float_lit, type_hint),
       Expr::HexLiteral(hex_lit) => self.generate_hex_literal(hex_lit, type_hint),
+      Expr::BinaryLiteral(bin_lit) => self.generate_binary_literal(bin_lit, type_hint),
       Expr::CharLiteral(char_lit) => self.generate_char_literal(char_lit),
       Expr::BoolLiteral(bool_lit) => self.generate_bool_literal(bool_lit),
       Expr::StringLiteral(str_lit) => self.generate_string_literal(str_lit),
@@ -14799,12 +14977,15 @@ impl<'a> IrGenerator<'a> {
     Ok(self.builder.const_uint(IrType::U64, size))
   }
 
-  /// The encoded byte length of a pure text literal, when it has no embedded
-  /// values. `None` means the operand has to be evaluated.
+  /// The encoded byte length of a pure text or binary literal, when it has no
+  /// embedded values. `None` means the operand has to be evaluated.
   fn text_literal_byte_len(expr: &Expr) -> Option<u64> {
     let mut expr = expr;
     while let Expr::Grouped(inner) = expr {
       expr = inner;
+    }
+    if let Expr::BinaryLiteral(literal) = expr {
+      return Some(literal.bytes.len() as u64);
     }
     let Expr::StringLiteral(literal) = expr else {
       return None;
@@ -15031,6 +15212,28 @@ impl<'a> IrGenerator<'a> {
         self
           .builder
           .bitcast(address, IrType::reference(IrType::struct_ref("text"))),
+      );
+    }
+
+    // A pure static raw-bytes literal has the same static storage. A single
+    // byte defaults to `byte` (`ref to 0x[50]` is `readonly ref of byte`); a
+    // multi-byte literal is `binary`.
+    if let Some(bytes) = Self::static_binary_literal(operand) {
+      if bytes.len() == 1 {
+        let gid = self.add_static_byte_literal_global(bytes[0]);
+        let address = self.builder.global_addr(gid);
+        return Ok(
+          self
+            .builder
+            .bitcast(address, IrType::reference(IrType::Byte)),
+        );
+      }
+      let gid = self.add_static_binary_literal_global(&bytes);
+      let address = self.builder.global_addr(gid);
+      return Ok(
+        self
+          .builder
+          .bitcast(address, IrType::reference(IrType::struct_ref("binary"))),
       );
     }
 
@@ -15687,6 +15890,37 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// Generate code for a raw-bytes literal (`0x[...]`).
+  ///
+  /// A single byte is the `byte` literal `0x[50]` unless the expected type is
+  /// `binary`, in which case it is a one-byte binary. Multi-byte literals are
+  /// always `binary`. Literal bytes live in static storage via a hidden global,
+  /// matching the documented static-storage rule for pure binary literals.
+  fn generate_binary_literal(
+    &mut self,
+    lit: &BinaryLiteral,
+    type_hint: Option<&IrType>,
+  ) -> ValueId {
+    if lit.bytes.len() == 1 {
+      let expects_binary = match type_hint {
+        Some(IrType::Struct { name }) if name == "binary" => true,
+        Some(IrType::Optional(inner)) => {
+          matches!(inner.as_ref(), IrType::Struct { name } if name == "binary")
+        }
+        Some(IrType::Reference { target }) => {
+          matches!(target.as_ref(), IrType::Struct { name } if name == "binary")
+        }
+        _ => false,
+      };
+      if !expects_binary {
+        return self.builder.const_uint(IrType::Byte, lit.bytes[0] as u64);
+      }
+    }
+    let gid = self.add_static_binary_literal_global(&lit.bytes);
+    let address = self.builder.global_addr(gid);
+    self.builder.load(address, IrType::struct_ref("binary"))
+  }
+
   /// Generate code for a character literal.
   fn generate_char_literal(&mut self, lit: &CharLiteral) -> ValueId {
     // Characters are represented as u32 codepoints
@@ -16100,6 +16334,16 @@ impl<'a> IrGenerator<'a> {
         && Self::static_text_literal(arg).is_some()
       {
         let value = Self::unwrap_or_panic(self.generate_ref_to(arg), "literal reference argument");
+        arg_values.push(value);
+      } else if let Some(IrType::Reference { target }) = resolved
+        && Self::static_binary_literal(arg).is_some()
+        && (matches!(target.as_ref(), IrType::Struct { name } if name == "binary")
+          || matches!(target.as_ref(), IrType::Byte))
+      {
+        let value = Self::unwrap_or_panic(
+          self.generate_static_binary_reference(arg, target.as_ref()),
+          "binary literal reference argument",
+        );
         arg_values.push(value);
       } else if let Some(dynamic_type @ IrType::DynamicArray { .. }) = resolved {
         let arg_value = self.generate_expr_with_resolved_type(arg, resolved);
@@ -19999,6 +20243,10 @@ impl<'a> IrGenerator<'a> {
         }
         Some(Constant::String(text))
       }
+      IrType::Struct { name } if name == "binary" => match expr {
+        Expr::BinaryLiteral(literal) => Some(Constant::Binary(literal.bytes.clone())),
+        _ => None,
+      },
       // An enum value is written as a variant constructor under an explicit
       // `as Enum` conversion: `Nothing as Thing`, `Named("x") as Thing`.
       IrType::Struct { name } if self.enum_types.contains(name) => {
@@ -20173,6 +20421,12 @@ impl<'a> IrGenerator<'a> {
       } else {
         Constant::Int(*value as i64)
       }),
+      (IrType::Byte, ConstValue::Binary(bytes)) if bytes.len() == 1 => {
+        Some(Constant::Uint(bytes[0] as u64))
+      }
+      (IrType::Struct { name }, ConstValue::Binary(bytes)) if name == "binary" => {
+        Some(Constant::Binary(bytes.clone()))
+      }
       _ => None,
     }
   }

@@ -279,6 +279,7 @@ fn structurally_equal(a: &Expr, b: &Expr) -> bool {
     (Expr::UintLiteral(a), Expr::UintLiteral(b)) => a.value == b.value,
     (Expr::FloatLiteral(a), Expr::FloatLiteral(b)) => a.value == b.value,
     (Expr::HexLiteral(a), Expr::HexLiteral(b)) => a.value == b.value,
+    (Expr::BinaryLiteral(a), Expr::BinaryLiteral(b)) => a.bytes == b.bytes,
     (Expr::CharLiteral(a), Expr::CharLiteral(b)) => a.value == b.value,
     (Expr::BoolLiteral(a), Expr::BoolLiteral(b)) => a.value == b.value,
     (Expr::StringLiteral(a), Expr::StringLiteral(b)) => {
@@ -368,6 +369,7 @@ fn is_switch_literal(expr: &Expr) -> bool {
     | Expr::UintLiteral(_)
     | Expr::FloatLiteral(_)
     | Expr::HexLiteral(_)
+    | Expr::BinaryLiteral(_)
     | Expr::CharLiteral(_)
     | Expr::BoolLiteral(_) => true,
     Expr::StringLiteral(sl) => sl.parts.iter().all(|p| matches!(p, StringPart::Text(_))),
@@ -419,6 +421,10 @@ fn switch_case_key(expr: &Expr, scrutinee_type: &str) -> Option<String> {
     Expr::Grouped(inner) => switch_case_key(inner, scrutinee_type),
     Expr::BoolLiteral(l) => Some(format!("bool:{}", l.value)),
     Expr::CharLiteral(l) => Some(format!("char:{}", l.value as u32)),
+    Expr::BinaryLiteral(l) => {
+      let encoded: String = l.bytes.iter().map(|byte| format!("{:02X}", byte)).collect();
+      Some(format!("bin:{encoded}"))
+    }
     Expr::StringLiteral(l) => {
       let mut text = String::new();
       for part in &l.parts {
@@ -1951,6 +1957,7 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::UintLiteral(l) => l.location.clone(),
       Expr::FloatLiteral(l) => l.location.clone(),
       Expr::HexLiteral(l) => l.location.clone(),
+      Expr::BinaryLiteral(l) => l.location.clone(),
       Expr::CharLiteral(l) => l.location.clone(),
       Expr::BoolLiteral(l) => l.location.clone(),
       Expr::StringLiteral(l) => l.location.clone(),
@@ -2042,6 +2049,11 @@ impl<'a> SemanticAnalyzer<'a> {
       {
         Some("text")
       }
+      Expr::BinaryLiteral(lit) => Some(if lit.bytes.len() == 1 {
+        "byte"
+      } else {
+        "binary"
+      }),
       Expr::Grouped(inner) => Self::static_literal_reference_type(inner),
       _ => None,
     }
@@ -2212,6 +2224,7 @@ impl<'a> SemanticAnalyzer<'a> {
         Ok(v) => Some(ConstValue::Int(v)),
         Err(_) => None,
       },
+      Expr::BinaryLiteral(lit) => Some(ConstValue::Binary(lit.bytes.clone())),
       Expr::StringLiteral(lit) => {
         let mut result = String::new();
         for part in &lit.parts {
@@ -2355,6 +2368,15 @@ impl<'a> SemanticAnalyzer<'a> {
         match self.expr_const_value_typed(argument, Some(&argument_type)) {
           EvalResult::Value(value) => fold_abs(&info, &value),
           other => other,
+        }
+      }
+      // A raw-bytes literal is a byte value when it is the single-byte `byte`
+      // literal form, and a `binary` constant otherwise.
+      Expr::BinaryLiteral(lit) => {
+        if lit.bytes.len() == 1 && self.expr_type_with_context(expr, ty_hint) == "byte" {
+          EvalResult::Value(ConstValue::Uint(lit.bytes[0] as u64))
+        } else {
+          EvalResult::Value(ConstValue::Binary(lit.bytes.clone()))
         }
       }
       // Other leaves (literals, identifiers) are handled by the untyped evaluator.
@@ -3645,23 +3667,13 @@ impl<'a> SemanticAnalyzer<'a> {
         }
       }
       Expr::HexLiteral(_) => {
-        // Hex literals are unsigned, infer from context ONLY if context is numeric or byte, otherwise unknown
+        // Hex literals are unsigned, infer from context ONLY if context is numeric,
+        // otherwise unknown. `0x50` is a numeric literal; a single byte is `0x[50]`.
         if let Some(ctx) = context {
-          // Only accept numeric or byte contexts for numeric literals
+          // Only accept numeric contexts for numeric literals
           if matches!(
             ctx,
-            "i8"
-              | "i16"
-              | "i32"
-              | "i64"
-              | "u8"
-              | "u16"
-              | "u32"
-              | "u64"
-              | "f16"
-              | "f32"
-              | "f64"
-              | "byte"
+            "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f16" | "f32" | "f64"
           ) {
             ctx.to_string()
           } else {
@@ -3669,6 +3681,27 @@ impl<'a> SemanticAnalyzer<'a> {
           }
         } else {
           "unknown".to_string()
+        }
+      }
+      Expr::BinaryLiteral(lit) => {
+        // A multi-byte literal is always `binary`; a single byte is the raw
+        // byte literal `0x[50]`, which is `byte` unless the expected type is
+        // `binary` (one-byte binary) or a wrapper around it.
+        if lit.bytes.len() == 1 {
+          let target = context.map(|ctx| {
+            let mut ty = ctx.trim();
+            ty = TypeInference::optional_inner_type(ty);
+            if let Some((_readonly, inner)) = TypeInference::strip_reference_prefix(ty) {
+              ty = inner;
+            }
+            ty
+          });
+          match target {
+            Some("binary") => "binary".to_string(),
+            _ => "byte".to_string(),
+          }
+        } else {
+          "binary".to_string()
         }
       }
       Expr::CharLiteral(_) => "char".to_string(),
@@ -5146,7 +5179,10 @@ impl<'a> SemanticAnalyzer<'a> {
             Self::static_literal_reference_type(arg).is_some_and(|literal_type| {
               matches!(
                 TypeInference::strip_reference_prefix(&param_type_str),
-                Some((true, target)) if target.eq_ignore_ascii_case(literal_type)
+                Some((true, target))
+                  if target.eq_ignore_ascii_case(literal_type)
+                    || (literal_type.eq_ignore_ascii_case("byte")
+                      && target.eq_ignore_ascii_case("binary"))
               )
             });
           let allow_unknown = arg_type == "unknown" && matches!(arg, Expr::Identifier(_))
@@ -6023,6 +6059,9 @@ impl<'a> SemanticAnalyzer<'a> {
     {
       return true;
     }
+    if matches!(inner, Expr::BinaryLiteral(_)) {
+      return true;
+    }
 
     let type_str = self.expr_type(operand);
     // A reference is read through: `size of r` measures the target's content.
@@ -6036,7 +6075,7 @@ impl<'a> SemanticAnalyzer<'a> {
       // a constant text value.
       return matches!(
         self.expr_const_value_typed(operand, Some(&content_type)),
-        EvalResult::Value(ConstValue::Text(_))
+        EvalResult::Value(ConstValue::Text(_) | ConstValue::Binary(_))
       );
     }
 
@@ -9490,6 +9529,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
             | Expr::UintLiteral(_)
             | Expr::FloatLiteral(_)
             | Expr::HexLiteral(_)
+            | Expr::BinaryLiteral(_)
             | Expr::BoolLiteral(_)
             | Expr::CharLiteral(_)
             | Expr::StringLiteral(_)
@@ -12526,6 +12566,8 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   fn visit_uint_literal(&mut self, _lit: &UintLiteral) {}
   fn visit_float_literal(&mut self, _lit: &FloatLiteral) {}
   fn visit_hex_literal(&mut self, _lit: &HexLiteral) {}
+
+  fn visit_binary_literal(&mut self, _lit: &BinaryLiteral) {}
   fn visit_char_literal(&mut self, _lit: &CharLiteral) {}
   fn visit_bool_literal(&mut self, _lit: &BoolLiteral) {}
 
@@ -16078,6 +16120,7 @@ impl<'a> SemanticAnalyzer<'a> {
       Expr::BoolLiteral(lit) => Some(ConstValue::Bool(lit.value)),
       Expr::IntLiteral(lit) => Some(ConstValue::Int(lit.value)),
       Expr::UintLiteral(lit) => Some(ConstValue::Int(lit.value as i64)),
+      Expr::BinaryLiteral(lit) => Some(ConstValue::Binary(lit.bytes.clone())),
       Expr::StringLiteral(lit) => {
         let mut result = String::new();
         for part in &lit.parts {
@@ -16846,6 +16889,7 @@ impl OwnedAnalyzer {
       Expr::BoolLiteral(lit) => Some(ConstValue::Bool(lit.value)),
       Expr::IntLiteral(lit) => Some(ConstValue::Int(lit.value)),
       Expr::UintLiteral(lit) => Some(ConstValue::Int(lit.value as i64)),
+      Expr::BinaryLiteral(lit) => Some(ConstValue::Binary(lit.bytes.clone())),
       Expr::StringLiteral(lit) => {
         let mut result = String::new();
         for part in &lit.parts {

@@ -278,6 +278,7 @@ fn walk_expr<F: for<'a> FnMut(WalkItem<'a>)>(expr: &Expr, visit: &mut F) {
     | Expr::UintLiteral(_)
     | Expr::FloatLiteral(_)
     | Expr::HexLiteral(_)
+    | Expr::BinaryLiteral(_)
     | Expr::CharLiteral(_)
     | Expr::BoolLiteral(_)
     | Expr::CompilerConst(_)

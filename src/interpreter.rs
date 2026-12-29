@@ -589,6 +589,16 @@ impl MemoryManager {
         }
         Ok(Value::Struct(name.clone(), fields))
       }
+      (IrType::Struct { name }, Constant::Binary(bytes)) if name == "binary" => {
+        let data = self.alloc_static_bytes(bytes.len());
+        for (index, byte) in bytes.iter().enumerate() {
+          self.store(data + index as i64, Value::Uint(*byte as u64))?;
+        }
+        Ok(Value::Struct(
+          name.clone(),
+          vec![Value::Pointer(data as u64), Value::Uint(bytes.len() as u64)],
+        ))
+      }
       (
         IrType::Struct { name },
         Constant::Variant {

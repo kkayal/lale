@@ -360,6 +360,7 @@ pub trait AstVisitor<T> {
       Expr::UintLiteral(lit) => self.visit_uint_literal(lit),
       Expr::FloatLiteral(lit) => self.visit_float_literal(lit),
       Expr::HexLiteral(lit) => self.visit_hex_literal(lit),
+      Expr::BinaryLiteral(lit) => self.visit_binary_literal(lit),
       Expr::CharLiteral(lit) => self.visit_char_literal(lit),
       Expr::BoolLiteral(lit) => self.visit_bool_literal(lit),
       Expr::StringLiteral(lit) => self.visit_string_literal(lit),
@@ -400,6 +401,8 @@ pub trait AstVisitor<T> {
   fn visit_float_literal(&mut self, lit: &FloatLiteral) -> T;
   /// Visit hexadecimal literal.
   fn visit_hex_literal(&mut self, lit: &HexLiteral) -> T;
+  /// Visit raw-bytes literal (`0x[...]`).
+  fn visit_binary_literal(&mut self, lit: &BinaryLiteral) -> T;
   /// Visit character literal.
   fn visit_char_literal(&mut self, lit: &CharLiteral) -> T;
   /// Visit boolean literal.

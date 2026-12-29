@@ -1816,6 +1816,8 @@ pub enum Expr {
   FloatLiteral(FloatLiteral),
   /// Hex literal
   HexLiteral(HexLiteral),
+  /// Raw-bytes literal: `0x[01 02 AF]`
+  BinaryLiteral(BinaryLiteral),
   /// Character literal
   CharLiteral(CharLiteral),
   /// Boolean literal
@@ -2049,6 +2051,15 @@ pub struct FloatLiteral {
 pub struct HexLiteral {
   /// The hex string (including 0x prefix).
   pub value: String,
+  /// Location of the literal.
+  pub location: SourceLocation,
+}
+
+/// Raw-bytes literal (`0x[01 02 AF]`).
+#[derive(Debug, Clone)]
+pub struct BinaryLiteral {
+  /// The literal's bytes, in written order.
+  pub bytes: Vec<u8>,
   /// Location of the literal.
   pub location: SourceLocation,
 }

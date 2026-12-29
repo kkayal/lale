@@ -4327,8 +4327,14 @@ produce and consume `binary` buffers for binary I/O.
 `byte` is a distinct raw-octet type (`IrType::Byte`), deliberately not an alias of
 `u8` and not a number. It has no arithmetic or ordering operators — only bitwise
 operations and equality — and converts to/from integers explicitly (`b as u8` /
-`u8 as byte`). Byte literals are two-digit uppercase hex (`0x50`), and `write`/
-embedding render a `byte` as `0xNN` via the `__lale_byte_to_str` builtin.
+`u8 as byte`). Byte literals are `0x[NN]` with two uppercase hex digits, and
+`write`/embedding render a `byte` as `0xNN` via the `__lale_byte_to_str`
+builtin. A raw-bytes literal `0x[01 02 AF]` is a `binary` for two or more bytes
+(whitespace ignored, bytes in written order); a single-byte `0x[50]` is a `byte`
+unless the expected type is `binary`. Literal bytes live in immutable static
+storage, so `ref to 0x[50]` and `ref to 0x[01 02 AF]` yield `readonly ref`
+values of `byte` and `binary` respectively. Plain `0x50` is always a numeric hex
+literal.
 
 ### 5.15 Semantic Conversions: Numeric‑to‑Character
 

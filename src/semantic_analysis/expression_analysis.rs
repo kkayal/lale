@@ -18,6 +18,15 @@ impl ExpressionAnalyzer {
       Expr::UintLiteral(lit) => lit.value.to_string(),
       Expr::FloatLiteral(lit) => lit.value.to_string(),
       Expr::HexLiteral(lit) => lit.value.clone(),
+      Expr::BinaryLiteral(lit) => {
+        let rendered: String = lit
+          .bytes
+          .iter()
+          .map(|byte| format!("{:02X}", byte))
+          .collect::<Vec<_>>()
+          .join(" ");
+        format!("0x[{}]", rendered)
+      }
       Expr::CharLiteral(lit) => format!("'{}'", lit.value),
       Expr::BoolLiteral(lit) => lit.value.to_string(),
       Expr::StringLiteral(_) => "\"text\"".to_string(),

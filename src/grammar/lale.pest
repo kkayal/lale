@@ -181,6 +181,10 @@ c_literal = @{ "'" ~ (!"'" ~ character) ~ "'" }
 b_literal = { "true" | "false" }
 n_literal = { (float | u_int | int) ~ (os ~ &"<" ~ unit)? }
 h_literal = @{ "0x" ~ hex+ }
+// Raw-bytes literal: `0x[50]`, `0x[01 02 AF]`. Contents are validated by the
+// AST builder: uppercase hex digits only, even count, at least one byte.
+// Horizontal whitespace is allowed for visual grouping and ignored.
+bin_literal = @{ "0x[" ~ (hex | " " | "\t" | "\r")* ~ "]" }
 a_literal = {
     "[" ~ os_ln ~ "]" |
     "[" ~ os_ln ~ expression ~ (os_ln ~ "," ~ os_ln ~ expression)* ~ (os_ln ~ ",")? ~ os_ln ~ "]"
@@ -461,7 +465,7 @@ primary = _{
     nothing_expr |
     has_errors_expr |
     last_error_expr |
-    h_literal | c_literal | triple_string | s_literal | b_literal | n_literal | a_literal | comp_const |
+    bin_literal | h_literal | c_literal | triple_string | s_literal | b_literal | n_literal | a_literal | comp_const |
     allocate_expr |
     lexicon_literal |
     indirect_call | fn_call | single_identifier |

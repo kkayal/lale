@@ -360,6 +360,7 @@ fn build_primary(pair: Pair<Rule>) -> Result<Expr, String> {
       Ok(Expr::Identifier(IdentifierExpr { path, location }))
     }
     Rule::n_literal => build_number_literal(pair),
+    Rule::bin_literal => build_binary_literal(pair),
     Rule::h_literal => Ok(Expr::HexLiteral(HexLiteral {
       value: pair.as_str().to_string(),
       location,
@@ -468,6 +469,73 @@ fn build_number_literal(pair: Pair<Rule>) -> Result<Expr, String> {
       }
     }
   }
+}
+
+/// Build a raw-bytes literal (`0x[...]`).
+///
+/// The grammar accepts hex digits and horizontal whitespace; this validates the
+/// content: uppercase digits only, an even count, and at least one byte.
+/// Whitespace is ignored, so grouping does not affect the byte sequence.
+fn build_binary_literal(pair: Pair<Rule>) -> Result<Expr, String> {
+  let location = location_from_pair(&pair);
+  let raw = pair.as_str();
+  let content = raw
+    .strip_prefix("0x[")
+    .and_then(|rest| rest.strip_suffix(']'))
+    .ok_or_else(|| {
+      format!(
+        "{}:{}:{}: error: malformed binary literal",
+        location.source_file, location.line, location.col
+      )
+    })?;
+  let mut digits = String::new();
+  for ch in content.chars() {
+    match ch {
+      ' ' | '\t' | '\r' => {}
+      '0'..='9' | 'A'..='F' => digits.push(ch),
+      'a'..='f' => {
+        return Err(format!(
+          "{}:{}:{}: error: binary literal hex digits must be uppercase 'A'..'F'",
+          location.source_file, location.line, location.col
+        ));
+      }
+      other => {
+        return Err(format!(
+          "{}:{}:{}: error: invalid character '{}' in binary literal",
+          location.source_file, location.line, location.col, other
+        ));
+      }
+    }
+  }
+  if digits.is_empty() {
+    return Err(format!(
+      "{}:{}:{}: error: binary literal must contain at least one byte",
+      location.source_file, location.line, location.col
+    ));
+  }
+  if !digits.len().is_multiple_of(2) {
+    return Err(format!(
+      "{}:{}:{}: error: binary literal must contain an even number of hex digits",
+      location.source_file, location.line, location.col
+    ));
+  }
+  let mut bytes = Vec::with_capacity(digits.len() / 2);
+  for chunk in digits.as_bytes().chunks(2) {
+    let pair = std::str::from_utf8(chunk).map_err(|_| {
+      format!(
+        "{}:{}:{}: error: malformed binary literal",
+        location.source_file, location.line, location.col
+      )
+    })?;
+    let byte = u8::from_str_radix(pair, 16).map_err(|_| {
+      format!(
+        "{}:{}:{}: error: malformed binary literal",
+        location.source_file, location.line, location.col
+      )
+    })?;
+    bytes.push(byte);
+  }
+  Ok(Expr::BinaryLiteral(BinaryLiteral { bytes, location }))
 }
 
 /// Build a string literal.

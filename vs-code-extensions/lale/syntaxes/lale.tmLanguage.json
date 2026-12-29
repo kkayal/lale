@@ -256,6 +256,10 @@
 			"patterns": [
 				{
 					"name": "constant.numeric",
+					"match": "\\b0x\\[[0-9A-F \\t]*\\]"
+				},
+				{
+					"name": "constant.numeric.hex.lale",
 					"match": "\\b0x[0-9A-Fa-f]+\\b"
 				}
 			]

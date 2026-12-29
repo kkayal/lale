@@ -615,14 +615,15 @@ before semantic analysis, so the error points at the literal itself.
 A `byte` is a raw 8-bit octet, deliberately **not** a number. It has no
 arithmetic (`+ - * / %`) and no ordering (`< <= > >=`). It supports bitwise
 operations (`bitwise and`, `bitwise or`, `bitwise xor`, `invert`) and equality.
-Byte literals are written in hexadecimal with exactly two uppercase digits:
+Byte literals are written `0x[NN]` with exactly two uppercase hex digits. A plain
+`0xNN` literal is a number, not a byte:
 
 ```lale
-var a as byte = 0x50
+var a as byte = 0x[50]
 write a            // outputs 0x50
 
-var b as byte = 0x00
-b = a bitwise and 0x0F as byte
+var b as byte = 0x[00]
+b = a bitwise and 0x[0F]
 var n as u8 = a as u8    // explicit conversion to a number
 var c as byte = n as byte // explicit conversion back
 ```
@@ -636,6 +637,29 @@ number, convert it explicitly.
 A `binary` is a compiler-managed, owned byte buffer. Its layout is
 `{ ptr: pointer, bytes: u64 }` (16 bytes). Unlike `text`, it has **no** code-point
 counter and **no** null terminator.
+
+`binary` is the type for reading and writing raw bytes. A raw-bytes literal is
+written `0x[...]` with uppercase hex digits in byte pairs; spaces and tabs are
+ignored for visual grouping. The bytes are laid out in written order and leading
+zeros are preserved:
+
+```lale
+var header as binary = 0x[01 02 AF]
+write header.bytes       // 3
+
+var one as binary = 0x[50]   // one-byte binary in a binary context
+```
+
+A single-byte `0x[50]` literal is a `byte` unless the expected type is `binary`
+(or a wrapper around it), so `var b as byte = 0x[50]` is a byte and
+`var b as binary = 0x[50]` is a one-byte binary. A multi-byte literal is always
+`binary`; writing `0x[0102]` in a `byte` context is a type error. The hex digits
+must be uppercase `A`–`F`, the digit count must be even, and the brackets must
+contain at least one byte.
+
+The literal's bytes live in immutable static storage. `ref to 0x[01 02 AF]`
+yields a `readonly ref of binary`, while `ref to 0x[50]` yields a `readonly ref
+of byte`.
 
 `binary` is the type for reading and writing raw bytes:
 
@@ -1293,8 +1317,9 @@ field, an array element, or a stored subobject (`m[i]`) — or a pure `text` /
 `binary` literal. A temporary — a call result, an array literal, a
 runtime-composed string, or `value of …` — is rejected. A literal's bytes live
 in immutable static storage, so `ref to "literal"` yields a `readonly ref of
-text` (or `readonly ref of binary`); assigning it to a writable `ref of text`
-is a compile error. A pure `text` or `binary` literal may also be passed
+text`, and `ref to 0x[...]` yields a `readonly ref of binary` (or of `byte` for
+a single-byte literal); assigning it to a writable `ref of text` is a compile
+error. A pure `text` or `binary` literal may also be passed
 directly where a `readonly ref` of that type is expected. Take a mutable
 reference from a variable or another addressable stored value. Owning values
 and references never convert implicitly, apart from that literal exception.

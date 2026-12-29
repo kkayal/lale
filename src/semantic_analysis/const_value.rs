@@ -26,6 +26,8 @@ pub enum ConstValue {
   /// IEEE-754 bit pattern of an `f64`.
   Float(u64),
   Text(String),
+  /// Raw bytes from an `0x[...]` literal.
+  Binary(Vec<u8>),
 }
 
 impl ConstValue {
@@ -84,7 +86,7 @@ impl ConstValue {
       ConstValue::Int(i) => *i != 0,
       ConstValue::Uint(u) => *u != 0,
       ConstValue::Float(_) => self.as_f64() != Some(0.0),
-      ConstValue::Bool(_) | ConstValue::Text(_) => false,
+      ConstValue::Bool(_) | ConstValue::Text(_) | ConstValue::Binary(_) => false,
     }
   }
 
@@ -97,6 +99,13 @@ impl ConstValue {
       ConstValue::Uint(u) => Some(format!("u:{u}")),
       ConstValue::Float(bits) => Some(format!("f:{bits}")),
       ConstValue::Text(s) => Some(format!("s:{s}")),
+      ConstValue::Binary(bytes) => {
+        let mut encoded = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+          encoded.push_str(&format!("{:02X}", byte));
+        }
+        Some(format!("x:{encoded}"))
+      }
     }
   }
 
@@ -128,6 +137,20 @@ impl ConstValue {
         .map(ConstValue::Float)
         .map_err(|e| format!("invalid float constant bits {s:?}: {e}")),
       "s" => Ok(ConstValue::Text(rest.to_string())),
+      "x" => {
+        if rest.len() % 2 != 0 {
+          return Err(format!("invalid binary constant value {s:?}"));
+        }
+        let mut bytes = Vec::with_capacity(rest.len() / 2);
+        for chunk in rest.as_bytes().chunks(2) {
+          let pair = std::str::from_utf8(chunk)
+            .map_err(|_| format!("invalid binary constant value {s:?}"))?;
+          let byte = u8::from_str_radix(pair, 16)
+            .map_err(|_| format!("invalid binary constant value {s:?}"))?;
+          bytes.push(byte);
+        }
+        Ok(ConstValue::Binary(bytes))
+      }
       _ => Err(format!("unknown constant value tag {tag:?} in {s:?}")),
     }
   }
@@ -153,6 +176,7 @@ impl fmt::Debug for ConstValue {
       ConstValue::Uint(u) => write!(f, "Uint({u})"),
       ConstValue::Float(bits) => write!(f, "Float({})", f64::from_bits(*bits)),
       ConstValue::Text(s) => write!(f, "Text({s:?})"),
+      ConstValue::Binary(bytes) => write!(f, "Binary({bytes:?})"),
     }
   }
 }
@@ -222,6 +246,7 @@ mod tests {
       ConstValue::Text(String::new()),
       ConstValue::Text("hello".to_string()),
       ConstValue::Text("hello:world".to_string()),
+      ConstValue::Binary(vec![0x00, 0x01, 0xAF]),
     ];
     for v in values {
       let s = v.to_db().expect("scalar values must serialize");

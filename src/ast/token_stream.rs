@@ -103,7 +103,7 @@ fn walk_pair(pair: Pair<Rule>, source: &str, out: &mut Vec<Token>) {
     Rule::single_identifier | Rule::qualified_identifier => {
       add_token(out, TokenKind::Identifier, source, start, end);
     }
-    Rule::int | Rule::u_int | Rule::float | Rule::hex | Rule::h_literal => {
+    Rule::int | Rule::u_int | Rule::float | Rule::hex | Rule::h_literal | Rule::bin_literal => {
       add_token(out, TokenKind::Number, source, start, end);
     }
     Rule::s_literal => {

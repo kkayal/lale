@@ -599,6 +599,23 @@ fn parses_globals_and_structs() {
   assert_eq!(print_module(&parsed), text);
 }
 
+/// A folded `0x[...]` literal global carries raw bytes, which must survive
+/// print/parse and print back idempotently.
+#[test]
+fn binary_constant_round_trips() {
+  let mut m = Module::new_empty("bin_const");
+  let mut binary = StructDef::new("binary");
+  binary.add_field("ptr", IrType::raw_ptr());
+  binary.add_field("bytes", IrType::U64);
+  m.add_struct(binary);
+  let gid = m.add_global("payload", IrType::struct_ref("binary"), Linkage::Internal);
+  m.global_mut(gid).expect("global").initializer = Some(Constant::Binary(vec![0x01, 0x02, 0xAF]));
+
+  let text = print_module(&m);
+  let parsed = parse_module(&text).expect("parse binary constant");
+  assert_eq!(print_module(&parsed), text);
+}
+
 /// An optional composite value type (`2D array<f64>?`) must survive
 /// print/parse: after a closing `>` the `?` is a separate token, which the type
 /// parser has to accept on any base type. The helper struct's name must be

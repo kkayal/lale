@@ -23,6 +23,8 @@ pub enum Constant {
   Bool(bool),
   /// String literal
   String(String),
+  /// Raw byte-literal data (materialised in static storage)
+  Binary(Vec<u8>),
   /// Null pointer
   Null,
   /// Array of constants

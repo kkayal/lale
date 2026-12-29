@@ -1813,6 +1813,20 @@ fn parse_constant(cursor: &mut Cursor) -> Result<Constant, String> {
           }
           other => Err(format!("expected 'none' or 'some', found {:?}", other)),
         }
+      } else if s == "binary" {
+        let encoded = cursor.expect_str()?;
+        if encoded.len() % 2 != 0 {
+          return Err(format!("invalid binary constant '{}'", encoded));
+        }
+        let mut bytes = Vec::with_capacity(encoded.len() / 2);
+        for chunk in encoded.as_bytes().chunks(2) {
+          let pair = std::str::from_utf8(chunk)
+            .map_err(|_| format!("invalid binary constant '{}'", encoded))?;
+          let byte = u8::from_str_radix(pair, 16)
+            .map_err(|_| format!("invalid binary constant '{}'", encoded))?;
+          bytes.push(byte);
+        }
+        Ok(Constant::Binary(bytes))
       } else if s == "null" {
         Ok(Constant::Null)
       } else if s == "zeroinit" {

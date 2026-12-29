@@ -1045,6 +1045,20 @@ impl<'a> AstVisitor<()> for AstPrinter<'a> {
     self.print_leaf("hex_literal", &lit.value, &lit.location);
   }
 
+  fn visit_binary_literal(&mut self, lit: &BinaryLiteral) {
+    let rendered: String = lit
+      .bytes
+      .iter()
+      .map(|byte| format!("{:02X}", byte))
+      .collect::<Vec<_>>()
+      .join(" ");
+    self.print_leaf(
+      "binary_literal",
+      &format!("0x[{}]", rendered),
+      &lit.location,
+    );
+  }
+
   fn visit_char_literal(&mut self, lit: &CharLiteral) {
     self.print_leaf("char_literal", &lit.value.to_string(), &lit.location);
   }

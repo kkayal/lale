@@ -1,6 +1,7 @@
 //! Standard-library and I/O tests (file I/O, text, binary, ABI conformance).
 
 mod abi_conformance_tests;
+mod binary_literal_tests;
 mod byte_and_binary_tests;
 mod composite_json_tests;
 mod ffi_return_contract_tests;

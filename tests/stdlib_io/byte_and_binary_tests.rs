@@ -59,21 +59,21 @@ fn test_write_explicitly_typed_integer_succeeds() {
 
 #[test]
 fn test_byte_hex_literal_and_display() {
-  let (stdout, stderr, success) = run_lale("var a as byte = 0x50\nwrite a\n");
+  let (stdout, stderr, success) = run_lale("var a as byte = 0x[50]\nwrite a\n");
   assert!(success, "byte literal should compile: {stderr}");
   assert_eq!(stdout, "0x50\n");
 }
 
 #[test]
 fn test_byte_display_two_digits_uppercase() {
-  let (stdout, stderr, success) = run_lale("write (0x0a as byte)\n");
+  let (stdout, stderr, success) = run_lale("write 0x[0A]\n");
   assert!(success, "byte display should compile: {stderr}");
   assert_eq!(stdout, "0x0A\n");
 }
 
 #[test]
 fn test_byte_range_validation_rejects_overflow() {
-  let (_, stderr, success) = run_lale("var a as byte = 0x100\n");
+  let (_, stderr, success) = run_lale("var a as byte = 0x100 as byte\n");
   assert!(!success, "byte out-of-range literal should fail");
   assert!(
     stderr.contains("out of range"),
@@ -86,7 +86,7 @@ fn test_byte_range_validation_rejects_overflow() {
 #[test]
 fn test_byte_arithmetic_rejected() {
   let (_, stderr, success) =
-    run_lale("var a as byte = 0x01\nvar b as byte = 0x02\nvar c as byte = a + b\n");
+    run_lale("var a as byte = 0x[01]\nvar b as byte = 0x[02]\nvar c as byte = a + b\n");
   assert!(!success, "byte arithmetic should fail");
   assert!(
     stderr.contains("octet, not a number"),
@@ -97,7 +97,7 @@ fn test_byte_arithmetic_rejected() {
 #[test]
 fn test_byte_ordering_rejected() {
   let (_, stderr, success) =
-    run_lale("var a as byte = 0x01\nvar b as byte = 0x02\nvar c as bool = a < b\n");
+    run_lale("var a as byte = 0x[01]\nvar b as byte = 0x[02]\nvar c as bool = a < b\n");
   assert!(!success, "byte ordering should fail");
   assert!(
     stderr.contains("octet, not a number"),
@@ -108,7 +108,7 @@ fn test_byte_ordering_rejected() {
 #[test]
 fn test_byte_bitwise_and_invert() {
   let (stdout, stderr, success) =
-    run_lale("var a as byte = 0x0F\nvar b as byte = 0x00\nb = invert a\nwrite b\n");
+    run_lale("var a as byte = 0x[0F]\nvar b as byte = 0x[00]\nb = invert a\nwrite b\n");
   assert!(success, "byte bitwise should compile: {stderr}");
   assert_eq!(stdout, "0xF0\n");
 }
@@ -116,7 +116,7 @@ fn test_byte_bitwise_and_invert() {
 #[test]
 fn test_byte_equality() {
   let (stdout, stderr, success) =
-    run_lale("var a as byte = 0x00\nvar b as byte = 0x00\nvar c as bool = a == b\nwrite c\n");
+    run_lale("var a as byte = 0x[00]\nvar b as byte = 0x[00]\nvar c as bool = a == b\nwrite c\n");
   assert!(success, "byte equality should compile: {stderr}");
   assert_eq!(stdout, "true\n");
 }
@@ -126,7 +126,7 @@ fn test_byte_equality() {
 #[test]
 fn test_byte_to_u8_and_back() {
   let (stdout, stderr, success) = run_lale(
-    "var a as byte = 0x50\nvar n as u8 = a as u8\nvar b as byte = n as byte\nwrite n\nwrite b\n",
+    "var a as byte = 0x[50]\nvar n as u8 = a as u8\nvar b as byte = n as byte\nwrite n\nwrite b\n",
   );
   assert!(success, "byte conversions should compile: {stderr}");
   assert_eq!(stdout, "80\n0x50\n");
