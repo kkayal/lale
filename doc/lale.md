@@ -4596,7 +4596,8 @@ Each `log`, `warn`, and `alert` entry is a tab-separated line on stderr:
   UTC string such as `2026-10-24T12:00:00Z` — or empty when wall-clock time is
   unavailable (for example, a bare-metal target without a supplied hook).
 - `<uptime s>` is `__lale_read_uptime()` expressed as a float in **seconds**
-  (nanoseconds ÷ 10⁹). It shows the order of magnitude at a glance.
+  (nanoseconds ÷ 10⁹) with fixed six decimal places (microsecond precision),
+  for example `233783.528356`.
 - `<delta µs>` is the time since the previous emitted log, in **whole
   microseconds** (a signed integer). The first log of a program has delta `0`.
 
@@ -4607,10 +4608,9 @@ before the message.
 
 Two details of the columns are deliberate design decisions:
 
-- **Flexible vs. fixed decimals.** The `<uptime s>` column currently uses the
-  shortest round-trip float formatter (so it may print `1356618` or
-  `1356617.906694`). It will switch to a fixed six decimal places once
-  fixed-length number formatting exists (see `doc/TODO.md`).
+- **Fixed decimals for uptime.** The `<uptime s>` column uses fixed six-decimal
+  formatting (`format places 6`, LDP-0014), giving microsecond precision and a
+  stable column width independent of the absolute value.
 - **A negative delta is a signal, not an error.** The delta column is signed.
   Under single-threaded execution it is always ≥ 0, but a future multithreaded
   run can race on the shared "last log" cell and briefly produce a negative

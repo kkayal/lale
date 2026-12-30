@@ -11025,7 +11025,8 @@ impl<'a> IrGenerator<'a> {
   /// Columns (tab-separated, message last):
   ///   1. `Log`/`Warn`/`Alert` token (colored for warn/alert, color wraps the line).
   ///   2. UTC wall-clock timestamp (`__lale_timestamp`), or empty when unavailable.
-  ///   3. Absolute uptime in seconds as a float (`__lale_read_uptime` ÷ 1e9).
+  ///   3. Absolute uptime in seconds with fixed six-decimal formatting
+  ///      (`__lale_read_uptime` ÷ 1e9, `places 6`).
   ///   4. Delta since the previous log in whole microseconds (signed `i64`; 0 for
   ///      the first log, and negative only under a multithreaded race on the cell).
   ///
@@ -11079,15 +11080,23 @@ impl<'a> IrGenerator<'a> {
     parts.push(utc_text);
     parts.push(self.builder.const_string("\t"));
 
-    // Column 3: absolute uptime in seconds (float).
+    // Column 3: absolute uptime in seconds, fixed six decimal places (LDP-0014
+    // `format places 6`; the logger column is microsecond precision).
     let uptime_f64 = self.builder.ui_to_fp(current_ns, IrType::F64);
     let nanos_per_sec = self.builder.const_float(IrType::F64, 1e9);
     let seconds = self.builder.div(uptime_f64, nanos_per_sec, IrType::F64);
-    let abs_text = self.builder.call_named(
-      "__lale_f64_to_str_f64",
-      vec![seconds],
-      IrType::struct_ref("text"),
-    );
+    let saved_spec = self.format_spec;
+    self.format_spec = FormatSpecIr {
+      flags: FormatFlagsIr::Const(HAS_PLACES_BIT),
+      width: None,
+      places: Some(self.builder.const_uint(IrType::U32, 6)),
+      significant: None,
+      limit: None,
+      group: None,
+    };
+    let abs_text = self.call_format_float(seconds, &IrType::F64);
+    self.format_spec = saved_spec;
+    let abs_text = self.as_text_value(abs_text);
     parts.push(abs_text);
     parts.push(self.builder.const_string("\t"));
 

@@ -53,6 +53,17 @@ fn is_iso8601_utc(s: &str) -> bool {
     && s.ends_with('Z')
 }
 
+/// Check the fixed six-decimal logging format: `<integer>.<six digits>`.
+fn has_fixed_six_decimals(s: &str) -> bool {
+  let Some((whole, frac)) = s.split_once('.') else {
+    return false;
+  };
+  !whole.is_empty()
+    && whole.chars().all(|c| c.is_ascii_digit())
+    && frac.len() == 6
+    && frac.chars().all(|c| c.is_ascii_digit())
+}
+
 // ==================== OUTPUT FORMAT ====================
 
 #[test]
@@ -81,6 +92,10 @@ fn test_log_warn_alert_format_tab_separated() {
       "absolute-uptime column should be a float seconds value: {line}"
     );
     assert!(
+      has_fixed_six_decimals(cols[2]),
+      "absolute-uptime column should have fixed six decimals: {line}"
+    );
+    assert!(
       cols[3].parse::<i64>().is_ok(),
       "delta column should be an integer microsecond count: {line}"
     );
@@ -105,6 +120,10 @@ fn test_log_uptime_monotonic_and_delta_non_negative() {
     .filter_map(|c| c[2].parse::<f64>().ok())
     .collect();
   assert_eq!(abs.len(), 3, "stderr: {stderr}");
+  assert!(
+    cols.iter().all(|c| has_fixed_six_decimals(c[2])),
+    "absolute uptime must have fixed six decimals: {stderr}"
+  );
   assert!(
     abs.windows(2).all(|w| w[0] <= w[1]),
     "absolute uptime must be non-decreasing: {abs:?}"

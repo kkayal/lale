@@ -4503,7 +4503,8 @@ Each `log`, `warn`, and `alert` emits one tab-separated line
 `<Level>\t<UTC>\t<uptime s>\t<delta µs>\t<message>` (plus file/line/function in
 debug builds, after the delta column). The columns are: the wall-clock timestamp
 (`__lale_timestamp()`, or empty when unavailable), the absolute uptime in seconds
-(`__lale_read_uptime()` ÷ 10⁹), and the delta since the previous log in whole
+with fixed six decimal places (`__lale_read_uptime()` ÷ 10⁹), and the delta since
+the previous log in whole
 microseconds (a signed `i64`; 0 for the first log). The delta column is signed so
 a multithreaded race on the shared "last log" cell surfaces as a negative value
 instead of trapping; the whole line is colored for `warn`/`alert`. `alert` signals
@@ -4948,9 +4949,9 @@ The platform (OS/SDK/BSP), not the compiler, hides counter wrap and suspend reco
 ```
 
 The uptime and delta columns derive from `__lale_read_uptime()`: the absolute
-column is `ns ÷ 10⁹` as an `f64` (flexible decimals now; fixed six once [T-002]
-lands), and the delta column is the difference of consecutive readings divided by
-1000, rounded to the nearest microsecond **with ties away from zero**, as a
+column is `ns ÷ 10⁹` as an `f64` formatted with fixed six decimals (`places 6`,
+LDP-0014), and the delta column is the difference of consecutive readings divided
+by 1000, rounded to the nearest microsecond **with ties away from zero**, as a
 signed `i64`. The "last" value is a **hidden IR global** (`__lale_log_last_uptime`,
 initialized to `u64::MAX`) maintained by the compiler's `log` lowering, so the
 delta works without the stdlib and any AOT backend shares it.

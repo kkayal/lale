@@ -3,7 +3,7 @@ number: LDP-0014
 title: Output Formatting
 scope: language
 milestone: 1.0.0
-status: proposed
+status: accepted
 revision: 21
 author: (maintainer)
 created: 2026-12-28

@@ -28,7 +28,7 @@ convenience only and may change.
 16. ✅ ~~`#unit of` over any expression~~ — Medium (~1–2 d) — [T-046]
 17. Reciprocal unit spellings — Medium (~1–2 d) — [T-047] — _after #16_
 18. ✅ ~~Enum payload tagged-union layout~~ — Medium (~2–4 d) — [T-044] — _unblocked enum-variant array fields_
-19. User-specified numeric formatting — Medium (~2–4 d)
+19. ✅ ~~User-specified numeric formatting~~ — Medium (~2–4 d) — [T-002]
 20. Compile-time `#when` / `#match` / `#switch` — Medium (~2–4 d)
 21. Named arguments for type constructors — Medium (~2–4 d)
 22. LSP go-to-definition (cross-file) — Medium (~2–4 d)
@@ -137,19 +137,19 @@ The following items must be resolved before Lale 1.0.0.
 
    #### Status
 
-   🔴 Not started — blocked on [T-002]
+   ✅ Implemented (2026-12-30) — the `<uptime s>` column is formatted with
+   `places 6` (LDP-0014).
 
    #### Background
 
-   The `<uptime s>` column of `log`/`warn`/`alert` renders the absolute uptime as an `f64` seconds value using the shortest round-trip formatter (Ryu), so it prints `1360950.431128583` with a variable number of decimals. The settled design is to render it with a **fixed six decimal places** (microsecond precision) once user-specified numeric formatting ([T-002]) exists.
+   The `<uptime s>` column of `log`/`warn`/`alert` renders the absolute uptime as an `f64` seconds value. It now uses fixed six decimal places (microsecond precision) through the LDP-0014 formatting hook.
 
    #### Work
-   - Implement [T-002] (fixed decimal places).
-   - Point the logger's absolute-uptime column at the fixed-6-decimal formatter instead of the shortest round-trip formatter (`generate_leveled_output` in `src/ir_gen.rs`).
+   - ✅ Pointed the logger's absolute-uptime column at the fixed-6-decimal formatter (`generate_leveled_output` in `src/ir_gen.rs`).
 
    #### Depends on
 
-   [T-002] (user-specified numeric formatting).
+   None — implemented with LDP-0014 output formatting.
 
 ### 🟠 High Priority: Features
 
@@ -177,34 +177,34 @@ The following items must be resolved before Lale 1.0.0.
    ✅ Implemented by LDP-0014 (output formatting). The `format` clause, `as text`
    conversion, and interpreter/runtime formatting contract are in place. The
    remaining T-002 work is the AOT backend and parity verification; the logger's
-   fixed-6-decimal uptime column can now use `places 6`.
+   fixed-6-decimal uptime column is implemented (item 4 under prerequisites).
 
    #### Background
 
-   The default float formatting follows the mainstream convention: shortest round-trip (Ryu, via the `ryu` crate), plain decimal for human magnitudes, scientific notation for extremes, and trailing zeros stripped (implemented in `src/interpreter.rs`, `call_extern`). Users still need explicit control over precision, padding, and notation for reporting and data export.
+   The default float formatting follows the mainstream convention: shortest round-trip (Ryu, via the `ryu` crate), plain decimal for human magnitudes, scientific notation for extremes, and trailing zeros stripped (implemented in `src/interpreter.rs`, `call_extern`). LDP-0014 now provides explicit control over precision, padding, grouping, limits, and notation for reporting and data export.
 
-   #### Design question
+   #### Design (resolved)
 
-   Lale already uses `{expr}` for string embedding. Candidates for the formatting syntax:
-
-   - `printf`-style suffix: `{E_k:2f}`, `{E_k:e}`
-   - Named specifier: `{E_k to 2 places}`, `{E_k as scientific}`
-   - A `format` function: `format(E_k, "0.00")`
-
-   The choice must respect Lale's "almost no punctuation" stance and the "built-in, not bolted-on" principle.
+   Formatting is a compile-time-checked postfix clause on a value or `as text`
+   conversion, for example `{value format places 2, width 10}`. The design and
+   modifier matrix are specified in [LDP-0014](proposals/LDP-0014-output-formatting.md)
+   and documented in `doc/lale.md` under **Output Formatting**.
 
    #### Requirements
-   - Fixed decimal places, significant digits, scientific/plain notation, padding
-   - Works in string embedding and standalone conversion
-   - Consistent between interpreter and future AOT backends
+   - ✅ Fixed decimal places, significant digits, scientific/plain notation, padding
+   - ✅ Works in string embedding and standalone conversion
+   - 🟡 Consistent between interpreter and future AOT backends — interpreter
+     implemented; AOT parity remains tracked under T-002
 
    #### Effort
 
-   Medium (~2–4 days) — a design decision plus a format-spec parser and stdlib functions.
+   Completed for the interpreter backend by LDP-0014; remaining effort is the
+   future AOT backend and parity verification.
 
    #### Depends on
 
-   None directly. Builds on the shortest round-trip float formatting in `src/interpreter.rs` (`call_extern`); a `format`-function approach overlaps Additional stdlib functions [T-001].
+   None. Implemented by LDP-0014; builds on the shortest round-trip float
+   formatting in `src/interpreter.rs` (`call_extern`).
 
 3. **[T-003] Narrow integer widths are not enforced in the main memory model**
 
