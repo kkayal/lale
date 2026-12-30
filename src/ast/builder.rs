@@ -2284,7 +2284,21 @@ fn build_debug(pair: Pair<Rule>) -> Result<DebugStmt, String> {
 
   for inner in remaining {
     if inner.as_rule() == Rule::expression {
-      expr_text = inner.as_str().to_string();
+      // The debug label names the value, not a trailing format clause.
+      let expression_span = inner.as_span();
+      let mut label = inner.as_str().to_string();
+      if let Some(clause) = inner
+        .clone()
+        .into_inner()
+        .next_back()
+        .filter(|part| part.as_rule() == Rule::format_clause)
+      {
+        let offset = clause.as_span().start() - expression_span.start();
+        if let Some(prefix) = label.get(..offset) {
+          label = prefix.trim_end().to_string();
+        }
+      }
+      expr_text = label;
       value = Some(expr_parser::build_expression(inner)?);
     }
   }

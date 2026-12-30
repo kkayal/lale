@@ -567,13 +567,15 @@ end fn
 
 check()
 "#;
+  // Allocation 2 fails: the only capped allocation before it is the scalar
+  // output formatting of `a.elements` (LDP-0014), not the lowered payload.
   let (stdout, stderr, success) = run_lale_with_args(
-    &["run", "--no-color", "--alloc-fail-at", "1", "-"],
+    &["run", "--no-color", "--alloc-fail-at", "2", "-"],
     literal_code,
   );
   assert!(
     success,
-    "a stack-lowered literal makes no capped heap allocation: {stderr}"
+    "a stack-lowered literal makes no capped heap allocation beyond output formatting: {stderr}"
   );
   assert_eq!(stdout.trim(), "3");
   assert_no_leak(&stderr);

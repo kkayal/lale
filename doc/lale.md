@@ -615,12 +615,13 @@ before semantic analysis, so the error points at the literal itself.
 A `byte` is a raw 8-bit octet, deliberately **not** a number. It has no
 arithmetic (`+ - * / %`) and no ordering (`< <= > >=`). It supports bitwise
 operations (`bitwise and`, `bitwise or`, `bitwise xor`, `invert`) and equality.
-Byte literals are written `0x[NN]` with exactly two uppercase hex digits. A plain
-`0xNN` literal is a number, not a byte:
+Byte literals are written `0x[NN]` with exactly two hex digits (lowercase,
+uppercase, and mixed case are accepted and output is always uppercase). A
+plain `0xNN` literal is a number, not a byte:
 
 ```lale
 var a as byte = 0x[50]
-write a            // outputs 0x50
+write a            // outputs 50 (two uppercase hex digits, no 0x prefix)
 
 var b as byte = 0x[00]
 b = a bitwise and 0x[0F]
@@ -639,9 +640,10 @@ A `binary` is a compiler-managed, owned byte buffer. Its layout is
 counter and **no** null terminator.
 
 `binary` is the type for reading and writing raw bytes. A raw-bytes literal is
-written `0x[...]` with uppercase hex digits in byte pairs; spaces and tabs are
-ignored for visual grouping. The bytes are laid out in written order and leading
-zeros are preserved:
+written `0x[...]` with hex digits in byte pairs (input may be lowercase,
+uppercase, or mixed; output is always uppercase); spaces and tabs are ignored
+for visual grouping. The bytes are laid out in written order and leading zeros
+are preserved:
 
 ```lale
 var header as binary = 0x[01 02 AF]
@@ -653,9 +655,8 @@ var one as binary = 0x[50]   // one-byte binary in a binary context
 A single-byte `0x[50]` literal is a `byte` unless the expected type is `binary`
 (or a wrapper around it), so `var b as byte = 0x[50]` is a byte and
 `var b as binary = 0x[50]` is a one-byte binary. A multi-byte literal is always
-`binary`; writing `0x[0102]` in a `byte` context is a type error. The hex digits
-must be uppercase `A`–`F`, the digit count must be even, and the brackets must
-contain at least one byte.
+`binary`; writing `0x[0102]` in a `byte` context is a type error. The digit count
+must be even and the brackets must contain at least one byte.
 
 The literal's bytes live in immutable static storage. `ref to 0x[01 02 AF]`
 yields a `readonly ref of binary`, while `ref to 0x[50]` yields a `readonly ref
@@ -2020,10 +2021,11 @@ write abbreviations
 
 `write` prints values only — no type and no unit. `debug` prints bare units
 (`"unit": "°C"`, not `"<°C>"`) and omits `"unit"` when a value has none.
-Binary values anywhere in formatted output print as a typed placeholder such as
-`binary object 1 (4 bytes)`: the number is assigned per printed value in
-first-encounter order, equal contents share a label, and the numbering resets
-for each print.
+Binary values in formatted output print by default as uppercase hexadecimal
+digits with no prefix (quoted inside composites). The T-059 placeholder such as
+`binary object 1 (4 bytes)` remains available through `format summary`: the
+number is assigned per output operation in first-encounter order, equal contents
+share a label, and the numbering resets for each print.
 
 ##### Lexicon Performance and Memory
 
@@ -4319,6 +4321,209 @@ example `1e20`).
 > parse back to the exact same `f64`. For example, `3.14159` prints as
 > `3.14159`, never as `3.14158999999999`.
 
+#### Output Formatting
+
+`as text` converts a value to `text` in any expression position:
+
+```lale
+var n as i32 = 42
+var label as text = "value=" ~ (n as text)
+write "{n as text} units"
+```
+
+A `format` clause customizes the representation. It follows the value (or its
+`as text` conversion), and its modifiers are separated by commas:
+
+```lale
+write "{price format width 10, places 2, sign plus}"
+write "{code format hexadecimal, width 8, padding zeros}"
+write message format width 40, left
+write "{msg as text format limit 20}"
+```
+
+The clause applies to the value on its left. Formatting is allowed on the
+top-level value of a `write`, `write inline`, or `debug` statement and of a
+string slot. Anywhere else, use `as text` on a parenthesised expression. The
+clause binds after the whole postfix chain (`x.field`, `xs[i]`, `as`, ...), so
+`a + b as text format width 6` means `a + ((b as text) format width 6)`; to
+format the sum, write `(a + b) as text format width 6`. The compiler reports a
+targeted hint when it detects this common mistake.
+
+##### Modifiers
+
+| Modifier                   | Meaning                                                            |
+| -------------------------- | ------------------------------------------------------------------ |
+| `decimal`                  | Base-10 integer or fixed-point float                               |
+| `hexadecimal`              | Base-16 integer, uppercase, no prefix                              |
+| `octal`                    | Base-8 integer, no prefix                                          |
+| `binary`                   | Base-2 integer (note: a `binary` _va_ue_ p_ints hexadecimal)       |
+| `scientific`               | Mantissa plus `e` and a signed, at-least-two-digit exponent        |
+| `width N`                  | Minimum field width in characters                                  |
+| `left`, `right`, `center`  | Override the default alignment                                     |
+| `padding zeros` / `spaces` | Character used for width padding (zeros require right alignment)   |
+| `sign plus` / `sign space` | Explicit sign for signed numeric values                            |
+| `places N`                 | Digits after the decimal point (float)                             |
+| `significant N`            | Significant digits (float)                                         |
+| `group N`                  | Insert a single space every N digits or N binary bytes             |
+| `limit N`                  | Maximum content length: N code points for text, N bytes for binary |
+| `summary`                  | Binary only: print the `binary object N (M bytes)` placeholder     |
+
+`width`, `places`, `significant`, `limit`, and `group` take a bounded `u32`
+operand: a literal, an identifier, a direct call, or a parenthesised expression
+(`width (p.x)`, `limit (w + 2)`). A typed literal needs parentheses (`width (5 as
+u32)`). The operand must be unitless. The value is evaluated first, then the
+modifier operands left to right; for a composite each operand is evaluated once
+per clause and reused for every embedded value. A bare `u32` literal infers its
+type, so `width 6` needs no conversion.
+
+`places` and `significant` are mutually exclusive. `padding zeros` is rejected
+with `left`, `center`, or a composite whose embedded values are only text.
+`sign` applies to signed numbers; unsigned values print no sign. The sign counts
+toward `width`; zero padding comes after the sign and outside `group`
+separators; alignment spaces are outermost. `center` puts an odd remainder on
+the left.
+
+##### Numbers
+
+Default float output is unchanged (shortest round-trip, plain decimal for
+magnitudes in `[1e-4, 1e16)`, scientific outside). With `places` or `significant`,
+rounding uses the **exact binary value** of the floating-point number and
+round-half-to-even; it does not round an intermediate decimal string. Carries
+propagate through the significant digits and may change the exponent.
+
+```lale
+var a as f64 = 2.5
+var b as f64 = 3.5
+var c as f64 = 9.99
+var d as f64 = 1.2
+var e as f64 = 1234.5
+var f as f64 = 0.0000999999
+
+write "{a format places 0}"                 // 2
+write "{b format places 0}"                 // 4
+write "{c format places 1}"                 // 10.0
+write "{d format significant 4}"            // 1.200
+write "{e format significant 3}"            // 1230
+write "{f format significant 1}"            // 0.0001 (notation chosen after rounding)
+```
+
+`decimal` without `places`/`significant` uses shortest fixed digits;
+`scientific` uses shortest scientific digits. Explicit `scientific` uses one
+digit before the point and an explicit sign with at least two exponent digits
+(`1.23e+05`). Zero with `places P` in scientific notation prints `0.` plus `P`
+zeros and `e+00`; with `significant N` it prints `0.` plus `N - 1` zeros and
+`e+00`; plain `scientific` prints `0e+00`. Negative zero keeps its sign
+(`-0.0` with `places 1` is `-0.0`). `NaN`, `Infinity`, and `-Infinity` print as
+those words and ignore `sign`, `group`, and `padding zeros`.
+
+With `hexadecimal`, `octal`, or `binary`, an integer prints its absolute
+magnitude with a leading `-` for negative signed values (sign-magnitude, never
+two's complement), so the minimum of each signed type prints without overflow
+(`-128` as `i8` in hexadecimal is `-80`). `significant` is float-only;
+`group` applies to integer format kinds as digit groups.
+
+All numeric formatting is locale-independent: the decimal separator is `.`, the
+exponent marker is lowercase `e`, hex digits are uppercase, and `group` inserts a
+single ASCII space.
+
+##### Text, width, and limits
+
+Text width and limits count Unicode code points, not bytes; a combining mark is a
+code point of its own. `limit N` keeps the first N code points and appends `...`
+when truncated (the dots do not count toward the limit); it applies before
+`group` and `width`. `width` is a minimum and never truncates. A limit of 0
+prints nothing for empty content and `...` for non-empty content.
+
+Text literals gain the escapes `\{` and `\}` for literal braces. An unescaped
+`}` remains valid. Nested slots (a text literal inside a slot expression) are a
+compile-time error.
+
+##### Binary and byte output
+
+A `binary` value prints uppercase hexadecimal digits with no prefix and no
+brackets (`0102AF`). Inside a composite (struct field, array element, enum
+payload, lexicon value) the hex text is quoted (`"0102AF"`) so it cannot be read
+as a number. `group N` groups N bytes left to right (`0102 0304 0506`), `limit N`
+keeps N bytes and appends `...`, and `width` pads the rendered characters
+(default alignment right). `padding zeros` and format kinds are rejected.
+
+`format summary` prints the placeholder `binary object N (M bytes)` instead.
+Only `summary` values participate in the per-operation label counter and
+content-based dedup; numbering starts at 1 for each `write`, `write inline`, or
+`debug` statement (shared by all its slots) or for each standalone
+`as text format summary` conversion. The placeholder is unquoted inside a
+composite and follows binary's default right alignment; explicit alignment and
+`padding spaces` apply. `summary` is rejected on types with no binary value and
+cannot be combined with `group` or `limit`.
+
+A `byte` prints as two uppercase hex digits without `0x` (`50`). Inside a
+composite it is quoted like binary (`{"flag": "50"}`). `byte` accepts no format
+kinds and rejects `group`.
+
+##### Composites, enums, arrays, and lexicons
+
+A format clause on a composite is applied recursively to every embedded value.
+A modifier that does not apply to a particular value is ignored for it; the
+compiler rejects a clause whose modifier applies to no embedded value. This is
+checked statically from the declared types (including a lexicon's declared value
+type, even when the lexicon is empty). `width` and `limit` apply to an embedded
+text value's content before composite quotation, so quotes are not counted.
+Modifier operands are evaluated once per clause, not once per field.
+
+Composite output remains human-readable and JSON-shaped in its type wrappers and
+quoted fields, but it is not guaranteed valid JSON and is not a serialization
+format. `as text` on a composite produces the same values-only representation as
+`write`, including escaping of quotes, backslashes, and control characters in
+text fields.
+
+Enums render zero-argument variants as a bare name (`Point`) and payload variants
+as `VariantName(fields)` with fields separated by `,`; a single field keeps its
+parentheses (`Circle(3.14)`). Text, binary, and byte payloads are quoted, nested
+composites keep their type wrapper, and modifiers recurse to applicable payload
+fields. Arrays apply modifiers and quoting to their elements the same way.
+
+##### Optionals, references, and pointers
+
+Modifier applicability for an optional is static from the payload type: a
+modifier accepted by the payload applies to a present payload and is ignored for
+an absent value, except `width`, alignment, and `padding spaces`, which always
+apply to the absent text `nothing`. `limit` is accepted only when its payload is
+`text` or `binary`; an absent value is always limited as text in code points,
+regardless of whether a present payload would limit bytes. Present values follow
+payload alignment while absent `nothing` is left-aligned as text, so a mixed
+optional column can jitter intentionally.
+
+A reference reads through to its target's representation and uses the target's
+modifier rules.
+
+A raw `pointer` is rendered only by `debug` in a debug build (`--release` omits
+`debug` statements). Pointer output is `0x` followed by uppercase hexadecimal
+digits; null prints `0x0`; non-null addresses use natural width without leading
+zeroes. Pointers accept `width`, alignment, and `padding spaces` but no format
+kinds. `write p`, `p as text`, and a slot containing a pointer are compile errors
+whose diagnostic suggests `debug p`. The same restriction applies to an optional
+containing a pointer, a reference to a pointer, and a composite with a pointer
+field; `debug` may render those values, including a pointer field inside a
+composite as `{"value": "0x...", "type": "pointer"}`. Addresses are
+runtime-dependent: pointer formatting exposes address information and can weaken
+address-space layout randomisation, so use it for development diagnostics rather
+than production logging.
+
+##### Failures and migration
+
+Computed `group 0` or `significant 0` is a runtime error; a constant `group 0`,
+`significant 0`, or negative modifier operand is a compile error. Requests that
+exceed output resources fail through the normal runtime error mechanism and are
+never silently clamped or rounded to lower precision. Output statements format
+all of their values into owned text before emitting anything: if formatting
+fails, the statement produces no partial output and the error reaches the
+normal error stack.
+
+> **Output changes:** `binary` default output changed from the T-059 placeholder
+> to uppercase hex; `byte` output lost its `0x` prefix. Use `format summary` for
+> the placeholder and add a prefix in text if you need one. Other primitive
+> defaults, including the default float representation, are unchanged.
+
 ---
 
 ### Unicode Identifier Examples
@@ -5344,19 +5549,18 @@ debug p    // {"Point": {"x": {"value": 1.5, "type": "f64"}, "y": {"value": 2.5,
 write "{p}"   // {"Point": {"x": 1.5, "y": 2.5}}
 ```
 
-Binary values print as the typed placeholder `binary object N (M bytes)` — never as their internal `ptr`/`bytes` descriptor and never as raw bytes. Numbering is per printed value in first-encounter order; equal contents share a label, and the counter resets across prints.
+Binary values print as uppercase hexadecimal digits by default, never as their internal `ptr`/`bytes` descriptor and never as raw bytes. Inside a composite they are quoted (`"0102AF"`) so they cannot be read as a number. `format summary` selects the T-059 placeholder `binary object N (M bytes)` instead; numbering is per output operation in first-encounter order, equal contents share a label, and the counter resets across prints.
 
 ### Formatting Rules
 
-| Feature                 | `debug`                                                                    | `write` / embedded values                  |
-| ----------------------- | -------------------------------------------------------------------------- | ------------------------------------------ |
-| Simple types            | `value as type in unit` (bare unit; no suffix if unitless)                 | `value` (values only, no unit)             |
-| Composite types         | JSON with `{"value": ..., "type": ..., "unit": ...}` per field, no suffix  | JSON, values only, no type or unit         |
-| Arrays                  | JSON with `"type"`, optional bare `"unit"`, `"dimensions"`, and `"values"` | `[a, b, ...]`                              |
-| Lexicons                | `{"key": value}`; scalar values carry metadata; non-text keys use `=>`     | `{"key": value}`; values only, text quoted |
-| Binary values           | `{"value": binary object N (M bytes), "type": "binary"}` in fields         | `binary object N (M bytes)`                |
-| Zero-arg enum variants  | Treated as simple types                                                    | Treated as simple types                    |
-| Enum variants with data | `VariantName(jsonFields)`                                                  | `VariantName(jsonFields)`                  |
+| Feature         | `debug`                                                                                  | `write` / embedded values                                                                          |
+| --------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Simple types    | `value as type in unit` (bare unit; no suffix if unitless)                               | `value` (values only, no unit)                                                                     |
+| Composite types | JSON with `{"value": ..., "type": ..., "unit": ...}` per field, no suffix                | JSON, values only, no type or unit                                                                 |
+| Arrays          | JSON with `"type"`, optional bare `"unit"`, `"dimensions"`, and `"values"`               | `[a, b, ...]`                                                                                      |
+| Lexicons        | `{"key": value}`; scalar values carry metadata; non-text keys use `=>`                   | `{"key": value}`; values only, text quoted                                                         |
+| Binary values   | `{"value": "0102AF", "type": "binary"}` in fields; `format summary` uses the placeholder | `0102AF` at top level, quoted inside composites; `format summary` uses `binary object N (M bytes)` |
+| Enum variants   | `VariantName(fields)`; zero-argument variants are a bare name                            | `VariantName(fields)`; zero-argument variants are a bare name                                      |
 
 In `debug`, struct fields use `{"value": ..., "type": ..., "unit": ...}`; the `"unit"` key only appears when the field has a physical unit, and unit text is always bare (`"s"`, `"m/s"`, `"K³"`). `#unit of` also returns the bare unit text. Angle brackets remain source syntax only (`f64 in <s>`, `0.05 <s>`).
 

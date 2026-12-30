@@ -545,19 +545,18 @@ var x as i32 = s as i32
   }
 
   #[test]
-  fn test_semantic_cast_numeric_to_str_rejected() {
+  fn test_semantic_cast_numeric_to_text_allowed() {
+    // LDP-0014 defines the `as text` conversion for numeric values.
     let code = r#"
-var x as i32 = 42
-var s as text = x as text
+fn format_number() returns text
+  var x as i32 = 42
+  return x as text
+end fn
 "#;
     let analyzer = analyze_code(code);
     assert!(
-      !analyzer.is_valid(),
-      "Should reject conversion from numeric to str"
-    );
-    assert!(
-      has_error_containing(&analyzer, "String and numeric"),
-      "Error should mention string/numeric incompatibility. Errors: {:?}",
+      analyzer.is_valid(),
+      "numeric to text conversion must be accepted, errors: {:?}",
       analyzer.get_errors()
     );
   }

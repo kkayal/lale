@@ -312,7 +312,7 @@ debug label
     stdout
   );
   assert!(
-    stderr.contains("Named(kept)"),
+    stderr.contains("Named(\"kept\")"),
     "The constructed value must own its text, stderr: {}",
     stderr
   );

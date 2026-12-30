@@ -170,13 +170,13 @@ check()
 "#;
   let (stdout, ir, success) = run_lale_with_args(&["run", "--no-color", "--print-ir", "-"], code);
   assert!(success, "program failed: {ir}");
-  assert_eq!(stdout.trim(), "20\n2.5\n6\n6\nfalse\n97\n0");
+  assert_eq!(stdout.trim(), "20\n2.5\n6\n6\nfalse\na\n0");
   for (name, expected) in [
     ("nums", "[10, 20, 30]"),
     ("reals", "[1.5, 2.5]"),
     ("grid", "[[1, 2, 3], [4, 5, 6]]"),
     ("flags", "[true, false]"),
-    ("chars", "[97u, 98u]"),
+    ("chars", "[97, 98]"),
     ("empty", "[]"),
   ] {
     let line = global_line(&ir, name).unwrap_or_default();

@@ -76,6 +76,11 @@ fn assert_allocation_failures_are_clean(code: &str, max: u64) {
       );
       return;
     }
+    // The final `write` formats a scalar into text, which is a capped
+    // allocation of its own (LDP-0014); it is not part of the copy sweep.
+    if stderr.contains("allocation failed while formatting a value") {
+      continue;
+    }
     let leaks = heap_leak_count(&stderr);
     let is_copy = stderr.contains("copying an array")
       || stderr.contains("copying a text value")

@@ -57,6 +57,7 @@ static PRATT_PARSER: LazyLock<PrattParser<Rule>> = LazyLock::new(|| {
     .op(Op::postfix(Rule::has_no_value_op))
     .op(Op::postfix(Rule::try_propagate_op))
     .op(Op::postfix(Rule::exists_op))
+    .op(Op::postfix(Rule::format_clause))
 });
 
 /// Build an expression using the Pratt parser (precedence-climbing algorithm).
@@ -208,7 +209,13 @@ fn apply_postfix(lhs: Expr, op: Pair<Rule>) -> Result<Expr, String> {
         operand: Box::new(lhs),
         target_type: target_type.ok_or("Missing target type in conversion")?,
         location: location_from_pair(&op),
+        format: None,
+        implicit_text: false,
       }))
+    }
+    Rule::format_clause => {
+      let clause = build_format_clause(op)?;
+      Ok(attach_format_clause(lhs, clause))
     }
     Rule::member_access => {
       let location = location_from_pair(&op);
@@ -311,6 +318,144 @@ fn apply_postfix(lhs: Expr, op: Pair<Rule>) -> Result<Expr, String> {
     }
     _ => Err(format!("Unknown postfix operator: {:?}", op.as_rule())),
   }
+}
+
+/// A `text` type annotation for the implicit conversion introduced by a format
+/// clause in an allowed position (LDP-0014).
+fn make_text_type_name(location: SourceLocation) -> TypeName {
+  TypeName {
+    base_type: BaseType::Text,
+    function_signature: None,
+    array_element: None,
+    lexicon_key: None,
+    lexicon_value: None,
+    rank: 0,
+    array_dimensions: Vec::new(),
+    fill_value: None,
+    optional_depth: 0,
+    ownership: TypeOwnership::Owned,
+    nested_ownership: Vec::new(),
+    location,
+  }
+}
+
+/// True when a type annotation is the plain `text` type.
+fn is_plain_text_type(type_name: &TypeName) -> bool {
+  matches!(type_name.base_type, BaseType::Text)
+    && type_name.function_signature.is_none()
+    && type_name.array_element.is_none()
+    && type_name.lexicon_key.is_none()
+    && type_name.lexicon_value.is_none()
+    && type_name.rank == 0
+    && type_name.optional_depth == 0
+    && matches!(type_name.ownership, TypeOwnership::Owned)
+}
+
+/// Attach a format clause to its left operand.
+///
+/// An explicit `as text` conversion keeps the clause. Any other operand —
+/// including `42 as i32`, whose format clause formats the converted value —
+/// becomes an implicit conversion to `text`, marked `implicit_text` so semantic
+/// analysis can restrict it to the allowed positions.
+fn attach_format_clause(lhs: Expr, clause: FormatClause) -> Expr {
+  match lhs {
+    Expr::Conversion(mut conv)
+      if !conv.implicit_text && conv.format.is_none() && is_plain_text_type(&conv.target_type) =>
+    {
+      conv.format = Some(clause);
+      Expr::Conversion(conv)
+    }
+    other => {
+      let location = clause.location.clone();
+      Expr::Conversion(ConversionExpr {
+        operand: Box::new(other),
+        target_type: make_text_type_name(location.clone()),
+        location,
+        format: Some(clause),
+        implicit_text: true,
+      })
+    }
+  }
+}
+
+/// Build a format clause from its grammar pair.
+fn build_format_clause(pair: Pair<Rule>) -> Result<FormatClause, String> {
+  let location = location_from_pair(&pair);
+  let mut modifiers = Vec::new();
+  for inner in pair.into_inner() {
+    if inner.as_rule() == Rule::format_modifier {
+      modifiers.push(build_format_modifier(inner)?);
+    }
+  }
+  Ok(FormatClause {
+    modifiers,
+    location,
+  })
+}
+
+/// Build one modifier and its bounded operand (if any).
+fn build_format_modifier(pair: Pair<Rule>) -> Result<FormatModifier, String> {
+  let location = location_from_pair(&pair);
+  let raw = pair.as_str().trim();
+  let words: Vec<&str> = raw
+    .split(|c: char| c.is_whitespace() || c == '(')
+    .filter(|w| !w.is_empty())
+    .collect();
+  let keyword = match words.first() {
+    Some(word) => *word,
+    None => "",
+  };
+
+  let operand_pair = pair
+    .clone()
+    .into_inner()
+    .find(|inner| inner.as_rule() != Rule::format_kind);
+  let operand = || -> Result<Box<Expr>, String> {
+    let inner = operand_pair
+      .clone()
+      .ok_or_else(|| format!("modifier '{}' requires an operand", keyword))?;
+    Ok(Box::new(build_primary(inner)?))
+  };
+
+  let kind = match keyword {
+    "width" => FormatModifierKind::Width(operand()?),
+    "places" => FormatModifierKind::Places(operand()?),
+    "significant" => FormatModifierKind::Significant(operand()?),
+    "limit" => FormatModifierKind::Limit(operand()?),
+    "group" => FormatModifierKind::Group(operand()?),
+    "summary" => FormatModifierKind::Summary,
+    "padding" => match words.get(1).copied() {
+      Some("zeros") => FormatModifierKind::Padding(PaddingMode::Zeros),
+      Some("spaces") => FormatModifierKind::Padding(PaddingMode::Spaces),
+      other => {
+        return Err(format!(
+          "padding modifier requires 'zeros' or 'spaces', got {:?}",
+          other
+        ));
+      }
+    },
+    "sign" => match words.get(1).copied() {
+      Some("plus") => FormatModifierKind::Sign(SignMode::Plus),
+      Some("space") => FormatModifierKind::Sign(SignMode::Space),
+      other => {
+        return Err(format!(
+          "sign modifier requires 'plus' or 'space', got {:?}",
+          other
+        ));
+      }
+    },
+    "left" => FormatModifierKind::Alignment(AlignmentMode::Left),
+    "right" => FormatModifierKind::Alignment(AlignmentMode::Right),
+    "center" => FormatModifierKind::Alignment(AlignmentMode::Center),
+    "decimal" => FormatModifierKind::Kind(FormatKind::Decimal),
+    "hexadecimal" => FormatModifierKind::Kind(FormatKind::Hexadecimal),
+    "octal" => FormatModifierKind::Kind(FormatKind::Octal),
+    "binary" => FormatModifierKind::Kind(FormatKind::Binary),
+    "scientific" => FormatModifierKind::Kind(FormatKind::Scientific),
+    other => return Err(format!("unknown format modifier '{}'", other)),
+  };
+
+  Ok(FormatModifier { kind, location })
 }
 
 /// Build a unary operator.
@@ -492,13 +637,7 @@ fn build_binary_literal(pair: Pair<Rule>) -> Result<Expr, String> {
   for ch in content.chars() {
     match ch {
       ' ' | '\t' | '\r' => {}
-      '0'..='9' | 'A'..='F' => digits.push(ch),
-      'a'..='f' => {
-        return Err(format!(
-          "{}:{}:{}: error: binary literal hex digits must be uppercase 'A'..'F'",
-          location.source_file, location.line, location.col
-        ));
-      }
+      '0'..='9' | 'A'..='F' | 'a'..='f' => digits.push(ch.to_ascii_uppercase()),
       other => {
         return Err(format!(
           "{}:{}:{}: error: invalid character '{}' in binary literal",
@@ -598,12 +737,12 @@ fn build_triple_string(pair: Pair<Rule>) -> Result<Expr, String> {
   Ok(Expr::StringLiteral(StringLiteral { parts, location }))
 }
 
-/// Expand escape sequences (\n, \t, \r, \\, \", \') in a string.
+/// Expand escape sequences (\n, \t, \r, \\, \", \', \{, \}) in a string.
 pub fn expand_escapes_str(s: &str) -> String {
   expand_escapes(s)
 }
 
-/// Expand escape sequences (\n, \t, \r, \\, \", \') in string content.
+/// Expand escape sequences (\n, \t, \r, \\, \", \', \{, \}) in string content.
 fn expand_escapes(s: &str) -> String {
   let mut result = String::with_capacity(s.len());
   let mut chars = s.chars().peekable();
@@ -616,6 +755,8 @@ fn expand_escapes(s: &str) -> String {
         Some('\\') => result.push('\\'),
         Some('"') => result.push('"'),
         Some('\'') => result.push('\''),
+        Some('{') => result.push('{'),
+        Some('}') => result.push('}'),
         Some(c) => {
           result.push('\\');
           result.push(c);

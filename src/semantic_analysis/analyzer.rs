@@ -555,7 +555,13 @@ fn try_extract_constant_int(expr: &Expr) -> Option<i64> {
       Err(_) => None,
     },
     Expr::Grouped(inner) => try_extract_constant_int(inner),
-    Expr::Conversion(conv) => try_extract_constant_int(&conv.operand),
+    Expr::Conversion(conv) => {
+      if TypeInference::type_name_to_string(&conv.target_type) == "text" {
+        None
+      } else {
+        try_extract_constant_int(&conv.operand)
+      }
+    }
     _ => None,
   }
 }
@@ -913,6 +919,16 @@ pub struct SemanticAnalyzer<'a> {
   /// loop is re-initialised on every iteration, so its initialiser's constant is
   /// not its value at a use site (LDP-0003 §2.1.6).
   loop_depth: usize,
+  /// True while visiting the root expression of a slot or of a `write`,
+  /// `write inline`, or `debug` value. A format clause without `as text` is
+  /// accepted only at these roots (LDP-0014).
+  format_root_allowed: bool,
+  /// True while visiting a `debug` operand (including its template slots), so
+  /// pointer-bearing values are permitted (LDP-0014).
+  debug_context: bool,
+  /// True while visiting the expression inside a text-literal slot; a nested
+  /// string literal with its own slot is rejected (LDP-0014).
+  in_slot: bool,
 }
 
 /// Moved-from and reachability state along one linear path (LDP-0003 §3.1.2).
@@ -1057,6 +1073,77 @@ enum OptionalPayloadKind {
   Scalar,
   /// An array or struct/enum payload folds from the binding's static constant.
   Aggregate,
+}
+
+/// A leaf value category used for static format-modifier applicability
+/// (LDP-0014). Composite, optional, reference, array, and lexicon types are
+/// walked down to their embedded leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatLeaf {
+  SignedInt,
+  UnsignedInt,
+  Float,
+  Bool,
+  Char,
+  Byte,
+  Text,
+  Binary,
+  Pointer,
+  Unsupported,
+}
+
+/// Display name of a format kind for diagnostics.
+fn format_kind_name(kind: crate::ast::FormatKind) -> &'static str {
+  match kind {
+    crate::ast::FormatKind::Decimal => "decimal",
+    crate::ast::FormatKind::Hexadecimal => "hexadecimal",
+    crate::ast::FormatKind::Octal => "octal",
+    crate::ast::FormatKind::Binary => "binary",
+    crate::ast::FormatKind::Scientific => "scientific",
+  }
+}
+
+/// Whether a modifier or format kind applies to at least one reachable leaf.
+///
+/// Width, alignment, and `padding spaces` apply to every formattable value.
+/// The remaining rules follow the type/modifier matrix of LDP-0014.
+fn format_modifier_applies(kind: &crate::ast::FormatModifierKind, leaves: &[FormatLeaf]) -> bool {
+  use crate::ast::{FormatKind, FormatModifierKind};
+  let any_formattable = leaves.iter().any(|leaf| *leaf != FormatLeaf::Unsupported);
+  let any_numeric = leaves.iter().any(|leaf| {
+    matches!(
+      leaf,
+      FormatLeaf::SignedInt | FormatLeaf::UnsignedInt | FormatLeaf::Float
+    )
+  });
+  match kind {
+    FormatModifierKind::Width(_) | FormatModifierKind::Alignment(_) => any_formattable,
+    FormatModifierKind::Padding(crate::ast::PaddingMode::Spaces) => any_formattable,
+    FormatModifierKind::Padding(crate::ast::PaddingMode::Zeros) => any_numeric,
+    FormatModifierKind::Sign(_) => leaves
+      .iter()
+      .any(|leaf| matches!(leaf, FormatLeaf::SignedInt | FormatLeaf::Float)),
+    FormatModifierKind::Places(_) | FormatModifierKind::Significant(_) => {
+      leaves.contains(&FormatLeaf::Float)
+    }
+    FormatModifierKind::Limit(_) => leaves
+      .iter()
+      .any(|leaf| matches!(leaf, FormatLeaf::Text | FormatLeaf::Binary)),
+    FormatModifierKind::Group(_) => leaves.iter().any(|leaf| {
+      matches!(
+        leaf,
+        FormatLeaf::SignedInt | FormatLeaf::UnsignedInt | FormatLeaf::Float | FormatLeaf::Binary
+      )
+    }),
+    FormatModifierKind::Summary => leaves.contains(&FormatLeaf::Binary),
+    FormatModifierKind::Kind(FormatKind::Decimal) => any_numeric,
+    FormatModifierKind::Kind(FormatKind::Hexadecimal)
+    | FormatModifierKind::Kind(FormatKind::Octal)
+    | FormatModifierKind::Kind(FormatKind::Binary) => leaves
+      .iter()
+      .any(|leaf| matches!(leaf, FormatLeaf::SignedInt | FormatLeaf::UnsignedInt)),
+    FormatModifierKind::Kind(FormatKind::Scientific) => leaves.contains(&FormatLeaf::Float),
+  }
 }
 
 /// A traversal header currently enclosing the statement being analyzed.
@@ -1285,6 +1372,9 @@ impl<'a> SemanticAnalyzer<'a> {
       constant_optional_aggregates: std::collections::HashSet::new(),
       mutated_array_globals: std::collections::HashSet::new(),
       loop_depth: 0,
+      format_root_allowed: false,
+      debug_context: false,
+      in_slot: false,
     }
   }
 
@@ -2349,7 +2439,13 @@ impl<'a> SemanticAnalyzer<'a> {
       // evaluator so a wrapped binary expression (e.g. `100 / (a + b)`) still
       // folds instead of being treated as an unknown leaf.
       Expr::Grouped(inner) => self.expr_const_value_typed(inner, ty_hint),
-      Expr::Conversion(conv) => self.expr_const_value_typed(&conv.operand, ty_hint),
+      Expr::Conversion(conv) => {
+        if TypeInference::type_name_to_string(&conv.target_type) == "text" {
+          EvalResult::Unknown
+        } else {
+          self.expr_const_value_typed(&conv.operand, ty_hint)
+        }
+      }
       // The built-in `abs` preserves its argument's type; a constant argument
       // folds to the value the runtime `Abs` instruction would compute (a
       // signed minimum traps).
@@ -5995,7 +6091,11 @@ impl<'a> SemanticAnalyzer<'a> {
       // folder, which folds a conversion's operand.
       Expr::Conversion(conversion) => {
         let target = TypeInference::type_name_to_string(&conversion.target_type);
-        self.is_constant_initializer(&conversion.operand, Some(&target))
+        if target == "text" {
+          false
+        } else {
+          self.is_constant_initializer(&conversion.operand, Some(&target))
+        }
       }
       Expr::FnCallExpr(call) => {
         // A type constructor (`Person("a", 1)`) or an enum-variant constructor
@@ -7031,7 +7131,10 @@ impl<'a> SemanticAnalyzer<'a> {
   /// the same defect one level up — no element type — so `write [0]` and
   /// `write []` are rejected the same way `debug` rejects them.
   fn visit_output_expr(&mut self, expr: &Expr, location: &SourceLocation, context: &str) {
+    let prev_root = self.format_root_allowed;
+    self.format_root_allowed = context == "write";
     self.visit_expr(expr);
+    self.format_root_allowed = prev_root;
     if self.reject_array_literal_operand(expr, location, context) {
       return;
     }
@@ -7047,6 +7150,14 @@ impl<'a> SemanticAnalyzer<'a> {
         ),
         location,
       );
+    }
+    let ty = self.expr_type(expr);
+    if ty != "unknown"
+      && ty != "nothing"
+      && self.format_leaves(&ty).contains(&FormatLeaf::Pointer)
+      && !self.debug_context
+    {
+      self.add_pointer_debug_hint(location);
     }
   }
 
@@ -7535,6 +7646,54 @@ impl<'a> SemanticAnalyzer<'a> {
 }
 
 impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
+  /// Dispatch an expression, consuming the one-shot `format_root_allowed` flag.
+  ///
+  /// Only the root expression of an allowed position sees the flag; every
+  /// nested expression sees `false`, so an implicit format clause must be
+  /// written on the operand itself, not buried in a subexpression.
+  fn visit_expr(&mut self, expr: &Expr) {
+    let root = std::mem::replace(&mut self.format_root_allowed, false);
+    match expr {
+      Expr::Binary(bin) => self.visit_binary(bin),
+      Expr::Unary(un) => self.visit_unary(un),
+      Expr::Conversion(conv) => {
+        self.format_root_allowed = root;
+        self.visit_conversion(conv);
+      }
+      Expr::Identifier(id) => self.visit_identifier(id),
+      Expr::IntLiteral(lit) => self.visit_int_literal(lit),
+      Expr::UintLiteral(lit) => self.visit_uint_literal(lit),
+      Expr::FloatLiteral(lit) => self.visit_float_literal(lit),
+      Expr::HexLiteral(lit) => self.visit_hex_literal(lit),
+      Expr::BinaryLiteral(lit) => self.visit_binary_literal(lit),
+      Expr::CharLiteral(lit) => self.visit_char_literal(lit),
+      Expr::BoolLiteral(lit) => self.visit_bool_literal(lit),
+      Expr::StringLiteral(lit) => self.visit_string_literal(lit),
+      Expr::ArrayLiteral(lit) => self.visit_array_literal(lit),
+      Expr::LexiconLiteral(lit) => self.visit_lexicon_literal(lit),
+      Expr::KeyIn(key_in) => self.visit_key_in(key_in),
+      Expr::Exists(inner) => self.visit_exists(inner),
+      Expr::FnCallExpr(fn_call) => self.visit_fn_call_expr(fn_call),
+      Expr::IndirectCall(call) => self.visit_indirect_call_expr(call),
+      Expr::MemberAccess(acc) => self.visit_member_access(acc),
+      Expr::ArrayIndex(idx) => self.visit_array_index(idx),
+      Expr::CompilerConst(cc) => self.visit_compiler_const(cc),
+      Expr::Grouped(inner) => {
+        if root {
+          self.format_root_allowed = true;
+        }
+        self.visit_expr(inner);
+      }
+      Expr::HasValue(inner) => self.visit_has_value(inner),
+      Expr::HasNoValue(inner) => self.visit_has_no_value(inner),
+      Expr::NothingExpr => self.visit_nothing_expr(),
+      Expr::HasErrors => self.visit_has_errors(),
+      Expr::LastError => self.visit_last_error(),
+      Expr::TryPropagate(inner) => self.visit_try_propagate(inner),
+      Expr::Allocate(alloc) => self.visit_allocate(alloc),
+    }
+  }
+
   /// Analyze all top-level statements.
   fn visit_program(&mut self, program: &Program) {
     // Track whether we've seen non-use statements to warn about misplaced use statements
@@ -11483,7 +11642,13 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   }
 
   fn visit_debug(&mut self, debug: &DebugStmt) {
+    let prev_root = self.format_root_allowed;
+    let prev_debug = self.debug_context;
+    self.format_root_allowed = true;
+    self.debug_context = true;
     self.visit_expr(&debug.value);
+    self.format_root_allowed = prev_root;
+    self.debug_context = prev_debug;
     self.check_expr_type_is_concrete(&debug.value, &debug.location, "debug");
     // An array literal carries no declared element type of its own, so `debug`
     // and the output statements share one diagnostic for it (LDP-0003 Z1.02).
@@ -12304,6 +12469,7 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// 4. Incompatible type conversions are rejected (str↔numeric, bool↔numeric)
   /// 5. EXCEPTION: Numeric literals can convert to any numeric type if they fit in range
   fn visit_conversion(&mut self, conv: &ConversionExpr) {
+    let root_allowed = std::mem::replace(&mut self.format_root_allowed, false);
     self.visit_expr(&conv.operand);
     // Check target type for backend restrictions
     self.visit_type_name(&conv.target_type);
@@ -12319,6 +12485,63 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
     }
 
     let target_type_str = TypeInference::type_name_to_string(&conv.target_type);
+
+    // LDP-0014: format clause placement is checked before the conversion rules.
+    if let Some(clause) = &conv.format {
+      if conv.implicit_text {
+        if let Expr::Conversion(inner) = conv.operand.as_ref()
+          && inner.format.is_some()
+        {
+          self.add_error(
+            "A second format clause on the same operand is not allowed; use `as text` or \
+             parenthesise the formatted value explicitly"
+              .to_string(),
+            &clause.location,
+          );
+        }
+        if !root_allowed {
+          self.add_error(
+            "A format clause without `as text` is only allowed on the top-level value of a \
+             slot or of a `write`, `write inline`, or `debug` statement; add `as text` to \
+             format an expression here"
+              .to_string(),
+            &clause.location,
+          );
+        }
+      } else if target_type_str != "text" {
+        self.add_error(
+          format!(
+            "A format clause is only allowed after `as text`; `as {target_type_str}` has a \
+             different target type"
+          ),
+          &clause.location,
+        );
+      }
+    }
+
+    // LDP-0014: `as text` is a formatting conversion, not a numeric conversion.
+    if target_type_str == "text" {
+      let source_type = self.expr_type(&conv.operand);
+      if source_type.is_empty() || source_type == "unknown" {
+        self.add_error(
+          format!(
+            "Cannot convert '{}' to `text`: the expression has no concrete type. Give it \
+             a type, for example `(value as i32) as text`.",
+            ExpressionAnalyzer::expr_to_string(&conv.operand)
+          ),
+          &conv.location,
+        );
+      }
+      // A raw pointer is only renderable by `debug`'s implicit formatting,
+      // never by an explicit `as text` conversion, even inside `debug`.
+      let allow_pointer = conv.implicit_text && self.debug_context;
+      if let Some(clause) = &conv.format {
+        self.validate_format_clause(clause, &source_type, &conv.location, allow_pointer);
+      } else {
+        self.check_format_source_type(&source_type, &conv.location);
+      }
+      return;
+    }
 
     // SPECIAL CASE: integer literals with a known compile-time value
     // These can convert to any numeric type as long as the value fits in range.
@@ -12573,10 +12796,36 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
 
   /// Analyze expressions inside string embedded values.
   fn visit_string_literal(&mut self, lit: &StringLiteral) {
+    let has_embedded = lit
+      .parts
+      .iter()
+      .any(|part| matches!(part, StringPart::EmbeddedValue(_)));
+    if self.in_slot && has_embedded {
+      self.add_error(
+        "Nested slots are not allowed: a text literal inside a slot cannot contain its \
+         own embedded values"
+          .to_string(),
+        &lit.location,
+      );
+    }
     for part in &lit.parts {
       if let StringPart::EmbeddedValue(expr) = part {
+        let prev_root = self.format_root_allowed;
+        let prev_in_slot = self.in_slot;
+        self.format_root_allowed = true;
+        self.in_slot = true;
         self.visit_expr(expr);
+        self.format_root_allowed = prev_root;
+        self.in_slot = prev_in_slot;
         self.reject_rvalue_dynamic_array_operand(expr, "interpolating");
+        let ty = self.expr_type(expr);
+        if ty != "unknown"
+          && ty != "nothing"
+          && self.format_leaves(&ty).contains(&FormatLeaf::Pointer)
+          && !self.debug_context
+        {
+          self.add_pointer_debug_hint(&lit.location);
+        }
       }
     }
   }
@@ -13241,6 +13490,14 @@ impl<'a> AstVisitor<()> for SemanticAnalyzer<'a> {
   /// Alert output statement: analyze the value expression.
   fn visit_alert_stmt(&mut self, alert: &AlertStmt) {
     self.visit_expr(&alert.value);
+    let ty = self.expr_type(&alert.value);
+    if ty != "unknown"
+      && ty != "nothing"
+      && self.format_leaves(&ty).contains(&FormatLeaf::Pointer)
+      && !self.debug_context
+    {
+      self.add_pointer_debug_hint(&alert.location);
+    }
   }
 
   /// Type name validation: checks for backend-specific restrictions, and the language's
@@ -13565,6 +13822,128 @@ fn is_nothing_expression(expr: &Expr) -> bool {
   }
 }
 
+/// If a binary type mismatch is the `a + b as text format ...` precedence
+/// trap, return the parenthesised spelling the author likely meant.
+fn format_precedence_suggestion(
+  bin: &BinaryExpr,
+  left_type: &str,
+  right_type: &str,
+) -> Option<String> {
+  fn unwrap_conversion(expr: &Expr) -> Option<&ConversionExpr> {
+    match expr {
+      Expr::Grouped(inner) => unwrap_conversion(inner),
+      Expr::Conversion(conv)
+        if conv.format.is_some()
+          && TypeInference::type_name_to_string(&conv.target_type) == "text" =>
+      {
+        Some(conv)
+      }
+      _ => None,
+    }
+  }
+  fn clause_text(clause: &FormatClause) -> String {
+    let parts: Vec<String> = clause
+      .modifiers
+      .iter()
+      .map(|modifier| match &modifier.kind {
+        FormatModifierKind::Width(operand) => {
+          format!("width {}", ExpressionAnalyzer::expr_to_string(operand))
+        }
+        FormatModifierKind::Places(operand) => {
+          format!("places {}", ExpressionAnalyzer::expr_to_string(operand))
+        }
+        FormatModifierKind::Significant(operand) => {
+          format!(
+            "significant {}",
+            ExpressionAnalyzer::expr_to_string(operand)
+          )
+        }
+        FormatModifierKind::Limit(operand) => {
+          format!("limit {}", ExpressionAnalyzer::expr_to_string(operand))
+        }
+        FormatModifierKind::Group(operand) => {
+          format!("group {}", ExpressionAnalyzer::expr_to_string(operand))
+        }
+        FormatModifierKind::Summary => "summary".to_string(),
+        FormatModifierKind::Padding(mode) => match mode {
+          PaddingMode::Zeros => "padding zeros".to_string(),
+          PaddingMode::Spaces => "padding spaces".to_string(),
+        },
+        FormatModifierKind::Sign(mode) => match mode {
+          SignMode::Plus => "sign plus".to_string(),
+          SignMode::Space => "sign space".to_string(),
+        },
+        FormatModifierKind::Alignment(mode) => match mode {
+          AlignmentMode::Left => "left".to_string(),
+          AlignmentMode::Right => "right".to_string(),
+          AlignmentMode::Center => "center".to_string(),
+        },
+        FormatModifierKind::Kind(kind) => format_kind_name(*kind).to_string(),
+      })
+      .collect();
+    format!("format {}", parts.join(", "))
+  }
+  fn is_numeric(type_str: &str) -> bool {
+    matches!(
+      TypeValidator::get_type_category(type_str),
+      TypeCategory::Numeric(_)
+    )
+  }
+  fn operator_symbol(op: &BinaryOp) -> &'static str {
+    match op {
+      BinaryOp::Add => "+",
+      BinaryOp::Sub => "-",
+      BinaryOp::Mul => "*",
+      BinaryOp::Div => "/",
+      BinaryOp::HadamardDiv => "⊘",
+      BinaryOp::Mod => "%",
+      BinaryOp::Pow => "^",
+      BinaryOp::Eq => "==",
+      BinaryOp::NotEq => "!=",
+      BinaryOp::Lt => "<",
+      BinaryOp::Gt => ">",
+      BinaryOp::LtEq => "<=",
+      BinaryOp::GtEq => ">=",
+      BinaryOp::And => "and",
+      BinaryOp::Or => "or",
+      BinaryOp::Xor => "xor",
+      BinaryOp::BitAnd => "&",
+      BinaryOp::BitOr => "|",
+      BinaryOp::BitXor => "~",
+      BinaryOp::UnsignedLeftShift | BinaryOp::SignedLeftShift => "<<",
+      BinaryOp::UnsignedRightShift | BinaryOp::SignedRightShift => ">>",
+      BinaryOp::Append => "~",
+      BinaryOp::Dot => "⋅",
+      BinaryOp::Cross => "×",
+    }
+  }
+  let symbol = operator_symbol(&bin.operator);
+
+  if let Some(conversion) = unwrap_conversion(&bin.right)
+    && is_numeric(left_type)
+  {
+    let clause = conversion.format.as_ref()?;
+    return Some(format!(
+      "({} {symbol} {}) as text {}",
+      ExpressionAnalyzer::expr_to_string(&bin.left),
+      ExpressionAnalyzer::expr_to_string(&conversion.operand),
+      clause_text(clause)
+    ));
+  }
+  if let Some(conversion) = unwrap_conversion(&bin.left)
+    && is_numeric(right_type)
+  {
+    let clause = conversion.format.as_ref()?;
+    return Some(format!(
+      "({} {symbol} {}) as text {}",
+      ExpressionAnalyzer::expr_to_string(&conversion.operand),
+      ExpressionAnalyzer::expr_to_string(&bin.right),
+      clause_text(clause)
+    ));
+  }
+  None
+}
+
 /// Helper: Check binary operation type compatibility and report errors
 fn check_binary_type_compatibility(
   analyzer: &mut SemanticAnalyzer,
@@ -13741,6 +14120,21 @@ fn check_binary_type_compatibility(
 
   // Check for type mismatches
   if !UnitAnalyzer::check_binary_operand_types_ok(left_type, right_type, &bin.operator) {
+    // LDP-0014: `a + b as text format width 6` parses as
+    // `a + ((b as text) format width 6)`. Point at the precedence trap and
+    // suggest parenthesising the arithmetic expression.
+    if let Some(suggestion) = format_precedence_suggestion(bin, left_type, right_type) {
+      analyzer.add_error(
+        format!(
+          "Type mismatch in {} operation: cannot use '{}' with '{}'. Did you mean `{suggestion}`?",
+          TypeChecker::operator_name(&bin.operator),
+          left_type,
+          right_type
+        ),
+        &bin.location,
+      );
+      return;
+    }
     let msg = match bin.operator {
       BinaryOp::Dot => format!(
         "Type mismatch in dot product: '{}' and '{}' must be the same type. \
@@ -14237,6 +14631,410 @@ fn is_widening_numeric_conversion(source: &str, target: &str) -> bool {
 
 // Implement check_binary_operand_types as a method on SemanticAnalyzer
 impl<'a> SemanticAnalyzer<'a> {
+  // ==================== Output formatting validation (LDP-0014) ====================
+
+  /// Report the debug-only pointer diagnostic.
+  fn add_pointer_debug_hint(&mut self, location: &SourceLocation) {
+    self.add_error(
+      "`pointer` values are printed with `debug`, e.g. `debug p` (available in a debug build)"
+        .to_string(),
+      location,
+    );
+  }
+
+  /// Validate that a type can be converted to `text` / formatted, without a
+  /// format clause (an explicit `as text` or an implicit slot conversion).
+  fn check_format_source_type(&mut self, source_type: &str, location: &SourceLocation) {
+    if source_type.is_empty() || source_type == "unknown" {
+      return;
+    }
+    let leaves = self.format_leaves(source_type);
+    if leaves.contains(&FormatLeaf::Unsupported) {
+      self.add_error(
+        format!("`as text` is not supported for type '{source_type}'"),
+        location,
+      );
+    }
+    if leaves.contains(&FormatLeaf::Pointer) {
+      self.add_pointer_debug_hint(location);
+    }
+  }
+
+  /// Validate the modifier list and its operands against the source type.
+  fn validate_format_clause(
+    &mut self,
+    clause: &FormatClause,
+    source_type: &str,
+    conversion_location: &SourceLocation,
+    allow_pointer: bool,
+  ) {
+    let leaves = if source_type.is_empty() || source_type == "unknown" {
+      Vec::new()
+    } else {
+      self.format_leaves(source_type)
+    };
+    if leaves.contains(&FormatLeaf::Unsupported) {
+      self.add_error(
+        format!("Formatting is not supported for type '{source_type}'"),
+        conversion_location,
+      );
+    }
+    if leaves.contains(&FormatLeaf::Pointer) && !allow_pointer {
+      self.add_pointer_debug_hint(conversion_location);
+    }
+
+    let mut has_width = false;
+    let mut has_places = false;
+    let mut has_significant = false;
+    let mut has_limit = false;
+    let mut has_group = false;
+    let mut has_summary = false;
+    let mut has_padding = false;
+    let mut has_sign = false;
+    let mut has_alignment = false;
+    let mut has_kind = false;
+    let mut padding_zeros = false;
+    let mut left_or_center = false;
+
+    for modifier in &clause.modifiers {
+      let (name, zero_forbidden) = match &modifier.kind {
+        FormatModifierKind::Width(_) => ("width", false),
+        FormatModifierKind::Places(_) => ("places", false),
+        FormatModifierKind::Significant(_) => ("significant", true),
+        FormatModifierKind::Limit(_) => ("limit", false),
+        FormatModifierKind::Group(_) => ("group", true),
+        FormatModifierKind::Summary => ("summary", false),
+        FormatModifierKind::Padding(_) => ("padding", false),
+        FormatModifierKind::Sign(_) => ("sign", false),
+        FormatModifierKind::Alignment(_) => ("alignment", false),
+        FormatModifierKind::Kind(kind) => (format_kind_name(*kind), false),
+      };
+
+      match &modifier.kind {
+        FormatModifierKind::Width(_) => {
+          if has_width {
+            self.add_error("Duplicate `width` modifier".to_string(), &modifier.location);
+          }
+          has_width = true;
+        }
+        FormatModifierKind::Places(_) => {
+          if has_places {
+            self.add_error(
+              "Duplicate `places` modifier".to_string(),
+              &modifier.location,
+            );
+          }
+          has_places = true;
+        }
+        FormatModifierKind::Significant(_) => {
+          if has_significant {
+            self.add_error(
+              "Duplicate `significant` modifier".to_string(),
+              &modifier.location,
+            );
+          }
+          has_significant = true;
+        }
+        FormatModifierKind::Limit(_) => {
+          if has_limit {
+            self.add_error("Duplicate `limit` modifier".to_string(), &modifier.location);
+          }
+          has_limit = true;
+        }
+        FormatModifierKind::Group(_) => {
+          if has_group {
+            self.add_error("Duplicate `group` modifier".to_string(), &modifier.location);
+          }
+          has_group = true;
+        }
+        FormatModifierKind::Summary => {
+          if has_summary {
+            self.add_error(
+              "Duplicate `summary` modifier".to_string(),
+              &modifier.location,
+            );
+          }
+          has_summary = true;
+        }
+        FormatModifierKind::Padding(mode) => {
+          if has_padding {
+            self.add_error(
+              "Duplicate `padding` modifier".to_string(),
+              &modifier.location,
+            );
+          }
+          has_padding = true;
+          if matches!(mode, PaddingMode::Zeros) {
+            padding_zeros = true;
+          }
+        }
+        FormatModifierKind::Sign(_) => {
+          if has_sign {
+            self.add_error("Duplicate `sign` modifier".to_string(), &modifier.location);
+          }
+          has_sign = true;
+        }
+        FormatModifierKind::Alignment(mode) => {
+          if has_alignment {
+            self.add_error(
+              "At most one alignment modifier is allowed".to_string(),
+              &modifier.location,
+            );
+          }
+          has_alignment = true;
+          if matches!(mode, AlignmentMode::Left | AlignmentMode::Center) {
+            left_or_center = true;
+          }
+        }
+        FormatModifierKind::Kind(_) => {
+          if has_kind {
+            self.add_error(
+              "At most one format kind is allowed in a clause".to_string(),
+              &modifier.location,
+            );
+          }
+          has_kind = true;
+        }
+      }
+
+      if let FormatModifierKind::Width(operand)
+      | FormatModifierKind::Places(operand)
+      | FormatModifierKind::Significant(operand)
+      | FormatModifierKind::Limit(operand)
+      | FormatModifierKind::Group(operand) = &modifier.kind
+      {
+        self.validate_format_operand(operand, &modifier.location, name, zero_forbidden);
+      }
+
+      if !format_modifier_applies(&modifier.kind, &leaves) {
+        self.add_error(
+          format!("Format modifier `{name}` is not applicable to type '{source_type}'"),
+          &modifier.location,
+        );
+      }
+    }
+
+    if has_places && has_significant {
+      self.add_error(
+        "`places` and `significant` are mutually exclusive".to_string(),
+        &clause.location,
+      );
+    }
+    if has_summary && (has_group || has_limit) {
+      self.add_error(
+        "`summary` cannot be combined with `limit` or `group` in the same format clause"
+          .to_string(),
+        &clause.location,
+      );
+    }
+    if padding_zeros && left_or_center {
+      self.add_error(
+        "`padding zeros` is only valid with right alignment".to_string(),
+        &clause.location,
+      );
+    }
+  }
+
+  /// Validate one bounded operand of `width`/`places`/`significant`/`limit`/`group`.
+  fn validate_format_operand(
+    &mut self,
+    operand: &Expr,
+    location: &SourceLocation,
+    modifier_name: &str,
+    zero_forbidden: bool,
+  ) {
+    let previous_context = self.current_assignment_type.take();
+    self.current_assignment_type = Some("u32".to_string());
+    self.visit_expr(operand);
+    self.current_assignment_type = previous_context;
+    let operand_type = self.expr_type_with_context(operand, Some("u32"));
+    if operand_type != "u32" {
+      self.add_error(
+        format!("`{modifier_name}` requires a unitless `u32` operand, got '{operand_type}'"),
+        location,
+      );
+    }
+    let unit = self.expr_unit(operand);
+    if !matches!(unit, ExprUnit::Unitless) {
+      self.add_error(
+        format!(
+          "`{modifier_name}` operand must be unitless (got {})",
+          unit.display()
+        ),
+        location,
+      );
+    }
+    if let Some(value) = self.format_constant_int(operand) {
+      if value < 0 {
+        self.add_error(
+          format!("`{modifier_name}` operand must be a non-negative `u32`, got {value}"),
+          location,
+        );
+      } else if zero_forbidden && value == 0 {
+        self.add_error(
+          format!("A constant `{modifier_name} 0` is not allowed"),
+          location,
+        );
+      }
+    }
+  }
+
+  /// Compile-time integer value of a modifier operand, if it folds to one.
+  ///
+  /// A literal, an arithmetic expression over literals, or an effectively
+  /// constant binding is constant for this check. A parameter or a variable
+  /// that can be reassigned is not, so `group (a - a)` with runtime `a` is a
+  /// computed zero checked at run time, while `group (4 - 4)` is a compile-time
+  /// error.
+  fn format_constant_int(&mut self, operand: &Expr) -> Option<i128> {
+    if !self.is_constant_format_expression(operand) {
+      return None;
+    }
+    if let Some(value) = UnitAnalyzer::try_extract_int_value(operand) {
+      return Some(value as i128);
+    }
+    match self.expr_const_value_typed(operand, Some("u32")) {
+      EvalResult::Value(ConstValue::Int(value)) => Some(value as i128),
+      EvalResult::Value(ConstValue::Uint(value)) => Some(value as i128),
+      _ => None,
+    }
+  }
+
+  /// True when an expression is compile-time constant for a modifier operand:
+  /// literals, arithmetic over constants, and effectively constant bindings.
+  fn is_constant_format_expression(&self, expr: &Expr) -> bool {
+    match expr {
+      Expr::IntLiteral(_) | Expr::UintLiteral(_) | Expr::HexLiteral(_) => true,
+      Expr::Identifier(id) => {
+        self.symbols.is_effectively_constant_binding(id.name())
+          && self
+            .symbols
+            .lookup_variable_const_value(id.name())
+            .is_some()
+      }
+      Expr::Grouped(inner) => self.is_constant_format_expression(inner),
+      Expr::Unary(un) => {
+        matches!(un.operator, UnaryOp::Neg | UnaryOp::Invert)
+          && self.is_constant_format_expression(&un.operand)
+      }
+      Expr::Binary(bin) => {
+        matches!(
+          bin.operator,
+          BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Mod
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::UnsignedLeftShift
+            | BinaryOp::UnsignedRightShift
+        ) && self.is_constant_format_expression(&bin.left)
+          && self.is_constant_format_expression(&bin.right)
+      }
+      _ => false,
+    }
+  }
+
+  /// Collect every leaf value category reachable through a type's embedded
+  /// values, following references, optionals, arrays, lexicons, composite
+  /// fields, and enum variant fields.
+  fn format_leaves(&self, type_str: &str) -> Vec<FormatLeaf> {
+    let mut leaves = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    self.collect_format_leaves(type_str, &mut leaves, &mut seen, 0);
+    leaves
+  }
+
+  fn collect_format_leaves(
+    &self,
+    type_str: &str,
+    leaves: &mut Vec<FormatLeaf>,
+    seen: &mut std::collections::HashSet<String>,
+    depth: usize,
+  ) {
+    if depth > 64 {
+      leaves.push(FormatLeaf::Unsupported);
+      return;
+    }
+    let ty = type_str.trim();
+    if ty.is_empty() || ty == "unknown" || ty == "nothing" || ty == "void" {
+      return;
+    }
+    if let Some((_, inner)) = TypeInference::strip_reference_prefix(ty) {
+      self.collect_format_leaves(inner, leaves, seen, depth + 1);
+      return;
+    }
+    // A lexicon whose value type is optional ends in `?`; check the lexicon
+    // spelling first so it is not mistaken for an optional of the lexicon.
+    if let Some((_, value_type)) = lexicon_type_parts(ty) {
+      self.collect_format_leaves(value_type, leaves, seen, depth + 1);
+      return;
+    }
+    if TypeInference::is_optional_type(ty) {
+      let inner = TypeInference::optional_inner_type(ty).trim();
+      self.collect_format_leaves(inner, leaves, seen, depth + 1);
+      return;
+    }
+    if is_array_type_str(ty) {
+      if let Some(element) = TypeInference::dynamic_array_element_type(ty) {
+        self.collect_format_leaves(element, leaves, seen, depth + 1);
+      } else {
+        leaves.push(FormatLeaf::Unsupported);
+      }
+      return;
+    }
+    let leaf = match ty {
+      "i8" | "i16" | "i32" | "i64" => Some(FormatLeaf::SignedInt),
+      "u8" | "u16" | "u32" | "u64" => Some(FormatLeaf::UnsignedInt),
+      "f16" | "f32" | "f64" => Some(FormatLeaf::Float),
+      "bool" => Some(FormatLeaf::Bool),
+      "char" => Some(FormatLeaf::Char),
+      "byte" => Some(FormatLeaf::Byte),
+      "text" => Some(FormatLeaf::Text),
+      "binary" => Some(FormatLeaf::Binary),
+      "pointer" | "ptr" => Some(FormatLeaf::Pointer),
+      _ => None,
+    };
+    if let Some(leaf) = leaf {
+      leaves.push(leaf);
+      return;
+    }
+
+    let variants = self.symbols.get_enum_variants(ty);
+    if !variants.is_empty() {
+      if !seen.insert(ty.to_string()) {
+        return;
+      }
+      for (variant_type, _) in variants {
+        if let Some(definition) = self.symbols.lookup_type(&variant_type) {
+          for (field_name, field_type, _, _, _) in definition.fields {
+            if field_name == "__discriminant" {
+              continue;
+            }
+            self.collect_format_leaves(&field_type, leaves, seen, depth + 1);
+          }
+        } else {
+          leaves.push(FormatLeaf::Unsupported);
+        }
+      }
+      return;
+    }
+
+    if let Some(definition) = self.symbols.lookup_type(ty) {
+      if !seen.insert(ty.to_string()) {
+        return;
+      }
+      for (_, field_type, _, _, _) in definition.fields {
+        self.collect_format_leaves(&field_type, leaves, seen, depth + 1);
+      }
+      return;
+    }
+
+    leaves.push(FormatLeaf::Unsupported);
+  }
+
   /// Validate a resize target and return the dynamic-array type it denotes.
   ///
   /// A resize needs an **owning** binding: a reference (including a `ref`
@@ -15983,6 +16781,10 @@ impl<'a> SemanticAnalyzer<'a> {
         }
       }
       _ => {
+        // `x - x` is always zero: identical operands cannot underflow.
+        if structurally_equal(left_expr, right_expr) {
+          return;
+        }
         // A surrounding guard proving `left >= right` makes the subtraction safe.
         if self.is_guarded_ge(left_expr, right_expr) {
           return;
@@ -17367,6 +18169,8 @@ mod tests {
         location: SourceLocation::dummy(),
       },
       location: SourceLocation::dummy(),
+      format: None,
+      implicit_text: false,
     })
   }
 

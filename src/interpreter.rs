@@ -46,6 +46,10 @@ use crate::ir::{
   BasicBlock, FuncRef, Function, Instruction, IrType, Module, RenderPart, ValueId,
   dynamic_array_descriptor_fields,
 };
+use crate::output_format::{
+  FormatOptions, format_binary, format_bool, format_byte, format_char_string, format_float,
+  format_pointer, format_signed, format_text, format_unsigned,
+};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::error::Error;
@@ -2007,6 +2011,92 @@ fn get_int_arg(
     .unwrap_or(default)
 }
 
+/// Extract an unsigned integer argument (u64-safe).
+fn get_uint_arg(
+  args: &[ValueId],
+  idx: usize,
+  values: &HashMap<ValueId, Value>,
+  default: u64,
+) -> u64 {
+  match args.get(idx).and_then(|id| values.get(id)) {
+    Some(Value::Uint(u)) => *u,
+    Some(Value::Int(i)) => *i as u64,
+    _ => default,
+  }
+}
+
+/// Read the byte content of a `text` or `binary` descriptor value.
+///
+/// The descriptor's `ptr` field may already be a pointer (heap or static) or,
+/// for a freshly built literal, an inline string value. Reading it here avoids
+/// an IR `ExtractField` on field 0, which materialises a fresh C string.
+fn descriptor_bytes(value: &Value, mem: &MemoryManager) -> Result<Vec<u8>, Box<dyn Error>> {
+  match value {
+    Value::Struct(name, fields) if (name == "text" || name == "binary") && fields.len() >= 2 => {
+      let len = match &fields[1] {
+        Value::Int(i) => (*i).max(0) as usize,
+        Value::Uint(u) => *u as usize,
+        _ => 0,
+      };
+      match &fields[0] {
+        Value::String(s) => {
+          let bytes = s.as_bytes();
+          let take = len.min(bytes.len());
+          Ok(bytes[..take].to_vec())
+        }
+        Value::Pointer(ptr) => Ok(mem_read_bytes(mem, *ptr as i64, 0, len)),
+        Value::Uint(ptr) => Ok(mem_read_bytes(mem, *ptr as i64, 0, len)),
+        Value::Int(ptr) => Ok(mem_read_bytes(mem, *ptr, 0, len)),
+        Value::Null => Ok(Vec::new()),
+        other => Err(format!("descriptor_bytes: unsupported pointer field {:?}", other).into()),
+      }
+    }
+    Value::String(s) => Ok(s.as_bytes().to_vec()),
+    other => Err(format!("descriptor_bytes: expected text or binary, got {:?}", other).into()),
+  }
+}
+
+/// Allocate an owned `text` value holding `s` and return the interpreter value.
+///
+/// Formatting output is a conversion result, not a program copy, so it is
+/// allocated outside the `--alloc-fail-at` copy cap (like the existing
+/// float-to-text conversion).
+fn finish_text_value(s: &str, mem: &mut MemoryManager) -> Result<Value, Box<dyn Error>> {
+  // Formatting allocates its result on the heap, so an injected allocation
+  // failure surfaces through the normal runtime error path (LDP-0014). The
+  // distinct message separates an output allocation from a program copy in
+  // `--alloc-fail-at` diagnostics.
+  let base = mem
+    .alloc_checked_string_copy(s)
+    .map_err(|_| "allocation failed while formatting a value".to_string())?;
+  Ok(Value::Struct(
+    "text".to_string(),
+    vec![
+      Value::Pointer(base as u64),
+      Value::Uint(s.len() as u64),
+      Value::Uint(s.chars().count() as u64),
+    ],
+  ))
+}
+
+/// Escape a text value for a composite/debug text field (quotes, backslashes,
+/// and control characters).
+fn escape_text_field(text: &str) -> String {
+  let mut out = String::with_capacity(text.len());
+  for ch in text.chars() {
+    match ch {
+      '"' => out.push_str("\\\""),
+      '\\' => out.push_str("\\\\"),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+      c => out.push(c),
+    }
+  }
+  out
+}
+
 /// Extract a pointer (base, offset) from a value argument.
 /// String values are lazily allocated as null-terminated C strings.
 /// Returns (base, offset, Option<owned_addr>) — caller must free owned_addr after use.
@@ -2448,6 +2538,107 @@ fn call_extern(
           Value::Uint(s.chars().count() as u64),
         ],
       )))
+    }
+
+    // ── Output formatting (LDP-0014) ──
+    "__lale_format_i64"
+    | "__lale_format_u64"
+    | "__lale_format_f64"
+    | "__lale_format_bool"
+    | "__lale_format_char"
+    | "__lale_format_byte"
+    | "__lale_format_pointer" => {
+      let flags = get_uint_arg(args, 1, values, 0) as u32;
+      let width = get_uint_arg(args, 2, values, 0) as u32;
+      let places = get_uint_arg(args, 3, values, 0) as u32;
+      let significant = get_uint_arg(args, 4, values, 0) as u32;
+      let limit = get_uint_arg(args, 5, values, 0) as u32;
+      let group = get_uint_arg(args, 6, values, 0) as u32;
+      let opts = FormatOptions::from_packed(flags, width, places, significant, limit, group);
+      let rendered = match name {
+        "__lale_format_i64" => format_signed(get_int_arg(args, 0, values, 0), &opts)?,
+        "__lale_format_u64" => format_unsigned(get_uint_arg(args, 0, values, 0), &opts)?,
+        "__lale_format_f64" => {
+          let value = match args.first().and_then(|id| values.get(id)) {
+            Some(Value::Float(f)) => *f,
+            other => {
+              return Err(
+                format!(
+                  "__lale_format_f64 expected a float argument, got {:?}",
+                  other
+                )
+                .into(),
+              );
+            }
+          };
+          format_float(value, &opts)?
+        }
+        "__lale_format_bool" => {
+          let value = match args.first().and_then(|id| values.get(id)) {
+            Some(Value::Bool(b)) => *b,
+            other => {
+              return Err(
+                format!(
+                  "__lale_format_bool expected a bool argument, got {:?}",
+                  other
+                )
+                .into(),
+              );
+            }
+          };
+          format_bool(value, &opts)?
+        }
+        "__lale_format_char" => format_char_string(get_uint_arg(args, 0, values, 0) as u32, &opts)?,
+        "__lale_format_byte" => format_byte(get_uint_arg(args, 0, values, 0) as u8, &opts)?,
+        "__lale_format_pointer" => format_pointer(get_uint_arg(args, 0, values, 0), &opts)?,
+        _ => return Err(format!("unknown formatting hook '{}'", name).into()),
+      };
+      Ok(Some(finish_text_value(&rendered, mem)?))
+    }
+    "__lale_format_text" => {
+      let flags = get_uint_arg(args, 1, values, 0) as u32;
+      let width = get_uint_arg(args, 2, values, 0) as u32;
+      let places = get_uint_arg(args, 3, values, 0) as u32;
+      let significant = get_uint_arg(args, 4, values, 0) as u32;
+      let limit = get_uint_arg(args, 5, values, 0) as u32;
+      let group = get_uint_arg(args, 6, values, 0) as u32;
+      let opts = FormatOptions::from_packed(flags, width, places, significant, limit, group);
+      let value = args
+        .first()
+        .and_then(|id| values.get(id))
+        .ok_or("__lale_format_text: missing argument")?;
+      let data = descriptor_bytes(value, mem)?;
+      let text = String::from_utf8(data)
+        .map_err(|_| "__lale_format_text: argument is not valid UTF-8".to_string())?;
+      let rendered = format_text(&text, &opts)?;
+      Ok(Some(finish_text_value(&rendered, mem)?))
+    }
+    "__lale_format_binary" => {
+      let flags = get_uint_arg(args, 1, values, 0) as u32;
+      let width = get_uint_arg(args, 2, values, 0) as u32;
+      let places = get_uint_arg(args, 3, values, 0) as u32;
+      let significant = get_uint_arg(args, 4, values, 0) as u32;
+      let limit = get_uint_arg(args, 5, values, 0) as u32;
+      let group = get_uint_arg(args, 6, values, 0) as u32;
+      let opts = FormatOptions::from_packed(flags, width, places, significant, limit, group);
+      let value = args
+        .first()
+        .and_then(|id| values.get(id))
+        .ok_or("__lale_format_binary: missing argument")?;
+      let data = descriptor_bytes(value, mem)?;
+      let rendered = format_binary(&data, &opts)?;
+      Ok(Some(finish_text_value(&rendered, mem)?))
+    }
+    "__lale_escape_text_field" => {
+      let value = args
+        .first()
+        .and_then(|id| values.get(id))
+        .ok_or("__lale_escape_text_field: missing argument")?;
+      let data = descriptor_bytes(value, mem)?;
+      let text = String::from_utf8(data)
+        .map_err(|_| "__lale_escape_text_field: argument is not valid UTF-8".to_string())?;
+      let escaped = escape_text_field(&text);
+      Ok(Some(finish_text_value(&escaped, mem)?))
     }
 
     // ── POSIX I/O ──
@@ -8996,6 +9187,9 @@ fn execute_instruction_with_memory(
         // Signed -> unsigned same-width reinterpretation (two's complement bit pattern).
         (Value::Int(i), IrType::U64) => Value::Uint(*i as u64),
         (Value::Int(i), IrType::U32) => Value::Uint((*i as u32) as u64),
+        (Value::Int(i), IrType::Char) => Value::Uint((*i as u32) as u64),
+        (Value::Uint(u), IrType::U32) => Value::Uint(*u as u32 as u64),
+        (Value::Uint(u), IrType::Char) => Value::Uint(*u as u32 as u64),
         (Value::Int(i), IrType::U16) => Value::Uint((*i as u16) as u64),
         (Value::Int(i), IrType::U8) => Value::Uint((*i as u8) as u64),
         // Unsigned -> signed same-width reinterpretation (two's complement bit pattern).

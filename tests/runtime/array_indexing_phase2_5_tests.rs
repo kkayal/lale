@@ -70,7 +70,7 @@ mod array_indexing_phase_2_5_tests {
     );
     assert_eq!(
       format!("{:?}", ir.type_string_to_ir_type_pub("char")),
-      format!("{:?}", IrType::U32)
+      format!("{:?}", IrType::Char)
     );
   }
 

@@ -85,7 +85,7 @@ fn test_binary_literal_preserves_leading_zeros() {
 fn test_single_byte_literal_defaults_to_byte() {
   let (stdout, stderr, success) = run_lale("var a = 0x[50]\nwrite a\n");
   assert!(success, "single byte literal should compile: {stderr}");
-  assert_eq!(stdout, "0x50\n");
+  assert_eq!(stdout, "50\n");
 }
 
 #[test]
@@ -134,17 +134,14 @@ fn test_numeric_hex_is_not_a_byte_literal() {
     success,
     "explicit numeric-to-byte conversion should still work: {stderr}"
   );
-  assert_eq!(stdout, "0x50\n");
+  assert_eq!(stdout, "50\n");
 }
 
 #[test]
-fn test_binary_literal_lowercase_digits_rejected() {
-  let (_, stderr, success) = run_lale("var a as binary = 0x[0a]\n");
-  assert!(!success, "lowercase hex digits should be rejected");
-  assert!(
-    stderr.contains("uppercase"),
-    "expected an uppercase-digits error: {stderr}"
-  );
+fn test_binary_literal_lowercase_digits_accepted_and_uppercased() {
+  let (stdout, stderr, success) = run_lale("var a as binary = 0x[0a]\nwrite a\n");
+  assert!(success, "lowercase hex digits should be accepted: {stderr}");
+  assert_eq!(stdout, "0A\n");
 }
 
 #[test]
@@ -177,7 +174,7 @@ fn test_binary_literal_module_level_constants() {
     success,
     "module-level binary/byte literals should be constants: {stderr}"
   );
-  assert_eq!(stdout, "3\n0x50\n");
+  assert_eq!(stdout, "3\n50\n");
 }
 
 #[test]
@@ -194,7 +191,7 @@ fn test_binary_literal_static_references() {
               write read_byte(0x[50])\n";
   let (stdout, stderr, success) = run_lale(code);
   assert!(success, "static literal references should work: {stderr}");
-  assert_eq!(stdout, "3\n3\n0x50\n0x50\n");
+  assert_eq!(stdout, "3\n3\n50\n50\n");
 }
 
 #[test]
@@ -210,7 +207,7 @@ fn test_binary_literal_in_aggregate_constants() {
     success,
     "binary literals inside constant structs should work: {stderr}"
   );
-  assert_eq!(stdout, "0x07\n2\n");
+  assert_eq!(stdout, "07\n2\n");
 }
 
 #[test]

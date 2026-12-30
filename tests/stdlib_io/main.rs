@@ -10,6 +10,7 @@ mod file_io_integration_tests;
 mod integration_write_test;
 mod io_tests;
 mod lexicon_output_tests;
+mod output_formatting_tests;
 mod stdlib_public_api_tests;
 mod string_and_global_tests;
 mod string_embedding_constants_tests;

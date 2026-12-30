@@ -466,6 +466,59 @@ impl Module {
       vec![IrType::F64],
       IrType::struct_ref("text"),
     ));
+
+    // ========== Output Formatting Hooks (LDP-0014) ==========
+    // One entry per value category. Each takes the value (or text/binary
+    // pointer pair), the packed format flags, and the computed width, places,
+    // significant, limit, and group parameters. The interpreter implements them
+    // in `output_format.rs`; the exact ABI names belong to the ABI appendix.
+
+    let spec_tail = || {
+      vec![
+        IrType::U32,
+        IrType::U32,
+        IrType::U32,
+        IrType::U32,
+        IrType::U32,
+        IrType::U32,
+      ]
+    };
+
+    for (name, value_type) in [
+      ("__lale_format_i64", IrType::I64),
+      ("__lale_format_u64", IrType::U64),
+      ("__lale_format_f64", IrType::F64),
+      ("__lale_format_bool", IrType::Bool),
+      ("__lale_format_char", IrType::U32),
+      ("__lale_format_byte", IrType::Byte),
+      ("__lale_format_pointer", IrType::U64),
+    ] {
+      let mut params = vec![value_type];
+      params.extend(spec_tail());
+      self.add_extern_func(ExternFunc::new(name, params, IrType::struct_ref("text")));
+    }
+
+    let mut text_params = vec![IrType::struct_ref("text")];
+    text_params.extend(spec_tail());
+    self.add_extern_func(ExternFunc::new(
+      "__lale_format_text",
+      text_params,
+      IrType::struct_ref("text"),
+    ));
+
+    let mut binary_params = vec![IrType::struct_ref("binary")];
+    binary_params.extend(spec_tail());
+    self.add_extern_func(ExternFunc::new(
+      "__lale_format_binary",
+      binary_params,
+      IrType::struct_ref("text"),
+    ));
+
+    self.add_extern_func(ExternFunc::new(
+      "__lale_escape_text_field",
+      vec![IrType::struct_ref("text")],
+      IrType::struct_ref("text"),
+    ));
   }
 
   /// Is the module well-formed?

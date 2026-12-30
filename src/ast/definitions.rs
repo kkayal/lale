@@ -1964,15 +1964,90 @@ pub enum UnaryOp {
   ValueOf,
 }
 
-/// Type conversion expression: `x as T`
+/// Type conversion expression: `x as T`, optionally carrying a format clause.
+///
+/// `x as text format width 6` keeps the clause on the explicit conversion.
+/// `x format width 6` in an allowed position creates an implicit conversion to
+/// `text` with `implicit_text = true` (LDP-0014).
 #[derive(Debug, Clone)]
 pub struct ConversionExpr {
   /// The expression to convert.
   pub operand: Box<Expr>,
   /// The target type.
   pub target_type: TypeName,
-  /// Location of the `as` keyword.
+  /// Location of the `as` keyword (or the format clause for an implied
+  /// conversion).
   pub location: SourceLocation,
+  /// Format clause attached to this conversion, if any.
+  pub format: Option<FormatClause>,
+  /// True when the conversion was introduced by a format clause without an
+  /// explicit `as text`.
+  pub implicit_text: bool,
+}
+
+/// One format clause: `format modifier, modifier, ...` (LDP-0014).
+#[derive(Debug, Clone)]
+pub struct FormatClause {
+  /// The modifiers in source order. Operands are evaluated left to right.
+  pub modifiers: Vec<FormatModifier>,
+  /// Location of the `format` keyword.
+  pub location: SourceLocation,
+}
+
+/// One modifier of a format clause.
+#[derive(Debug, Clone)]
+pub struct FormatModifier {
+  /// The modifier and its bounded operand (if any).
+  pub kind: FormatModifierKind,
+  /// Location of the modifier.
+  pub location: SourceLocation,
+}
+
+/// Modifier kinds accepted by the format clause grammar.
+#[derive(Debug, Clone)]
+pub enum FormatModifierKind {
+  Width(Box<Expr>),
+  Places(Box<Expr>),
+  Significant(Box<Expr>),
+  Limit(Box<Expr>),
+  Group(Box<Expr>),
+  Summary,
+  Padding(PaddingMode),
+  Sign(SignMode),
+  Alignment(AlignmentMode),
+  Kind(FormatKind),
+}
+
+/// Fill character for the `padding` modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaddingMode {
+  Zeros,
+  Spaces,
+}
+
+/// Sign placement for the `sign` modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignMode {
+  Plus,
+  Space,
+}
+
+/// Alignment for width padding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignmentMode {
+  Left,
+  Right,
+  Center,
+}
+
+/// Representation kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatKind {
+  Decimal,
+  Hexadecimal,
+  Octal,
+  Binary,
+  Scientific,
 }
 
 /// Identifier expression - can be a bare name (`sqrt`) or a path name using `.` (`math.sqrt`).

@@ -49,17 +49,22 @@
 
 use crate::ast::Spanned;
 use crate::ast::definitions::{
-  AddErrorStmt, AlertStmt, AllocateExpr, ArrayIndex, ArrayLiteral, AssertStmt, AssignStmt,
-  AttachedComments, BaseType, BinaryExpr, BinaryLiteral, BinaryOp, BoolLiteral, CharLiteral,
-  CompilerConstKind, CompoundAssignStmt, CompoundOp, DebugStmt, EnumDefStmt, ExitProgramStmt, Expr,
-  FloatLiteral, FnCall, FnDefStmt, FnSignatureStmt, GrowStmt, HexLiteral, IdentifierExpr, IfStmt,
+  AddErrorStmt, AlertStmt, AlignmentMode, AllocateExpr, ArrayIndex, ArrayLiteral, AssertStmt,
+  AssignStmt, AttachedComments, BaseType, BinaryExpr, BinaryLiteral, BinaryOp, BoolLiteral,
+  CharLiteral, CompilerConstKind, CompoundAssignStmt, CompoundOp, ConversionExpr, DebugStmt,
+  EnumDefStmt, ExitProgramStmt, Expr, FloatLiteral, FnCall, FnDefStmt, FnSignatureStmt,
+  FormatClause, FormatKind, FormatModifierKind, GrowStmt, HexLiteral, IdentifierExpr, IfStmt,
   IntLiteral, LexiconAssignStmt, LexiconLiteral, LexiconRemoveStmt, LogStmt, LoopStmt, MatchStmt,
-  MemberAccess, MissingCodeStmt, Program, ReleaseStmt, ReturnStmt, ReturnTypeKind, ShrinkStmt,
-  SourceLocation, StderrStmt, StdinStmt, StdoutStmt, Stmt, StringLiteral, StringPart, SwitchCase,
-  SwitchPattern, SwitchPatternField, SwitchStmt, TypeDefStmt, TypeName, TypeOwnership, UintLiteral,
-  UnaryExpr, UnaryOp, ValueAtAssignStmt, VarDefStmt, WhenStmt,
+  MemberAccess, MissingCodeStmt, PaddingMode, Program, ReleaseStmt, ReturnStmt, ReturnTypeKind,
+  ShrinkStmt, SignMode, SourceLocation, StderrStmt, StdinStmt, StdoutStmt, Stmt, StringLiteral,
+  StringPart, SwitchCase, SwitchPattern, SwitchPatternField, SwitchStmt, TypeDefStmt, TypeName,
+  TypeOwnership, UintLiteral, UnaryExpr, UnaryOp, ValueAtAssignStmt, VarDefStmt, WhenStmt,
 };
 use crate::error::{CompileError, CompileResult, IrGenError};
+use crate::output_format::{
+  ALIGN_SHIFT, HAS_GROUP_BIT, HAS_LIMIT_BIT, HAS_PLACES_BIT, HAS_SIGNIFICANT_BIT,
+  PADDING_ZEROS_BIT, SIGN_SHIFT, SUMMARY_BIT,
+};
 use crate::semantic_analysis::ConstValue;
 use crate::semantic_analysis::VarScope;
 use crate::semantic_analysis::const_eval::{
@@ -73,6 +78,51 @@ use crate::semantic_analysis::type_compatibility::{
 };
 use crate::semantic_analysis::{TypeCategory, TypeValidator};
 use pest::Parser;
+
+/// Compile-time flags or a runtime `u32` flags value. The latter is used inside
+/// generated enum formatter helpers, which are shared by every format clause.
+#[derive(Clone, Copy)]
+enum FormatFlagsIr {
+  Const(u32),
+  Value(ValueId),
+}
+
+/// Runtime format specification threaded through recursive formatting (LDP-0014).
+///
+/// `flags` holds the compile-time choices (format kind, alignment, padding,
+/// sign, presence bits, summary). The optional values are the computed `u32`
+/// parameters, evaluated once per clause.
+#[derive(Clone, Copy)]
+struct FormatSpecIr {
+  flags: FormatFlagsIr,
+  width: Option<ValueId>,
+  places: Option<ValueId>,
+  significant: Option<ValueId>,
+  limit: Option<ValueId>,
+  group: Option<ValueId>,
+}
+
+impl FormatSpecIr {
+  fn default_spec() -> Self {
+    Self {
+      flags: FormatFlagsIr::Const(0),
+      width: None,
+      places: None,
+      significant: None,
+      limit: None,
+      group: None,
+    }
+  }
+
+  /// `Some(bool)` when the summary flag is a compile-time constant, `None` when
+  /// the flags arrive as a runtime parameter (inside a generated enum helper).
+  fn summary_state(&self) -> Option<bool> {
+    match self.flags {
+      FormatFlagsIr::Const(flags) => Some(flags & SUMMARY_BIT != 0),
+      FormatFlagsIr::Value(_) => None,
+    }
+  }
+}
 
 /// Output destination for write/warn statements.
 #[derive(Clone, Copy)]
@@ -220,7 +270,7 @@ pub fn base_type_to_ir_type_free(base_type: &BaseType) -> IrType {
     BaseType::Bool => IrType::Bool,
     BaseType::Text => IrType::struct_ref("text"),
     BaseType::Byte => IrType::Byte,
-    BaseType::Char => IrType::U32,
+    BaseType::Char => IrType::Char,
     BaseType::Pointer => IrType::raw_ptr(),
     BaseType::Function => IrType::fn_type(Vec::new(), IrType::Void),
     BaseType::Custom(name) => IrType::struct_ref(name),
@@ -442,6 +492,10 @@ pub struct IrGenerator<'a> {
   /// binary label state (T-059). Only the outermost formatter resets the state
   /// and releases its dedup table.
   binary_format_depth: usize,
+  /// The format specification currently in force (LDP-0014). Recursive
+  /// composite/array/lexicon/enum formatting reads it; default rendering uses
+  /// `FormatSpecIr::default_spec()`.
+  format_spec: FormatSpecIr,
 }
 
 /// One frame of a partially built copy that must be released if a deeper
@@ -597,6 +651,7 @@ impl<'a> IrGenerator<'a> {
       statement_temp_frames: Vec::new(),
       copy_frames: Vec::new(),
       binary_format_depth: 0,
+      format_spec: FormatSpecIr::default_spec(),
     }
   }
 
@@ -11188,6 +11243,340 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
+  /// Pack the current spec's flags and computed parameters as `u32` arguments.
+  fn format_spec_args(&mut self, spec: &FormatSpecIr) -> Vec<ValueId> {
+    let flags = match spec.flags {
+      FormatFlagsIr::Const(flags) => self.builder.const_uint(IrType::U32, flags as u64),
+      FormatFlagsIr::Value(value) => value,
+    };
+    let opt = |this: &mut Self, value: Option<ValueId>| match value {
+      Some(value) => value,
+      None => this.builder.const_uint(IrType::U32, 0),
+    };
+    let width = opt(self, spec.width);
+    let places = opt(self, spec.places);
+    let significant = opt(self, spec.significant);
+    let limit = opt(self, spec.limit);
+    let group = opt(self, spec.group);
+    vec![flags, width, places, significant, limit, group]
+  }
+
+  /// Evaluate an optional debug format clause into the active spec.
+  fn apply_format_clause(&mut self, clause: Option<&FormatClause>) {
+    self.format_spec = match clause {
+      Some(clause) => Self::unwrap_or_panic(self.format_spec_from_clause(clause), "format clause"),
+      None => FormatSpecIr::default_spec(),
+    };
+  }
+
+  /// Evaluate a clause's modifier operands once, left to right, into a spec.
+  fn format_spec_from_clause(&mut self, clause: &FormatClause) -> CompileResult<FormatSpecIr> {
+    let mut spec = FormatSpecIr::default_spec();
+    let mut flags = 0u32;
+    for modifier in &clause.modifiers {
+      let u32_operand = |this: &mut Self, expr: &Expr| -> CompileResult<ValueId> {
+        let value = this.try_generate_expr_with_resolved_type(expr, Some(&IrType::U32))?;
+        let ty = this.get_value_type(value);
+        if ty != IrType::U32 {
+          ice!(
+            "format modifier operand was generated as {:?}, expected u32",
+            ty
+          );
+        }
+        Ok(value)
+      };
+      match &modifier.kind {
+        FormatModifierKind::Width(expr) => {
+          spec.width = Some(Self::unwrap_or_panic(
+            u32_operand(self, expr),
+            "width operand",
+          ));
+        }
+        FormatModifierKind::Places(expr) => {
+          flags |= HAS_PLACES_BIT;
+          spec.places = Some(Self::unwrap_or_panic(
+            u32_operand(self, expr),
+            "places operand",
+          ));
+        }
+        FormatModifierKind::Significant(expr) => {
+          flags |= HAS_SIGNIFICANT_BIT;
+          spec.significant = Some(Self::unwrap_or_panic(
+            u32_operand(self, expr),
+            "significant operand",
+          ));
+        }
+        FormatModifierKind::Limit(expr) => {
+          flags |= HAS_LIMIT_BIT;
+          spec.limit = Some(Self::unwrap_or_panic(
+            u32_operand(self, expr),
+            "limit operand",
+          ));
+        }
+        FormatModifierKind::Group(expr) => {
+          flags |= HAS_GROUP_BIT;
+          spec.group = Some(Self::unwrap_or_panic(
+            u32_operand(self, expr),
+            "group operand",
+          ));
+        }
+        FormatModifierKind::Summary => {
+          flags |= SUMMARY_BIT;
+        }
+        FormatModifierKind::Padding(mode) => {
+          if matches!(mode, PaddingMode::Zeros) {
+            flags |= PADDING_ZEROS_BIT;
+          }
+        }
+        FormatModifierKind::Sign(mode) => {
+          let code: u32 = match mode {
+            SignMode::Plus => 1,
+            SignMode::Space => 2,
+          };
+          flags |= code << SIGN_SHIFT;
+        }
+        FormatModifierKind::Alignment(mode) => {
+          let code: u32 = match mode {
+            AlignmentMode::Left => 1,
+            AlignmentMode::Right => 2,
+            AlignmentMode::Center => 3,
+          };
+          flags |= code << ALIGN_SHIFT;
+        }
+        FormatModifierKind::Kind(kind) => {
+          let code: u32 = match kind {
+            FormatKind::Decimal => 1,
+            FormatKind::Hexadecimal => 2,
+            FormatKind::Octal => 3,
+            FormatKind::Binary => 4,
+            FormatKind::Scientific => 5,
+          };
+          flags = (flags & !0b111) | code;
+        }
+      }
+    }
+    spec.flags = FormatFlagsIr::Const(flags);
+    Ok(spec)
+  }
+
+  /// Call a generated enum dispatch formatter, forwarding the current spec.
+  fn enum_format_call(&mut self, dispatch_name: &str, enum_ptr: ValueId) -> ValueId {
+    let spec = self.format_spec;
+    let mut args = vec![enum_ptr];
+    args.extend(self.format_spec_args(&spec));
+    self
+      .builder
+      .call_named(dispatch_name, args, IrType::struct_ref("text"))
+  }
+
+  /// Call one of the scalar formatting hooks with the current spec.
+  fn call_format_scalar(&mut self, name: &str, value_args: Vec<ValueId>) -> ValueId {
+    let spec = self.format_spec;
+    let mut args = value_args;
+    args.extend(self.format_spec_args(&spec));
+    self
+      .builder
+      .call_named(name, args, IrType::struct_ref("text"))
+  }
+
+  /// Format a signed/unsigned integer value with the current spec.
+  fn call_format_int(&mut self, value: ValueId, value_type: &IrType) -> ValueId {
+    match value_type {
+      IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 => {
+        let extended = if *value_type == IrType::I64 {
+          value
+        } else {
+          self.builder.sext(value, IrType::I64)
+        };
+        self.call_format_scalar("__lale_format_i64", vec![extended])
+      }
+      IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64 => {
+        let extended = if *value_type == IrType::U64 {
+          value
+        } else {
+          self.builder.zext(value, IrType::U64)
+        };
+        self.call_format_scalar("__lale_format_u64", vec![extended])
+      }
+      other => ice!("format integer called with non-integer type {:?}", other),
+    }
+  }
+
+  /// Format a float value with the current spec.
+  fn call_format_float(&mut self, value: ValueId, value_type: &IrType) -> ValueId {
+    let f64_value = if *value_type == IrType::F64 {
+      value
+    } else {
+      self.builder.fp_ext(value, IrType::F64)
+    };
+    self.call_format_scalar("__lale_format_f64", vec![f64_value])
+  }
+
+  /// Format a boolean value with the current spec.
+  fn call_format_bool(&mut self, value: ValueId) -> ValueId {
+    self.call_format_scalar("__lale_format_bool", vec![value])
+  }
+
+  /// Format a character value with the current spec.
+  fn call_format_char(&mut self, value: ValueId, value_type: &IrType) -> ValueId {
+    let code = if *value_type == IrType::U32 {
+      value
+    } else {
+      self.builder.bitcast(value, IrType::U32)
+    };
+    self.call_format_scalar("__lale_format_char", vec![code])
+  }
+
+  /// Format a byte value with the current spec.
+  fn call_format_byte(&mut self, value: ValueId) -> ValueId {
+    self.call_format_scalar("__lale_format_byte", vec![value])
+  }
+
+  /// Format a raw pointer address with the current spec (debug only).
+  fn call_format_pointer(&mut self, value: ValueId) -> ValueId {
+    let address = self.builder.bitcast(value, IrType::U64);
+    self.call_format_scalar("__lale_format_pointer", vec![address])
+  }
+
+  /// Normalize a text value (in-register or pointer to text) to an in-register
+  /// `text` struct.
+  fn text_value_for_format(&mut self, value: ValueId) -> ValueId {
+    match self.get_value_type(value) {
+      IrType::Ptr(inner) if matches!(inner.as_ref(), IrType::Struct { name } if name == "text") => {
+        self.builder.load(value, IrType::struct_ref("text"))
+      }
+      _ => value,
+    }
+  }
+
+  /// Format a text value with the current spec.
+  fn call_format_text_value(&mut self, value: ValueId) -> ValueId {
+    let text_value = self.text_value_for_format(value);
+    self.call_format_scalar("__lale_format_text", vec![text_value])
+  }
+
+  /// Format the layout-only text of a placeholder value (used by `summary`).
+  /// The incoming placeholder text is consumed and released.
+  fn call_format_text_layout(&mut self, value: ValueId) -> ValueId {
+    let saved = self.format_spec;
+    self.format_spec.flags = match saved.flags {
+      FormatFlagsIr::Const(flags) => {
+        FormatFlagsIr::Const(flags | crate::output_format::PLACEHOLDER_ALIGN_BIT)
+      }
+      FormatFlagsIr::Value(flags) => {
+        let mask = self.builder.const_uint(
+          IrType::U32,
+          crate::output_format::PLACEHOLDER_ALIGN_BIT as u64,
+        );
+        FormatFlagsIr::Value(self.builder.bit_or(flags, mask, IrType::U32))
+      }
+    };
+    let formatted = self.call_format_text_value(value);
+    self.format_spec = saved;
+    self.emit_register_text_destroy(value, &IrType::struct_ref("text"));
+    formatted
+  }
+
+  /// Normalize a binary value to an in-register `binary` struct.
+  fn binary_value_for_format(&mut self, value: ValueId) -> ValueId {
+    match self.get_value_type(value) {
+      IrType::Ptr(inner) if matches!(inner.as_ref(), IrType::Struct { name } if name == "binary") => {
+        self.builder.load(value, IrType::struct_ref("binary"))
+      }
+      _ => value,
+    }
+  }
+
+  /// Convert a flag specification to an IR `u32` value.
+  fn format_flags_value(&mut self, flags: FormatFlagsIr) -> ValueId {
+    match flags {
+      FormatFlagsIr::Const(flags) => self.builder.const_uint(IrType::U32, flags as u64),
+      FormatFlagsIr::Value(value) => value,
+    }
+  }
+
+  fn call_format_binary_hex_value(&mut self, value: ValueId) -> ValueId {
+    let binary = self.binary_value_for_format(value);
+    self.call_format_scalar("__lale_format_binary", vec![binary])
+  }
+
+  /// Format a binary value with the current spec (hex, or `summary` placeholder).
+  fn call_format_binary_value(&mut self, value: ValueId) -> ValueId {
+    let spec = self.format_spec;
+    match spec.summary_state() {
+      Some(true) => {
+        let label = self.format_binary_placeholder(value);
+        self.call_format_text_layout(label)
+      }
+      Some(false) => self.call_format_binary_hex_value(value),
+      None => {
+        let flags = self.format_flags_value(spec.flags);
+        let mask = self.builder.const_uint(IrType::U32, SUMMARY_BIT as u64);
+        let bits = self.builder.bit_and(flags, mask, IrType::U32);
+        let zero = self.builder.const_uint(IrType::U32, 0);
+        let is_summary = self.builder.ne(bits, zero);
+        let result = self.builder.alloca(IrType::struct_ref("text"));
+        let summary_block = self.builder.create_block("fmt.binary.summary");
+        let hex_block = self.builder.create_block("fmt.binary.hex");
+        let done = self.builder.create_block("fmt.binary.done");
+        self.builder.cond_br(is_summary, summary_block, hex_block);
+        self.builder.position_at(summary_block);
+        let label = self.format_binary_placeholder(value);
+        let text = self.call_format_text_layout(label);
+        self.builder.store(text, result);
+        self.builder.br(done);
+        self.builder.position_at(hex_block);
+        let hex = self.call_format_binary_hex_value(value);
+        self.builder.store(hex, result);
+        self.builder.br(done);
+        self.builder.position_at(done);
+        self.builder.load(result, IrType::struct_ref("text"))
+      }
+    }
+  }
+
+  /// Quote rendered text unless the active format spec requests `summary`
+  /// (whose placeholder is unquoted inside composites).
+  fn quote_text_unless_summary(&mut self, value: ValueId) -> ValueId {
+    let spec = self.format_spec;
+    match spec.summary_state() {
+      Some(true) => value,
+      Some(false) => self.quote_plain_text(value),
+      None => {
+        let flags = self.format_flags_value(spec.flags);
+        let mask = self.builder.const_uint(IrType::U32, SUMMARY_BIT as u64);
+        let bits = self.builder.bit_and(flags, mask, IrType::U32);
+        let zero = self.builder.const_uint(IrType::U32, 0);
+        let is_summary = self.builder.ne(bits, zero);
+        let result = self.builder.alloca(IrType::struct_ref("text"));
+        let plain_block = self.builder.create_block("fmt.quote.plain");
+        let quote_block = self.builder.create_block("fmt.quote.quote");
+        let done = self.builder.create_block("fmt.quote.done");
+        self.builder.cond_br(is_summary, plain_block, quote_block);
+        self.builder.position_at(plain_block);
+        self.builder.store(value, result);
+        self.builder.br(done);
+        self.builder.position_at(quote_block);
+        let quoted = self.quote_plain_text(value);
+        self.builder.store(quoted, result);
+        self.builder.br(done);
+        self.builder.position_at(done);
+        self.builder.load(result, IrType::struct_ref("text"))
+      }
+    }
+  }
+
+  /// Escape a text value for a composite/debug text field (quotes,
+  /// backslashes, and control characters).
+  fn escape_text_field_value(&mut self, value: ValueId) -> ValueId {
+    let text_value = self.text_value_for_format(value);
+    self.builder.call_named(
+      "__lale_escape_text_field",
+      vec![text_value],
+      IrType::struct_ref("text"),
+    )
+  }
+
   /// Begin an output-formatting operation that may print binary placeholders.
   /// The outermost operation resets the per-print label state; nested
   /// formatters share it.
@@ -11681,9 +12070,12 @@ impl<'a> IrGenerator<'a> {
   /// Generate code for a debug statement: `debug expr` → stderr with label, timestamp, and type.
   /// In release mode (is_debug = false), emits nothing.
   fn generate_debug(&mut self, debug: &DebugStmt) {
+    let saved_spec = self.format_spec;
+    self.format_spec = FormatSpecIr::default_spec();
     self.begin_binary_format();
     self.generate_debug_inner(debug);
     self.end_binary_format();
+    self.format_spec = saved_spec;
   }
 
   fn generate_debug_inner(&mut self, debug: &DebugStmt) {
@@ -11691,13 +12083,26 @@ impl<'a> IrGenerator<'a> {
       return;
     }
 
+    // A format clause on the debug operand is a conversion to text carrying the
+    // clause. Unwrap it here so the label and metadata describe the source
+    // value, while the clause's spec is evaluated after the value.
+    let (value_expr, format_clause): (&Expr, Option<&FormatClause>) = match &debug.value {
+      Expr::Conversion(conv)
+        if conv.format.is_some()
+          && TypeInference::type_name_to_string(&conv.target_type) == "text" =>
+      {
+        (conv.operand.as_ref(), conv.format.as_ref())
+      }
+      other => (other, None),
+    };
+
     // Compute the expression type and unit at compile time
-    let expr_type = self.lookup_expr_type(&debug.value);
-    let expr_unit = self.lookup_expr_unit(&debug.value);
-    let bare_unit = expr_unit
-      .as_deref()
-      .map(Self::bare_unit_text)
-      .unwrap_or_default();
+    let expr_type = self.lookup_expr_type(value_expr);
+    let expr_unit = self.lookup_expr_unit(value_expr);
+    let bare_unit = match expr_unit.as_deref() {
+      Some(unit) => Self::bare_unit_text(unit),
+      None => String::new(),
+    };
     let type_label = if bare_unit.is_empty() {
       expr_type.clone()
     } else {
@@ -11726,16 +12131,14 @@ impl<'a> IrGenerator<'a> {
       if is_enum_type && !is_enum_variant {
         // Enum type (e.g. "Color"): generate the value, take its address,
         // and call the dispatch function which reads the discriminant at runtime.
-        let enum_val = self.generate_expr_with_resolved_type(&debug.value, Some(ir_type));
+        let enum_val = self.generate_expr_with_resolved_type(value_expr, Some(ir_type));
+        self.apply_format_clause(format_clause);
         let enum_type = ir_type.clone();
         let enum_alloc = self.builder.alloca(enum_type);
         self.builder.store(enum_val, enum_alloc);
 
         let dispatch_name = format!("__lale_enum_fmt_{}", expr_type);
-        let dispatch_result =
-          self
-            .builder
-            .call_named(&dispatch_name, vec![enum_alloc], IrType::struct_ref("text"));
+        let dispatch_result = self.enum_format_call(&dispatch_name, enum_alloc);
 
         // Build the debug string: prefix + formatted_enum + suffix
         let prefix = self.builder.const_string(format!(
@@ -11757,7 +12160,8 @@ impl<'a> IrGenerator<'a> {
       // Variant type (e.g. "Color__Red"): existing code path
       {
         // Generate the variant value
-        let variant_val = self.generate_expr_with_resolved_type(&debug.value, Some(ir_type));
+        let variant_val = self.generate_expr_with_resolved_type(value_expr, Some(ir_type));
+        self.apply_format_clause(format_clause);
 
         // Determine the variant type and call its formatter
         // Variant types are named like: Shape__Circle
@@ -11766,11 +12170,7 @@ impl<'a> IrGenerator<'a> {
         let variant_alloc = self.builder.alloca(variant_struct_type);
         self.builder.store(variant_val, variant_alloc);
 
-        let helper_result = self.builder.call_named(
-          &helper_name,
-          vec![variant_alloc],
-          IrType::struct_ref("text"),
-        );
+        let helper_result = self.enum_format_call(&helper_name, variant_alloc);
 
         // Build the debug string parts manually
         // Build the debug string: prefix + formatted_enum + suffix
@@ -11799,9 +12199,10 @@ impl<'a> IrGenerator<'a> {
       .is_some()
     {
       let (container, value_ty) = Self::unwrap_or_panic(
-        self.generate_lexicon_receiver(&debug.value, None),
+        self.generate_lexicon_receiver(value_expr, None),
         "lexicon debug receiver",
       );
+      self.apply_format_clause(format_clause);
       let key_ty = IrType::struct_ref("text");
       let lex = self.format_lexicon_value(container, &key_ty, &value_ty, &bare_unit, true);
       let lex = self.as_text_value(lex);
@@ -11826,7 +12227,7 @@ impl<'a> IrGenerator<'a> {
       // drain releases its payload. This is the same path `write` uses
       // (LDP-0003 §3.4, §3.1.2).
       let descriptor = Self::unwrap_or_panic(
-        self.dynamic_array_storage(&debug.value),
+        self.dynamic_array_storage(value_expr),
         "resolving dynamic-array storage for debug",
       )
       .map(|(address, _)| address);
@@ -11834,6 +12235,7 @@ impl<'a> IrGenerator<'a> {
         Some(address) => address,
         None => ice!("an array operand has no storage to debug"),
       };
+      self.apply_format_clause(format_clause);
       let json = self.format_dynamic_array_json(descriptor, element, rank, &bare_unit);
 
       let prefix = self.builder.const_string(format!(
@@ -11860,7 +12262,8 @@ impl<'a> IrGenerator<'a> {
 
     if is_composite {
       // Generate the value and get the struct value
-      let value = self.generate_expr_with_resolved_type(&debug.value, resolved_ir_type.as_ref());
+      let value = self.generate_expr_with_resolved_type(value_expr, resolved_ir_type.as_ref());
+      self.apply_format_clause(format_clause);
       let json_result = self.generate_struct_json(value, &expr_type, true);
 
       // Build the debug output: prefix + json + suffix
@@ -11877,45 +12280,43 @@ impl<'a> IrGenerator<'a> {
       return;
     }
 
-    let debug_expr = Expr::StringLiteral(StringLiteral {
-      parts: vec![
-        StringPart::Text(Spanned {
-          node: format!(
-            "{}DEBUG: {} = {}",
-            self.a_cyan(),
-            debug.expr_text,
-            self.a_bold()
-          ),
-          span: debug.location.clone(),
-        }),
-        StringPart::EmbeddedValue(Box::new(debug.value.clone())),
-        StringPart::Text(Spanned {
-          node: format!(
-            "{} as {}  ({}:{}, ",
-            self.a_rst_bold(),
-            type_label,
-            debug.location.source_file,
-            debug.location.line
-          ),
-          span: debug.location.clone(),
-        }),
-        StringPart::EmbeddedValue(Box::new(self.timestamp_expr(debug.location.clone()))),
-        StringPart::Text(Spanned {
-          node: format!("){}", self.a_reset()),
-          span: debug.location.clone(),
-        }),
-      ],
-      location: debug.location.clone(),
-    });
-    self.generate_output(&debug_expr, false, self.diagnostic_dest());
+    let value = self.generate_expr_with_resolved_type(value_expr, resolved_ir_type.as_ref());
+    self.apply_format_clause(format_clause);
+    let value_type = self.get_value_type(value);
+    let value_text = self.format_value_piece(value, &value_type, &bare_unit, false, false);
+    let value_text = self.as_text_value(value_text);
+    let prefix = self.builder.const_string(format!(
+      "{}DEBUG: {} = {}",
+      self.a_cyan(),
+      debug.expr_text,
+      self.a_bold()
+    ));
+    let suffix_before = self.builder.const_string(format!(
+      "{} as {}  ({}:{}, ",
+      self.a_rst_bold(),
+      type_label,
+      debug.location.source_file,
+      debug.location.line
+    ));
+    let ts_expr = self.timestamp_expr(debug.location.clone());
+    let ts_val = self.generate_expr(&ts_expr);
+    let suffix_after = self.builder.const_string(format!("){}", self.a_reset()));
+    let result = self.builder.concat(prefix, value_text);
+    let result = self.builder.concat(result, suffix_before);
+    let result = self.builder.concat(result, ts_val);
+    let result = self.builder.concat(result, suffix_after);
+    self.generate_output_text(result, false, self.diagnostic_dest());
   }
 
   /// Shared implementation for stdout/stderr output.
   /// The string data and temporary newline allocas are freed after writing.
   fn generate_output(&mut self, expr: &Expr, inline: bool, dest: OutputDest) {
+    let saved_spec = self.format_spec;
+    self.format_spec = FormatSpecIr::default_spec();
     self.begin_binary_format();
     self.generate_output_inner(expr, inline, dest);
     self.end_binary_format();
+    self.format_spec = saved_spec;
   }
 
   fn generate_output_inner(&mut self, expr: &Expr, inline: bool, dest: OutputDest) {
@@ -12053,10 +12454,19 @@ impl<'a> IrGenerator<'a> {
       other => (value, other),
     };
 
-    // A binary value prints as a typed placeholder, never its internal
-    // descriptor or raw bytes (T-059).
+    // An optional renders its present payload or the text `nothing`
+    // (LDP-0014).
+    if matches!(&value_type, IrType::Optional(_)) {
+      let text = self.format_value_piece(value, &value_type, "", false, false);
+      let text = self.as_text_value(text);
+      self.generate_output_text(text, inline, dest);
+      return;
+    }
+
+    // A binary value prints as uppercase hex (or the summary placeholder),
+    // never its internal descriptor or raw bytes (LDP-0014).
     if matches!(&value_type, IrType::Struct { name } if name == "binary") {
-      let label = self.format_binary_placeholder(value);
+      let label = self.call_format_binary_value(value);
       let label = self.as_text_value(label);
       self.generate_output_text(label, inline, dest);
       return;
@@ -12081,10 +12491,7 @@ impl<'a> IrGenerator<'a> {
         let enum_alloc = self.builder.alloca(enum_type);
         self.builder.store(value, enum_alloc);
         let dispatch_name = format!("__lale_enum_fmt_{}", name);
-        let formatted =
-          self
-            .builder
-            .call_named(&dispatch_name, vec![enum_alloc], IrType::struct_ref("text"));
+        let formatted = self.enum_format_call(&dispatch_name, enum_alloc);
         self.generate_output_text(formatted, inline, dest);
         return;
       }
@@ -12112,7 +12519,7 @@ impl<'a> IrGenerator<'a> {
       }
 
       IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 => {
-        let text_val = self.call_int_to_str(value, &value_type, false);
+        let text_val = self.call_format_int(value, &value_type);
         let p = self
           .builder
           .extract_field(text_val, "text", 0, IrType::raw_ptr());
@@ -12120,7 +12527,7 @@ impl<'a> IrGenerator<'a> {
         (p, l)
       }
       IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64 => {
-        let text_val = self.call_int_to_str(value, &value_type, true);
+        let text_val = self.call_format_int(value, &value_type);
         let p = self
           .builder
           .extract_field(text_val, "text", 0, IrType::raw_ptr());
@@ -12128,16 +12535,7 @@ impl<'a> IrGenerator<'a> {
         (p, l)
       }
       IrType::F16 | IrType::F32 | IrType::F64 => {
-        let f64_val = if value_type == IrType::F64 {
-          value
-        } else {
-          self.builder.fp_ext(value, IrType::F64)
-        };
-        let text_val = self.builder.call_named(
-          "__lale_f64_to_str_f64",
-          vec![f64_val],
-          IrType::struct_ref("text"),
-        );
+        let text_val = self.call_format_float(value, &value_type);
         let p = self
           .builder
           .extract_field(text_val, "text", 0, IrType::raw_ptr());
@@ -12145,11 +12543,7 @@ impl<'a> IrGenerator<'a> {
         (p, l)
       }
       IrType::Bool => {
-        let text_val = self.builder.call_named(
-          "__lale_bool_to_str_bool",
-          vec![value],
-          IrType::struct_ref("text"),
-        );
+        let text_val = self.call_format_bool(value);
         let p = self
           .builder
           .extract_field(text_val, "text", 0, IrType::raw_ptr());
@@ -12157,12 +12551,7 @@ impl<'a> IrGenerator<'a> {
         (p, l)
       }
       IrType::Char => {
-        let i32_val = self.builder.bitcast(value, IrType::I32);
-        let text_val = self.builder.call_named(
-          "__lale_char_to_str_char",
-          vec![i32_val],
-          IrType::struct_ref("text"),
-        );
+        let text_val = self.call_format_char(value, &value_type);
         let p = self
           .builder
           .extract_field(text_val, "text", 0, IrType::raw_ptr());
@@ -12170,11 +12559,7 @@ impl<'a> IrGenerator<'a> {
         (p, l)
       }
       IrType::Byte => {
-        let text_val = self.builder.call_named(
-          "__lale_byte_to_str_byte",
-          vec![value],
-          IrType::struct_ref("text"),
-        );
+        let text_val = self.call_format_byte(value);
         let p = self
           .builder
           .extract_field(text_val, "text", 0, IrType::raw_ptr());
@@ -12454,6 +12839,9 @@ impl<'a> IrGenerator<'a> {
       Expr::Unary(unary) => self.generate_unary_expr(unary, type_hint),
 
       Expr::Conversion(conv) => {
+        if TypeInference::type_name_to_string(&conv.target_type) == "text" {
+          return self.try_generate_text_conversion(conv);
+        }
         // Convert the target type first so we can pass it as context to the
         // inner expression. This ensures that `10 as u64` generates `const u64`
         // instead of `const i64`, avoiding mixed-type arithmetic bugs.
@@ -12463,6 +12851,7 @@ impl<'a> IrGenerator<'a> {
         // which no store or materialiser can place (LDP-0003 §2.1.2).
         let operand_ir_type = match &target_ir_type {
           IrType::Optional(inner) => inner.as_ref().clone(),
+          IrType::Char => IrType::U32,
           other => other.clone(),
         };
         let src_value =
@@ -15571,6 +15960,114 @@ impl<'a> IrGenerator<'a> {
   /// Generate a type conversion instruction based on source and target types.
   /// This selects the appropriate conversion instruction (sext, zext, trunc, etc.)
   /// based on the actual source and target types.
+  /// Lower `value as text [format ...]` (LDP-0014) into a runtime formatting
+  /// call. The value is evaluated once, then the modifier operands left to
+  /// right, then the value is rendered with the resulting specification.
+  fn try_generate_text_conversion(&mut self, conv: &ConversionExpr) -> CompileResult<ValueId> {
+    let prev_spec = self.format_spec;
+    let operand = conv.operand.as_ref();
+    let source_type_str = self.lookup_expr_type(operand);
+    let source_ir_type = if source_type_str.is_empty() || source_type_str == "unknown" {
+      None
+    } else {
+      Some(self.type_string_to_ir_type(&source_type_str))
+    };
+    let is_summary = conv.format.as_ref().is_some_and(|clause| {
+      clause
+        .modifiers
+        .iter()
+        .any(|modifier| matches!(modifier.kind, FormatModifierKind::Summary))
+    });
+    let effective_type = Self::effective_type_spelling(&source_type_str).to_string();
+
+    // Lexicon and dynamic-array values resolve through their storage/receiver
+    // so the value is evaluated once and its descriptor is not mistaken for a
+    // raw pointer by the generic path.
+    if reference_lexicon_type_parts(&source_type_str)
+      .or_else(|| lexicon_type_parts(&source_type_str))
+      .is_some()
+    {
+      let (container, value_ty) = self.generate_lexicon_receiver(operand, None)?;
+      let spec = if let Some(clause) = &conv.format {
+        self.format_spec_from_clause(clause)?
+      } else {
+        FormatSpecIr::default_spec()
+      };
+      self.format_spec = spec;
+      if is_summary {
+        self.begin_binary_format();
+      }
+      let key_ty = IrType::struct_ref("text");
+      let text = self.format_lexicon_value(container, &key_ty, &value_ty, "", false);
+      let text = self.as_text_value(text);
+      if is_summary {
+        self.end_binary_format();
+      }
+      self.format_spec = prev_spec;
+      return Ok(text);
+    }
+
+    if is_array_type_str(&effective_type) {
+      let storage = self.dynamic_array_storage(operand)?;
+      if let Some((descriptor, storage_type)) = storage
+        && let Some((element, rank)) = Self::array_view(&storage_type)
+      {
+        let spec = if let Some(clause) = &conv.format {
+          self.format_spec_from_clause(clause)?
+        } else {
+          FormatSpecIr::default_spec()
+        };
+        self.format_spec = spec;
+        if is_summary {
+          self.begin_binary_format();
+        }
+        let text = self.format_dynamic_array_value(descriptor, element, rank);
+        let text = self.as_text_value(text);
+        if is_summary {
+          self.end_binary_format();
+        }
+        self.format_spec = prev_spec;
+        return Ok(text);
+      }
+    }
+
+    // Evaluate the value first (before any modifier operand).
+    let value = self.try_generate_expr_with_resolved_type(operand, source_ir_type.as_ref())?;
+
+    // Evaluate modifier operands once, in source order.
+    let spec = if let Some(clause) = &conv.format {
+      self.format_spec_from_clause(clause)?
+    } else {
+      FormatSpecIr::default_spec()
+    };
+
+    self.format_spec = spec;
+    if is_summary {
+      self.begin_binary_format();
+    }
+    let value_type = self.get_value_type(value);
+    let was_reference = matches!(value_type, IrType::Reference { .. });
+    let rendered = self.format_value_piece(value, &value_type, "", false, false);
+    let rendered = self.as_text_value(rendered);
+    if is_summary {
+      self.end_binary_format();
+    }
+    self.format_spec = prev_spec;
+    // Formatting consumes the operand's value but not its storage. A fresh
+    // owning result (a function return, constructor, or copy) must be released
+    // once its text has been produced; a variable/field/element read is owned by
+    // its place, and a reference owns nothing.
+    if !was_reference
+      && self.type_owns_heap_data(&value_type)
+      && !self.expr_reads_stored_owning_value(operand)
+      && !self.expr_borrows_dynamic_array_element(operand)
+    {
+      self.take_statement_temp(value);
+      self.release_owned_temp(value, value_type);
+    }
+    Ok(rendered)
+  }
+
   fn generate_type_conversion(
     &mut self,
     src_value: ValueId,
@@ -15666,8 +16163,37 @@ impl<'a> IrGenerator<'a> {
       // Float to Unsigned Integer
       (s, t) if is_float(s) && is_unsigned_int(t) => self.builder.fp_to_ui(src_value, target_type),
 
+      // Numeric → char: a Unicode code point uses the low 32 bits; reinterpret
+      // the widened/truncated value as `char`.
+      (s, Char) if is_signed_int(s) || is_unsigned_int(s) => {
+        let src_bits = Self::int_type_bits(&source_type);
+        let as_u32 = if src_bits < 32 {
+          if is_signed_int(s) {
+            let wide = self.builder.sext(src_value, IrType::I32);
+            self.builder.bitcast(wide, IrType::U32)
+          } else {
+            self.builder.zext(src_value, IrType::U32)
+          }
+        } else if src_bits > 32 {
+          self.builder.trunc(src_value, IrType::U32)
+        } else {
+          src_value
+        };
+        self.builder.bitcast(as_u32, Char)
+      }
+
       // Wrap value in Optional: T → Optional(T) — used for `var x as T? = expr`
       (s, IrType::Optional(inner)) if s == inner.as_ref() => self.builder.some(src_value),
+      // A typed pointer wraps into an optional raw pointer (or another pointer
+      // target) by bitcasting the pointer address.
+      (IrType::Ptr(_), IrType::Optional(inner)) if matches!(inner.as_ref(), IrType::Ptr(_)) => {
+        let converted = if source_type == **inner {
+          src_value
+        } else {
+          self.builder.bitcast(src_value, (**inner).clone())
+        };
+        self.builder.some(converted)
+      }
 
       // Pointer conversions
       (Ptr(_), t) if is_any_int(t) => {
@@ -15923,8 +16449,8 @@ impl<'a> IrGenerator<'a> {
 
   /// Generate code for a character literal.
   fn generate_char_literal(&mut self, lit: &CharLiteral) -> ValueId {
-    // Characters are represented as u32 codepoints
-    self.builder.const_uint(IrType::U32, lit.value as u64)
+    // Characters are represented as 32-bit Unicode scalar values.
+    self.builder.const_uint(IrType::Char, lit.value as u64)
   }
 
   /// Generate code for a boolean literal.
@@ -16083,9 +16609,12 @@ impl<'a> IrGenerator<'a> {
 
   /// Generate code for a string literal.
   fn generate_string_literal(&mut self, lit: &StringLiteral) -> ValueId {
+    let saved_spec = self.format_spec;
+    self.format_spec = FormatSpecIr::default_spec();
     self.begin_binary_format();
     let result = self.generate_string_literal_inner(lit);
     self.end_binary_format();
+    self.format_spec = saved_spec;
     result
   }
 
@@ -16172,10 +16701,7 @@ impl<'a> IrGenerator<'a> {
             // variant name: an embedded value stands for the whole value, and the
             // name alone drops the payload (T-022).
             let dispatch_name = format!("__lale_enum_fmt_{}", name);
-            let dispatch_result =
-              self
-                .builder
-                .call_named(&dispatch_name, vec![enum_alloc], IrType::struct_ref("text"));
+            let dispatch_result = self.enum_format_call(&dispatch_name, enum_alloc);
             parts_values.push(dispatch_result);
             continue;
           }
@@ -16216,7 +16742,7 @@ impl<'a> IrGenerator<'a> {
               let loaded = self.builder.load(value, IrType::struct_ref("text"));
               self.builder.copy_text(loaded)
             }
-            IrType::Ptr(_) => value,
+            IrType::Ptr(_) => self.call_format_pointer(value),
             _ => self.value_to_text_ptr(value, &value_type, false),
           };
           parts_values.push(text_value);
@@ -17381,7 +17907,7 @@ impl<'a> IrGenerator<'a> {
       "binary" => IrType::struct_ref("binary"),
       "nothing" | "void" => IrType::Void,
       "byte" => IrType::Byte,
-      "char" => IrType::U32,
+      "char" => IrType::Char,
       "ptr" | "pointer" => IrType::raw_ptr(),
       other if other.trim().starts_with("fn (") => {
         let info =
@@ -18134,40 +18660,58 @@ impl<'a> IrGenerator<'a> {
       self._start_function(&helper_name, IrType::struct_ref("text"), Linkage::Internal);
       self.push_scope();
 
-      // Parameter: pointer to the variant struct value
+      // Parameter: pointer to the variant struct value, then the six format
+      // specification arguments (flags + five parameter values).
       let variant_struct_type = IrType::struct_ref(&variant_type_name);
       self
         .builder
         .add_param("val", IrType::ptr(variant_struct_type.clone()), None);
+      for name in ["flags", "width", "places", "significant", "limit", "group"] {
+        self.builder.add_param(name, IrType::U32, None);
+      }
 
       let func_id = self.builder.get_current_func();
-      let param_val = if let Some(func) = func_id
+      let params: Vec<ValueId> = if let Some(func) = func_id
         && let Some(fn_def) = self
           .builder
           .module()
           .functions
           .iter()
           .find(|f| f.id == func)
-        && let Some(param) = fn_def.params.first()
       {
-        param.value_id
+        fn_def.params.iter().map(|p| p.value_id).collect()
       } else {
+        Vec::new()
+      };
+      if params.len() < 7 {
         self.pop_scope();
         self.builder.set_current_func(prev_func);
         self.builder.set_current_block(prev_block);
         continue;
+      }
+      let param_val = params[0];
+      let spec = FormatSpecIr {
+        flags: FormatFlagsIr::Value(params[1]),
+        width: Some(params[2]),
+        places: Some(params[3]),
+        significant: Some(params[4]),
+        limit: Some(params[5]),
+        group: Some(params[6]),
       };
 
       // Load the variant struct from the pointer
       let variant_struct = self.builder.load(param_val, variant_struct_type.clone());
 
-      // Build the formatted string
+      // Build the formatted string with the spec parameters in force.
+      let saved_spec = self.format_spec;
+      self.format_spec = spec;
       let formatted = self.build_variant_format_string(
         &variant_type_name,
         &variant.name.node,
         &variant.fields,
         variant_struct,
       );
+      self.format_spec = saved_spec;
 
       // Return the formatted string by value. Intermediate concat allocas and
       // their .ptr data are freed by the auto-free pass below.
@@ -18199,32 +18743,34 @@ impl<'a> IrGenerator<'a> {
     self._start_function(&helper_name, IrType::struct_ref("text"), Linkage::Internal);
     self.push_scope();
 
-    // Parameter: raw pointer to the enum value
+    // Parameters: raw pointer to the enum value, then the six format
+    // specification arguments forwarded to the variant formatter.
     self.builder.add_param("enum_ptr", IrType::raw_ptr(), None);
+    for name in ["flags", "width", "places", "significant", "limit", "group"] {
+      self.builder.add_param(name, IrType::U32, None);
+    }
 
-    let param_val = {
+    let params: Vec<ValueId> = {
       let func_id = self.builder.get_current_func();
-      let mut val = None;
+      let mut values = Vec::new();
       if let Some(func) = func_id {
         for f in &self.builder.module().functions {
           if f.id == func {
-            if let Some(param) = f.params.first() {
-              val = Some(param.value_id);
-            }
+            values = f.params.iter().map(|p| p.value_id).collect();
             break;
           }
         }
       }
-      match val {
-        Some(v) => v,
-        None => {
-          self.pop_scope();
-          self.builder.set_current_func(prev_func);
-          self.builder.set_current_block(prev_block);
-          return;
-        }
-      }
+      values
     };
+    if params.len() < 7 {
+      self.pop_scope();
+      self.builder.set_current_func(prev_func);
+      self.builder.set_current_block(prev_block);
+      return;
+    }
+    let param_val = params[0];
+    let forwarded: Vec<ValueId> = params.clone();
 
     // Read discriminant from field 0 (all variant structs share offset 0 for i64 discriminant).
     // Use the first variant's struct name for field layout lookup.
@@ -18255,7 +18801,7 @@ impl<'a> IrGenerator<'a> {
         self.builder.position_at(then_block);
         let result = self.builder.call_named(
           &variant_fmt_name,
-          vec![param_val],
+          forwarded.clone(),
           IrType::struct_ref("text"),
         );
         self.builder.ret(result);
@@ -18266,7 +18812,7 @@ impl<'a> IrGenerator<'a> {
         // Last variant: no comparison needed, call formatter and return
         let result = self.builder.call_named(
           &variant_fmt_name,
-          vec![param_val],
+          forwarded.clone(),
           IrType::struct_ref("text"),
         );
         self.builder.ret(result);
@@ -18398,8 +18944,9 @@ impl<'a> IrGenerator<'a> {
         field_ir_type.clone(),
       );
 
-      // Convert field value to str (Ptr(str))
-      let field_str = self.value_to_text_ptr(field_value, &field_ir_type, true);
+      // Render the payload field by its own type: text/binary/byte fields are
+      // quoted, numbers bare, nested composites keep their type wrapper.
+      let field_str = self.format_value_piece(field_value, &field_ir_type, "", false, true);
       result = self.builder.concat(result, field_str);
     }
 
@@ -18441,17 +18988,7 @@ impl<'a> IrGenerator<'a> {
         self.format_array_value(elem_ptr, element.as_ref())
       } else {
         let elem_val = self.builder.load(elem_ptr, (**element).clone());
-        // A `text` element is stored inline in the array and its backing data
-        // is shared with the array. Deep-copy it so `concat` frees the copy
-        // instead of the live array element.
-        if matches!(element.as_ref(), IrType::Struct { name } if name == "text") {
-          let copied = self.builder.copy_text(elem_val);
-          let alloc = self.builder.alloca(IrType::struct_ref("text"));
-          self.builder.store(copied, alloc);
-          alloc
-        } else {
-          self.value_to_text_ptr(elem_val, element.as_ref(), false)
-        }
+        self.format_array_element(elem_val, element.as_ref())
       };
       result = self.builder.concat(result, elem_str);
     }
@@ -18503,16 +19040,7 @@ impl<'a> IrGenerator<'a> {
         let elem_val = self
           .builder
           .extract_array_element(value, index, element.clone());
-        if matches!(element, IrType::Struct { name } if name == "text") {
-          // The element's data is shared with the struct, so copy before the
-          // concatenation consumes it.
-          let copied = self.builder.copy_text(elem_val);
-          let alloc = self.builder.alloca(IrType::struct_ref("text"));
-          self.builder.store(copied, alloc);
-          alloc
-        } else {
-          self.value_to_text_ptr(elem_val, element, false)
-        }
+        self.format_array_element(elem_val, element)
       };
       result = self.builder.concat(result, piece);
     }
@@ -18603,7 +19131,10 @@ impl<'a> IrGenerator<'a> {
         let separator = self.builder.const_string(", ");
         self.concat_into(accumulator, separator);
       }
+      let saved_spec = self.format_spec;
+      self.format_spec = FormatSpecIr::default_spec();
       let text = self.value_to_text_ptr(*count, &IrType::I64, false);
+      self.format_spec = saved_spec;
       self.concat_into(accumulator, text);
     }
     let values_open = self.builder.const_string("], \"values\": [");
@@ -18734,7 +19265,7 @@ impl<'a> IrGenerator<'a> {
         self.format_dynamic_array_value(address, inner, *inner_rank)
       } else {
         let value = self.load_flat_dynamic_array_element(descriptor, element, flat_index);
-        self.format_dynamic_array_element(value, element)
+        self.format_array_element(value, element)
       };
       self.concat_into(accumulator, text);
     } else {
@@ -18836,7 +19367,7 @@ impl<'a> IrGenerator<'a> {
         let open_quote = self.builder.const_string("\"");
         self.concat_into(accumulator, open_quote);
       }
-      let text = self.format_dynamic_array_element(value, element);
+      let text = self.format_array_element(value, element);
       self.concat_into(accumulator, text);
       if quote {
         let close_quote = self.builder.const_string("\"");
@@ -18887,18 +19418,22 @@ impl<'a> IrGenerator<'a> {
   /// form of its own; scalar `write` does not accept one either). Every other
   /// supported scalar is handled by `value_to_text_ptr`, so an element renders
   /// exactly as the same value does on its own.
-  fn format_dynamic_array_element(&mut self, value: ValueId, element: &IrType) -> ValueId {
+  fn format_array_element(&mut self, value: ValueId, element: &IrType) -> ValueId {
     if matches!(element, IrType::Ptr(_)) {
-      let address = self.builder.bitcast(value, IrType::U64);
-      self.value_to_text_ptr(address, &IrType::U64, false)
-    } else if matches!(element, IrType::Struct { name } if name == "text") {
-      // A `text` element's bytes are owned by the array's buffer. `concat` frees
-      // the text it consumes, so it must consume a copy: the same isolation the
-      // fixed-array formatter applies to its `text` elements.
-      let copied = self.builder.copy_text(value);
-      self.value_to_text_ptr(copied, element, false)
+      return self.call_format_pointer(value);
+    }
+    let content = self.value_to_text_ptr(value, element, false);
+    let quoted_type = matches!(element, IrType::Byte)
+      || matches!(element, IrType::Struct { name } if name == "binary");
+    if quoted_type {
+      let content = self.as_text_value(content);
+      if matches!(element, IrType::Byte) {
+        self.quote_plain_text(content)
+      } else {
+        self.quote_text_unless_summary(content)
+      }
     } else {
-      self.value_to_text_ptr(value, element, false)
+      content
     }
   }
 
@@ -18925,13 +19460,36 @@ impl<'a> IrGenerator<'a> {
     }
   }
 
-  /// Copy a text value and wrap it in double quotes, returning fresh owned text.
+  /// Escape and wrap a formatted text content value in double quotes, returning
+  /// fresh owned text. The incoming content allocation is released.
   fn format_quoted_text_copy(&mut self, value: ValueId) -> ValueId {
-    let copied = self.builder.copy_text(value);
+    let escaped = self.escape_text_field_value(value);
+    self.emit_register_text_destroy(value, &IrType::struct_ref("text"));
     let open = self.builder.const_string("\"");
     let close = self.builder.const_string("\"");
-    let with_open = self.builder.concat(open, copied);
+    let with_open = self.builder.concat(open, escaped);
     self.builder.concat(with_open, close)
+  }
+
+  /// Wrap already-safe rendered text (hex digits, an address) in double quotes.
+  /// Concatenation consumes the content allocation.
+  fn quote_plain_text(&mut self, value: ValueId) -> ValueId {
+    let open = self.builder.const_string("\"");
+    let close = self.builder.const_string("\"");
+    let with_open = self.builder.concat(open, value);
+    self.builder.concat(with_open, close)
+  }
+
+  /// Whether a type's limit applies to an optional's absent `nothing` text.
+  /// `limit` is statically applicable only for `text` or `binary` payloads
+  /// (recursively through optional/reference wrappers).
+  fn ir_type_accepts_limit(ty: &IrType) -> bool {
+    match ty {
+      IrType::Struct { name } if name == "text" || name == "binary" => true,
+      IrType::Optional(inner) => Self::ir_type_accepts_limit(inner),
+      IrType::Reference { target } => Self::ir_type_accepts_limit(target),
+      _ => false,
+    }
   }
 
   /// Wrap a formatted value in the debug field object
@@ -18976,10 +19534,11 @@ impl<'a> IrGenerator<'a> {
     let bare_unit = Self::bare_unit_text(unit);
     match ty {
       IrType::Struct { name } if name == "text" => {
+        let content = self.call_format_text_value(value);
         let text = if quote_text {
-          self.format_quoted_text_copy(value)
+          self.format_quoted_text_copy(content)
         } else {
-          self.builder.copy_text(value)
+          content
         };
         let text = self.as_text_value(text);
         if include_types {
@@ -18989,21 +19548,60 @@ impl<'a> IrGenerator<'a> {
         }
       }
       IrType::Struct { name } if name == "binary" => {
-        let label = self.format_binary_placeholder(value);
-        if include_types {
-          self.wrap_debug_value(label, "binary", &bare_unit)
+        let content = self.call_format_binary_value(value);
+        let text = if quote_text || include_types {
+          self.quote_text_unless_summary(content)
         } else {
-          label
+          content
+        };
+        let text = self.as_text_value(text);
+        if include_types {
+          self.wrap_debug_value(text, "binary", &bare_unit)
+        } else {
+          text
+        }
+      }
+      IrType::Byte => {
+        let content = self.call_format_byte(value);
+        let text = if quote_text || include_types {
+          self.quote_plain_text(content)
+        } else {
+          content
+        };
+        if include_types {
+          self.wrap_debug_value(text, "byte", &bare_unit)
+        } else {
+          text
+        }
+      }
+      IrType::Ptr(inner) if matches!(inner.as_ref(), IrType::Struct { name } if name == "text") => {
+        let loaded = self.builder.load(value, IrType::struct_ref("text"));
+        self.format_value_piece(
+          loaded,
+          &IrType::struct_ref("text"),
+          unit,
+          include_types,
+          quote_text,
+        )
+      }
+      IrType::Ptr(_) => {
+        let content = self.call_format_pointer(value);
+        let text = if quote_text || include_types {
+          self.quote_plain_text(content)
+        } else {
+          content
+        };
+        if include_types {
+          self.wrap_debug_value(text, "pointer", &bare_unit)
+        } else {
+          text
         }
       }
       IrType::Struct { name } if self.enum_types.contains(name) || name.contains("__") => {
         let enum_alloc = self.builder.alloca(ty.clone());
         self.builder.store(value, enum_alloc);
         let dispatch_name = format!("__lale_enum_fmt_{}", name);
-        let formatted =
-          self
-            .builder
-            .call_named(&dispatch_name, vec![enum_alloc], IrType::struct_ref("text"));
+        let formatted = self.enum_format_call(&dispatch_name, enum_alloc);
         if include_types {
           self.wrap_debug_value(formatted, &self.ir_type_to_type_name_string(ty), &bare_unit)
         } else {
@@ -19061,7 +19659,40 @@ impl<'a> IrGenerator<'a> {
         self.builder.store(inner_text, result);
         self.builder.br(done);
         self.builder.position_at(absent_block);
-        let absent = self.builder.const_string("nothing");
+        let saved_spec = self.format_spec;
+        if !Self::ir_type_accepts_limit(inner) {
+          let mut masked = saved_spec;
+          match masked.flags {
+            FormatFlagsIr::Const(flags) => {
+              masked.flags = FormatFlagsIr::Const(flags & !HAS_LIMIT_BIT);
+              masked.limit = None;
+            }
+            FormatFlagsIr::Value(flags) => {
+              let mask = self
+                .builder
+                .const_uint(IrType::U32, (!HAS_LIMIT_BIT) as u64);
+              masked.flags = FormatFlagsIr::Value(self.builder.bit_and(flags, mask, IrType::U32));
+            }
+          }
+          self.format_spec = masked;
+        }
+        // The absent text `nothing` is not a binary representation: clear the
+        // summary marker so its default alignment is text's left alignment.
+        let mut absent_spec = self.format_spec;
+        match absent_spec.flags {
+          FormatFlagsIr::Const(flags) => {
+            absent_spec.flags = FormatFlagsIr::Const(flags & !SUMMARY_BIT);
+          }
+          FormatFlagsIr::Value(flags) => {
+            let mask = self.builder.const_uint(IrType::U32, (!SUMMARY_BIT) as u64);
+            absent_spec.flags =
+              FormatFlagsIr::Value(self.builder.bit_and(flags, mask, IrType::U32));
+          }
+        }
+        self.format_spec = absent_spec;
+        let absent_const = self.builder.const_string("nothing");
+        let absent = self.call_format_text_value(absent_const);
+        self.format_spec = saved_spec;
         self.builder.store(absent, result);
         self.builder.br(done);
         self.builder.position_at(done);
@@ -19183,9 +19814,8 @@ impl<'a> IrGenerator<'a> {
     if key_is_text {
       let quote_open = self.builder.const_string("\"");
       self.concat_into(accumulator, quote_open);
-      let key_copy = self.builder.copy_text(key);
-      let key_copy = self.as_text_value(key_copy);
-      self.concat_into(accumulator, key_copy);
+      let escaped_key = self.escape_text_field_value(key);
+      self.concat_into(accumulator, escaped_key);
       let key_close = self.builder.const_string("\": ");
       self.concat_into(accumulator, key_close);
     } else {
@@ -19301,55 +19931,26 @@ impl<'a> IrGenerator<'a> {
     include_types: bool,
   ) -> ValueId {
     match value_type {
-      IrType::Struct { name } if name == "text" => {
-        let alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(value, alloc);
-        alloc
-      }
-      IrType::Struct { name } if name == "binary" => self.format_binary_placeholder(value),
+      IrType::Struct { name } if name == "text" => self.call_format_text_value(value),
+      IrType::Struct { name } if name == "binary" => self.call_format_binary_value(value),
       IrType::Lexicon { key, value: inner } => {
         let container = self.lexicon_container_pointer(value, value_type);
         self.format_lexicon_value(container, key, inner, "", include_types)
       }
       IrType::Optional(_) => self.format_value_piece(value, value_type, "", include_types, false),
-      IrType::Ptr(_) => value,
+      IrType::Ptr(inner) if matches!(inner.as_ref(), IrType::Struct { name } if name == "text") => {
+        let loaded = self.builder.load(value, IrType::struct_ref("text"));
+        self.call_format_text_value(loaded)
+      }
+      IrType::Ptr(_) => self.call_format_pointer(value),
       IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 => {
-        let text_val = self.call_int_to_str(value, value_type, false);
-        let alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(text_val, alloc);
-        alloc
+        self.call_format_int(value, value_type)
       }
       IrType::U8 | IrType::U16 | IrType::U32 | IrType::U64 => {
-        let text_val = self.call_int_to_str(value, value_type, true);
-        let alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(text_val, alloc);
-        alloc
+        self.call_format_int(value, value_type)
       }
-      IrType::F16 | IrType::F32 | IrType::F64 => {
-        let f64_val = if *value_type == IrType::F64 {
-          value
-        } else {
-          self.builder.fp_ext(value, IrType::F64)
-        };
-        let text_val = self.builder.call_named(
-          "__lale_f64_to_str_f64",
-          vec![f64_val],
-          IrType::struct_ref("text"),
-        );
-        let alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(text_val, alloc);
-        alloc
-      }
-      IrType::Bool => {
-        let text_val = self.builder.call_named(
-          "__lale_bool_to_str_bool",
-          vec![value],
-          IrType::struct_ref("text"),
-        );
-        let alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(text_val, alloc);
-        alloc
-      }
+      IrType::F16 | IrType::F32 | IrType::F64 => self.call_format_float(value, value_type),
+      IrType::Bool => self.call_format_bool(value),
       // A fixed array's value form is flat and in-register, so it is rendered by
       // extracting each element rather than through a pointer
       // (LDP-0003 §3.2.1).
@@ -19376,35 +19977,14 @@ impl<'a> IrGenerator<'a> {
         self.builder.store(text, alloc);
         alloc
       }
-      IrType::Char => {
-        let i32_val = self.builder.bitcast(value, IrType::I32);
-        let text_val = self.builder.call_named(
-          "__lale_char_to_str_char",
-          vec![i32_val],
-          IrType::struct_ref("text"),
-        );
-        let alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(text_val, alloc);
-        alloc
-      }
-      IrType::Byte => {
-        let text_val = self.builder.call_named(
-          "__lale_byte_to_str_byte",
-          vec![value],
-          IrType::struct_ref("text"),
-        );
-        let alloc = self.builder.alloca(IrType::struct_ref("text"));
-        self.builder.store(text_val, alloc);
-        alloc
-      }
+      IrType::Char => self.call_format_char(value, value_type),
+      IrType::Byte => self.call_format_byte(value),
       IrType::Struct { name } if self.enum_types.contains(name) => {
         // Enum value — call the enum formatter (returns text by value).
         let enum_alloc = self.builder.alloca(value_type.clone());
         self.builder.store(value, enum_alloc);
         let dispatch_name = format!("__lale_enum_fmt_{}", name);
-        self
-          .builder
-          .call_named(&dispatch_name, vec![enum_alloc], IrType::struct_ref("text"))
+        self.enum_format_call(&dispatch_name, enum_alloc)
       }
       // A reference renders as its target. An enum variant field may hold a
       // reference, and the variant formatter passes the field type here

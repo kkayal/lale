@@ -276,6 +276,9 @@ check()
       reached_success = true;
       break;
     }
+    if stderr.contains("allocation failed while formatting a value") {
+      continue;
+    }
     let leaks = heap_leak_count(&stderr);
     if stderr.contains("lexicon literal construction failed") {
       assert_eq!(
@@ -439,6 +442,9 @@ check()
       }
       continue;
     }
+    if stderr.contains("allocation failed while formatting a value") {
+      continue;
+    }
     let leaks = heap_leak_count(&stderr);
     if stderr.contains("lexicon literal construction failed") {
       assert_eq!(
@@ -500,6 +506,9 @@ check()
       reached_success = true;
       break;
     }
+    if stderr.contains("allocation failed while formatting a value") {
+      continue;
+    }
     assert!(
       stderr.contains("lexicon literal construction failed"),
       "allocation {index} aborted for an unexpected reason: {stderr}"
@@ -548,6 +557,9 @@ check()
       assert_eq!(heap_leak_count(&stderr), 0, "stderr: {stderr}");
       reached_success = true;
       break;
+    }
+    if stderr.contains("allocation failed while formatting a value") {
+      continue;
     }
     let leaks = heap_leak_count(&stderr);
     if stderr.contains("lexicon literal construction failed") {

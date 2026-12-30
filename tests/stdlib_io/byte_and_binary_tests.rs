@@ -61,14 +61,14 @@ fn test_write_explicitly_typed_integer_succeeds() {
 fn test_byte_hex_literal_and_display() {
   let (stdout, stderr, success) = run_lale("var a as byte = 0x[50]\nwrite a\n");
   assert!(success, "byte literal should compile: {stderr}");
-  assert_eq!(stdout, "0x50\n");
+  assert_eq!(stdout, "50\n");
 }
 
 #[test]
 fn test_byte_display_two_digits_uppercase() {
   let (stdout, stderr, success) = run_lale("write 0x[0A]\n");
   assert!(success, "byte display should compile: {stderr}");
-  assert_eq!(stdout, "0x0A\n");
+  assert_eq!(stdout, "0A\n");
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn test_byte_bitwise_and_invert() {
   let (stdout, stderr, success) =
     run_lale("var a as byte = 0x[0F]\nvar b as byte = 0x[00]\nb = invert a\nwrite b\n");
   assert!(success, "byte bitwise should compile: {stderr}");
-  assert_eq!(stdout, "0xF0\n");
+  assert_eq!(stdout, "F0\n");
 }
 
 #[test]
@@ -129,7 +129,7 @@ fn test_byte_to_u8_and_back() {
     "var a as byte = 0x[50]\nvar n as u8 = a as u8\nvar b as byte = n as byte\nwrite n\nwrite b\n",
   );
   assert!(success, "byte conversions should compile: {stderr}");
-  assert_eq!(stdout, "80\n0x50\n");
+  assert_eq!(stdout, "80\n50\n");
 }
 
 // ── integer bitwise operators (and/or/xor) ───────────────────────

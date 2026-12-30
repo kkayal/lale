@@ -41,7 +41,7 @@ write x
         "#;
     let ir = get_ir(code);
     assert!(
-      ir.contains("call @__lale_f64_to_str_f64"),
+      ir.contains("call @__lale_format_f64"),
       "IR should contain __lale_f64_to_str call for float write"
     );
     assert!(
@@ -58,7 +58,7 @@ write x
         "#;
     let ir = get_ir(code);
     assert!(
-      ir.contains("call @__lale_i64_to_str_i64"),
+      ir.contains("call @__lale_format_i64"),
       "IR should contain __lale_i64_to_str call for i64 write"
     );
     assert!(
@@ -75,7 +75,7 @@ write x
         "#;
     let ir = get_ir(code);
     assert!(
-      ir.contains("call @__lale_u64_to_str_u64"),
+      ir.contains("call @__lale_format_u64"),
       "IR should contain __lale_u64_to_str call for u64 write"
     );
     assert!(
@@ -92,7 +92,7 @@ write x
         "#;
     let ir = get_ir(code);
     assert!(
-      ir.contains("call @__lale_bool_to_str_bool"),
+      ir.contains("call @__lale_format_bool"),
       "IR should contain __lale_bool_to_str call for bool write"
     );
     assert!(
@@ -118,15 +118,15 @@ write x
       let main_end = rest.find("\n}\n").map(|i| i + 2).unwrap_or(rest.len());
       let main_body = &rest[..main_end];
       assert!(
-        !main_body.contains("call @__lale_i64_to_str_i64"),
+        !main_body.contains("call @__lale_format_i64"),
         "Should not convert string to i64_to_str"
       );
       assert!(
-        !main_body.contains("call @__lale_u64_to_str_u64"),
+        !main_body.contains("call @__lale_format_u64"),
         "Should not convert string to u64_to_str"
       );
       assert!(
-        !main_body.contains("call @__lale_f64_to_str_f64"),
+        !main_body.contains("call @__lale_format_f64"),
         "Should not convert string to f64_to_str"
       );
     }
@@ -145,7 +145,7 @@ write result
         "#;
     let ir = get_ir(code);
     assert!(
-      ir.contains("call @__lale_f64_to_str_f64"),
+      ir.contains("call @__lale_format_f64"),
       "Should convert f64 function result to string"
     );
     assert!(
@@ -162,7 +162,7 @@ warn x
         "#;
     let ir = get_ir(code);
     assert!(
-      ir.contains("call @__lale_i64_to_str_i64"),
+      ir.contains("call @__lale_format_i64"),
       "IR should contain __lale_i64_to_str call for warn"
     );
     assert!(

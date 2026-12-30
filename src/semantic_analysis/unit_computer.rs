@@ -153,7 +153,13 @@ impl<'a> UnitComputer<'a> {
       Expr::Exists(_) => ExprUnit::Unitless,
       Expr::CompilerConst(_) => ExprUnit::Unitless,
       Expr::Grouped(inner) => self.expr_unit(inner),
-      Expr::Conversion(conv) => self.expr_unit(&conv.operand),
+      Expr::Conversion(conv) => {
+        if TypeInference::type_name_to_string(&conv.target_type) == "text" {
+          ExprUnit::Unitless
+        } else {
+          self.expr_unit(&conv.operand)
+        }
+      }
       Expr::HasValue(_) => ExprUnit::Unitless,
       Expr::HasNoValue(_) => ExprUnit::Unitless,
       Expr::NothingExpr => ExprUnit::Unitless,
@@ -704,7 +710,13 @@ impl<'a> UnitComputer<'a> {
       Expr::Exists(_) => ExprUnit::Unitless,
       Expr::CompilerConst(_) => ExprUnit::Unitless,
       Expr::Grouped(inner) => self.expr_unit_with_substitution(inner, param_map),
-      Expr::Conversion(conv) => self.expr_unit_with_substitution(&conv.operand, param_map),
+      Expr::Conversion(conv) => {
+        if TypeInference::type_name_to_string(&conv.target_type) == "text" {
+          ExprUnit::Unitless
+        } else {
+          self.expr_unit_with_substitution(&conv.operand, param_map)
+        }
+      }
       Expr::HasValue(_) => ExprUnit::Unitless,
       Expr::HasNoValue(_) => ExprUnit::Unitless,
       Expr::NothingExpr => ExprUnit::Unitless,

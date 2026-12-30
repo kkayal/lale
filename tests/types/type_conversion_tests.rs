@@ -674,12 +674,10 @@ write result
 mod char_to_str_tests {
   use super::*;
 
-  // NOTE: char_to_str currently outputs the codepoint as an integer, not the character.
-  // This is a known limitation. 'A' -> 65, '7' -> 55, '@' -> 64, 'π' -> 960
+  // LDP-0014: `char` renders as the character itself, not its codepoint.
 
   #[test]
   fn test_char_simple() {
-    // char outputs codepoint number, 'A' = 65
     let code = r#"
 var c as char = 'A'
 write c
@@ -687,15 +685,14 @@ write c
     let result = run_interpreter(code);
     assert!(result.is_ok(), "Failed: {:?}", result);
     assert!(
-      result.as_ref().unwrap().contains("65"),
-      "Expected '65' (codepoint for 'A'), got: {}",
+      result.as_ref().unwrap().contains('A'),
+      "Expected 'A', got: {}",
       result.unwrap()
     );
   }
 
   #[test]
   fn test_char_digit() {
-    // '7' has codepoint 55
     let code = r#"
 var c as char = '7'
 write c
@@ -703,15 +700,14 @@ write c
     let result = run_interpreter(code);
     assert!(result.is_ok(), "Failed: {:?}", result);
     assert!(
-      result.as_ref().unwrap().contains("55"),
-      "Expected '55' (codepoint for '7'), got: {}",
+      result.as_ref().unwrap().contains('7'),
+      "Expected '7', got: {}",
       result.unwrap()
     );
   }
 
   #[test]
   fn test_char_symbol() {
-    // '@' has codepoint 64
     let code = r#"
 var c as char = '@'
 write c
@@ -719,15 +715,14 @@ write c
     let result = run_interpreter(code);
     assert!(result.is_ok(), "Failed: {:?}", result);
     assert!(
-      result.as_ref().unwrap().contains("64"),
-      "Expected '64' (codepoint for '@'), got: {}",
+      result.as_ref().unwrap().contains('@'),
+      "Expected '@', got: {}",
       result.unwrap()
     );
   }
 
   #[test]
   fn test_char_embedding() {
-    // char in embedding also shows codepoint, 'A' = 65
     let code = r#"
 var grade as char = 'A'
 write "Grade: {grade}"
@@ -735,15 +730,14 @@ write "Grade: {grade}"
     let result = run_interpreter(code);
     assert!(result.is_ok(), "Failed: {:?}", result);
     assert!(
-      result.as_ref().unwrap().contains("Grade: 65"),
-      "Expected 'Grade: 65' (codepoint), got: {}",
+      result.as_ref().unwrap().contains("Grade: A"),
+      "Expected 'Grade: A', got: {}",
       result.unwrap()
     );
   }
 
   #[test]
   fn test_char_unicode() {
-    // 'π' has codepoint 960
     let code = r#"
 var c as char = 'π'
 write c
@@ -751,8 +745,8 @@ write c
     let result = run_interpreter(code);
     assert!(result.is_ok(), "Failed: {:?}", result);
     assert!(
-      result.as_ref().unwrap().contains("960"),
-      "Expected '960' (codepoint for 'π'), got: {}",
+      result.as_ref().unwrap().contains('π'),
+      "Expected 'π', got: {}",
       result.unwrap()
     );
   }

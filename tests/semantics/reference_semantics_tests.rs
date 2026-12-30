@@ -174,7 +174,7 @@ fn f() returns nothing
   write value at rf
   write value at rby
   write value at rch
-  write value at rp
+  debug value at rp
   write rt
   write rbin.bytes
   write rx[1]

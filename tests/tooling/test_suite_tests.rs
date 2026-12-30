@@ -1314,7 +1314,7 @@ fn test_lale_test_filter_skipped_case_leak_not_reported() {
 test suite S
     test case Leaky
         var p as pointer = allocate(64 as u64)
-        write p
+        debug p
     end test case
     test case Clean
         write "CLEAN"
@@ -1336,7 +1336,7 @@ fn test_lale_test_leak_fails_test_run() {
 test suite S
     test case Leaky
         var p as pointer = allocate(64 as u64)
-        write p
+        debug p
     end test case
 end test suite
 "#;

@@ -275,13 +275,13 @@ fn check() returns nothing
     var same as binary = copy of b
     var other as binary = binary(__lale_malloc(2 as u64), 2 as u64)
     var a = Attachment(b, 1)
-    write a
-    write a
+    write a format summary
+    write a format summary
     var xs as array of binary = [b, same, other]
-    write xs
+    write xs format summary
     var t as lexicon of text to binary = {"x": b, "y": same, "z": other}
-    write t
-    debug a
+    write t format summary
+    debug a format summary
 end fn
 
 check()

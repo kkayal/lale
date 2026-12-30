@@ -174,7 +174,10 @@ The following items must be resolved before Lale 1.0.0.
 
    #### Status
 
-   🔴 Not started — syntax deferred, design discussion open. **1.0.0-relevant:** the logger's fixed-6-decimal uptime column (§1.0.0-Blocking item 4) depends on it.
+   ✅ Implemented by LDP-0014 (output formatting). The `format` clause, `as text`
+   conversion, and interpreter/runtime formatting contract are in place. The
+   remaining T-002 work is the AOT backend and parity verification; the logger's
+   fixed-6-decimal uptime column can now use `places 6`.
 
    #### Background
 
@@ -2279,7 +2282,7 @@ conversion: 9 as Outer`. The value is a plain `i32` literal, and the
     - Use **bare unit text in all output**: `"unit": "s"`, `in s`, and `#unit of` returns `s` (Option A). Angle brackets remain only in source syntax (`f64 in <s>`, `0.05 <s>`).
     - Fix `generate_struct_json` to emit single-brace field objects as documented: `{"Sample": {"t": {"value": 0.05}, ...}}`.
     - In `write`/embedded output, struct fields print their bare value (`"field": value`), not a `{"value": ...}` wrapper; the wrapper remains in `debug`, where it carries `type`/`unit`.
-    - Binary values anywhere in formatted output (struct fields, enum payloads, arrays, future lexicon keys/values) print as a typed placeholder `binary object 1 (4 bytes)` — never the internal `ptr`/`bytes` descriptor and never raw bytes. Numbering is per printed value in first-encounter order (deterministic for insertion order); equal binary contents share a label under content-based dedup, and the label is unquoted so a text value `"binary object 1"` remains distinguishable.
+    - Binary values anywhere in formatted output (struct fields, enum payloads, arrays, future lexicon keys/values) print as a typed placeholder `binary object 1 (4 bytes)` — never the internal `ptr`/`bytes` descriptor and never raw bytes. Numbering is per printed value in first-encounter order (deterministic for insertion order); equal binary contents share a label under content-based dedup, and the label is unquoted so a text value `"binary object 1"` remains distinguishable. **Superseded by LDP-0014 (rev 21):** the default binary representation is now uppercase hex (quoted in composites); the placeholder remains available through `format summary`.
 
     #### Work
     - Normalize unit text to the bare form for output paths; keep/display `<...>` only when rendering source-syntax units.
