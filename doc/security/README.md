@@ -1,8 +1,10 @@
 # Lale Compiler — Security Audit
 
-**Audit date**: 2026-09-22
-**Compiler version**: 0.1.0 (audited); `Cargo.toml` is now 0.2.0
-**Status**: Initial audit — completed with limitations (see "Limitations")
+**Audit date**: 2026-12-30 (release-boundary re-audit; initial audit 2026-09-22)
+**Compiler version**: 0.4.0 (audited)
+**Status**: Re-audit completed — one dependency advisory warning recorded; output
+formatting (LDP-0014) reviewed with no new findings; limitations remain (see
+"Limitations")
 
 This document records a security review of the Lale compiler and its reference
 interpreter. It is a living document: re-audit at each release boundary, and
@@ -57,44 +59,64 @@ Attack surfaces considered:
 
 ## 3. Summary
 
-| Severity | Count | Result                  |
-| -------- | ----- | ----------------------- |
-| Critical | 0     | —                       |
-| High     | 0     | —                       |
-| Medium   | 1     | §4.2                    |
-| Low      | 3     | §4.4–4.6                |
-| Info     | —     | Positive controls in §5 |
+| Severity | Count | Result                                         |
+| -------- | ----- | ---------------------------------------------- |
+| Critical | 0     | —                                              |
+| High     | 0     | —                                              |
+| Medium   | 1     | §4.2                                           |
+| Low      | 2     | §4.5, §4.6 (by design)                         |
+| Warning  | 1     | §4.1 dependency advisory (not a vulnerability) |
+| Info     | —     | Positive controls in §5                        |
 
-No critical or high-severity issues were found. The dependency vulnerability
-scan (§4.1) completed with **no known vulnerabilities**; the remaining findings
-are one Medium and three Low issues described below.
+No critical or high-severity issues were found. The dependency scan (§4.1)
+found **no known vulnerabilities**, but recorded one `unsound` advisory warning
+in a transitive dependency. The §4.4 silent-read finding is resolved; the
+remaining findings are one Medium and two Low issues described below.
 
 ## 4. Findings
 
-### 4.1 Dependency vulnerabilities — none found (resolved)
+### 4.1 Dependency vulnerabilities — no vulnerabilities; one advisory warning
 
 **Location**: project dependencies (`Cargo.toml`, `Cargo.lock`).
 
-`cargo audit` was run against the RustSec advisory database (1261 advisories
-loaded) and scanned all 164 crate dependencies in `Cargo.lock`. It reported
-**no known vulnerabilities**, exiting with status 0:
+At the 0.4.0 re-audit, `cargo audit` used the local RustSec advisory database
+(1352 advisories loaded, `--no-fetch --stale` because the environment had no
+network access) and scanned all 166 crate dependencies in `Cargo.lock`. It
+reported no known vulnerabilities, but one allowed `unsound` warning:
 
 ```text
-Loaded 1261 security advisories
-Scanning Cargo.lock for vulnerabilities (164 crate dependencies)
+Crate:     tokio
+Version:   1.50.0
+Warning:   unsound
+Title:     `AsyncFd::new` and related constructors violate I/O safety
+Date:      2026-10-13
+ID:        RUSTSEC-2026-0386
+Dependency tree:
+tokio 1.50.0
+├── tower-lsp 0.20.0
+│   └── lale-lsp 0.1.0
+├── tokio-util 0.7.19
+│   └── tower-lsp 0.20.0
+└── lale-lsp 0.1.0
 ```
 
-**Impact**: None — no known-vulnerable dependencies are present at the time of
-writing.
+**Impact**: The advisory concerns `AsyncFd::new` and related constructors. The
+repository contains no `AsyncFd` usage; the dependency reaches the project only
+through `tower-lsp` and the LSP runtime. No known vulnerability is present, but
+the advisory should be cleared when an updated compatible `tokio`/`tower-lsp`
+release is available.
 
 **Recommendation**: Keep `cargo audit` wired into `cargo make security-check`
-and CI so this is re-checked on every change. Any future advisory is
-release-blocking.
+and CI, upgrade the resolved `tokio` dependency when patched, and treat any
+future vulnerability (not merely an allowed warning) as release-blocking.
+
+The initial 0.1.0 audit reported no vulnerabilities at that time; the earlier
+1261-advisory/164-dependency output in the audit history described that run.
 
 ### 4.2 Unbounded allocation from program-controlled sizes — Medium
 
 **Location**: `src/interpreter.rs`, `call_extern`, the `read` handler
-(approximately line 1263).
+(approximately lines 2667–2691).
 
 The `read` extern allocates a buffer whose size comes directly from the Lale
 program:
@@ -139,27 +161,21 @@ Two related concerns remain, and neither is a current finding:
 - An AOT backend must materialise values in canonical little-endian; tracked as
   [T-014] in `doc/TODO.md`.
 
-### 4.4 Silent error swallowing in the FFI `read` handler — Low
+### 4.4 Silent error swallowing in the FFI `read` handler — resolved
 
 **Location**: `src/interpreter.rs`, `call_extern`, `read` handler.
 
-Reads store each byte with the error discarded:
+Reads now propagate each byte store through `?`; a destination region smaller
+than the requested count returns the normal runtime error instead of silently
+dropping bytes. The read error result remains `-1` for OS read failures.
 
-```rust
-let _ = mem.store(buf_base + buf_off + i as i64, Value::Int(b as i64));
-```
+**Impact**: Previously data could be silently lost; no longer applies.
 
-If the destination region is smaller than the requested count, the failing
-stores are silently dropped rather than reported.
-
-**Impact**: Data is silently lost; no error is surfaced to the program or user.
-
-**Recommendation**: Propagate the store result (return an error, or at minimum
-log it), consistent with the project's "no silent error acceptance" policy.
+**Recommendation**: None; keep the error propagation covered by the I/O tests.
 
 ### 4.5 Out-of-bounds reads silently truncate — Low
 
-**Location**: `src/interpreter.rs`, `mem_read_bytes` (≈ line 833).
+**Location**: `src/interpreter.rs`, `mem_read_bytes` (≈ line 2122).
 
 `mem_read_bytes` reads `count` bytes with `filter_map` over `read_byte`, so an
 out-of-bounds read simply produces fewer bytes than requested:
@@ -193,6 +209,33 @@ undefined behavior for the program, exactly as documented.
 (it is, in `doc/ARCHITECTURE.md` §4.5.5 and the pointer-arithmetic section of
 `doc/lale.md`).
 
+### 4.7 Output formatting (LDP-0014) — no findings
+
+**Location**: `src/output_format.rs`, formatting hooks in
+`src/interpreter.rs`, semantic validation in `src/semantic_analysis/analyzer.rs`,
+and IR generation in `src/ir_gen.rs`.
+
+The 0.4.0 release-boundary re-audit reviewed the new formatting feature:
+
+- Format specifications are source syntax validated at compile time; there is
+  no runtime format-string parser or format-string injection path.
+- Formatting output is bounded by a 16 MiB text limit, and invalid computed
+  parameters (`group 0`, `significant 0`), allocation failures, and malformed
+  packed specs fail through normal runtime errors rather than silent clamping.
+- Text/binary field escaping quotes, backslashes, and control characters in
+  composite output; output is explicitly documented as human-readable,
+  JSON-shaped, and not a serialization format.
+- Pointer addresses are renderable only through `debug`, which is omitted from
+  release builds; non-debug pointer formatting is a compile-time error whose
+  diagnostic suggests the debug alternative. This limits address disclosure
+  (ASLR weakening) to development diagnostics.
+- Numeric formatting is locale-independent and exact-binary rounding avoids
+  precision-dependent output drift.
+
+**Impact**: No new security finding. The deliberate pointer-formatting policy is
+recorded in `doc/lale.md` and LDP-0014; debug logs containing addresses should
+still be treated as potentially sensitive.
+
 ## 5. Security controls already in place
 
 The project already applies several strong controls, which this audit verified:
@@ -201,9 +244,10 @@ The project already applies several strong controls, which this audit verified:
   clean. The crates deny `clippy::unwrap_used` and `clippy::expect_used` in
   non-test code, forcing explicit error handling instead of panics.
 - **Silent-error scanner** — `cargo run --bin lale-validate` reports
-  **0 HIGH, 11 MEDIUM, 157 LOW** silent-fallback patterns. The HIGH count (the
-  class most likely to hide a security-relevant fallback) is zero, and the
-  MEDIUM/LOW counts are tracked so they must not increase.
+  **0 HIGH, 1 MEDIUM, 155 LOW** silent-fallback patterns at 0.4.0. The HIGH count
+  (the class most likely to hide a security-relevant fallback) is zero; the
+  single MEDIUM is the warning printer, not a fallback, and the LOW count is
+  tracked so it must not increase.
 - **Compile-time numeric checking** — integer overflow/underflow on constant
   operands is rejected at compile time, and non-constant arithmetic uses checked
   operations (`CheckedAdd`/`CheckedMul`) that trap rather than wrap.
@@ -212,10 +256,14 @@ The project already applies several strong controls, which this audit verified:
 - **Memory-region overlap detection** — the interpreter warns when a store
   matches multiple overlapping regions rather than silently using the first.
 - **Concentrated, documented `unsafe`** — the `unsafe` Rust is confined almost
-  entirely to `src/interpreter.rs` and falls into two justified categories:
-  (a) the FFI boundary (copying strings to/from the real heap for the single
-  libc call, `puts`), and (b) the raw-bytes bridge in §4.3. The interpreter is
-  single-threaded, so the `unsafe impl Send` on the allocation log is sound.
+  entirely to `src/interpreter.rs` and falls into justified categories:
+  (a) the FFI boundary (copying strings to/from the real heap for libc calls),
+  and (b) allocation/log bookkeeping. The former raw-bytes serialisation bridge
+  was removed (§4.3). The interpreter is single-threaded, so the `unsafe impl
+Send` on the allocation log is sound.
+- **Output formatting controls** — compile-time format clauses, bounded output,
+  checked allocation failures, atomic statement output, and debug-only pointer
+  rendering (see §4.7).
 
 ## 6. Limitations
 
@@ -232,6 +280,8 @@ This audit has known gaps that should be closed in future passes:
 ## 7. Recommended follow-ups
 
 1. Bound the FFI `read` buffer size (§4.2).
-2. Replace the silent error swallowing in §4.4 and the silent truncation in §4.5.
-3. Run the interpreter under Miri or an address sanitizer to validate the
+2. Replace the silent truncation in §4.5. The §4.4 silent error swallowing is
+   resolved.
+3. Upgrade `tokio` when a compatible release clears RUSTSEC-2026-0386 (§4.1).
+4. Run the interpreter under Miri or an address sanitizer to validate the
    `unsafe` code, and add parser fuzzing.

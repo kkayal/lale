@@ -2036,7 +2036,9 @@ fn descriptor_bytes(value: &Value, mem: &MemoryManager) -> Result<Vec<u8>, Box<d
       let len = match &fields[1] {
         Value::Int(i) => (*i).max(0) as usize,
         Value::Uint(u) => *u as usize,
-        _ => 0,
+        other => {
+          return Err(format!("descriptor_bytes: invalid length field {other:?}").into());
+        }
       };
       match &fields[0] {
         Value::String(s) => {
@@ -2554,7 +2556,7 @@ fn call_extern(
       let significant = get_uint_arg(args, 4, values, 0) as u32;
       let limit = get_uint_arg(args, 5, values, 0) as u32;
       let group = get_uint_arg(args, 6, values, 0) as u32;
-      let opts = FormatOptions::from_packed(flags, width, places, significant, limit, group);
+      let opts = FormatOptions::from_packed(flags, width, places, significant, limit, group)?;
       let rendered = match name {
         "__lale_format_i64" => format_signed(get_int_arg(args, 0, values, 0), &opts)?,
         "__lale_format_u64" => format_unsigned(get_uint_arg(args, 0, values, 0), &opts)?,
@@ -2602,7 +2604,7 @@ fn call_extern(
       let significant = get_uint_arg(args, 4, values, 0) as u32;
       let limit = get_uint_arg(args, 5, values, 0) as u32;
       let group = get_uint_arg(args, 6, values, 0) as u32;
-      let opts = FormatOptions::from_packed(flags, width, places, significant, limit, group);
+      let opts = FormatOptions::from_packed(flags, width, places, significant, limit, group)?;
       let value = args
         .first()
         .and_then(|id| values.get(id))
@@ -2620,7 +2622,7 @@ fn call_extern(
       let significant = get_uint_arg(args, 4, values, 0) as u32;
       let limit = get_uint_arg(args, 5, values, 0) as u32;
       let group = get_uint_arg(args, 6, values, 0) as u32;
-      let opts = FormatOptions::from_packed(flags, width, places, significant, limit, group);
+      let opts = FormatOptions::from_packed(flags, width, places, significant, limit, group)?;
       let value = args
         .first()
         .and_then(|id| values.get(id))

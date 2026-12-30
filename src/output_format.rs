@@ -101,6 +101,9 @@ impl Default for FormatOptions {
 
 impl FormatOptions {
   /// Decode the packed flags and the five parameter words.
+  ///
+  /// Reserved or malformed bit patterns are an internal ABI error; failing here
+  /// prevents a corrupt spec from silently changing the requested format.
   pub fn from_packed(
     flags: u32,
     width: u32,
@@ -108,27 +111,31 @@ impl FormatOptions {
     significant: u32,
     limit: u32,
     group: u32,
-  ) -> Self {
-    let kind = match (flags >> KIND_SHIFT) & KIND_MASK {
+  ) -> Result<Self, String> {
+    let kind_code = (flags >> KIND_SHIFT) & KIND_MASK;
+    let kind = match kind_code {
+      0 => FormatKind::Default,
       1 => FormatKind::Decimal,
       2 => FormatKind::Hexadecimal,
       3 => FormatKind::Octal,
       4 => FormatKind::Binary,
       5 => FormatKind::Scientific,
-      _ => FormatKind::Default,
+      other => return Err(format!("invalid packed format kind {other}")),
     };
     let align = match (flags >> ALIGN_SHIFT) & ALIGN_MASK {
+      0 => None,
       1 => Some(Alignment::Left),
       2 => Some(Alignment::Right),
       3 => Some(Alignment::Center),
-      _ => None,
+      other => return Err(format!("invalid packed alignment {other}")),
     };
     let sign = match (flags >> SIGN_SHIFT) & SIGN_MASK {
+      0 => SignMode::None,
       1 => SignMode::Plus,
       2 => SignMode::Space,
-      _ => SignMode::None,
+      other => return Err(format!("invalid packed sign mode {other}")),
     };
-    Self {
+    Ok(Self {
       kind,
       align,
       padding_zeros: flags & PADDING_ZEROS_BIT != 0,
@@ -140,7 +147,7 @@ impl FormatOptions {
       group: (flags & HAS_GROUP_BIT != 0).then_some(group),
       summary: flags & SUMMARY_BIT != 0,
       placeholder_align: flags & PLACEHOLDER_ALIGN_BIT != 0,
-    }
+    })
   }
 }
 
@@ -155,10 +162,13 @@ pub fn format_signed(value: i64, opts: &FormatOptions) -> Result<String, String>
   let negative = value < 0;
   let magnitude = value.unsigned_abs();
   let kind = match opts.kind {
+    FormatKind::Default | FormatKind::Decimal => FormatKind::Decimal,
     FormatKind::Hexadecimal => FormatKind::Hexadecimal,
     FormatKind::Octal => FormatKind::Octal,
     FormatKind::Binary => FormatKind::Binary,
-    _ => FormatKind::Decimal,
+    FormatKind::Scientific => {
+      return Err("`scientific` is not applicable to integer formatting".to_string());
+    }
   };
   let digits = render_integer_digits(magnitude, kind);
   let grouped = match opts.group {
@@ -175,10 +185,13 @@ pub fn format_unsigned(value: u64, opts: &FormatOptions) -> Result<String, Strin
     return Err("formatting width exceeds the supported limit".to_string());
   }
   let kind = match opts.kind {
+    FormatKind::Default | FormatKind::Decimal => FormatKind::Decimal,
     FormatKind::Hexadecimal => FormatKind::Hexadecimal,
     FormatKind::Octal => FormatKind::Octal,
     FormatKind::Binary => FormatKind::Binary,
-    _ => FormatKind::Decimal,
+    FormatKind::Scientific => {
+      return Err("`scientific` is not applicable to integer formatting".to_string());
+    }
   };
   let digits = render_integer_digits(value, kind);
   let grouped = match opts.group {
@@ -197,6 +210,12 @@ pub fn format_unsigned(value: u64, opts: &FormatOptions) -> Result<String, Strin
 
 /// Format a floating-point value.
 pub fn format_float(value: f64, opts: &FormatOptions) -> Result<String, String> {
+  match opts.kind {
+    FormatKind::Default | FormatKind::Decimal | FormatKind::Scientific => {}
+    FormatKind::Hexadecimal | FormatKind::Octal | FormatKind::Binary => {
+      return Err("integer format kind is not applicable to float formatting".to_string());
+    }
+  }
   check_group(opts)?;
   check_significant(opts)?;
   if check_width(opts)? {
@@ -420,7 +439,7 @@ fn render_integer_digits(value: u64, kind: FormatKind) -> String {
     FormatKind::Hexadecimal => format!("{value:X}"),
     FormatKind::Octal => format!("{value:o}"),
     FormatKind::Binary => format!("{value:b}"),
-    _ => format!("{value}"),
+    FormatKind::Default | FormatKind::Decimal | FormatKind::Scientific => format!("{value}"),
   }
 }
 
@@ -548,7 +567,10 @@ fn render_shortest_float(abs: f64, opts: &FormatOptions) -> Result<String, Strin
       check_output_len(&rendered)?;
       Ok(rendered)
     }
-    _ => render_legacy_shortest_float(abs),
+    FormatKind::Default => render_legacy_shortest_float(abs),
+    FormatKind::Hexadecimal | FormatKind::Octal | FormatKind::Binary => {
+      Err("integer format kind is not applicable to float formatting".to_string())
+    }
   }
 }
 
@@ -620,7 +642,10 @@ fn render_rounded_float(abs: f64, opts: &FormatOptions) -> Result<String, String
     let use_scientific = match opts.kind {
       FormatKind::Decimal => false,
       FormatKind::Scientific => true,
-      _ => !(-4..=15).contains(&e_res),
+      FormatKind::Default => !(-4..=15).contains(&e_res),
+      FormatKind::Hexadecimal | FormatKind::Octal | FormatKind::Binary => {
+        return Err("integer format kind is not applicable to float formatting".to_string());
+      }
     };
     if use_scientific {
       render_scientific_significant(&digits, e_res)

@@ -1,9 +1,9 @@
 # Silent Errors — Deep Audit
 
-- **Version:** 0.3.1
-- **Audit date:** 2026-12-28
+- **Version:** 0.4.0
+- **Audit date:** 2026-12-30
 - **Scope:** `src/` — patterns not caught by the `lale-validate` text-scanner.
-- **Complements:** `cargo run --bin lale-validate` (0 HIGH / 1 MEDIUM / 147 LOW).
+- **Complements:** `cargo run --bin lale-validate` (0 HIGH / 1 MEDIUM / 155 LOW).
 
 This audit targets the _semantic_ fallbacks that a text-scanner misses: silent
 default type fallbacks, `unwrap_or_default()` / `Default::default()` that hide
@@ -13,42 +13,90 @@ classified by the consequence of the silent fallthrough, not merely by the
 surface pattern. Several of the scanner's MEDIUM sites are reclassified below,
 so the two result sets overlap and must not be added together.
 
-The previous audit covered v0.2.0 (2026-11-21). Its findings and resolutions are
-preserved below as history; the v0.3.1 audit found that the v0.2.0 HIGH and all
-v0.2.0 MEDIUM fixes are still in place, while the three v0.2.0 LOW findings
-remain.
+The previous audit covered v0.3.1 (2026-12-28). Its findings and resolutions are
+preserved below as history. The v0.4.0 audit focused on the new output
+formatting code (LDP-0014): the runtime formatting module, packed-format-spec
+decoding, descriptor access, semantic validation helpers, and IR-generation
+fallbacks. All earlier fixes remain in place. Three new LOW defensive fallbacks
+were found and fixed in the same session; no HIGH or MEDIUM findings remain.
 
 ## Summary
 
 | Source                                           | HIGH | MEDIUM | LOW | Total |
 | ------------------------------------------------ | ---- | ------ | --- | ----- |
-| `lale-validate` text scanner (current, post-fix) | 0    | 1      | 147 | 148   |
+| `lale-validate` text scanner (current, post-fix) | 0    | 1      | 155 | 156   |
 | Deep audit at audit time (v0.2.0, historical)    | 1    | 8      | 3   | 12    |
 | Deep audit after v0.2.0 fixes (historical)       | 0    | 0      | 3   | 3     |
 | Deep audit at v0.3.1 audit time (before fixes)   | 0    | 9      | 16  | 25    |
-| Deep audit current (v0.3.1, after fixes)         | 0    | 0      | 0   | 0     |
+| Deep audit after v0.3.1 fixes (historical)       | 0    | 0      | 0   | 0     |
+| Deep audit at v0.4.0 audit time (before fixes)   | 0    | 0      | 3   | 3     |
+| Deep audit current (v0.4.0, after fixes)         | 0    | 0      | 0   | 0     |
 
 The scanner and deep-audit rows overlap and must not be added together. The
 single remaining scanner MEDIUM is `src/main.rs:868`, the compiler's warning
 printer — not a fallback. The current deep audit has no remaining findings: all
-v0.3.1 findings (and the three pre-existing v0.2.0 LOW findings) were fixed on
-2026-12-28. The descriptions in
+v0.4.0 LOW findings were fixed on 2026-12-30, and all earlier findings remain
+fixed. The descriptions in
+[Findings at v0.4.0](#findings-at-v040-2026-12-30) and
 [Findings at v0.3.1](#findings-at-v031-2026-12-28) are retained as history and
 their line numbers refer to the audit-time tree before those fixes.
 
 **Pattern counts across `src/`** (context only; not findings; greps include unit
 tests and comments where noted):
 
-| Pattern             | Occurrences                                         |
-| ------------------- | --------------------------------------------------- |
-| `unwrap_or_default` | 34                                                  |
-| `Default::default`  | 1                                                   |
-| `Err(_)`            | 42                                                  |
-| `let _ =`           | 35                                                  |
-| `.ok()`             | 0 calls (4 textual matches are comments/docs)       |
-| `todo!`             | 0                                                   |
-| `unimplemented!`    | 12                                                  |
-| `unreachable!`      | 39 calls (40 textual matches: 39 calls + 1 comment) |
+| Pattern             | Occurrences                                   |
+| ------------------- | --------------------------------------------- |
+| `unwrap_or_default` | 37                                            |
+| `Default::default`  | 1                                             |
+| `Err(_)`            | 45                                            |
+| `let _ =`           | 36                                            |
+| `.ok()`             | 0 calls (4 textual matches are comments/docs) |
+| `todo!`             | 0                                             |
+| `unimplemented!`    | 14                                            |
+| `unreachable!`      | 42                                            |
+
+## Findings at v0.4.0 (2026-12-30)
+
+**HIGH:** none. **MEDIUM:** none.
+
+### LOW
+
+#### L1. Packed formatting flags decoded reserved bit patterns as defaults
+
+`src/output_format.rs` `FormatOptions::from_packed` mapped an unknown format-kind
+code to `FormatKind::Default` and unknown alignment/sign codes to `None`/`None`.
+A corrupt or future flag word would therefore silently format with different
+layout instead of reporting an internal ABI error. **Resolution:** `from_packed`
+now returns `Result` and rejects reserved kind/alignment/sign codes; the three
+interpreter formatting hooks propagate the error through the normal runtime
+error path. **Severity: LOW.**
+
+#### L2. Unsupported format kinds silently fell back to decimal/default
+
+`format_signed` and `format_unsigned` mapped an unexpected format kind to
+`FormatKind::Decimal`, and `render_shortest_float` mapped unexpected kinds to
+the legacy default path. Semantic validation rejects such combinations, so these
+were defensive only, but a compiler bug would have silently changed output rather
+than failing. **Resolution:** the integer and float entry points now return an
+error for inapplicable kinds, and the internal kind matches are explicit.
+**Severity: LOW.**
+
+#### L3. Malformed descriptor length silently read as zero bytes
+
+`descriptor_bytes` in `src/interpreter.rs` mapped an unexpected descriptor length
+field type to `0`, producing empty formatted text from a malformed runtime
+descriptor. **Resolution:** it now returns an error naming the invalid length
+field; the pointer-field arm already failed explicitly. **Severity: LOW.**
+
+### v0.4.0 resolution summary (2026-12-30)
+
+All three findings (L1–L3) were fixed in the same session. The v0.4.0 changes
+also introduced 17 scanner LOW `unwrap_or` sites during development; they were
+reviewed and replaced with explicit `match`/default helpers, so the scanner
+returned to its v0.3.1 baseline of 0 HIGH / 1 MEDIUM / 155 LOW. Formatting
+resource rejections, allocation failures, invalid modifier values, and malformed
+descriptors all fail through normal errors; no new silent semantic fallback
+remains.
 
 ## Findings at v0.3.1 (2026-12-28)
 
@@ -676,34 +724,35 @@ These are LOUD by design and are listed only to show remaining incomplete work,
 ## Notes
 
 - **Previous findings:** all previous findings are resolved. The v0.2.0 HIGH
-  and eight v0.2.0 MEDIUM findings remained fixed during the v0.3.1 audit; the
-  three v0.2.0 LOW findings and all 9 v0.3.1 MEDIUM and 13 v0.3.1 LOW findings
-  were fixed on 2026-12-28 (see the v0.3.1 resolution summary above). The
-  historical descriptions and audit-time line numbers are retained.
+  and eight v0.2.0 MEDIUM findings remained fixed during the v0.3.1 and v0.4.0
+  audits; the three v0.2.0 LOW findings and all 9 v0.3.1 MEDIUM and 13 v0.3.1
+  LOW findings were fixed on 2026-12-28, and the three v0.4.0 LOW findings (L1–L3)
+  were fixed on 2026-12-30 (see the resolution summaries above). The historical
+  descriptions and audit-time line numbers are retained.
 - **Scanner counts (post-fix):** `lale-validate` reports 0 HIGH / 1 MEDIUM /
-  147 LOW. The single MEDIUM is `src/main.rs:868` (the warning printer), not a
-  fallback. LOW is 135 silent `unwrap_or` + 12 `let _ =`; the scanner classifies
-  the new `unwrap_or_else(|e| ice!(...))` guards as informational LOW, and the
-  T-011 type-persistence refactor merged the two bootstrap discards into one
-  (`15 → 12`).
+  155 LOW. The single MEDIUM is `src/main.rs:868` (the warning printer), not a
+  fallback. LOW is 143 silent `unwrap_or` + 12 `let _ =`; the scanner classifies
+  the `unwrap_or_else(|e| ice!(...))` guards as informational LOW.
 - **`.ok()`:** 0 calls. The four textual matches are scanner
   documentation/comments (`src/bin/validate.rs`) and the documented hex-parse
   `Option` spellings (`src/unit_analysis/mod.rs:105`,
-  `src/semantic_analysis/analyzer.rs:530`).
-- **`unwrap_or_default()` (34):** remaining occurrences were reviewed by
+  `src/semantic_analysis/analyzer.rs:537`).
+- **`unwrap_or_default()` (37):** remaining occurrences were reviewed by
   category: comment/doc-node content, fallback source locations, display column
   widths, path/label fallbacks, and genuinely optional lookups are benign. The
-  non-benign audit sites (M1, M8, M9 and LOW #8–#9, #14–#15) were replaced with
-  `Option` handling or `ice!`; no
+  v0.4.0 additions in the formatting/output paths are unit/label fallbacks; no
+  non-benign site remains. Earlier non-benign audit sites (M1, M8, M9 and LOW
+  #8–#9, #14–#15) were replaced with `Option` handling or `ice!`; no
   `get_all_symbol_tables().unwrap_or_default()` callers remain.
-- **`let _ =` (35; scanner flags 12):** dominated by IR-builder calls whose value
+- **`let _ =` (36; scanner flags 12):** dominated by IR-builder calls whose value
   is genuinely unused (`call_named("write", …)`), diagnostic writes, and
   documented best-effort database bootstrap/migrations. The interpreter `read`
   byte-store discards (LOW #10) now propagate errors.
-- **Wildcard arms:** 559 `_ =>` occurrences across `src/` (grep count, includes
+- **Wildcard arms:** 584 `_ =>` occurrences across `src/` (grep count, includes
   unit tests). They were triaged; the meaningful silent skips found by the
-  v0.3.1 audit were fixed. The rest are predicate contracts (`_ => None`,
-  `_ => false`) or “nothing to do” arms in destroy/clear/collect helpers.
+  v0.3.1 and v0.4.0 audits were fixed. The rest are predicate contracts
+  (`_ => None`, `_ => false`) or “nothing to do” arms in destroy/clear/collect
+  helpers.
 - **Database bootstrap/migrations:** `sqlite_symbol_management.rs` uses
   documented best-effort discards for idempotent schema migrations and
   type-field persistence; genuine migration failures are not distinguished from
@@ -717,10 +766,12 @@ These are LOUD by design and are listed only to show remaining incomplete work,
   opcodes, malformed constants, missing module headers, and trailing tokens. An
   unresolved `@name` remains `FuncRef::External` per the IR specification.
 - **`todo!`:** 0. Remaining incomplete work is expressed as `unimplemented!`
-  (12 visitor trait defaults) and `unreachable!` (39 defensive invariants).
+  (14 visitor trait defaults) and `unreachable!` (42 defensive invariants).
 - **v0.2.0 history:** the HIGH finding and all eight MEDIUM findings were fixed
   in the 2026-11-21 session; the scanner baseline then moved from
   0 HIGH / 11 MEDIUM / 139 LOW to 0 HIGH / 1 MEDIUM / 138 LOW. **v0.3.1
   history:** all 25 deep-audit findings were fixed on 2026-12-28; the post-fix
   scanner baseline is 0 HIGH / 1 MEDIUM / 147 LOW and the deep-audit state is
-  0 HIGH / 0 MEDIUM / 0 LOW.
+  0 HIGH / 0 MEDIUM / 0 LOW. **v0.4.0 history:** the 3 new LOW findings (L1–L3)
+  were fixed on 2026-12-30; the scanner baseline is 0 HIGH / 1 MEDIUM / 155 LOW
+  and the deep-audit state is 0 HIGH / 0 MEDIUM / 0 LOW.
